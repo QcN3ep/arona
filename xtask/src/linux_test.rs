@@ -426,6 +426,7 @@ fn misc_guest(options: &BuildOptions, root: &Path, target: &Path) -> Result<Vec<
             "rlimit.c",
             "console.c",
             "basic_compat.c",
+            "../../process/futex/wake_op.c",
         ],
         isa,
     )

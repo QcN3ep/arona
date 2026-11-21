@@ -436,7 +436,8 @@ The remaining resource counters are zero.
 A thread stores the clear-tid address, its futex wait state, and the address of an optional robust list head.
 Process clones also support child TID registration and exit clearing. `CLONE_CHILD_SETTID` writes the identifier in the child's address space, and `CLONE_CHILD_CLEARTID` clears it and wakes a futex waiter on exit.
 `CLONE_DETACHED` is accepted and ignored for both process and thread creation.
-futex combines user word validation, wait registration, wakeup, and timeout into compatibility layer operations.
+futex combines user word validation, wait registration, wakeup, requeuing, `FUTEX_WAKE_OP` atomic read-modify-write wakeup, and timeout handling into compatibility layer operations.
+`FUTEX_WAKE_OP` decodes 12-bit sign-extended operands and optional shift encoding, atomically updates the second futex word (`SET`, `ADD`, `OR`, `ANDN`, `XOR`) before waking the first queue, and conditionally wakes the second queue using a signed 32-bit comparison, returning `ENOSYS` for unsupported opcodes or comparisons and `EFAULT` on unwritable user addresses without issuing wakeups.
 `set_robust_list` records the 24-byte `struct robust_list_head`, and `get_robust_list` reports that head and length for the calling thread or another thread of the same process.
 When a thread exits, the whole thread group exits, or exec replaces the image, the service walks the registered list, marks each futex word still owned by the thread with `FUTEX_OWNER_DIED`, and wakes one waiter.
 The walk follows the head's `futex_offset`, also handles the pending list operation that covers the lock-acquire race, and stops when user memory is unreadable or the Linux walk limit is reached.

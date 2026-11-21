@@ -9,6 +9,7 @@ extern int sendfile_main(void);
 extern int rlimit_main(void);
 extern int console_main(void);
 extern int basic_compat_main(void);
+extern int futex_wake_op_main(void);
 
 void misc_fail(unsigned long line) {
     char text[] = "Fs misc assertion line 0000\n";
@@ -84,5 +85,6 @@ int misc_main(const char *mode) {
     if (same(mode, "rlimit")) return rlimit_main();
     if (same(mode, "console")) return console_main();
     if (same(mode, "basic-compat")) return basic_compat_main();
+    if (same(mode, "futex-wake-op")) return futex_wake_op_main();
     return 1;
 }

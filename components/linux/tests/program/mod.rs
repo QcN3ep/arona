@@ -660,6 +660,7 @@ fn fs_misc(
         b"rlimit",
         b"console",
         b"basic-compat",
+        b"futex-wake-op",
     ] {
         let result = linux
             .start_run(

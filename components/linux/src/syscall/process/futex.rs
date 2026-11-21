@@ -9,7 +9,7 @@ use crate::{
     process::{Process, futex::Registration},
     syscall::{
         Operation, Outcome,
-        abi::{EAGAIN, EINVAL, EOPNOTSUPP, ETIMEDOUT, Errno, SyscallResult},
+        abi::{EAGAIN, EFAULT, EINVAL, ENOSYS, EOPNOTSUPP, ETIMEDOUT, Errno, SyscallResult},
         wait::{self, Deadline},
     },
 };
@@ -91,6 +91,7 @@ pub(super) fn start<'a>(
                     count + process.namespace.futexes.requeue(key, target, timeout)
                 )))
             }
+            5 => Ok(Outcome::Complete(wake_op(process, key, private, args)?)),
             _ => Err(EOPNOTSUPP),
         }
     })();
@@ -127,6 +128,75 @@ fn wait_deadline(
         (None, true) => None,
     };
     Ok((Deadline::new(process.supervisor, duration)?, None))
+}
+
+/// Applies `FUTEX_WAKE_OP`: optionally updates the second futex word and wakes
+/// both keys when the comparison succeeds.
+fn wake_op(
+    process: &Process<'_>,
+    key: crate::process::futex::Key,
+    private: bool,
+    args: [usize; 6],
+) -> Result<usize, Errno> {
+    let [_, _, value, timeout, second, bits] = args;
+    let value = value as u32 as usize;
+    let val2 = timeout as u32 as usize;
+    let encoded = bits as u32;
+    if (value as i32) < 0 || (val2 as i32) < 0 {
+        return Err(EINVAL);
+    }
+    // Validate the operation and comparison codes before touching user memory.
+    let (op, cmp) = ((encoded >> 28) & 0x7, (encoded >> 24) & 0xf);
+    if op > 4 || cmp > 5 {
+        return Err(ENOSYS);
+    }
+    let (target, old) = process.address_space.futex_key(second, private)?;
+    let (updated, wake_second) = apply_op(old, encoded)?;
+    write_word(process, second, updated)?;
+    let mut total = process.namespace.futexes.wake(key, value, u32::MAX);
+    if wake_second {
+        total += process.namespace.futexes.wake(target, val2, u32::MAX);
+    }
+    Ok(total)
+}
+
+fn apply_op(old: u32, encoded: u32) -> Result<(u32, bool), Errno> {
+    let op = (encoded >> 28) & 0x7;
+    let shift = (encoded >> 28) & 0x8 != 0;
+    let cmp = (encoded >> 24) & 0xf;
+    let oparg = (((encoded >> 12) & 0xfff) as i32) << 20 >> 20;
+    let cmparg = ((encoded & 0xfff) as i32) << 20 >> 20;
+    let operand = if shift {
+        1u32 << (oparg as u32 & 31)
+    } else {
+        oparg as u32
+    };
+    let updated = match op {
+        0 => operand,
+        1 => old.wrapping_add(operand),
+        2 => old | operand,
+        3 => old & !operand,
+        4 => old ^ operand,
+        _ => return Err(ENOSYS),
+    };
+    let old_signed = old as i32;
+    let wake = match cmp {
+        0 => old_signed == cmparg,
+        1 => old_signed != cmparg,
+        2 => old_signed < cmparg,
+        3 => old_signed <= cmparg,
+        4 => old_signed > cmparg,
+        5 => old_signed >= cmparg,
+        _ => return Err(ENOSYS),
+    };
+    Ok((updated, wake))
+}
+
+fn write_word(process: &Process<'_>, address: usize, value: u32) -> Result<(), Errno> {
+    process
+        .address_space
+        .write(address, &value.to_le_bytes())
+        .map_err(|_| EFAULT)
 }
 
 impl Pending {

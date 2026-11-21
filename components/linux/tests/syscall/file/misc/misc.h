@@ -53,7 +53,10 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_SYNC 81
 #define SYS_UTIMENSAT 88
 #define SYS_EXIT_GROUP 94
+#define SYS_FUTEX 98
+#define SYS_NANOSLEEP 101
 #define SYS_CLOCK_GETTIME 113
+#define SYS_SCHED_YIELD 124
 #define SYS_KILL 129
 #define SYS_RT_SIGACTION 134
 #define SYS_SETRESUID 147
@@ -70,6 +73,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_GETSOCKNAME 204
 #define SYS_CLONE 220
 #define SYS_MMAP 222
+#define SYS_MPROTECT 226
 #define SYS_MUNMAP 215
 #define SYS_BRK 214
 #define SYS_WAIT4 260
@@ -113,8 +117,10 @@ struct iovec { void *base; unsigned long length; };
 #define TIOCGWINSZ 0x5413
 #define TCGETS 0x5401
 
+#define MAP_SHARED 1
 #define MAP_PRIVATE 2
 #define MAP_ANONYMOUS 0x20
+#define PROT_READ 1
 #define PROT_READ_WRITE 3
 
 #define WNOHANG 1
@@ -138,6 +144,7 @@ struct iovec { void *base; unsigned long length; };
 #define EFBIG 27
 #define EROFS 30
 #define EPIPE 32
+#define ENOSYS 38
 #define EOPNOTSUPP 95
 
 long misc_open(const char *path, long flags, long mode);
