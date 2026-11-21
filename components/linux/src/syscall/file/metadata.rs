@@ -102,6 +102,7 @@ fn descriptor_stat<'a>(process: &Process<'a>, raw: usize, buffer: StatBuffer) ->
             ));
         }
         OpenFileDescription::Eventfd { .. }
+        | OpenFileDescription::Epoll { .. }
         | OpenFileDescription::Timerfd { .. }
         | OpenFileDescription::Signalfd { .. } => {
             return Outcome::Complete(buffer.write(

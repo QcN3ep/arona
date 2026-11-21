@@ -31,6 +31,8 @@ pub(in crate::syscall) struct Poll<'a> {
 
 struct Entry<'a> {
     watch: crate::file::socket::Watch,
+    epoll_revisions: Vec<(Rc<crate::file::epoll::Epoll<'a>>, u64)>,
+    epoll_watches: Vec<super::epoll::Watched<'a>>,
     description: Option<Rc<OpenFileDescription<'a>>>,
     events: u16,
     revents: u16,
@@ -247,6 +249,8 @@ fn poll_entries<'a>(
             let fd = i32::from_le_bytes(bytes[..4].try_into().unwrap());
             Entry {
                 watch: crate::file::socket::Watch::default(),
+                epoll_revisions: Vec::new(),
+                epoll_watches: Vec::new(),
                 description: process
                     .files
                     .get(fd as usize)
@@ -338,6 +342,8 @@ fn select_watches<'a>(
             }
             entries.push(Entry {
                 watch: crate::file::socket::Watch::default(),
+                epoll_revisions: Vec::new(),
+                epoll_watches: Vec::new(),
                 description: Some(Rc::clone(&process.files.get(fd).ok_or(EBADF)?.description)),
                 events,
                 revents: 0,
@@ -349,7 +355,11 @@ fn select_watches<'a>(
     Ok(entries)
 }
 
-fn readiness(description: &OpenFileDescription<'_>, process: &Process<'_>, index: usize) -> u16 {
+pub(super) fn readiness(
+    description: &OpenFileDescription<'_>,
+    process: &Process<'_>,
+    index: usize,
+) -> u16 {
     if description.path_only() {
         return INVALID;
     }
@@ -360,6 +370,11 @@ fn readiness(description: &OpenFileDescription<'_>, process: &Process<'_>, index
             (if ready.readable { INPUT } else { 0 })
                 | (if ready.writable { OUTPUT } else { 0 })
                 | (if ready.hangup { HANGUP } else { 0 })
+                | if state.kind() == crate::file::socketpair::Kind::Stream && state.peer_closed() {
+                    0x2000
+                } else {
+                    0
+                }
         }
         OpenFileDescription::Pipe { end, .. } => {
             let ready = end.readiness();
@@ -404,6 +419,7 @@ fn readiness(description: &OpenFileDescription<'_>, process: &Process<'_>, index
         }
         OpenFileDescription::Virtual { .. } => INPUT | OUTPUT,
         OpenFileDescription::Rtc { .. } => INPUT,
+        OpenFileDescription::Epoll { .. } => 0,
     }
 }
 
@@ -419,6 +435,9 @@ impl Poll<'_> {
         self.deadline.waits(items);
         for entry in &self.entries {
             entry.watch.waits(items);
+            for watch in &entry.epoll_watches {
+                watch.waits(items);
+            }
             if let Some(OpenFileDescription::Timerfd { state, .. }) = entry.description.as_deref() {
                 items.push(WaitItem::new(&state.event, 1));
             }
@@ -465,19 +484,37 @@ fn evaluate(
             0
         } else {
             entry.description.as_ref().map_or(INVALID, |description| {
-                let state = if let OpenFileDescription::Socket { state, .. } = description.as_ref()
-                {
-                    let buffered = if state.readable() { INPUT } else { 0 };
-                    match entry.watch.poll(state) {
-                        Ok(Some(ready)) => socket_readiness(ready) | buffered,
-                        Ok(None) => {
-                            unresolved = true;
-                            buffered
+                let state = match description.as_ref() {
+                    OpenFileDescription::Socket { state, .. } => {
+                        let buffered = if state.readable() { INPUT } else { 0 };
+                        match entry.watch.poll(state) {
+                            Ok(Some(ready)) => socket_readiness(ready) | buffered,
+                            Ok(None) => {
+                                unresolved = true;
+                                buffered
+                            }
+                            Err(_) => ERROR | HANGUP,
                         }
-                        Err(_) => ERROR | HANGUP,
                     }
-                } else {
-                    readiness(description, process, index)
+                    OpenFileDescription::Epoll { state, .. } => {
+                        super::epoll::sync_watches(
+                            state,
+                            &mut entry.epoll_revisions,
+                            &mut entry.epoll_watches,
+                        );
+                        if super::epoll::is_ready(
+                            state,
+                            process,
+                            index,
+                            &mut entry.epoll_watches,
+                            &mut unresolved,
+                        ) {
+                            INPUT
+                        } else {
+                            0
+                        }
+                    }
+                    _ => readiness(description, process, index),
                 };
                 state
                     & (entry.events
@@ -570,7 +607,7 @@ fn finish(
     Ok(count)
 }
 
-fn socket_readiness(state: net::Readiness) -> u16 {
+pub(super) fn socket_readiness(state: net::Readiness) -> u16 {
     (if state.readable || state.read_closed {
         INPUT
     } else {

@@ -107,7 +107,11 @@ impl Pending<'_> {
     pub fn poll(&self, process: &Process<'_>) -> Option<SyscallResult> {
         let (Self::Read { description, .. } | Self::Write { description, .. }) = self;
         let OpenFileDescription::Eventfd {
-            counter, semaphore, ..
+            counter,
+            semaphore,
+            read_epoch,
+            write_epoch,
+            ..
         } = description.as_ref()
         else {
             unreachable!()
@@ -123,6 +127,7 @@ impl Pending<'_> {
                 Some(match result {
                     Ok(8) => {
                         counter.set(previous - value);
+                        write_epoch.set(write_epoch.get().wrapping_add(1));
                         Ok(8)
                     }
                     Ok(_) => Err(EFAULT),
@@ -134,6 +139,7 @@ impl Pending<'_> {
                     .checked_add(*value)
                     .filter(|total| *total < u64::MAX)?;
                 counter.set(total);
+                read_epoch.set(read_epoch.get().wrapping_add(1));
                 Some(Ok(8))
             }
         }

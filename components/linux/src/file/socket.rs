@@ -44,7 +44,10 @@ pub(crate) struct Watch {
     subscription: Option<net::Subscription>,
     snapshot: Option<net::PendingReadiness>,
     state: Option<net::Readiness>,
+    last_state: Option<net::Readiness>,
     refresh: Cell<bool>,
+    read_epoch: u64,
+    write_epoch: u64,
 }
 
 impl<'a> Socket<'a> {
@@ -111,8 +114,42 @@ impl Watch {
         self.state = None;
     }
 
+    pub fn epochs(&self) -> (u64, u64) {
+        (self.read_epoch, self.write_epoch)
+    }
+
+    fn record_transition(&mut self, next: net::Readiness) {
+        let prev = self.last_state.replace(next);
+        self.state = Some(next);
+        let Some(prev) = prev else {
+            if next.readable || next.read_closed || next.error || next.closed {
+                self.read_epoch = self.read_epoch.wrapping_add(1);
+            }
+            if next.writable || next.write_closed || next.error || next.closed {
+                self.write_epoch = self.write_epoch.wrapping_add(1);
+            }
+            return;
+        };
+        if (!prev.readable && next.readable)
+            || (!prev.read_closed && next.read_closed)
+            || (!prev.error && next.error)
+            || (!prev.closed && next.closed)
+        {
+            self.read_epoch = self.read_epoch.wrapping_add(1);
+        }
+        if (!prev.writable && next.writable)
+            || (!prev.write_closed && next.write_closed)
+            || (!prev.error && next.error)
+            || (!prev.closed && next.closed)
+        {
+            self.write_epoch = self.write_epoch.wrapping_add(1);
+        }
+    }
+
     pub fn poll(&mut self, socket: &Socket<'_>) -> Result<Option<net::Readiness>, net::Error> {
         if socket.failed.get() {
+            self.read_epoch = self.read_epoch.wrapping_add(1);
+            self.write_epoch = self.write_epoch.wrapping_add(1);
             return Err(net::Error::Unavailable);
         }
         if self.subscription.is_none() {
@@ -129,7 +166,7 @@ impl Watch {
                     let (subscription, initial) = result?;
                     self.registration = None;
                     self.subscription = Some(subscription);
-                    self.state = Some(initial);
+                    self.record_transition(initial);
                 }
             }
         }
@@ -145,7 +182,11 @@ impl Watch {
                 ],
                 WaitMode::Poll,
             ) {
-                Ok(ready) if ready.index == 0 => return Err(net::Error::Unavailable),
+                Ok(ready) if ready.index == 0 => {
+                    self.read_epoch = self.read_epoch.wrapping_add(1);
+                    self.write_epoch = self.write_epoch.wrapping_add(1);
+                    return Err(net::Error::Unavailable);
+                }
                 Ok(_) => self.state = None,
                 Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
                 Err(error) => return Err(error.into()),
@@ -158,8 +199,9 @@ impl Watch {
             match snapshot.try_complete() {
                 Err(net::Error::WouldBlock) => return Ok(None),
                 result => {
-                    self.state = Some(result?);
+                    let next = result?;
                     self.snapshot = None;
+                    self.record_transition(next);
                 }
             }
         }

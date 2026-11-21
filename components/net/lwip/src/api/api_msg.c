@@ -338,6 +338,9 @@ recv_tcp(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
 #if LWIP_SO_RCVBUF
     SYS_ARCH_INC(conn->recv_avail, len);
 #endif /* LWIP_SO_RCVBUF */
+    if (p == NULL) {
+      conn->peer_closed = 1;
+    }
     /* Register event with callback */
     API_EVENT(conn, NETCONN_EVT_RCVPLUS, len);
   }
@@ -719,6 +722,7 @@ netconn_alloc(enum netconn_type t, netconn_callback callback)
 
   conn->pending_err = ERR_OK;
   conn->connect_refused = 0;
+  conn->peer_closed = 0;
   conn->type = t;
   conn->pcb.tcp = NULL;
 #if LWIP_NETCONN_FULLDUPLEX

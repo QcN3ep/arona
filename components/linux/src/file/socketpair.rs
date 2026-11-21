@@ -60,6 +60,8 @@ struct Direction {
     read_shutdown: bool,
     write_shutdown: bool,
     closed: bool,
+    read_epoch: u64,
+    write_epoch: u64,
 }
 
 impl SocketPair {
@@ -156,15 +158,38 @@ impl SocketPair {
 
     pub fn shutdown(&self, direction: net::Shutdown) {
         let mut pair = self.endpoint.pair.borrow_mut();
-        let local = pair.local_mut(self.endpoint.index);
         match direction {
-            net::Shutdown::Read => local.read_shutdown = true,
-            net::Shutdown::Write => local.write_shutdown = true,
+            net::Shutdown::Read => {
+                let local = pair.local_mut(self.endpoint.index);
+                local.read_shutdown = true;
+                local.read_epoch = local.read_epoch.wrapping_add(1);
+                let peer = pair.peer_mut(self.endpoint.index);
+                peer.write_epoch = peer.write_epoch.wrapping_add(1);
+            }
+            net::Shutdown::Write => {
+                let local = pair.local_mut(self.endpoint.index);
+                local.write_shutdown = true;
+                local.write_epoch = local.write_epoch.wrapping_add(1);
+                let peer = pair.peer_mut(self.endpoint.index);
+                peer.read_epoch = peer.read_epoch.wrapping_add(1);
+            }
             net::Shutdown::Both => {
+                let local = pair.local_mut(self.endpoint.index);
                 local.read_shutdown = true;
                 local.write_shutdown = true;
+                local.read_epoch = local.read_epoch.wrapping_add(1);
+                local.write_epoch = local.write_epoch.wrapping_add(1);
+                let peer = pair.peer_mut(self.endpoint.index);
+                peer.read_epoch = peer.read_epoch.wrapping_add(1);
+                peer.write_epoch = peer.write_epoch.wrapping_add(1);
             }
         }
+    }
+
+    pub fn epochs(&self) -> (u64, u64) {
+        let pair = self.endpoint.pair.borrow();
+        let local = pair.local(self.endpoint.index);
+        (local.read_epoch, local.write_epoch)
     }
 
     pub fn readiness(&self) -> Readiness {
@@ -199,18 +224,28 @@ impl SocketPair {
     pub fn consume(&self, count: usize) {
         let mut pair = self.endpoint.pair.borrow_mut();
         let kind = pair.kind;
-        let local = pair.local_mut(self.endpoint.index);
-        match kind {
-            Kind::Stream => {
-                let count = count.min(local.stream.len());
-                local.stream.drain(..count);
-                local.used -= count;
-            }
-            Kind::Datagram => {
-                if let Some(message) = local.messages.pop_front() {
-                    local.used -= message.len().max(1);
+        let consumed = {
+            let local = pair.local_mut(self.endpoint.index);
+            match kind {
+                Kind::Stream => {
+                    let count = count.min(local.stream.len());
+                    local.stream.drain(..count);
+                    local.used -= count;
+                    count > 0
+                }
+                Kind::Datagram => {
+                    if let Some(message) = local.messages.pop_front() {
+                        local.used -= message.len().max(1);
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
+        };
+        if consumed {
+            let peer = pair.peer_mut(self.endpoint.index);
+            peer.write_epoch = peer.write_epoch.wrapping_add(1);
         }
     }
 
@@ -221,6 +256,9 @@ impl SocketPair {
         let count = peer.free().min(bytes.len());
         peer.stream.extend(&bytes[..count]);
         peer.used += count;
+        if count > 0 {
+            peer.read_epoch = peer.read_epoch.wrapping_add(1);
+        }
         count
     }
 
@@ -240,6 +278,7 @@ impl SocketPair {
             .map_err(|_| SendError::NoMemory)?;
         peer.used += size;
         peer.messages.push_back(core::mem::take(bytes));
+        peer.read_epoch = peer.read_epoch.wrapping_add(1);
         Ok(())
     }
 }
@@ -276,6 +315,8 @@ impl Direction {
             read_shutdown: false,
             write_shutdown: false,
             closed: false,
+            read_epoch: 0,
+            write_epoch: 0,
         })
     }
 
@@ -302,5 +343,8 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         let mut pair = self.pair.borrow_mut();
         pair.local_mut(self.index).closed = true;
+        let peer = pair.peer_mut(self.index);
+        peer.read_epoch = peer.read_epoch.wrapping_add(1);
+        peer.write_epoch = peer.write_epoch.wrapping_add(1);
     }
 }

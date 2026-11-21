@@ -54,8 +54,15 @@ struct statx {
 struct termios { unsigned char bytes[36]; };
 struct winsize { unsigned short rows, columns, x, y; };
 struct iovec { void *base; unsigned long length; };
+struct pollfd { int fd; short events, revents; };
+struct epoll_event { unsigned int events; unsigned long data; };
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/unistd.h?h=v6.12
+#define SYS_EVENTFD2 19
+#define SYS_EPOLL_CREATE1 20
+#define SYS_EPOLL_CTL 21
+#define SYS_EPOLL_PWAIT 22
+#define SYS_DUP 23
 #define SYS_FCNTL 25
 #define SYS_IOCTL 29
 #define SYS_MKDIRAT 34
@@ -78,9 +85,16 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_WRITE 64
 #define SYS_READV 65
 #define SYS_WRITEV 66
+#define SYS_PREAD64 67
+#define SYS_PWRITE64 68
 #define SYS_SENDFILE 71
+#define SYS_PPOLL 73
+#define SYS_SIGNALFD4 74
 #define SYS_FSTAT 80
 #define SYS_SYNC 81
+#define SYS_FSYNC 82
+#define SYS_TIMERFD_CREATE 85
+#define SYS_TIMERFD_SETTIME 86
 #define SYS_UTIMENSAT 88
 #define SYS_EXIT_GROUP 94
 #define SYS_FUTEX 98
@@ -89,6 +103,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_SCHED_YIELD 124
 #define SYS_KILL 129
 #define SYS_RT_SIGACTION 134
+#define SYS_RT_SIGPROCMASK 135
 #define SYS_SETRESUID 147
 #define SYS_SETRESGID 149
 #define SYS_UMASK 166
@@ -97,11 +112,14 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_GETEUID 175
 #define SYS_GETEGID 177
 #define SYS_SOCKET 198
+#define SYS_SOCKETPAIR 199
 #define SYS_BIND 200
 #define SYS_LISTEN 201
 #define SYS_ACCEPT 202
 #define SYS_CONNECT 203
 #define SYS_GETSOCKNAME 204
+#define SYS_SETSOCKOPT 208
+#define SYS_SHUTDOWN 210
 #define SYS_CLONE 220
 #define SYS_MMAP 222
 #define SYS_MPROTECT 226
@@ -112,6 +130,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_EXECVE 221
 #define SYS_STATX 291
 #define SYS_FACCESSAT2 439
+#define SYS_EPOLL_PWAIT2 441
 #define SYS_FCHMODAT2 452
 
 
@@ -128,12 +147,31 @@ struct iovec { void *base; unsigned long length; };
 #define O_ASYNC 0x2000
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW 0x20000
+#define O_CLOEXEC 0x80000
 #define O_SYNC 0x101000
 #define O_PATH 0x200000
 #define O_TMPFILE 0x410000
+#define F_GETFD 1
 #define F_GETFL 3
 #define F_SETFL 4
 #define F_SETPIPE_SZ 1031
+
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/linux/eventpoll.h?h=v6.12
+#define EPOLL_CLOEXEC 0x80000
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+#define EPOLLIN 0x1
+#define EPOLLPRI 0x2
+#define EPOLLOUT 0x4
+#define EPOLLERR 0x8
+#define EPOLLHUP 0x10
+#define EPOLLRDNORM 0x40
+#define EPOLLRDHUP 0x2000
+#define EPOLLEXCLUSIVE (1U << 28)
+#define EPOLLWAKEUP (1U << 29)
+#define EPOLLONESHOT (1U << 30)
+#define EPOLLET (1U << 31)
 
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
@@ -183,11 +221,13 @@ struct iovec { void *base; unsigned long length; };
 #define EINVAL 22
 #define EMFILE 24
 #define EFBIG 27
+#define ESPIPE 29
 #define EROFS 30
 #define EPIPE 32
 #define ENOSYS 38
 #define ELOOP 40
 #define EOPNOTSUPP 95
+#define EINPROGRESS 115
 
 long misc_open(const char *path, long flags, long mode);
 long misc_write_all(long fd, const void *buffer, unsigned long length);

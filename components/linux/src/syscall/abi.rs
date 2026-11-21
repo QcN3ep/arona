@@ -8,6 +8,9 @@ use runtime::trap::UserState;
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/unistd.h?h=v6.12
 pub(super) const GETCWD: usize = 17;
 pub(super) const EVENTFD2: usize = 19;
+pub(super) const EPOLL_CREATE1: usize = 20;
+pub(super) const EPOLL_CTL: usize = 21;
+pub(super) const EPOLL_PWAIT: usize = 22;
 pub(super) const DUP: usize = 23;
 pub(super) const DUP3: usize = 24;
 pub(super) const FCNTL: usize = 25;
@@ -160,6 +163,7 @@ pub(super) const GETRANDOM: usize = 278;
 pub(super) const MEMBARRIER: usize = 283;
 pub(super) const STATX: usize = 291;
 pub(super) const FACCESSAT2: usize = 439;
+pub(super) const EPOLL_PWAIT2: usize = 441;
 pub(super) const FCHMODAT2: usize = 452;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -189,7 +193,7 @@ pub(crate) const ENOMEM: Errno = Errno(12);
 pub(crate) const EACCES: Errno = Errno(13);
 pub(crate) const EFAULT: Errno = Errno(14);
 pub(crate) const EBUSY: Errno = Errno(16);
-pub(super) const EEXIST: Errno = Errno(17);
+pub(crate) const EEXIST: Errno = Errno(17);
 pub(super) const EXDEV: Errno = Errno(18);
 pub(crate) const ENODEV: Errno = Errno(19);
 pub(crate) const ENOTDIR: Errno = Errno(20);

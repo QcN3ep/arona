@@ -94,6 +94,7 @@ impl AltStack {
 pub struct Queue {
     standard: [Option<Info>; 31],
     realtime: VecDeque<Info>,
+    epoch: u64,
 }
 
 impl Queue {
@@ -104,7 +105,12 @@ impl Queue {
             self.realtime.try_reserve(1).map_err(|_| ENOMEM)?;
             self.realtime.push_back(info);
         }
+        self.epoch = self.epoch.wrapping_add(1);
         Ok(())
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
     pub fn first(&self, mask: u64) -> Option<Info> {
         self.standard

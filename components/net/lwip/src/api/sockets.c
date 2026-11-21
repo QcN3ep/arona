@@ -2613,6 +2613,9 @@ event_callback(struct netconn *conn, enum netconn_evt evt, u16_t len)
   switch (evt) {
     case NETCONN_EVT_RCVPLUS:
       sock->rcvevent++;
+      if (conn->peer_closed) {
+        sock->read_closed = 1;
+      }
       if (sock->rcvevent > 1) {
         check_waiters = 0;
       }

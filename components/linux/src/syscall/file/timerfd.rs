@@ -44,6 +44,7 @@ pub(in crate::syscall) fn create(
     let state = TimerState {
         next: Cell::new(None),
         interval: Cell::new(0),
+        epoch: Cell::new(0),
         event,
         timer,
     };
@@ -97,6 +98,7 @@ pub(in crate::syscall) fn settime(
     .map_err(wait::error)?;
     state.interval.set(interval);
     state.next.set(next);
+    state.epoch.set(state.epoch.get().wrapping_add(1));
     Ok(0)
 }
 
@@ -144,6 +146,16 @@ fn duration(bytes: &[u8]) -> Result<u64, Errno> {
         .checked_mul(1_000_000_000)
         .and_then(|value| value.checked_add(nanos as u64))
         .ok_or(EINVAL)
+}
+
+pub(in crate::syscall) fn expirations(state: &TimerState, now: u64) -> u64 {
+    let Some(next) = state.next.get().filter(|next| *next <= now) else {
+        return 0;
+    };
+    (now - next)
+        .checked_div(state.interval.get())
+        .unwrap_or(0)
+        .saturating_add(1)
 }
 
 fn future(state: &TimerState, now: u64) -> Option<u64> {
@@ -218,6 +230,7 @@ impl Read<'_> {
             return Some(Err(wait::error(error)));
         }
         state.next.set(next);
+        state.epoch.set(state.epoch.get().wrapping_add(1));
         Some(Ok(8))
     }
 }

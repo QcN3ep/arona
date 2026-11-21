@@ -154,9 +154,15 @@ impl PtyPair {
     }
 
     fn write_master(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         let space = PTY_CAPACITY - state.master.len();
-        state.master.extend(bytes.iter().copied().take(space));
+        if space > 0 {
+            state.master.extend(bytes.iter().copied().take(space));
+            state.master_read_epoch = state.master_read_epoch.wrapping_add(1);
+        }
     }
 }
 
@@ -170,6 +176,10 @@ struct State {
     received: u64,
     literal: bool,
     master: VecDeque<u8>,
+    slave_read_epoch: u64,
+    slave_write_epoch: u64,
+    master_read_epoch: u64,
+    master_write_epoch: u64,
 }
 
 impl State {
@@ -192,6 +202,10 @@ impl State {
             received: 0,
             literal: false,
             master: VecDeque::new(),
+            slave_read_epoch: 0,
+            slave_write_epoch: 0,
+            master_read_epoch: 0,
+            master_write_epoch: 0,
         }
     }
 }
@@ -288,7 +302,9 @@ impl Terminal {
     }
 
     pub fn disconnect(&self) {
-        self.state.borrow_mut().failed = true;
+        let mut state = self.state.borrow_mut();
+        state.failed = true;
+        state.bump_all_epochs();
     }
 
     pub fn has_input(&self) -> bool {
@@ -325,8 +341,12 @@ impl Terminal {
         if value[12] & 2 == 0 && !state.line.is_empty() && !flush {
             let line = core::mem::take(&mut state.line);
             state.ready.push_back(line.into());
+            state.slave_read_epoch = state.slave_read_epoch.wrapping_add(1);
         }
         if flush {
+            if !state.ready.is_empty() || !state.line.is_empty() {
+                state.master_write_epoch = state.master_write_epoch.wrapping_add(1);
+            }
             state.ready.clear();
             state.line.clear();
         }
@@ -344,21 +364,16 @@ impl Terminal {
         let mut state = self.state.borrow_mut();
         let input = queue != 1;
         let output = queue != 0;
-        if input {
-            if self.is_master() {
-                state.master.clear();
-            } else {
-                state.line.clear();
-                state.ready.clear();
-            }
+        let clear_master = (input && self.is_master()) || (output && !self.is_master());
+        let clear_slave = (input && !self.is_master()) || (output && self.is_master());
+        if clear_master && !state.master.is_empty() {
+            state.master.clear();
+            state.slave_write_epoch = state.slave_write_epoch.wrapping_add(1);
         }
-        if output {
-            if self.is_master() {
-                state.line.clear();
-                state.ready.clear();
-            } else {
-                state.master.clear();
-            }
+        if clear_slave && (!state.line.is_empty() || !state.ready.is_empty()) {
+            state.line.clear();
+            state.ready.clear();
+            state.master_write_epoch = state.master_write_epoch.wrapping_add(1);
         }
     }
 
@@ -432,9 +447,13 @@ impl Terminal {
         let mut state = self.state.borrow_mut();
         if self.is_master() {
             let count = length.min(state.master.len());
-            state.master.drain(..count);
+            if count > 0 {
+                state.master.drain(..count);
+                state.slave_write_epoch = state.slave_write_epoch.wrapping_add(1);
+            }
             return;
         }
+        let initial = length;
         while let Some(line) = state.ready.front_mut() {
             let count = length.min(line.len());
             line.drain(..count);
@@ -445,6 +464,18 @@ impl Terminal {
             if length == 0 {
                 break;
             }
+        }
+        if length < initial {
+            state.master_write_epoch = state.master_write_epoch.wrapping_add(1);
+        }
+    }
+
+    pub fn epochs(&self) -> (u64, u64) {
+        let state = self.state.borrow();
+        if self.is_master() {
+            (state.master_read_epoch, state.master_write_epoch)
+        } else {
+            (state.slave_read_epoch, state.slave_write_epoch)
         }
     }
 
@@ -556,6 +587,10 @@ impl Terminal {
     /// Resumes terminal output and wakes the service, which then re-polls stopped writers.
     pub fn start_output(&self) {
         self.stopped.set(false);
+        let mut state = self.state.borrow_mut();
+        state.slave_write_epoch = state.slave_write_epoch.wrapping_add(1);
+        state.master_write_epoch = state.master_write_epoch.wrapping_add(1);
+        drop(state);
         self.notify();
     }
 
@@ -675,11 +710,15 @@ impl Terminal {
                 {
                     let line = core::mem::take(&mut state.line);
                     state.ready.push_back(line.into());
+                    state.slave_read_epoch = state.slave_read_epoch.wrapping_add(1);
                 }
-            } else if let Some(line) = state.ready.back_mut() {
-                line.push_back(byte);
             } else {
-                state.ready.push_back(alloc::vec![byte].into());
+                if let Some(line) = state.ready.back_mut() {
+                    line.push_back(byte);
+                } else {
+                    state.ready.push_back(alloc::vec![byte].into());
+                }
+                state.slave_read_epoch = state.slave_read_epoch.wrapping_add(1);
             }
         }
         echo
@@ -692,14 +731,14 @@ impl Drop for Terminal {
             return;
         };
         let mut open = pair.open.borrow_mut();
-        let closed = match side {
+        let (closed, all_slaves_closed) = match side {
             Side::Master => {
                 open.master = false;
-                true
+                (true, false)
             }
             Side::Slave => {
                 open.slaves = open.slaves.saturating_sub(1);
-                false
+                (false, open.slaves == 0)
             }
         };
         drop(open);
@@ -709,14 +748,26 @@ impl Drop for Terminal {
             // so blocked readers observe end-of-file rather than stale data.
             state.line.clear();
             state.ready.clear();
+            state.slave_read_epoch = state.slave_read_epoch.wrapping_add(1);
+            state.slave_write_epoch = state.slave_write_epoch.wrapping_add(1);
             for number in [1, crate::process::signal::CONT] {
                 state.signals.push_back(number);
             }
+        } else if all_slaves_closed {
+            let mut state = pair.state.borrow_mut();
+            state.master_read_epoch = state.master_read_epoch.wrapping_add(1);
+            state.master_write_epoch = state.master_write_epoch.wrapping_add(1);
         }
     }
 }
 
 impl State {
+    fn bump_all_epochs(&mut self) {
+        self.slave_read_epoch = self.slave_read_epoch.wrapping_add(1);
+        self.slave_write_epoch = self.slave_write_epoch.wrapping_add(1);
+        self.master_read_epoch = self.master_read_epoch.wrapping_add(1);
+        self.master_write_epoch = self.master_write_epoch.wrapping_add(1);
+    }
     fn matches(&self, index: usize, byte: u8) -> bool {
         byte != 0 && self.termios[17 + index] == byte
     }
@@ -728,6 +779,9 @@ impl State {
                 .find_map(|(index, number)| self.matches(index, byte).then_some(number));
             if let Some(signal) = signal {
                 if local & 0x80 == 0 {
+                    if !self.line.is_empty() || !self.ready.is_empty() {
+                        self.master_write_epoch = self.master_write_epoch.wrapping_add(1);
+                    }
                     self.line.clear();
                     self.ready.clear();
                     echo.clear();
@@ -756,6 +810,7 @@ impl State {
         } else if self.matches(4, byte) {
             let line = core::mem::take(&mut self.line);
             self.ready.push_back(line.into());
+            self.slave_read_epoch = self.slave_read_epoch.wrapping_add(1);
         } else if local & 0x8000 != 0 && local & 8 != 0 && self.matches(12, byte) {
             echo_byte(byte, local, echo);
             echo_byte(b'\n', local, echo);

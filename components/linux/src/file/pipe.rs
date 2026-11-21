@@ -30,6 +30,8 @@ struct Pipe {
     writer: bool,
     waiters: Vec<usize>,
     woken: Rc<RefCell<Vec<usize>>>,
+    read_epoch: u64,
+    write_epoch: u64,
 }
 
 impl Pipe {
@@ -65,6 +67,8 @@ impl PipeEnd {
             writer: true,
             waiters: Vec::new(),
             woken: Rc::clone(woken),
+            read_epoch: 0,
+            write_epoch: 0,
         }));
         Ok((
             Self {
@@ -96,6 +100,7 @@ impl PipeEnd {
         let mut pipe = self.pipe.borrow_mut();
         pipe.bytes.drain(..count);
         if count != 0 {
+            pipe.write_epoch = pipe.write_epoch.wrapping_add(1);
             pipe.notify();
         }
     }
@@ -125,7 +130,11 @@ impl PipeEnd {
                 .try_reserve(capacity - length)
                 .map_err(|_| CapacityError::NoMemory)?;
         }
+        let previous = pipe.capacity;
         pipe.capacity = capacity;
+        if capacity > previous {
+            pipe.write_epoch = pipe.write_epoch.wrapping_add(1);
+        }
         Ok(capacity)
     }
 
@@ -142,11 +151,18 @@ impl PipeEnd {
         }
     }
     pub fn write(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let mut pipe = self.pipe.borrow_mut();
         pipe.bytes.extend(bytes);
-        if !bytes.is_empty() {
-            pipe.notify();
-        }
+        pipe.read_epoch = pipe.read_epoch.wrapping_add(1);
+        pipe.notify();
+    }
+
+    pub fn epochs(&self) -> (u64, u64) {
+        let pipe = self.pipe.borrow();
+        (pipe.read_epoch, pipe.write_epoch)
     }
 
     pub fn readiness(&self) -> u16 {
@@ -168,8 +184,10 @@ impl Drop for PipeEnd {
         let mut pipe = self.pipe.borrow_mut();
         if self.read {
             pipe.reader = false;
+            pipe.write_epoch = pipe.write_epoch.wrapping_add(1);
         } else {
             pipe.writer = false;
+            pipe.read_epoch = pipe.read_epoch.wrapping_add(1);
         }
         pipe.notify();
     }

@@ -2,8 +2,6 @@
 
 //! Linux syscall dispatch and asynchronous completion.
 
-// TODO: Support epoll.
-
 pub(crate) mod abi;
 
 /// Linux `AT_FDCWD`, the directory descriptor value used for relative paths.

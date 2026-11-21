@@ -114,6 +114,7 @@ fn descriptor<'a>(
             }
             OpenFileDescription::Terminal { .. } => Source::Ready(synthetic(0o020600, 0)),
             OpenFileDescription::Eventfd { .. }
+            | OpenFileDescription::Epoll { .. }
             | OpenFileDescription::Timerfd { .. }
             | OpenFileDescription::Signalfd { .. } => Source::Ready(synthetic(0o100600, 0x10)),
             OpenFileDescription::Block { device, .. } => {

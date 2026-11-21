@@ -29,7 +29,7 @@ const FLAGS: u64 = 255;
 ///
 /// A writable connecting socket requires `Socket::take_error` before use.
 /// `error` records a connection failure and does not consume `SO_ERROR`.
-/// `read_closed` becomes sticky after receiving EOF or shutting down reads.
+/// `read_closed` becomes sticky after receiving a TCP FIN or shutting down reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Readiness {
     /// A wrapping 56-bit sequence, meaningful only within this socket's lifetime.

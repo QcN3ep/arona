@@ -277,6 +277,8 @@ struct netconn {
   u8_t flags;
   // Qualify a pending reset received during the initial TCP handshake.
   u8_t connect_refused;
+  // Record a received TCP FIN before the application reads EOF.
+  u8_t peer_closed;
 #if LWIP_TCP
   /** TCP: when data passed to netconn_write doesn't fit into the send buffer,
       this temporarily stores the message.

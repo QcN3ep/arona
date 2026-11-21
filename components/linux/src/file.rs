@@ -3,6 +3,7 @@
 //! File descriptors and shared open state.
 
 pub(crate) mod block;
+pub(crate) mod epoll;
 pub(crate) mod pipe;
 pub(crate) mod socket;
 pub(crate) mod socketpair;
@@ -89,6 +90,12 @@ pub(crate) enum OpenFileDescription<'a> {
     Eventfd {
         counter: Cell<u64>,
         semaphore: bool,
+        read_epoch: Cell<u64>,
+        write_epoch: Cell<u64>,
+        flags: Cell<u32>,
+    },
+    Epoll {
+        state: Rc<epoll::Epoll<'a>>,
         flags: Cell<u32>,
     },
     Virtual {
@@ -126,6 +133,7 @@ pub(crate) enum OpenFileDescription<'a> {
 pub(crate) struct TimerState {
     pub next: Cell<Option<u64>>,
     pub interval: Cell<u64>,
+    pub epoch: Cell<u64>,
     pub event: Handle<Event>,
     pub timer: Handle<Timer>,
 }
@@ -250,7 +258,20 @@ impl<'a> Descriptor<'a> {
             description: Rc::new(OpenFileDescription::Eventfd {
                 counter: Cell::new(u64::from(initial)),
                 semaphore: flags & 1 != 0,
+                read_epoch: Cell::new(0),
+                write_epoch: Cell::new(0),
                 flags: Cell::new(2 | (flags & O_NONBLOCK)),
+            }),
+            close_on_exec,
+        }
+    }
+
+    pub fn epoll(close_on_exec: bool) -> Self {
+        Self {
+            node: None,
+            description: Rc::new(OpenFileDescription::Epoll {
+                state: Rc::new(epoll::Epoll::new()),
+                flags: Cell::new(2),
             }),
             close_on_exec,
         }
@@ -400,6 +421,7 @@ impl<'a> OpenFileDescription<'a> {
             | Self::Regular { flags, .. }
             | Self::Block { flags, .. }
             | Self::Eventfd { flags, .. }
+            | Self::Epoll { flags, .. }
             | Self::Timerfd { flags, .. }
             | Self::Signalfd { flags, .. }
             | Self::Virtual { flags, .. }
@@ -420,6 +442,7 @@ impl<'a> OpenFileDescription<'a> {
         | Self::Regular { flags, .. }
         | Self::Block { flags, .. }
         | Self::Eventfd { flags, .. }
+        | Self::Epoll { flags, .. }
         | Self::Timerfd { flags, .. }
         | Self::Signalfd { flags, .. }
         | Self::Virtual { flags, .. }

@@ -386,6 +386,7 @@ pub(super) fn temporary_mask(
 ) -> Result<(), Errno> {
     let (address, size) = match number {
         abi::PPOLL => (args[3], args[4]),
+        abi::EPOLL_PWAIT | abi::EPOLL_PWAIT2 => (args[4], args[5]),
         abi::PSELECT6 if args[5] != 0 => {
             let mut bytes = [0; 16];
             process

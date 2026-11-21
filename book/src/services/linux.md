@@ -125,7 +125,7 @@ Missing disks and partitions return `ENOENT` or `ENXIO`.
 | Access, attributes, and flushing | `faccessat`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat`, `utimensat`, `sync`, `sendfile` |
 | Directory and paths | `getdents64`, `chdir`, `fchdir`, `getcwd`, `mkdirat`, `unlinkat`, `readlinkat`, `symlinkat`, `linkat`, `renameat`, `renameat2` |
 | Mounting | `mount`, `umount2` |
-| Waiting and pipes | `pipe2`, `eventfd2`, `ppoll`, `pselect6` |
+| Waiting and pipes | `pipe2`, `eventfd2`, `ppoll`, `pselect6`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2` |
 
 Regular-file `SEEK_SET` and `SEEK_CUR` complete during dispatch when the shared file position is available.
 `SEEK_END` also completes there when the shared local file status supplies the current size; a busy position or missing status uses the pending path.
@@ -186,6 +186,12 @@ Their shared timer wakes blocked reads and readiness waits, including after anot
 
 Signal descriptors expose matching pending signals from the reading thread and its process.
 Each read returns complete `signalfd_siginfo` records, and poll/select use the calling thread when checking readiness.
+
+`epoll_create1`, `epoll_ctl`, `epoll_pwait`, and `epoll_pwait2` implement Linux event polling descriptors.
+Interests hold weak references to the target open file description, so closing the last descriptor for a monitored file removes it automatically without retaining the underlying pipe, socket, or device.
+Both level-triggered and edge-triggered (`EPOLLET`) modes, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` validation, `EPOLLRDHUP`, atomic signal mask replacement during waits, round-robin delivery across bounded result buffers, and nested epoll monitoring up to five levels deep (rejecting cycles with `ELOOP` and deeper nesting with `EINVAL`) are supported.
+Edge-triggered mode on network sockets follows readiness transitions reported by the network service subscription.
+Unsupported targets such as regular files, directories, block devices, `/dev/null`, `/dev/zero`, and `O_PATH` descriptors report `EPERM`.
 
 ## POSIX Message Queues
 

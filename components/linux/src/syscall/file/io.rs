@@ -120,6 +120,7 @@ pub(in crate::syscall) fn read<'a>(
         OpenFileDescription::Signalfd { .. } => {
             return super::signalfd::read(process, fd_raw, buffer);
         }
+        OpenFileDescription::Epoll { .. } => return Outcome::Complete(Err(EINVAL)),
         OpenFileDescription::VirtualFile { .. } => unreachable!(),
     }
     regular_read(process, &descriptor.description, buffer, offset)
@@ -413,7 +414,9 @@ pub(in crate::syscall) fn write<'a>(
                 super::eventfd::write(process, fd_raw, buffer)
             };
         }
-        OpenFileDescription::Timerfd { .. } | OpenFileDescription::Signalfd { .. } => {
+        OpenFileDescription::Timerfd { .. }
+        | OpenFileDescription::Signalfd { .. }
+        | OpenFileDescription::Epoll { .. } => {
             return Outcome::Complete(Err(if offset.is_some() { ESPIPE } else { EINVAL }));
         }
         OpenFileDescription::Directory { .. } | OpenFileDescription::VirtualDirectory { .. } => {
@@ -511,6 +514,7 @@ pub(in crate::syscall) fn sync<'a>(process: &Process<'a>, raw: usize) -> Outcome
             | OpenFileDescription::SocketPair { .. }
             | OpenFileDescription::Pipe { .. }
             | OpenFileDescription::Eventfd { .. }
+            | OpenFileDescription::Epoll { .. }
             | OpenFileDescription::Timerfd { .. }
             | OpenFileDescription::Signalfd { .. }
             | OpenFileDescription::Virtual { .. }
@@ -551,7 +555,7 @@ pub(in crate::syscall) fn seek<'a>(
         .is_some_and(|descriptor| {
             matches!(
                 descriptor.description.as_ref(),
-                OpenFileDescription::Eventfd { .. }
+                OpenFileDescription::Eventfd { .. } | OpenFileDescription::Epoll { .. }
             )
         })
     {

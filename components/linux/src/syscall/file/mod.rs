@@ -8,6 +8,7 @@ pub(crate) mod access;
 mod attributes;
 pub(super) mod buffer;
 mod directory;
+mod epoll;
 mod eventfd;
 mod io;
 mod metadata;
@@ -52,6 +53,7 @@ pub(super) enum Pending<'a> {
     TerminalWrite(terminal::Write<'a>),
     Pipe(pipe::PipeIo<'a>),
     Poll(poll::Poll<'a>),
+    Epoll(epoll::Wait<'a>),
     Open(open::Open<'a>),
     Mount(alloc::boxed::Box<mount::Mount<'a>>),
     MountTable(mounts::Read),
@@ -133,6 +135,16 @@ fn dispatch_resolved<'a>(
         abi::PIPE2 => Outcome::Complete(pipe::create(process, arguments[0], arguments[1])),
         abi::PPOLL => poll::start(process, index, arguments, false),
         abi::PSELECT6 => poll::start(process, index, arguments, true),
+        abi::EPOLL_CREATE1 => Outcome::Complete(epoll::create(process, arguments[0])),
+        abi::EPOLL_CTL => Outcome::Complete(epoll::control(
+            process,
+            arguments[0],
+            arguments[1],
+            arguments[2],
+            arguments[3],
+        )),
+        abi::EPOLL_PWAIT => epoll::wait(process, arguments, false),
+        abi::EPOLL_PWAIT2 => epoll::wait(process, arguments, true),
         abi::DUP => Outcome::Complete(duplicate(process, arguments[0], 0, false)),
         abi::DUP3 => Outcome::Complete(dup3(process, arguments[0], arguments[1], arguments[2])),
         abi::FCNTL => Outcome::Complete(fcntl(process, arguments[0], arguments[1], arguments[2])),
@@ -354,6 +366,7 @@ impl<'a> Pending<'a> {
                 Some((true, Err(abi::EINTR)))
             }
             Self::Poll(poll) => Some((false, poll.interrupt(process))),
+            Self::Epoll(_) => Some((false, Err(abi::EINTR))),
             _ => None,
         }
     }
@@ -365,6 +378,7 @@ impl<'a> Pending<'a> {
         match self {
             Self::Resolve(resolve) => resolve.waits(items),
             Self::Poll(poll) => poll.waits(items),
+            Self::Epoll(epoll) => epoll.waits(items),
             Self::Terminal(read) => read.waits(items),
             Self::Timerfd(read) => read.waits(items),
             Self::Sendfile(sendfile) => sendfile.waits(items),
@@ -383,7 +397,7 @@ impl<'a> Pending<'a> {
             | Self::Signalfd(_) => None,
             Self::TerminalOutput(output) => output.call(),
             Self::TerminalChange(change) => change.call(),
-            Self::Pipe(_) | Self::Poll(_) => None,
+            Self::Pipe(_) | Self::Poll(_) | Self::Epoll(_) => None,
             Self::Open(open) => Some(open.call()),
             Self::Mount(mount) => Some(mount.call()),
             Self::MountTable(read) => Some(read.call()),
@@ -424,6 +438,7 @@ impl<'a> Pending<'a> {
             Self::TerminalChange(change) => change.poll(),
             Self::Pipe(pipe) => pipe.poll(process, index),
             Self::Poll(poll) => poll.poll(process, index),
+            Self::Epoll(epoll) => epoll.poll(process, index),
             Self::Open(open) => open.poll(process, files),
             Self::Mount(mount) => mount.poll(),
             Self::MountTable(read) => read.poll(process, files),

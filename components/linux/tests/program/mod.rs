@@ -794,6 +794,7 @@ fn fs_misc(
         b"basic-compat",
         b"futex-wake-op",
         b"open-flags",
+        b"epoll",
     ] {
         let result = linux
             .start_run(

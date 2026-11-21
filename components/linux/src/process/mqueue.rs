@@ -93,6 +93,8 @@ pub(crate) struct Queue {
     messages: RefCell<VecDeque<Message>>,
     notify: RefCell<Option<Notify>>,
     receivers: Cell<usize>,
+    read_epoch: Cell<u64>,
+    write_epoch: Cell<u64>,
 }
 
 pub(crate) struct Message {
@@ -129,6 +131,8 @@ impl Queue {
             messages: RefCell::new(VecDeque::new()),
             notify: RefCell::new(None),
             receivers: Cell::new(0),
+            read_epoch: Cell::new(0),
+            write_epoch: Cell::new(0),
         }
     }
 
@@ -184,11 +188,18 @@ impl Queue {
             .position(|message| message.priority < priority)
             .unwrap_or(messages.len());
         messages.insert(index, Message { data, priority });
+        self.read_epoch.set(self.read_epoch.get().wrapping_add(1));
         Ok(())
     }
 
     pub fn pop(&self) -> Option<Message> {
-        self.messages.borrow_mut().pop_front()
+        let message = self.messages.borrow_mut().pop_front()?;
+        self.write_epoch.set(self.write_epoch.get().wrapping_add(1));
+        Some(message)
+    }
+
+    pub fn epochs(&self) -> (u64, u64) {
+        (self.read_epoch.get(), self.write_epoch.get())
     }
 
     /// Register a one-shot notification, rejecting a second registration.
