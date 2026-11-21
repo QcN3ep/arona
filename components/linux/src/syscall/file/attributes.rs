@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Permission mode updates for paths and descriptors.
+//! Permission mode and ownership updates for paths and descriptors.
 
 use super::super::{
     Outcome,
@@ -14,7 +14,7 @@ use runtime::{Call, Handle};
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_EMPTY_PATH: u32 = 0x1000;
 
-/// Target node whose permissions are updated.
+/// Target node whose permissions or ownership are updated.
 enum Target<'a> {
     Path {
         directory: Option<Rc<OpenFileDescription<'a>>>,
@@ -25,10 +25,16 @@ enum Target<'a> {
     Node(fs::client::OpenedNode<'a>),
 }
 
-/// An in-flight permission mode update.
+#[derive(Clone, Copy)]
+enum Operation {
+    Mode(u32),
+    Owner { uid: u32, gid: u32 },
+}
+
+/// An in-flight permission mode or ownership update.
 pub(in crate::syscall) struct SetAttributes<'a> {
     target: Target<'a>,
-    permissions: u32,
+    operation: Operation,
     phase: Phase<'a>,
     uid: u32,
     gid: u32,
@@ -53,7 +59,7 @@ pub(in crate::syscall) fn fchmod<'a>(
 ) -> Outcome<'a> {
     outcome(
         descriptor(process, raw, false)
-            .and_then(|target| start(process, files, target, mode as u32 & 0o7777)),
+            .and_then(|target| start(process, files, target, Operation::Mode(mode as u32 & 0o7777))),
     )
 }
 
@@ -64,19 +70,79 @@ pub(in crate::syscall) fn fchmodat<'a>(
     arguments: [usize; 6],
     paths: &mut super::resolve::Prepared<'a>,
 ) -> Outcome<'a> {
-    let prepared = (|| {
-        let flags = if number == abi::FCHMODAT2 {
-            arguments[3] as u32
-        } else {
-            0
-        };
+    let flags = if number == abi::FCHMODAT2 {
+        arguments[3] as u32
+    } else {
+        0
+    };
+    start_at(
+        process,
+        files,
+        arguments[0],
+        arguments[1],
+        flags,
+        Operation::Mode(arguments[2] as u32 & 0o7777),
+        paths,
+    )
+}
+
+// REFERENCE: https://man7.org/linux/man-pages/man2/chown.2.html
+pub(in crate::syscall) fn fchown<'a>(
+    process: &Process<'a>,
+    files: &fs::Client<'a>,
+    raw: usize,
+    owner: usize,
+    group: usize,
+) -> Outcome<'a> {
+    outcome(descriptor(process, raw, false).and_then(|target| {
+        start(
+            process,
+            files,
+            target,
+            Operation::Owner {
+                uid: owner as u32,
+                gid: group as u32,
+            },
+        )
+    }))
+}
+
+pub(in crate::syscall) fn fchownat<'a>(
+    process: &Process<'a>,
+    files: &fs::Client<'a>,
+    arguments: [usize; 6],
+    paths: &mut super::resolve::Prepared<'a>,
+) -> Outcome<'a> {
+    start_at(
+        process,
+        files,
+        arguments[0],
+        arguments[1],
+        arguments[4] as u32,
+        Operation::Owner {
+            uid: arguments[2] as u32,
+            gid: arguments[3] as u32,
+        },
+        paths,
+    )
+}
+
+fn start_at<'a>(
+    process: &Process<'a>,
+    files: &fs::Client<'a>,
+    dirfd: usize,
+    path_address: usize,
+    flags: u32,
+    operation: Operation,
+    paths: &mut super::resolve::Prepared<'a>,
+) -> Outcome<'a> {
+    outcome((|| {
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
             return Err(EINVAL);
         }
-        let target = path_target(process, arguments[0], arguments[1], flags, paths)?;
-        start(process, files, target, arguments[2] as u32 & 0o7777)
-    })();
-    outcome(prepared)
+        let target = path_target(process, dirfd, path_address, flags, paths)?;
+        start(process, files, target, operation)
+    })())
 }
 
 fn path_target<'a>(
@@ -146,12 +212,12 @@ fn start<'a>(
     process: &Process<'a>,
     files: &fs::Client<'a>,
     target: Target<'a>,
-    permissions: u32,
+    operation: Operation,
 ) -> Result<Pending<'a>, Errno> {
     let phase = start_target(&target, files)?;
     Ok(Pending::Attributes(alloc::boxed::Box::new(SetAttributes {
         target,
-        permissions,
+        operation,
         phase,
         uid: process.credentials.euid,
         gid: process.credentials.egid,
@@ -205,6 +271,18 @@ fn metadata(target: &Target<'_>) -> Result<fs::client::PendingMetadata, Errno> {
     .map_err(filesystem_error)
 }
 
+fn apply(
+    info: fs::Metadata,
+    operation: Operation,
+    euid: u32,
+    egid: u32,
+) -> Result<fs::Attributes, Errno> {
+    match operation {
+        Operation::Mode(permissions) => apply_mode(info, permissions, euid, egid),
+        Operation::Owner { uid, gid } => apply_owner(info, uid, gid, euid, egid),
+    }
+}
+
 fn apply_mode(
     info: fs::Metadata,
     mut permissions: u32,
@@ -222,6 +300,41 @@ fn apply_mode(
     }
     Ok(fs::Attributes {
         permissions,
+        ..info.attributes()
+    })
+}
+
+fn apply_owner(
+    info: fs::Metadata,
+    uid: u32,
+    gid: u32,
+    euid: u32,
+    egid: u32,
+) -> Result<fs::Attributes, Errno> {
+    if euid != 0 {
+        if uid != u32::MAX && (euid != info.uid || uid != info.uid) {
+            return Err(EPERM);
+        }
+        if gid != u32::MAX && (euid != info.uid || (gid != info.gid && gid != egid)) {
+            return Err(EPERM);
+        }
+    }
+    let new_uid = if uid == u32::MAX { info.uid } else { uid };
+    let new_gid = if gid == u32::MAX { info.gid } else { gid };
+    let mut permissions = info.mode & 0o7777;
+    if (uid != u32::MAX || gid != u32::MAX)
+        && info.mode & 0o170000 == 0o100000
+        && permissions & 0o111 != 0
+    {
+        permissions &= !0o4000;
+        if permissions & 0o010 != 0 {
+            permissions &= !0o2000;
+        }
+    }
+    Ok(fs::Attributes {
+        permissions,
+        uid: new_uid,
+        gid: new_gid,
         ..info.attributes()
     })
 }
@@ -277,7 +390,7 @@ impl SetAttributes<'_> {
                     Ok(info) => info,
                     Err(error) => return Some(Err(filesystem_error(error))),
                 };
-                let attributes = match apply_mode(info, self.permissions, self.uid, self.gid) {
+                let attributes = match apply(info, self.operation, self.uid, self.gid) {
                     Ok(attributes) => attributes,
                     Err(error) => return Some(Err(error)),
                 };

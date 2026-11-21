@@ -624,6 +624,9 @@ fn fs_misc(
         b"/var/misc-compat",
         b"/var/misc-chmod-owned",
         b"/var/misc-chmod-dir-owned",
+        b"/var/misc-chown-suid1",
+        b"/var/misc-chown-suid2",
+        b"/var/misc-chown-nosuid",
     ] {
         match files.unlink_bytes(path, service::deadline()) {
             Ok(()) | Err(fs::Error::NotFound) => {}
@@ -668,12 +671,16 @@ fn fs_misc(
             service::deadline(),
         )
         .unwrap();
+    fixture(b"/var/misc-chown-suid1", 0o6755, 10, 20);
+    fixture(b"/var/misc-chown-suid2", 0o6744, 11, 21);
+    fixture(b"/var/misc-chown-nosuid", 0o6644, 12, 22);
     files
         .symlink(b"/var/misc-root", b"/var/misc-private", service::deadline())
         .unwrap();
     for mode in [
         b"access".as_slice(),
         b"chmod",
+        b"chown",
         b"utimens",
         b"sync",
         b"sendfile",

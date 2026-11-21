@@ -43,6 +43,8 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_CHDIR 49
 #define SYS_FCHMOD 52
 #define SYS_FCHMODAT 53
+#define SYS_FCHOWNAT 54
+#define SYS_FCHOWN 55
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
 #define SYS_PIPE2 59

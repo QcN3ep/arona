@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-late
 
 //! Resolve pathname arguments before starting a filesystem operation.
 
@@ -51,7 +51,9 @@ pub(super) fn start<'a>(
     {
         return Some(Outcome::Complete(Err(error)));
     }
-    if number == abi::FCHMODAT2 && args[3] as u32 & !(0x100 | 0x1000) != 0 {
+    if (number == abi::FCHMODAT2 && args[3] as u32 & !(0x100 | 0x1000) != 0)
+        || (number == abi::FCHOWNAT && args[4] as u32 & !(0x100 | 0x1000) != 0)
+    {
         return Some(Outcome::Complete(Err(EINVAL)));
     }
     let flags = if number == abi::OPENAT {
@@ -73,6 +75,7 @@ pub(super) fn start<'a>(
         abi::CHDIR => alloc::vec![(at, args[0], true, false)],
         abi::FCHMODAT => alloc::vec![(args[0], args[1], true, false)],
         abi::FCHMODAT2 => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
+        abi::FCHOWNAT => alloc::vec![(args[0], args[1], args[4] & 0x100 == 0, false)],
         abi::MKDIRAT => alloc::vec![(args[0], args[1], false, true)],
         abi::UNLINKAT | abi::READLINKAT => alloc::vec![(args[0], args[1], false, false)],
         abi::SYMLINKAT => alloc::vec![(args[1], args[2], false, true)],
@@ -119,6 +122,7 @@ pub(super) fn start<'a>(
                         | abi::FACCESSAT
                         | abi::FACCESSAT2
                         | abi::FCHMODAT2
+                        | abi::FCHOWNAT
                         | abi::UTIMENSAT
                 ) {
                     return Err(abi::ENOENT);

@@ -142,6 +142,8 @@ fn dispatch_resolved<'a>(
         abi::FCHMODAT | abi::FCHMODAT2 => {
             attributes::fchmodat(process, files, number, arguments, paths)
         }
+        abi::FCHOWN => attributes::fchown(process, files, arguments[0], arguments[1], arguments[2]),
+        abi::FCHOWNAT => attributes::fchownat(process, files, arguments, paths),
         abi::FSTAT => fstat(process, arguments[0], arguments[1]),
         abi::STATFS | abi::FSTATFS => statistics::start(
             process,
