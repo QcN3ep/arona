@@ -122,7 +122,7 @@ Missing disks and partitions return `ENOENT` or `ENXIO`.
 | Open and descriptors | `openat`, `close`, `dup`, `dup3`, `fcntl` |
 | Byte I/O | `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `preadv`, `pwritev` |
 | File status | `fstat`, `newfstatat`, `statx`, `statfs`, `fstatfs`, `lseek`, `ftruncate`, `fsync`, `fdatasync` |
-| Access, timestamps, and flushing | `faccessat`, `faccessat2`, `utimensat`, `sync`, `sendfile` |
+| Access, attributes, and flushing | `faccessat`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2`, `utimensat`, `sync`, `sendfile` |
 | Directory and paths | `getdents64`, `chdir`, `fchdir`, `getcwd`, `mkdirat`, `unlinkat`, `readlinkat`, `symlinkat`, `linkat`, `renameat`, `renameat2` |
 | Mounting | `mount`, `umount2` |
 | Waiting and pipes | `pipe2`, `eventfd2`, `ppoll`, `pselect6` |
@@ -158,6 +158,8 @@ Permission modes, umask, and open flags are interpreted in the compatibility lay
 An empty `readlinkat` path reads that link through its descriptor even after unlinking it.
 `faccessat` and `faccessat2` resolve the path and compare the requested `R_OK`, `W_OK`, and `X_OK` bits against the inode's mode and the caller's real or effective identities, so an unprivileged caller is denied in the same cases as Linux.
 A superuser still needs an execute bit to pass `X_OK` on a regular file.
+`fchmod`, `fchmodat`, and `fchmodat2` update file and directory permission bits, checking effective ownership, stripping `S_ISGID` for unprivileged non-group updates on regular files, rejecting symbolic links with `EOPNOTSUPP`, and updating the change timestamp.
+`fchmodat2` accepts `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` (including `O_PATH` descriptors), whereas `fchmod` rejects `O_PATH` descriptors with `EBADF`.
 `utimensat` stores explicit, current, or omitted access and modification timestamps through the file service, and updates the change timestamp to the current time.
 `sync` flushes every mounted volume and reports the first flush failure.
 `sendfile` stages one page at a time between a regular source file and a regular file, pipe, or connected socket destination, honors an explicit offset pointer, and returns short counts for partial writes.

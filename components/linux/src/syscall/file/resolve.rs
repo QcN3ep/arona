@@ -51,6 +51,9 @@ pub(super) fn start<'a>(
     {
         return Some(Outcome::Complete(Err(error)));
     }
+    if number == abi::FCHMODAT2 && args[3] as u32 & !(0x100 | 0x1000) != 0 {
+        return Some(Outcome::Complete(Err(EINVAL)));
+    }
     let flags = if number == abi::OPENAT {
         match open::validate_flags(args[2]) {
             Ok(flags) => flags,
@@ -68,6 +71,8 @@ pub(super) fn start<'a>(
             flags & 0x40 != 0
         )],
         abi::CHDIR => alloc::vec![(at, args[0], true, false)],
+        abi::FCHMODAT => alloc::vec![(args[0], args[1], true, false)],
+        abi::FCHMODAT2 => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
         abi::MKDIRAT => alloc::vec![(args[0], args[1], false, true)],
         abi::UNLINKAT | abi::READLINKAT => alloc::vec![(args[0], args[1], false, false)],
         abi::SYMLINKAT => alloc::vec![(args[1], args[2], false, true)],
@@ -113,6 +118,7 @@ pub(super) fn start<'a>(
                         | abi::STATX
                         | abi::FACCESSAT
                         | abi::FACCESSAT2
+                        | abi::FCHMODAT2
                         | abi::UTIMENSAT
                 ) {
                     return Err(abi::ENOENT);

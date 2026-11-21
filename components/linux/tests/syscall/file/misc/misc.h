@@ -41,6 +41,8 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_FTRUNCATE 46
 #define SYS_FACCESSAT 48
 #define SYS_CHDIR 49
+#define SYS_FCHMOD 52
+#define SYS_FCHMODAT 53
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
 #define SYS_PIPE2 59
@@ -80,6 +82,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_PRLIMIT64 261
 #define SYS_STATX 291
 #define SYS_FACCESSAT2 439
+#define SYS_FCHMODAT2 452
 
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/fcntl.h?h=v6.12
@@ -91,6 +94,7 @@ struct iovec { void *base; unsigned long length; };
 #define O_APPEND 0x400
 #define O_NONBLOCK 0x800
 #define O_DIRECTORY 0x10000
+#define O_NOFOLLOW 0x20000
 #define O_PATH 0x200000
 #define F_SETFL 4
 #define F_SETPIPE_SZ 1031

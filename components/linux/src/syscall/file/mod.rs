@@ -5,6 +5,7 @@
 // TODO: Support file change notifications.
 
 mod access;
+mod attributes;
 pub(super) mod buffer;
 mod directory;
 mod eventfd;
@@ -62,6 +63,7 @@ pub(super) enum Pending<'a> {
     Write(io::Write<'a>),
     Seek(io::Seek<'a>),
     Access(access::Access<'a>),
+    Attributes(alloc::boxed::Box<attributes::SetAttributes<'a>>),
     Sendfile(alloc::boxed::Box<sendfile::Sendfile<'a>>),
     Utimens(alloc::boxed::Box<times::Utimens<'a>>),
     GlobalSync {
@@ -136,6 +138,10 @@ fn dispatch_resolved<'a>(
         abi::FCNTL => Outcome::Complete(fcntl(process, arguments[0], arguments[1], arguments[2])),
         abi::OPENAT => openat(process, files, services, arguments[2], arguments[3], paths),
         abi::CLOSE => Outcome::Complete(close(process, arguments[0])),
+        abi::FCHMOD => attributes::fchmod(process, files, arguments[0], arguments[1]),
+        abi::FCHMODAT | abi::FCHMODAT2 => {
+            attributes::fchmodat(process, files, number, arguments, paths)
+        }
         abi::FSTAT => fstat(process, arguments[0], arguments[1]),
         abi::STATFS | abi::FSTATFS => statistics::start(
             process,
@@ -384,6 +390,7 @@ impl<'a> Pending<'a> {
             Self::Write(write) => write.call(),
             Self::Seek(seek) => seek.call(),
             Self::Access(access) => access.call(),
+            Self::Attributes(attributes) => attributes.call(),
             Self::Sendfile(sendfile) => sendfile.call(),
             Self::Utimens(utimens) => utimens.call(),
             Self::Stat(stat) => stat.call(),
@@ -423,6 +430,7 @@ impl<'a> Pending<'a> {
             Self::Write(write) => write.poll(process),
             Self::Seek(seek) => seek.poll(),
             Self::Access(access) => access.poll(),
+            Self::Attributes(attributes) => attributes.poll(services),
             Self::Sendfile(sendfile) => sendfile.poll(process),
             Self::Utimens(utimens) => utimens.poll(),
             Self::Stat(stat) => stat.poll(process),

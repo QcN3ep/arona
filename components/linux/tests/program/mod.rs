@@ -622,6 +622,8 @@ fn fs_misc(
         b"/var/misc-utimens-owned",
         b"/var/misc-utimens-writable",
         b"/var/misc-compat",
+        b"/var/misc-chmod-owned",
+        b"/var/misc-chmod-dir-owned",
     ] {
         match files.unlink_bytes(path, service::deadline()) {
             Ok(()) | Err(fs::Error::NotFound) => {}
@@ -649,11 +651,29 @@ fn fs_misc(
     fixture(b"/var/misc-root", 0o600, 0, 0);
     fixture(b"/var/misc-utimens-owned", 0, 123, 456);
     fixture(b"/var/misc-utimens-writable", 0o666, 42, 7);
+    fixture(b"/var/misc-chmod-owned", 0o600, 123, 999);
+    files
+        .mkdir_bytes(b"/var/misc-chmod-dir-owned", service::deadline())
+        .unwrap();
+    files
+        .open_directory(b"/var/misc-chmod-dir-owned", service::deadline())
+        .unwrap()
+        .set_attributes(
+            fs::Attributes {
+                permissions: 0o755,
+                uid: 123,
+                gid: 999,
+                ..fs::Attributes::default()
+            },
+            service::deadline(),
+        )
+        .unwrap();
     files
         .symlink(b"/var/misc-root", b"/var/misc-private", service::deadline())
         .unwrap();
     for mode in [
         b"access".as_slice(),
+        b"chmod",
         b"utimens",
         b"sync",
         b"sendfile",

@@ -420,6 +420,7 @@ fn misc_guest(options: &BuildOptions, root: &Path, target: &Path) -> Result<Vec<
         &[
             "misc.c",
             "access.c",
+            "chmod.c",
             "utimens.c",
             "sync.c",
             "sendfile.c",

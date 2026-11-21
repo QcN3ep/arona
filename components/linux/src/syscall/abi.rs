@@ -25,6 +25,8 @@ pub(super) const FACCESSAT: usize = 48;
 pub(super) const FTRUNCATE: usize = 46;
 pub(super) const CHDIR: usize = 49;
 pub(super) const FCHDIR: usize = 50;
+pub(super) const FCHMOD: usize = 52;
+pub(super) const FCHMODAT: usize = 53;
 pub(super) const OPENAT: usize = 56;
 pub(super) const CLOSE: usize = 57;
 pub(super) const PIPE2: usize = 59;
@@ -156,6 +158,7 @@ pub(super) const GETRANDOM: usize = 278;
 pub(super) const MEMBARRIER: usize = 283;
 pub(super) const STATX: usize = 291;
 pub(super) const FACCESSAT2: usize = 439;
+pub(super) const FCHMODAT2: usize = 452;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Errno(isize);

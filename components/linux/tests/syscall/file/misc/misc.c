@@ -3,6 +3,7 @@
 #include "misc.h"
 
 extern int access_main(void);
+extern int chmod_main(void);
 extern int utimens_main(void);
 extern int sync_main(void);
 extern int sendfile_main(void);
@@ -79,6 +80,7 @@ static int same(const char *left, const char *right) {
 
 int misc_main(const char *mode) {
     if (same(mode, "access")) return access_main();
+    if (same(mode, "chmod")) return chmod_main();
     if (same(mode, "utimens")) return utimens_main();
     if (same(mode, "sync")) return sync_main();
     if (same(mode, "sendfile")) return sendfile_main();
