@@ -186,7 +186,7 @@ fn open_at<'a>(
             inode: 0x1000 + u64::try_from(disk).unwrap_or(0) * 16 + u64::from(partition),
             rdev,
         }),
-        flags & (3 | 0x800),
+        flags & (3 | 0x800 | super::O_ASYNC),
         flags & O_CLOEXEC != 0,
     ))
 }

@@ -156,6 +156,9 @@ Permission modes, umask, and open flags are interpreted in the compatibility lay
 `O_PATH` requests resolve the node and return a path-only descriptor: it answers status queries, anchors relative opens, and serves as the working directory, while byte I/O, memory mapping, ioctl, and directory reads fail with `EBADF`.
 `O_PATH | O_NOFOLLOW` retains the symbolic link itself.
 An empty `readlinkat` path reads that link through its descriptor even after unlinking it.
+`O_TMPFILE` (including `O_TMPFILE | O_EXCL`) resolves the target directory, requires `O_WRONLY` or `O_RDWR`, rejects `O_CREAT`, returns `ENOTDIR` for non-directories and `EOPNOTSUPP` on local virtual filesystems, and creates an anonymous unlinked regular file in that directory with `st_nlink` zero while retaining `O_TMPFILE` in `F_GETFL`.
+`O_ASYNC` is stored on open file descriptions and can be toggled with `fcntl` `F_GETFL` and `F_SETFL`, though `F_SETOWN` and `SIGIO` asynchronous notification are not yet implemented.
+`O_SYNC` maps to `O_DSYNC` flush-on-write behavior while keeping the `O_SYNC` bit visible through `F_GETFL`.
 `faccessat` and `faccessat2` resolve the path and compare the requested `R_OK`, `W_OK`, and `X_OK` bits against the inode's mode and the caller's real or effective identities, so an unprivileged caller is denied in the same cases as Linux.
 A superuser still needs an execute bit to pass `X_OK` on a regular file.
 `fchmod`, `fchmodat`, and `fchmodat2` update file and directory permission bits, checking effective ownership, stripping `S_ISGID` for unprivileged non-group updates on regular files, rejecting symbolic links with `EOPNOTSUPP`, and updating the change timestamp.

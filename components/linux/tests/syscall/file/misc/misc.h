@@ -15,6 +15,29 @@ extern void misc_fail(unsigned long line);
 
 struct timespec { long seconds, nanoseconds; };
 struct rlimit { unsigned long current, maximum; };
+struct stat {
+    unsigned long device;
+    unsigned long inode;
+    unsigned int mode;
+    unsigned int links;
+    unsigned int uid;
+    unsigned int gid;
+    unsigned long special;
+    unsigned long pad;
+    long size;
+    int block_size;
+    int pad2;
+    long blocks;
+    long accessed_seconds;
+    unsigned long accessed_nanoseconds;
+    long modified_seconds;
+    unsigned long modified_nanoseconds;
+    long changed_seconds;
+    unsigned long changed_nanoseconds;
+    unsigned int unused0;
+    unsigned int unused1;
+};
+_Static_assert(sizeof(struct stat) == 128, "unexpected stat layout");
 struct statx_time { long seconds; unsigned nanoseconds; unsigned reserved; };
 struct statx {
     unsigned mask, block_size;
@@ -48,12 +71,14 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
 #define SYS_PIPE2 59
+#define SYS_GETDENTS64 61
 #define SYS_LSEEK 62
 #define SYS_READ 63
 #define SYS_WRITE 64
 #define SYS_READV 65
 #define SYS_WRITEV 66
 #define SYS_SENDFILE 71
+#define SYS_FSTAT 80
 #define SYS_SYNC 81
 #define SYS_UTIMENSAT 88
 #define SYS_EXIT_GROUP 94
@@ -65,6 +90,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_RT_SIGACTION 134
 #define SYS_SETRESUID 147
 #define SYS_SETRESGID 149
+#define SYS_UMASK 166
 #define SYS_GETPID 172
 #define SYS_GETUID 174
 #define SYS_GETEUID 175
@@ -92,12 +118,18 @@ struct iovec { void *base; unsigned long length; };
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0x40
+#define O_EXCL 0x80
 #define O_TRUNC 0x200
 #define O_APPEND 0x400
 #define O_NONBLOCK 0x800
+#define O_DSYNC 0x1000
+#define O_ASYNC 0x2000
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW 0x20000
+#define O_SYNC 0x101000
 #define O_PATH 0x200000
+#define O_TMPFILE 0x410000
+#define F_GETFL 3
 #define F_SETFL 4
 #define F_SETPIPE_SZ 1031
 
@@ -151,6 +183,7 @@ struct iovec { void *base; unsigned long length; };
 #define EROFS 30
 #define EPIPE 32
 #define ENOSYS 38
+#define ELOOP 40
 #define EOPNOTSUPP 95
 
 long misc_open(const char *path, long flags, long mode);

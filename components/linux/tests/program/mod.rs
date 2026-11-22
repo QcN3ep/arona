@@ -627,6 +627,9 @@ fn fs_misc(
         b"/var/misc-chown-suid1",
         b"/var/misc-chown-suid2",
         b"/var/misc-chown-nosuid",
+        b"/var/misc-open-flags",
+        b"/var/misc-open-flags-link",
+        b"/var/misc-open-flags-sync",
     ] {
         match files.unlink_bytes(path, service::deadline()) {
             Ok(()) | Err(fs::Error::NotFound) => {}
@@ -688,6 +691,7 @@ fn fs_misc(
         b"console",
         b"basic-compat",
         b"futex-wake-op",
+        b"open-flags",
     ] {
         let result = linux
             .start_run(

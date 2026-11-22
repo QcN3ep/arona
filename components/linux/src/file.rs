@@ -17,6 +17,7 @@ use crate::process::mqueue::Queue;
 pub(crate) const O_APPEND: u32 = 0x400;
 pub(crate) const O_NONBLOCK: u32 = 0x800;
 pub(crate) const O_DSYNC: u32 = 0x1000;
+pub(crate) const O_ASYNC: u32 = 0x2000;
 pub(crate) const O_PATH: u32 = 0x200000;
 
 pub(crate) struct FileTable<'a> {
@@ -427,7 +428,10 @@ impl<'a> OpenFileDescription<'a> {
         | Self::VirtualDirectory { flags, .. }
         | Self::MessageQueue { flags, .. }
         | Self::MqueueFile { flags, .. }) = self;
-        flags.set((flags.get() & !(O_APPEND | O_NONBLOCK)) | (value & (O_APPEND | O_NONBLOCK)));
+        flags.set(
+            (flags.get() & !(O_APPEND | O_NONBLOCK | O_ASYNC))
+                | (value & (O_APPEND | O_NONBLOCK | O_ASYNC)),
+        );
     }
 
     /// Whether the description carries only path identity: it answers status queries and

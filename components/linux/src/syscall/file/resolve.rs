@@ -64,48 +64,7 @@ pub(super) fn start<'a>(
     } else {
         0
     };
-    let at = crate::syscall::AT_FDCWD;
-    let specifications: Vec<(usize, usize, bool, bool)> = match number {
-        abi::OPENAT => alloc::vec![(
-            args[0],
-            args[1],
-            flags & 0x20000 == 0 && flags & 0xc0 != 0xc0,
-            flags & 0x40 != 0
-        )],
-        abi::CHDIR => alloc::vec![(at, args[0], true, false)],
-        abi::FCHMODAT => alloc::vec![(args[0], args[1], true, false)],
-        abi::FCHMODAT2 => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
-        abi::FCHOWNAT => alloc::vec![(args[0], args[1], args[4] & 0x100 == 0, false)],
-        abi::MKDIRAT => alloc::vec![(args[0], args[1], false, true)],
-        abi::UNLINKAT | abi::READLINKAT => alloc::vec![(args[0], args[1], false, false)],
-        abi::SYMLINKAT => alloc::vec![(args[1], args[2], false, true)],
-        abi::RENAMEAT | abi::RENAMEAT2 | abi::LINKAT => alloc::vec![
-            (
-                args[0],
-                args[1],
-                number == abi::LINKAT && args[4] & 0x400 != 0,
-                false
-            ),
-            (args[2], args[3], false, true)
-        ],
-        abi::NEWFSTATAT | abi::STATX => alloc::vec![(
-            args[0],
-            args[1],
-            args[if number == abi::STATX { 2 } else { 3 }] & 0x100 == 0,
-            false
-        )],
-        abi::FACCESSAT | abi::FACCESSAT2 => alloc::vec![(
-            args[0],
-            args[1],
-            number == abi::FACCESSAT || args[3] & 0x100 == 0,
-            false
-        )],
-        abi::UTIMENSAT => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
-        abi::STATFS => alloc::vec![(at, args[0], true, false)],
-        abi::MOUNT => alloc::vec![(at, args[1], true, false)],
-        abi::UMOUNT2 => alloc::vec![(at, args[0], true, false)],
-        _ => return None,
-    };
+    let specifications = specifications(number, args, flags)?;
     let operation = (|| {
         let mut walks = VecDeque::new();
         for (directory, address, follow, missing) in specifications {
@@ -138,7 +97,7 @@ pub(super) fn start<'a>(
             } else {
                 Walk::new(lookup, follow, missing)?
             };
-            if number == abi::OPENAT {
+            if number == abi::OPENAT && !open::is_tmpfile(flags) {
                 walk.operation = Some(open::native_options(flags, args[3], process.umask));
             } else if number == abi::UNLINKAT {
                 if args[2] as u32 & !0x200 != 0 {
@@ -172,6 +131,60 @@ pub(super) fn start<'a>(
             }
         }
         Err(error) => Outcome::Complete(Err(error)),
+    })
+}
+
+fn specifications(
+    number: usize,
+    args: [usize; 6],
+    flags: u32,
+) -> Option<Vec<(usize, usize, bool, bool)>> {
+    let at = crate::syscall::AT_FDCWD;
+    Some(match number {
+        abi::OPENAT => {
+            let (follow, missing) = if flags & 0x410000 == 0x410000 {
+                (flags & 0x20000 == 0, false)
+            } else {
+                (
+                    flags & 0x20000 == 0 && flags & 0xc0 != 0xc0,
+                    flags & 0x40 != 0,
+                )
+            };
+            alloc::vec![(args[0], args[1], follow, missing)]
+        }
+        abi::CHDIR => alloc::vec![(at, args[0], true, false)],
+        abi::FCHMODAT => alloc::vec![(args[0], args[1], true, false)],
+        abi::FCHMODAT2 => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
+        abi::FCHOWNAT => alloc::vec![(args[0], args[1], args[4] & 0x100 == 0, false)],
+        abi::MKDIRAT => alloc::vec![(args[0], args[1], false, true)],
+        abi::UNLINKAT | abi::READLINKAT => alloc::vec![(args[0], args[1], false, false)],
+        abi::SYMLINKAT => alloc::vec![(args[1], args[2], false, true)],
+        abi::RENAMEAT | abi::RENAMEAT2 | abi::LINKAT => alloc::vec![
+            (
+                args[0],
+                args[1],
+                number == abi::LINKAT && args[4] & 0x400 != 0,
+                false
+            ),
+            (args[2], args[3], false, true)
+        ],
+        abi::NEWFSTATAT | abi::STATX => alloc::vec![(
+            args[0],
+            args[1],
+            args[if number == abi::STATX { 2 } else { 3 }] & 0x100 == 0,
+            false
+        )],
+        abi::FACCESSAT | abi::FACCESSAT2 => alloc::vec![(
+            args[0],
+            args[1],
+            number == abi::FACCESSAT || args[3] & 0x100 == 0,
+            false
+        )],
+        abi::UTIMENSAT => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
+        abi::STATFS => alloc::vec![(at, args[0], true, false)],
+        abi::MOUNT => alloc::vec![(at, args[1], true, false)],
+        abi::UMOUNT2 => alloc::vec![(at, args[0], true, false)],
+        _ => return None,
     })
 }
 

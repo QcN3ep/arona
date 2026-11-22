@@ -3,6 +3,7 @@
 //! Linux path and file open options.
 
 use alloc::{rc::Rc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 use fs::ReadAt;
 use runtime::{Call, Handle};
 
@@ -18,7 +19,8 @@ use crate::{
     Services,
     elf::PAGE_SIZE,
     file::{
-        Descriptor, O_APPEND, O_DSYNC, O_NONBLOCK, O_PATH, OpenFileDescription, Virtual,
+        Descriptor, O_APPEND, O_ASYNC, O_DSYNC, O_NONBLOCK, O_PATH, OpenFileDescription,
+        Virtual,
         terminal::{Side, Terminal},
     },
     process::Process,
@@ -31,13 +33,29 @@ const O_EXCL: u32 = 0x80;
 const O_TRUNC: u32 = 0x200;
 const O_DIRECTORY: u32 = 0x10000;
 const O_NOFOLLOW: u32 = 0x20000;
+const O_SYNC_BIT: u32 = 0x100000;
+const O_TMPFILE_BIT: u32 = 0x400000;
+const O_TMPFILE: u32 = O_TMPFILE_BIT | O_DIRECTORY;
 const PATH_MAX: usize = 4096;
 
+static NEXT_TMPFILE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(in crate::syscall) struct Open<'a> {
-    request: fs::client::PendingNode<'a>,
+    phase: OpenPhase<'a>,
     flags: u32,
-    path: Rc<Vec<u8>>,
+    path: Option<Rc<Vec<u8>>>,
     _directory: Option<Rc<OpenFileDescription<'a>>>,
+}
+
+enum OpenPhase<'a> {
+    Opening {
+        request: fs::client::PendingNode<'a>,
+        temporary: Option<Vec<u8>>,
+    },
+    Unlinking {
+        file: Option<fs::File<'a>>,
+        request: fs::client::Pending<()>,
+    },
 }
 
 pub(in crate::syscall) fn openat<'a>(
@@ -51,6 +69,9 @@ pub(in crate::syscall) fn openat<'a>(
     let operation = (|| {
         let flags = validate_flags(flags)?;
         let mut resolved = paths.take()?;
+        if is_tmpfile(flags) {
+            return open_tmpfile(process, files, resolved, flags, mode);
+        }
         if let Some(node) = resolved.opened.take() {
             return Ok(Outcome::Complete(install_opened(
                 process,
@@ -192,13 +213,81 @@ pub(in crate::syscall) fn openat<'a>(
             )
             .map_err(filesystem_error)?;
         Ok(outcome(Ok(Pending::Open(Open {
-            request,
+            phase: OpenPhase::Opening {
+                request,
+                temporary: None,
+            },
             flags,
-            path,
+            path: Some(path),
             _directory: lookup.anchor,
         }))))
     })();
     operation.unwrap_or_else(|error| Outcome::Complete(Err(error)))
+}
+
+/// Requests an anonymous temporary file in one directory. The name only
+/// exists between creation and the unlink that follows the open.
+fn open_tmpfile<'a>(
+    process: &Process<'a>,
+    files: &fs::Client<'a>,
+    resolved: crate::vfs::Resolved<'a>,
+    flags: u32,
+    mode: usize,
+) -> Result<Outcome<'a>, Errno> {
+    let info = resolved.info.ok_or(ENOENT)?;
+    if info.mode & 0o170000 == 0o120000 {
+        return Err(super::super::abi::ELOOP);
+    }
+    if info.mode & 0o170000 != 0o040000 {
+        return Err(ENOTDIR);
+    }
+    if resolved.local {
+        return Err(EOPNOTSUPP);
+    }
+    let temp_path = temporary_path(&resolved.path, process.pid)?;
+    let request = files
+        .start_open_at(
+            None,
+            &temp_path,
+            fs::OpenOptions {
+                path_only: false,
+                write: true,
+                create: true,
+                exclusive: true,
+                truncate: false,
+                permissions: mode as u16 & 0o7777 & !process.umask,
+            },
+            false,
+            false,
+        )
+        .map_err(filesystem_error)?;
+    Ok(outcome(Ok(Pending::Open(Open {
+        phase: OpenPhase::Opening {
+            request,
+            temporary: Some(temp_path),
+        },
+        flags,
+        path: None,
+        _directory: resolved.lookup.anchor,
+    }))))
+}
+
+fn temporary_path(directory: &[u8], pid: usize) -> Result<Vec<u8>, Errno> {
+    let id = NEXT_TMPFILE_ID.fetch_add(1, Ordering::Relaxed);
+    let name = alloc::format!(".arona-tmp-{pid}-{id}");
+    if name.len() > 255 {
+        return Err(ENAMETOOLONG);
+    }
+    let mut path = Vec::with_capacity(directory.len() + 1 + name.len());
+    path.extend_from_slice(directory);
+    if path != b"/" {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name.as_bytes());
+    if path.len() >= PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(path)
 }
 
 pub(super) fn native_options(flags: u32, mode: usize, umask: u16) -> fs::client::ResolveAction {
@@ -222,7 +311,7 @@ pub(super) fn validate_flags(flags: usize) -> Result<u32, Errno> {
     if flags & O_PATH != 0 {
         flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     }
-    if flags & 0x100000 != 0 {
+    if flags & O_SYNC_BIT != 0 {
         flags |= O_DSYNC;
     }
     let supported = 3
@@ -232,23 +321,40 @@ pub(super) fn validate_flags(flags: usize) -> Result<u32, Errno> {
         | O_TRUNC
         | O_APPEND
         | O_NONBLOCK
+        | O_ASYNC
         | O_DSYNC
-        | 0x100000
+        | O_SYNC_BIT
         | 0x8000
         | 0x40000
         | 0x4000
         | O_DIRECTORY
         | O_NOFOLLOW
         | O_PATH
-        | O_CLOEXEC;
+        | O_CLOEXEC
+        | O_TMPFILE_BIT;
     if flags & !supported != 0 {
-        // TODO: Support anonymous temporary files and signal-driven open options.
         return Err(EOPNOTSUPP);
     }
-    if flags & 3 == 3 || flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
+    if flags & O_TMPFILE_BIT != 0 && flags & O_DIRECTORY == 0 {
+        return Err(EINVAL);
+    }
+    if is_tmpfile(flags) {
+        let access = flags & 3;
+        if (access != 1 && access != 2) || flags & O_CREAT != 0 {
+            return Err(EINVAL);
+        }
+    }
+    if flags & 3 == 3
+        || (flags & O_TMPFILE != O_TMPFILE
+            && flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY)
+    {
         return Err(EINVAL);
     }
     Ok(flags)
+}
+
+pub(super) fn is_tmpfile(flags: u32) -> bool {
+    flags & O_TMPFILE == O_TMPFILE
 }
 
 fn open_snapshot(
@@ -394,20 +500,58 @@ fn pty_slave_number(name: &[u8]) -> Option<u32> {
 
 impl<'a> Open<'a> {
     pub fn call(&self) -> &Handle<Call> {
-        self.request.call()
+        match &self.phase {
+            OpenPhase::Opening { request, .. } => request.call(),
+            OpenPhase::Unlinking { request, .. } => request.call(),
+        }
     }
 
     pub fn poll(
         &mut self,
         process: &mut Process<'a>,
-        _files: &fs::Client<'a>,
+        files: &fs::Client<'a>,
     ) -> Option<SyscallResult> {
-        let flags = self.flags;
-        let node = match completion(self.request.try_complete())? {
-            Ok(node) => node,
-            Err(error) => return Some(Err(filesystem_error(error))),
-        };
-        Some(install_opened(process, node, flags, Rc::clone(&self.path)))
+        loop {
+            match &mut self.phase {
+                OpenPhase::Opening { request, temporary } => {
+                    let node = match completion(request.try_complete())? {
+                        Ok(node) => node,
+                        Err(error) => return Some(Err(filesystem_error(error))),
+                    };
+                    match node {
+                        fs::client::OpenedNode::File(file) => {
+                            if let Some(temp_path) = temporary.take() {
+                                let request = match files.start_unlink_at(None, &temp_path, false) {
+                                    Ok(request) => request,
+                                    Err(error) => return Some(Err(filesystem_error(error))),
+                                };
+                                self.phase = OpenPhase::Unlinking {
+                                    file: Some(file),
+                                    request,
+                                };
+                                continue;
+                            }
+                            return Some(install_file(process, file, self.flags, self.path.clone()));
+                        }
+                        fs::client::OpenedNode::Directory(session) => {
+                            if temporary.is_some() || self.flags & (3 | O_CREAT | O_TRUNC) != 0 {
+                                return Some(Err(EISDIR));
+                            }
+                            return Some(install_directory(process, session, self.flags));
+                        }
+                    }
+                }
+                OpenPhase::Unlinking { file, request } => {
+                    if let Err(error) = completion(request.try_complete())? {
+                        return Some(Err(filesystem_error(error)));
+                    }
+                    let Some(file) = file.take() else {
+                        return Some(Err(EIO));
+                    };
+                    return Some(install_file(process, file, self.flags, None));
+                }
+            }
+        }
     }
 }
 
@@ -417,23 +561,40 @@ fn install_opened<'a>(
     flags: u32,
     path: Rc<Vec<u8>>,
 ) -> SyscallResult {
+    match node {
+        fs::client::OpenedNode::File(file) => install_file(process, file, flags, Some(path)),
+        fs::client::OpenedNode::Directory(session) => install_directory(process, session, flags),
+    }
+}
+
+fn install_file<'a>(
+    process: &mut Process<'a>,
+    file: fs::File<'a>,
+    flags: u32,
+    path: Option<Rc<Vec<u8>>>,
+) -> SyscallResult {
+    if file.len() > i64::MAX as usize {
+        return Err(EOVERFLOW);
+    }
     let close_on_exec = flags & O_CLOEXEC != 0;
-    let open_flags = flags;
     let flags = status_flags(flags, !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
-    let descriptor = match node {
-        fs::client::OpenedNode::File(file) => {
-            if file.len() > i64::MAX as usize {
-                return Err(EOVERFLOW);
-            }
-            Descriptor::regular(file, flags, close_on_exec, Some(path))
-        }
-        fs::client::OpenedNode::Directory(session) => {
-            if open_flags & (3 | O_CREAT | O_TRUNC) != 0 {
-                return Err(EISDIR);
-            }
-            super::path::directory_descriptor(session, flags, close_on_exec)
-        }
-    };
+    process
+        .files
+        .insert(Descriptor::regular(file, flags, close_on_exec, path), 0)
+        .ok_or(EMFILE)
+}
+
+fn install_directory<'a>(
+    process: &mut Process<'a>,
+    session: fs::Directory<'a>,
+    flags: u32,
+) -> SyscallResult {
+    if flags & (3 | O_CREAT | O_TRUNC) != 0 {
+        return Err(EISDIR);
+    }
+    let close_on_exec = flags & O_CLOEXEC != 0;
+    let flags = status_flags(flags, !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
+    let descriptor = super::path::directory_descriptor(session, flags, close_on_exec);
     process.files.insert(descriptor, 0).ok_or(EMFILE)
 }
 

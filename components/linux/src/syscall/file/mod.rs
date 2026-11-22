@@ -304,7 +304,7 @@ pub(super) fn fcntl(
         3 => Ok(descriptor.description.flags() as usize),
         4 => {
             let flags = argument as u32;
-            if flags & (0x2000 | 0x4000 | 0x40000) != 0 {
+            if flags & (0x4000 | 0x40000) != 0 {
                 return Err(EOPNOTSUPP);
             }
             descriptor.description.set_flags(flags);
