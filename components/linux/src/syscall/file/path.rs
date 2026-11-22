@@ -2,8 +2,6 @@
 
 //! Linux working directory, links, and naming operations.
 
-// TODO: Support chmod, chown, access, and their relative directory operations.
-
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
 use runtime::{Call, Handle};
@@ -28,6 +26,10 @@ pub(in crate::syscall) struct PathOperation<'a> {
 enum Request<'a> {
     Mutation(fs::client::PendingOp),
     ChangeDirectory(fs::client::PendingNode<'a>),
+    CheckChangeDirectory {
+        request: fs::client::PendingMetadata,
+        anchor: Rc<OpenFileDescription<'a>>,
+    },
     ReadLink {
         request: fs::client::PendingBytes,
         address: usize,
@@ -43,23 +45,13 @@ enum Request<'a> {
 pub(super) fn dispatch<'a>(
     process: &mut Process<'a>,
     files: &fs::Client<'a>,
+    services: &crate::Services<'_>,
     number: usize,
     args: [usize; 6],
     paths: &mut super::resolve::Prepared<'a>,
 ) -> Option<Outcome<'a>> {
     Some(match number {
-        abi::FCHDIR => Outcome::Complete((|| {
-            let anchor = Rc::clone(&process.files.get(fd(args[0])?).ok_or(EBADF)?.description);
-            if !matches!(
-                anchor.as_ref(),
-                OpenFileDescription::Directory { .. }
-                    | OpenFileDescription::VirtualDirectory { .. }
-            ) {
-                return Err(ENOTDIR);
-            }
-            process.cwd = Some(anchor);
-            Ok(0)
-        })()),
+        abi::FCHDIR => fchdir(process, services, args[0]),
         abi::GETCWD => getcwd(process, args[0], args[1]),
         abi::READLINKAT if paths.first().is_some_and(|resolved| resolved.local) => {
             Outcome::Complete((|| {
@@ -125,6 +117,63 @@ fn read_link_fd<'a>(
     }))
 }
 
+fn fchdir<'a>(
+    process: &mut Process<'a>,
+    services: &crate::Services<'_>,
+    raw: usize,
+) -> Outcome<'a> {
+    let result = (|| {
+        let anchor = Rc::clone(&process.files.get(fd(raw)?).ok_or(EBADF)?.description);
+        match anchor.as_ref() {
+            OpenFileDescription::VirtualDirectory { path, .. } => {
+                let info = crate::vfs::local::metadata(process, services, path)?;
+                super::access::permit(
+                    &info,
+                    super::access::X_OK,
+                    process.credentials.euid,
+                    process.credentials.egid,
+                )?;
+                process.cwd = Some(anchor);
+                Ok(None)
+            }
+            OpenFileDescription::Directory { session, .. } => {
+                if process.credentials.euid == 0 {
+                    process.cwd = Some(anchor);
+                    return Ok(None);
+                }
+                let request = session.start_metadata().map_err(filesystem_error)?;
+                Ok(Some(Pending::Path(PathOperation {
+                    request: Request::CheckChangeDirectory {
+                        request,
+                        anchor: Rc::clone(&anchor),
+                    },
+                    _anchors: alloc::vec![anchor],
+                })))
+            }
+            _ => Err(ENOTDIR),
+        }
+    })();
+    match result {
+        Ok(None) => Outcome::Complete(Ok(0)),
+        Ok(Some(pending)) => outcome(Ok(pending)),
+        Err(error) => Outcome::Complete(Err(error)),
+    }
+}
+
+fn check_chdir(process: &Process<'_>, info: Option<fs::Metadata>) -> Result<fs::Metadata, Errno> {
+    let info = info.ok_or(abi::ENOENT)?;
+    if info.mode & 0o170000 != 0o040000 {
+        return Err(ENOTDIR);
+    }
+    super::access::permit(
+        &info,
+        super::access::X_OK,
+        process.credentials.euid,
+        process.credentials.egid,
+    )?;
+    Ok(info)
+}
+
 fn start<'a>(
     process: &mut Process<'a>,
     files: &fs::Client<'a>,
@@ -156,10 +205,7 @@ fn start<'a>(
     }
     if resolved.local {
         if number == abi::CHDIR {
-            let info = resolved.info.ok_or(abi::ENOENT)?;
-            if info.mode & 0o170000 != 0o040000 {
-                return Err(ENOTDIR);
-            }
+            let info = check_chdir(process, resolved.info)?;
             process.cwd =
                 Some(Descriptor::local_directory(resolved.path, info.inode, 0, false).description);
             return Ok(Pending::Completed(Ok(0)));
@@ -170,10 +216,14 @@ fn start<'a>(
         {
             return result.map(|value| Pending::Completed(Ok(value)));
         }
-        if number == abi::LINKAT {
-            return Err(abi::EXDEV);
-        }
-        return Err(abi::EROFS);
+        return Err(if number == abi::LINKAT {
+            abi::EXDEV
+        } else {
+            abi::EROFS
+        });
+    }
+    if number == abi::CHDIR {
+        check_chdir(process, resolved.info)?;
     }
     let lookup = resolved.lookup;
     let raw_name = resolved.raw_name;
@@ -187,7 +237,24 @@ fn start<'a>(
         }
     }
     let mut anchors = Vec::new();
-    let request = match number {
+    let request = build_request(process, files, number, args, &lookup, paths, &mut anchors)?;
+    anchors.extend(lookup.anchor);
+    Ok(Pending::Path(PathOperation {
+        request,
+        _anchors: anchors,
+    }))
+}
+
+fn build_request<'a>(
+    process: &Process<'a>,
+    files: &fs::Client<'a>,
+    number: usize,
+    args: [usize; 6],
+    lookup: &Lookup<'a>,
+    paths: &mut super::resolve::Prepared<'a>,
+    anchors: &mut Vec<Rc<OpenFileDescription<'a>>>,
+) -> Result<Request<'a>, Errno> {
+    Ok(match number {
         abi::CHDIR => Request::ChangeDirectory(
             files
                 .start_open_at(
@@ -225,7 +292,7 @@ fn start<'a>(
                     .map_err(filesystem_error)?,
             )
         }
-        abi::READLINKAT => read_link(files, &lookup, args[2], args[3])?,
+        abi::READLINKAT => read_link(files, lookup, args[2], args[3])?,
         abi::SYMLINKAT => {
             let target = open::path_bytes(process, args[0])?;
             if target.is_empty() {
@@ -249,12 +316,7 @@ fn start<'a>(
             Request::Mutation(pending)
         }
         _ => unreachable!(),
-    };
-    anchors.extend(lookup.anchor);
-    Ok(Pending::Path(PathOperation {
-        request,
-        _anchors: anchors,
-    }))
+    })
 }
 
 fn getcwd<'a>(process: &Process<'a>, address: usize, length: usize) -> Outcome<'a> {
@@ -292,6 +354,7 @@ impl<'a> PathOperation<'a> {
         match &self.request {
             Request::Mutation(request) => request.call(),
             Request::ChangeDirectory(request) => request.call(),
+            Request::CheckChangeDirectory { request, .. } => request.call(),
             Request::ReadLink { request, .. } | Request::GetCwd { request, .. } => request.call(),
         }
     }
@@ -309,6 +372,24 @@ impl<'a> PathOperation<'a> {
                 Ok(fs::client::OpenedNode::File(_)) => Err(ENOTDIR),
                 Err(error) => Err(filesystem_error(error)),
             },
+            Request::CheckChangeDirectory { request, anchor } => {
+                let metadata = match completion(request.try_complete())? {
+                    Ok(metadata) => metadata,
+                    Err(error) => return Some(Err(filesystem_error(error))),
+                };
+                match super::access::permit(
+                    &metadata,
+                    super::access::X_OK,
+                    process.credentials.euid,
+                    process.credentials.egid,
+                ) {
+                    Ok(value) => {
+                        process.cwd = Some(Rc::clone(anchor));
+                        Ok(value)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Request::ReadLink {
                 request,
                 address,

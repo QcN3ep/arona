@@ -65,6 +65,13 @@ pub(super) fn start<'a>(
         0
     };
     let specifications = specifications(number, args, flags)?;
+    let credentials = if matches!(number, abi::FACCESSAT | abi::FACCESSAT2)
+        && (number == abi::FACCESSAT || args[3] as u32 & 0x200 == 0)
+    {
+        (process.credentials.uid, process.credentials.gid)
+    } else {
+        (process.credentials.euid, process.credentials.egid)
+    };
     let operation = (|| {
         let mut walks = VecDeque::new();
         for (directory, address, follow, missing) in specifications {
@@ -89,23 +96,19 @@ pub(super) fn start<'a>(
                 continue;
             }
             let lookup = Lookup::from_name(process, directory, name)?;
-            let mut walk = if matches!(
+            let walk = if matches!(
                 number,
                 abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
             ) {
-                Walk::new_trimmed(lookup, follow, missing)?
+                Walk::new_trimmed(lookup, follow, missing, walk_credentials(credentials))?
             } else {
-                Walk::new(lookup, follow, missing)?
+                Walk::new(lookup, follow, missing, walk_credentials(credentials))?
             };
             if number == abi::UNLINKAT {
                 if args[2] as u32 & !0x200 != 0 {
                     return Err(EINVAL);
                 }
                 super::path::check_remove(walk.raw_name(), args[2])?;
-                walk.operation = Some(fs::client::ResolveAction::Unlink {
-                    directory: args[2] & 0x200 != 0,
-                    trailing: walk.raw_name().ends_with(b"/"),
-                });
             }
             walks.push_back(walk);
         }
@@ -130,6 +133,10 @@ pub(super) fn start<'a>(
         }
         Err(error) => Outcome::Complete(Err(error)),
     })
+}
+
+fn walk_credentials(credentials: (u32, u32)) -> Option<(u32, u32)> {
+    (credentials.0 != 0).then_some(credentials)
 }
 
 fn specifications(

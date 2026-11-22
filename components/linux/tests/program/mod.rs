@@ -631,12 +631,27 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         b"/var/misc-open-flags",
         b"/var/misc-open-flags-link",
         b"/var/misc-open-flags-sync",
+        b"/var/misc-search-link",
+        b"/var/misc-search-dir/child",
+        b"/var/misc-search-dir",
+        b"/var/misc-search-rw/child",
+        b"/var/misc-search-rw",
     ] {
         match files.unlink_bytes(path, service::deadline()) {
             Ok(()) | Err(fs::Error::NotFound) => {}
             Err(error) => panic!("test cleanup failed: {error:?}"),
         }
     }
+    let fixture = |path: &[u8], permissions: u32, uid: u32, gid: u32| {
+        let file = files.create_bytes(path, service::deadline()).unwrap();
+        let attrs = fs::Attributes {
+            permissions,
+            uid,
+            gid,
+            ..fs::Attributes::default()
+        };
+        file.set_attributes(attrs, service::deadline()).unwrap();
+    };
     for (path, permissions, uid, gid) in [
         (b"/var/misc-owner".as_slice(), 0o600, 123, 456),
         (b"/var/misc-group", 0o040, 42, 456),
@@ -652,14 +667,7 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         (b"/var/misc-chown-suid2", 0o6744, 11, 21),
         (b"/var/misc-chown-nosuid", 0o6644, 12, 22),
     ] {
-        let file = files.create_bytes(path, service::deadline()).unwrap();
-        let attrs = fs::Attributes {
-            permissions,
-            uid,
-            gid,
-            ..fs::Attributes::default()
-        };
-        file.set_attributes(attrs, service::deadline()).unwrap();
+        fixture(path, permissions, uid, gid);
     }
     let ro = files
         .create_bytes(b"/var/misc-ro", service::deadline())
@@ -706,6 +714,32 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
     files
         .symlink(b"/var/misc-root", b"/var/misc-private", service::deadline())
         .unwrap();
+    let dir_fixture = |path: &[u8], permissions: u32, uid: u32, gid: u32| {
+        files.mkdir_bytes(path, service::deadline()).unwrap();
+        let directory = files.open_directory(path, service::deadline()).unwrap();
+        directory
+            .set_attributes(
+                fs::Attributes {
+                    permissions,
+                    uid,
+                    gid,
+                    ..fs::Attributes::default()
+                },
+                service::deadline(),
+            )
+            .unwrap();
+    };
+    dir_fixture(b"/var/misc-search-dir", 0o700, 0, 0);
+    fixture(b"/var/misc-search-dir/child", 0o644, 0, 0);
+    dir_fixture(b"/var/misc-search-rw", 0o666, 0, 0);
+    fixture(b"/var/misc-search-rw/child", 0o644, 0, 0);
+    files
+        .symlink(
+            b"/var/misc-search-dir/child",
+            b"/var/misc-search-link",
+            service::deadline(),
+        )
+        .unwrap();
 }
 
 fn copy_executable(files: &fs::Client<'_>, source_path: &[u8], target_path: &[u8]) {
@@ -751,6 +785,7 @@ fn fs_misc(
         b"chmod",
         b"chown",
         b"open-access",
+        b"path-search",
         b"utimens",
         b"sync",
         b"sendfile",

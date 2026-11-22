@@ -2,7 +2,7 @@
 
 //! Linux credentials, identity queries, sessions, and process groups.
 
-// TODO: Enforce credentials in path search and directory mutation checks.
+// TODO: Enforce credentials in directory and attribute mutations.
 
 use crate::{
     process::{Credentials, Process},

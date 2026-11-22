@@ -50,7 +50,13 @@ pub(in crate::syscall) fn start<'a>(
         };
         Ok(Pending {
             executable: None,
-            walk: Some(crate::vfs::Walk::new(lookup, true, false)?),
+            walk: Some(crate::vfs::Walk::new(
+                lookup,
+                true,
+                false,
+                (process.credentials.euid != 0)
+                    .then(|| (process.credentials.euid, process.credentials.egid)),
+            )?),
             arguments,
             depth: 0,
             _anchor: None,
@@ -150,7 +156,13 @@ impl<'a> Pending<'a> {
             return Err(ELOOP);
         }
         let lookup = Lookup::from_name(process, crate::syscall::AT_FDCWD, interpreter.to_vec())?;
-        let walk = crate::vfs::Walk::new(lookup, true, false)?;
+        let walk = crate::vfs::Walk::new(
+            lookup,
+            true,
+            false,
+            (process.credentials.euid != 0)
+                .then(|| (process.credentials.euid, process.credentials.egid)),
+        )?;
         self.depth += 1;
         script_arguments(&mut self.arguments, interpreter, argument);
         self.executable = None;

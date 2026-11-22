@@ -105,8 +105,14 @@ impl<'a> Chain<'a> {
                     )
                     .map_err(|_| Error::InvalidExecutable)?;
                     self.interpreter_path = Some(
-                        crate::vfs::Walk::new(lookup, true, false)
-                            .map_err(|_| Error::InvalidExecutable)?,
+                        crate::vfs::Walk::new(
+                            lookup,
+                            true,
+                            false,
+                            (process.credentials.euid != 0)
+                                .then(|| (process.credentials.euid, process.credentials.egid)),
+                        )
+                        .map_err(|_| Error::InvalidExecutable)?,
                     );
                 } else {
                     self.interpreter = Some(Executable::interpreter(files, path)?);
@@ -121,6 +127,7 @@ impl<'a> Chain<'a> {
             };
             let resolved = resolved.map_err(|error| match error {
                 crate::syscall::abi::ENOENT => Error::Filesystem(fs::Error::NotFound),
+                crate::syscall::abi::EACCES => Error::PermissionDenied,
                 _ => Error::InvalidExecutable,
             })?;
             if resolved.local {

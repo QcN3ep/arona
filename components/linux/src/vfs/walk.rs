@@ -34,6 +34,9 @@ pub(crate) struct Walk<'a> {
     missing: bool,
     directory: bool,
     links: usize,
+    credentials: Option<(u32, u32)>,
+    checks: VecDeque<Vec<u8>>,
+    resolved: Option<Resolved<'a>>,
     phase: Phase<'a>,
     pub operation: Option<fs::client::ResolveAction>,
 }
@@ -42,24 +45,36 @@ enum Phase<'a> {
     Local,
     Remote(fs::client::PendingResolve),
     Operation(fs::client::PendingResolvedOperation<'a>),
+    Permit(fs::client::PendingMetadata),
 }
 
 impl<'a> Walk<'a> {
     pub fn raw_name(&self) -> &[u8] {
         &self.raw_name
     }
-    pub fn new(lookup: Lookup<'a>, follow: bool, missing: bool) -> Result<Self, Errno> {
-        Self::with_options(lookup, follow, missing, false)
+    pub fn new(
+        lookup: Lookup<'a>,
+        follow: bool,
+        missing: bool,
+        credentials: Option<(u32, u32)>,
+    ) -> Result<Self, Errno> {
+        Self::with_options(lookup, follow, missing, credentials, false)
     }
 
-    pub fn new_trimmed(lookup: Lookup<'a>, follow: bool, missing: bool) -> Result<Self, Errno> {
-        Self::with_options(lookup, follow, missing, true)
+    pub fn new_trimmed(
+        lookup: Lookup<'a>,
+        follow: bool,
+        missing: bool,
+        credentials: Option<(u32, u32)>,
+    ) -> Result<Self, Errno> {
+        Self::with_options(lookup, follow, missing, credentials, true)
     }
 
     fn with_options(
         lookup: Lookup<'a>,
         follow: bool,
         missing: bool,
+        credentials: Option<(u32, u32)>,
         trim_trailing: bool,
     ) -> Result<Self, Errno> {
         let (anchor, path) = match lookup.anchor.as_deref() {
@@ -84,6 +99,9 @@ impl<'a> Walk<'a> {
             missing,
             directory,
             links: 0,
+            credentials,
+            checks: VecDeque::new(),
+            resolved: None,
             phase: Phase::Local,
             operation: None,
         })
@@ -102,6 +120,7 @@ impl<'a> Walk<'a> {
             Phase::Local => None,
             Phase::Remote(request) => Some(request.call()),
             Phase::Operation(request) => Some(request.call()),
+            Phase::Permit(request) => Some(request.call()),
         }
     }
 
@@ -127,6 +146,15 @@ impl<'a> Walk<'a> {
         files: &fs::Client<'a>,
         services: &Services<'_>,
     ) -> Result<Option<Resolved<'a>>, Errno> {
+        if let Phase::Permit(request) = &mut self.phase {
+            let Some(result) = completion(request.try_complete()) else {
+                return Ok(None);
+            };
+            let info = result.map_err(filesystem_error)?;
+            permit_directory(&info, self.credentials.unwrap_or((0, 0)))?;
+            self.phase = Phase::Local;
+            return self.advance_checks(process, files, services);
+        }
         if let Phase::Operation(request) = &mut self.phase {
             let Some(result) = completion(request.try_complete()) else {
                 return Ok(None);
@@ -134,6 +162,7 @@ impl<'a> Walk<'a> {
             let result = result.map_err(filesystem_error)?;
             return self.complete_remote(
                 process,
+                files,
                 services,
                 result.outcome,
                 result.opened,
@@ -146,6 +175,7 @@ impl<'a> Walk<'a> {
             };
             return self.complete_remote(
                 process,
+                files,
                 services,
                 result.map_err(filesystem_error)?,
                 None,
@@ -165,7 +195,7 @@ impl<'a> Walk<'a> {
             return Err(ENAMETOOLONG);
         }
         if local::contains(&candidate) {
-            return self.eval_local(process, services, candidate);
+            return self.eval_local(process, files, services, candidate);
         }
         if candidate == b"/" && !self.pending.is_empty() {
             self.path = candidate;
@@ -213,24 +243,28 @@ impl<'a> Walk<'a> {
     fn complete_remote(
         &mut self,
         process: &Process<'a>,
+        files: &fs::Client<'a>,
         services: &Services<'_>,
         outcome: fs::ResolveOutcome,
         opened: Option<fs::client::OpenedNode<'a>>,
         removed: bool,
     ) -> Result<Option<Resolved<'a>>, Errno> {
         match outcome {
-            fs::ResolveOutcome::Complete { path, info } => Ok(Some(Resolved {
-                lookup: Lookup {
-                    name: path.clone(),
-                    anchor: None,
-                },
-                raw_name: core::mem::take(&mut self.raw_name),
-                path,
-                info,
-                local: false,
-                opened,
-                removed,
-            })),
+            fs::ResolveOutcome::Complete { path, info } => {
+                let resolved = Resolved {
+                    lookup: Lookup {
+                        name: path.clone(),
+                        anchor: None,
+                    },
+                    raw_name: core::mem::take(&mut self.raw_name),
+                    path,
+                    info,
+                    local: false,
+                    opened,
+                    removed,
+                };
+                self.finish(resolved, process, files, services)
+            }
             fs::ResolveOutcome::Partial {
                 path,
                 remaining,
@@ -242,7 +276,7 @@ impl<'a> Walk<'a> {
                 self.links = links;
                 self.pending = split_components(&remaining);
                 self.phase = Phase::Local;
-                self.eval_local(process, services, path)
+                self.eval_local(process, files, services, path)
             }
         }
     }
@@ -277,6 +311,7 @@ impl<'a> Walk<'a> {
     fn eval_local(
         &mut self,
         process: &Process<'a>,
+        files: &fs::Client<'a>,
         services: &Services<'_>,
         candidate: Vec<u8>,
     ) -> Result<Option<Resolved<'a>>, Errno> {
@@ -299,7 +334,7 @@ impl<'a> Walk<'a> {
             return Err(ENOTDIR);
         }
         if last {
-            return Ok(Some(Resolved {
+            let resolved = Resolved {
                 lookup: Lookup {
                     name: candidate.clone(),
                     anchor: None,
@@ -310,11 +345,57 @@ impl<'a> Walk<'a> {
                 local: true,
                 opened: None,
                 removed: false,
-            }));
+            };
+            return self.finish(resolved, process, files, services);
         }
         self.path = candidate;
         self.phase = Phase::Local;
         Ok(None)
+    }
+
+    /// Starts the directory search checks that apply to `resolved` before the
+    /// walk hands it back to the syscall implementation.
+    fn finish(
+        &mut self,
+        resolved: Resolved<'a>,
+        process: &Process<'a>,
+        files: &fs::Client<'a>,
+        services: &Services<'_>,
+    ) -> Result<Option<Resolved<'a>>, Errno> {
+        if self.credentials.is_none() {
+            return Ok(Some(resolved));
+        }
+        self.checks = search_directories(&resolved.path, self.directory);
+        if self.checks.is_empty() {
+            return Ok(Some(resolved));
+        }
+        self.resolved = Some(resolved);
+        self.advance_checks(process, files, services)
+    }
+
+    fn advance_checks(
+        &mut self,
+        process: &Process<'a>,
+        files: &fs::Client<'a>,
+        services: &Services<'_>,
+    ) -> Result<Option<Resolved<'a>>, Errno> {
+        let credentials = self.credentials.unwrap_or((0, 0));
+        loop {
+            let Some(next) = self.checks.pop_front() else {
+                self.phase = Phase::Local;
+                return Ok(self.resolved.take());
+            };
+            if local::contains(&next) {
+                let info = local::metadata(process, services, &next)?;
+                permit_directory(&info, credentials)?;
+                continue;
+            }
+            let request = files
+                .start_metadata_at(None, &next, true)
+                .map_err(filesystem_error)?;
+            self.phase = Phase::Permit(request);
+            return Ok(None);
+        }
     }
 
     fn expand(&mut self, target: Vec<u8>) -> Result<(), Errno> {
@@ -391,4 +472,40 @@ fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
     }
     path.extend_from_slice(name);
     path
+}
+
+fn permit_directory(info: &fs::Metadata, credentials: (u32, u32)) -> Result<(), Errno> {
+    if info.mode & 0o170000 != 0o040000 {
+        return Err(ENOTDIR);
+    }
+    crate::syscall::file::access::permit(
+        info,
+        crate::syscall::file::access::X_OK,
+        credentials.0,
+        credentials.1,
+    )
+    .map(|_| ())
+}
+
+/// Lists the directories a path traversal must search: every ancestor, plus the
+/// path itself when it is opened as a directory (a trailing slash).
+fn search_directories(path: &[u8], directory: bool) -> VecDeque<Vec<u8>> {
+    let mut directories = VecDeque::new();
+    if !path.starts_with(b"/") {
+        return directories;
+    }
+    let components: Vec<&[u8]> = path
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut prefix = Vec::new();
+    for (index, part) in components.iter().enumerate() {
+        prefix.push(b'/');
+        prefix.extend_from_slice(part);
+        let is_final = index + 1 == components.len();
+        if !is_final || directory {
+            directories.push_back(prefix.clone());
+        }
+    }
+    directories
 }

@@ -118,7 +118,7 @@ fn dispatch_resolved<'a>(
     arguments: [usize; 6],
     paths: &mut resolve::Prepared<'a>,
 ) -> Option<Outcome<'a>> {
-    if let Some(outcome) = path::dispatch(process, files, number, arguments, paths) {
+    if let Some(outcome) = path::dispatch(process, files, services, number, arguments, paths) {
         return Some(outcome);
     }
     Some(match number {

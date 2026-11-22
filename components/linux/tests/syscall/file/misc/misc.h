@@ -64,6 +64,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_FTRUNCATE 46
 #define SYS_FACCESSAT 48
 #define SYS_CHDIR 49
+#define SYS_FCHDIR 50
 #define SYS_FCHMOD 52
 #define SYS_FCHMODAT 53
 #define SYS_FCHOWNAT 54
