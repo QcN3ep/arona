@@ -8,6 +8,11 @@ pub(crate) mod abi;
 
 /// Linux `AT_FDCWD`, the directory descriptor value used for relative paths.
 pub(crate) const AT_FDCWD: usize = (-100i32) as usize;
+
+/// Returns whether `raw` represents `AT_FDCWD`, including 32-bit unsigned `0xffff_ff9c`.
+pub(crate) fn is_at_fdcwd(raw: usize) -> bool {
+    raw as i32 == -100
+}
 pub(crate) mod file;
 mod memory;
 pub(crate) mod mqueue;

@@ -68,7 +68,7 @@ pub(in crate::syscall) fn start<'a>(
             if flags & AT_EMPTY_PATH == 0 {
                 return Err(ENOENT);
             }
-            if arguments[0] == crate::syscall::AT_FDCWD {
+            if crate::syscall::is_at_fdcwd(arguments[0]) {
                 Target::Path {
                     directory: process.cwd.clone(),
                     name: b".".to_vec(),

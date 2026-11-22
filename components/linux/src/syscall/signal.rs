@@ -77,7 +77,7 @@ fn send(process: &Process<'_>, call: usize, args: [usize; 6]) -> SyscallResult {
         .iter()
         .filter_map(|(&pid, record)| {
             let selected = match selector {
-                -1 => pid != process.pid,
+                -1 => pid != process.pid && pid != 1,
                 0 => record.group == process.namespace.group(process.pid),
                 target if target > 0 => pid == target as usize,
                 target => record.group == target.unsigned_abs() as usize,

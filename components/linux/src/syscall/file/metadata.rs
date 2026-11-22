@@ -292,7 +292,7 @@ fn empty_stat<'a>(
     directory: usize,
     buffer: StatBuffer,
 ) -> Outcome<'a> {
-    if directory as i32 != -100 {
+    if !crate::syscall::is_at_fdcwd(directory) {
         return descriptor_stat(process, directory, buffer);
     }
     if let Some(anchor) = process.cwd.as_ref()

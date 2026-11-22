@@ -425,6 +425,7 @@ fn misc_guest(options: &BuildOptions, root: &Path, target: &Path) -> Result<Vec<
             "sendfile.c",
             "rlimit.c",
             "console.c",
+            "basic_compat.c",
         ],
         isa,
     )

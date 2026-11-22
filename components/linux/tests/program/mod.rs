@@ -621,6 +621,7 @@ fn fs_misc(
         b"/var/misc-utimens-link",
         b"/var/misc-utimens-owned",
         b"/var/misc-utimens-writable",
+        b"/var/misc-compat",
     ] {
         match files.unlink_bytes(path, service::deadline()) {
             Ok(()) | Err(fs::Error::NotFound) => {}
@@ -658,6 +659,7 @@ fn fs_misc(
         b"sendfile",
         b"rlimit",
         b"console",
+        b"basic-compat",
     ] {
         let result = linux
             .start_run(

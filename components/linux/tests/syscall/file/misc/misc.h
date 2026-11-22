@@ -40,6 +40,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_SYMLINKAT 36
 #define SYS_FTRUNCATE 46
 #define SYS_FACCESSAT 48
+#define SYS_CHDIR 49
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
 #define SYS_PIPE2 59
@@ -53,6 +54,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_UTIMENSAT 88
 #define SYS_EXIT_GROUP 94
 #define SYS_CLOCK_GETTIME 113
+#define SYS_KILL 129
 #define SYS_RT_SIGACTION 134
 #define SYS_SETRESUID 147
 #define SYS_SETRESGID 149
@@ -85,6 +87,7 @@ struct iovec { void *base; unsigned long length; };
 #define O_APPEND 0x400
 #define O_NONBLOCK 0x800
 #define O_DIRECTORY 0x10000
+#define O_PATH 0x200000
 #define F_SETFL 4
 #define F_SETPIPE_SZ 1031
 

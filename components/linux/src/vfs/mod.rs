@@ -42,7 +42,7 @@ impl<'a> Lookup<'a> {
     ) -> Result<Self, Errno> {
         let anchor = if name.starts_with(b"/") {
             None
-        } else if directory == crate::syscall::AT_FDCWD {
+        } else if crate::syscall::is_at_fdcwd(directory) {
             process.cwd.clone()
         } else {
             let description =
