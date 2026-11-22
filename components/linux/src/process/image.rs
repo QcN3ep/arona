@@ -86,7 +86,7 @@ impl<'a> Chain<'a> {
         process: Option<&super::Process<'a>>,
     ) -> Result<Option<Images>, Error> {
         if self.main.is_none() {
-            let Some(loaded) = self.executable.poll(services, cache)? else {
+            let Some(loaded) = self.executable.poll(services, cache, credentials)? else {
                 return Ok(None);
             };
             if loaded.bytes.starts_with(b"#!") {
@@ -136,7 +136,7 @@ impl<'a> Chain<'a> {
             self.interpreter_path = None;
         }
         let interpreter = match &mut self.interpreter {
-            Some(executable) => match executable.poll(services, cache)? {
+            Some(executable) => match executable.poll(services, cache, credentials)? {
                 Some(loaded) => Some(loaded),
                 None => return Ok(None),
             },
@@ -214,6 +214,7 @@ impl<'a> Executable<'a> {
         &mut self,
         services: &Services<'_>,
         cache: &RefCell<ExecutableCache>,
+        credentials: (u32, u32),
     ) -> Result<Option<Loaded>, Error> {
         loop {
             match &mut self.stage {
@@ -231,9 +232,13 @@ impl<'a> Executable<'a> {
                 }
                 Stage::Check { file, pending } => {
                     if let Some(metadata) = completed(pending.try_complete())? {
-                        if metadata.mode & 0o111 == 0 {
-                            return Err(Error::PermissionDenied);
-                        }
+                        crate::syscall::file::access::permit(
+                            &metadata,
+                            crate::syscall::file::access::X_OK,
+                            credentials.0,
+                            credentials.1,
+                        )
+                        .map_err(|_| Error::PermissionDenied)?;
                         let file = file.take().unwrap();
                         let revision = file.content_revision();
                         let key = (revision != 0 && file.len() as u64 == metadata.size).then_some(

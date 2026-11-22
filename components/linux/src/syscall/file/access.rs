@@ -11,9 +11,9 @@ use crate::{file::OpenFileDescription, process::Process};
 use alloc::rc::Rc;
 use runtime::{Call, Handle};
 
-pub(super) const R_OK: u32 = 4;
-pub(super) const W_OK: u32 = 2;
-pub(super) const X_OK: u32 = 1;
+pub(crate) const R_OK: u32 = 4;
+pub(crate) const W_OK: u32 = 2;
+pub(crate) const X_OK: u32 = 1;
 pub(super) const F_OK: u32 = 0;
 
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -186,7 +186,7 @@ impl Access<'_> {
 }
 
 /// Checks the requested access bits against one metadata record.
-pub(super) fn permit(info: &fs::Metadata, requested: u32, uid: u32, gid: u32) -> SyscallResult {
+pub(crate) fn permit(info: &fs::Metadata, requested: u32, uid: u32, gid: u32) -> SyscallResult {
     if requested == F_OK {
         return Ok(0);
     }

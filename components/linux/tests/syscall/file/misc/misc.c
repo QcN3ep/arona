@@ -5,6 +5,7 @@
 extern int access_main(void);
 extern int chmod_main(void);
 extern int chown_main(void);
+extern int open_access_main(void);
 extern int utimens_main(void);
 extern int sync_main(void);
 extern int sendfile_main(void);
@@ -84,6 +85,8 @@ int misc_main(const char *mode) {
     if (same(mode, "access")) return access_main();
     if (same(mode, "chmod")) return chmod_main();
     if (same(mode, "chown")) return chown_main();
+    if (same(mode, "open-access")) return open_access_main();
+    if (same(mode, "ok")) return 42;
     if (same(mode, "utimens")) return utimens_main();
     if (same(mode, "sync")) return sync_main();
     if (same(mode, "sendfile")) return sendfile_main();

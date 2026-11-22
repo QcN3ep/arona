@@ -80,6 +80,11 @@ pub(in crate::syscall) fn openat<'a>(
                 Rc::new(resolved.path),
             )));
         }
+        if !resolved.local
+            && let Some(info) = resolved.info.as_ref()
+        {
+            check_existing(process, info, flags)?;
+        }
         let lookup = resolved.lookup;
         let name = lookup.name.clone();
         if resolved.local
@@ -97,6 +102,7 @@ pub(in crate::syscall) fn openat<'a>(
                 return Err(EISDIR);
             }
             let info = resolved.info.unwrap();
+            check_access(process, &info, flags)?;
             return process
                 .files
                 .insert(
@@ -137,6 +143,11 @@ pub(in crate::syscall) fn openat<'a>(
                 .is_some_and(|info| info.mode & 0o170000 == 0o120000)
         {
             return Err(super::super::abi::ELOOP);
+        }
+        if resolved.local
+            && let Some(info) = resolved.info.as_ref()
+        {
+            check_access(process, info, flags)?;
         }
         if name == b"/proc/mounts" {
             if flags & O_DIRECTORY != 0 {
@@ -225,6 +236,44 @@ pub(in crate::syscall) fn openat<'a>(
     operation.unwrap_or_else(|error| Outcome::Complete(Err(error)))
 }
 
+fn check_access(process: &Process<'_>, info: &fs::Metadata, flags: u32) -> Result<(), Errno> {
+    if flags & O_PATH != 0 {
+        return Ok(());
+    }
+    let mut needed = match flags & 3 {
+        0 => super::access::R_OK,
+        1 => super::access::W_OK,
+        _ => super::access::R_OK | super::access::W_OK,
+    };
+    if flags & O_TRUNC != 0 {
+        needed |= super::access::W_OK;
+    }
+    super::access::permit(
+        info,
+        needed,
+        process.credentials.euid,
+        process.credentials.egid,
+    )
+    .map(|_| ())
+}
+
+fn check_existing(process: &Process<'_>, info: &fs::Metadata, flags: u32) -> Result<(), Errno> {
+    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        return Err(super::super::abi::EEXIST);
+    }
+    let kind = info.mode & 0o170000;
+    if kind == 0o040000 && flags & (3 | O_CREAT | O_TRUNC) != 0 {
+        return Err(EISDIR);
+    }
+    if kind == 0o120000 && flags & O_PATH == 0 {
+        return Err(super::super::abi::ELOOP);
+    }
+    if kind != 0o040000 && flags & O_DIRECTORY != 0 {
+        return Err(ENOTDIR);
+    }
+    check_access(process, info, flags)
+}
+
 /// Requests an anonymous temporary file in one directory. The name only
 /// exists between creation and the unlink that follows the open.
 fn open_tmpfile<'a>(
@@ -244,6 +293,12 @@ fn open_tmpfile<'a>(
     if resolved.local {
         return Err(EOPNOTSUPP);
     }
+    super::access::permit(
+        &info,
+        super::access::W_OK | super::access::X_OK,
+        process.credentials.euid,
+        process.credentials.egid,
+    )?;
     let temp_path = temporary_path(&resolved.path, process.pid)?;
     let request = files
         .start_open_at(
@@ -288,20 +343,6 @@ fn temporary_path(directory: &[u8], pid: usize) -> Result<Vec<u8>, Errno> {
         return Err(ENAMETOOLONG);
     }
     Ok(path)
-}
-
-pub(super) fn native_options(flags: u32, mode: usize, umask: u16) -> fs::client::ResolveAction {
-    fs::client::ResolveAction::Open {
-        options: fs::OpenOptions {
-            path_only: flags & O_PATH != 0,
-            write: flags & 3 != 0,
-            create: flags & O_CREAT != 0,
-            exclusive: flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL,
-            truncate: flags & O_TRUNC != 0,
-            permissions: mode as u16 & 0o7777 & !umask,
-        },
-        directory: flags & O_DIRECTORY != 0,
-    }
 }
 
 pub(super) fn validate_flags(flags: usize) -> Result<u32, Errno> {

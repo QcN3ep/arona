@@ -4,7 +4,7 @@
 
 // TODO: Support file change notifications.
 
-mod access;
+pub(crate) mod access;
 mod attributes;
 pub(super) mod buffer;
 mod directory;

@@ -599,11 +599,7 @@ fn writable(
     append_records(files, &run);
 }
 
-fn fs_misc(
-    linux: &Control<'_>,
-    files: &fs::Client<'_>,
-    output: &impl Fn() -> devmgr::uart::Session,
-) {
+fn fs_misc_fixtures(files: &fs::Client<'_>) {
     for path in [
         b"/var/misc-owner".as_slice(),
         b"/var/misc-group",
@@ -612,6 +608,11 @@ fn fs_misc(
         b"/var/misc-none",
         b"/var/misc-root",
         b"/var/misc-private",
+        b"/var/misc-ro",
+        b"/var/misc-wo",
+        b"/var/misc-dir-root",
+        b"/var/misc-exec-root",
+        b"/var/misc-create-zero",
         b"/var/misc-rlimit",
         b"/var/misc-send-src",
         b"/var/misc-send-dst",
@@ -636,28 +637,41 @@ fn fs_misc(
             Err(error) => panic!("test cleanup failed: {error:?}"),
         }
     }
-    let fixture = |path: &[u8], permissions: u32, uid: u32, gid: u32| {
+    for (path, permissions, uid, gid) in [
+        (b"/var/misc-owner".as_slice(), 0o600, 123, 456),
+        (b"/var/misc-group", 0o040, 42, 456),
+        (b"/var/misc-other", 0o004, 42, 7),
+        (b"/var/misc-exec", 0o755, 123, 456),
+        (b"/var/misc-none", 0o000, 42, 7),
+        (b"/var/misc-root", 0o600, 0, 0),
+        (b"/var/misc-utimens-owned", 0, 123, 456),
+        (b"/var/misc-utimens-writable", 0o666, 42, 7),
+        (b"/var/misc-wo", 0o222, 0, 0),
+        (b"/var/misc-chmod-owned", 0o600, 123, 999),
+        (b"/var/misc-chown-suid1", 0o6755, 10, 20),
+        (b"/var/misc-chown-suid2", 0o6744, 11, 21),
+        (b"/var/misc-chown-nosuid", 0o6644, 12, 22),
+    ] {
         let file = files.create_bytes(path, service::deadline()).unwrap();
-        file.set_attributes(
-            fs::Attributes {
-                permissions,
-                uid,
-                gid,
-                ..fs::Attributes::default()
-            },
-            service::deadline(),
-        )
+        let attrs = fs::Attributes {
+            permissions,
+            uid,
+            gid,
+            ..fs::Attributes::default()
+        };
+        file.set_attributes(attrs, service::deadline()).unwrap();
+    }
+    let ro = files
+        .create_bytes(b"/var/misc-ro", service::deadline())
         .unwrap();
+    ro.write_at(0, b"keep", service::deadline()).unwrap();
+    let ro_attrs = fs::Attributes {
+        permissions: 0o444,
+        uid: 0,
+        gid: 0,
+        ..fs::Attributes::default()
     };
-    fixture(b"/var/misc-owner", 0o600, 123, 456);
-    fixture(b"/var/misc-group", 0o040, 42, 456);
-    fixture(b"/var/misc-other", 0o004, 42, 7);
-    fixture(b"/var/misc-exec", 0o755, 123, 456);
-    fixture(b"/var/misc-none", 0o000, 42, 7);
-    fixture(b"/var/misc-root", 0o600, 0, 0);
-    fixture(b"/var/misc-utimens-owned", 0, 123, 456);
-    fixture(b"/var/misc-utimens-writable", 0o666, 42, 7);
-    fixture(b"/var/misc-chmod-owned", 0o600, 123, 999);
+    ro.set_attributes(ro_attrs, service::deadline()).unwrap();
     files
         .mkdir_bytes(b"/var/misc-chmod-dir-owned", service::deadline())
         .unwrap();
@@ -674,16 +688,69 @@ fn fs_misc(
             service::deadline(),
         )
         .unwrap();
-    fixture(b"/var/misc-chown-suid1", 0o6755, 10, 20);
-    fixture(b"/var/misc-chown-suid2", 0o6744, 11, 21);
-    fixture(b"/var/misc-chown-nosuid", 0o6644, 12, 22);
+    files
+        .mkdir_bytes(b"/var/misc-dir-root", service::deadline())
+        .unwrap();
+    let dir_attrs = fs::Attributes {
+        permissions: 0o700,
+        uid: 0,
+        gid: 0,
+        ..fs::Attributes::default()
+    };
+    files
+        .open_directory(b"/var/misc-dir-root", service::deadline())
+        .unwrap()
+        .set_attributes(dir_attrs, service::deadline())
+        .unwrap();
+    copy_executable(files, b"/bin/linux-fs-misc", b"/var/misc-exec-root");
     files
         .symlink(b"/var/misc-root", b"/var/misc-private", service::deadline())
         .unwrap();
+}
+
+fn copy_executable(files: &fs::Client<'_>, source_path: &[u8], target_path: &[u8]) {
+    let source = files.open_bytes(source_path, service::deadline()).unwrap();
+    let length = source.size(service::deadline()).unwrap();
+    let mut bytes = alloc::vec![0; length];
+    let mut offset = 0;
+    while offset < length {
+        let read = source
+            .read_at(offset, &mut bytes[offset..], service::deadline())
+            .unwrap();
+        assert!(read > 0);
+        offset += read;
+    }
+    let target = files
+        .create_bytes(target_path, service::deadline())
+        .unwrap();
+    let mut written = 0;
+    while written < bytes.len() {
+        let chunk = target
+            .write_at(written, &bytes[written..], service::deadline())
+            .unwrap();
+        assert!(chunk > 0);
+        written += chunk;
+    }
+    let attrs = fs::Attributes {
+        permissions: 0o700,
+        uid: 0,
+        gid: 0,
+        ..fs::Attributes::default()
+    };
+    target.set_attributes(attrs, service::deadline()).unwrap();
+}
+
+fn fs_misc(
+    linux: &Control<'_>,
+    files: &fs::Client<'_>,
+    output: &impl Fn() -> devmgr::uart::Session,
+) {
+    fs_misc_fixtures(files);
     for mode in [
         b"access".as_slice(),
         b"chmod",
         b"chown",
+        b"open-access",
         b"utimens",
         b"sync",
         b"sendfile",

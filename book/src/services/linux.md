@@ -153,6 +153,7 @@ The file service accepts mount requests only on the dedicated mount-control chan
 
 Path operations convert the current directory or dirfd into a file service directory anchor.
 Permission modes, umask, and open flags are interpreted in the compatibility layer, while the actual file content and persistence are handled by the file service.
+`openat` enforces discretionary access checks against the target node's mode and the caller's effective user and group IDs (`euid`/`egid`): existing files require read or write bits matching the requested access mode, `O_TRUNC` additionally requires write permission before truncating an existing file, `O_PATH` bypasses content permission checks, `O_CREAT` checks an existing node when present while creating a missing file without checking the new file's requested mode, and effective user ID zero bypasses read and write checks.
 `O_PATH` requests resolve the node and return a path-only descriptor: it answers status queries, anchors relative opens, and serves as the working directory, while byte I/O, memory mapping, ioctl, and directory reads fail with `EBADF`.
 `O_PATH | O_NOFOLLOW` retains the symbolic link itself.
 An empty `readlinkat` path reads that link through its descriptor even after unlinking it.
@@ -384,6 +385,7 @@ User buffer reads and writes are completed through the target Task's memory inte
 When duplicating a process, private spans are shared copy-on-write and downgraded to read-only in both Tasks until a write fault either upgrades a uniquely owned span in place or copies the touched page, while shared mappings remain aliased.
 Hot executable files and their read-only ELF segments are cached across `execve` and invalidated when regular files are modified.
 `execve` constructs a fresh execution environment and handles thread, file, and signal state according to exec semantics.
+Both the main executable and any `PT_INTERP` or `#!` interpreter require execute permission under the caller's effective credentials (`euid`/`egid`): unprivileged callers must match the owner, group, or other execute bit, while effective user ID zero still requires at least one execute bit on the file.
 The `execve` path also recognizes a `#!` interpreter line.
 It passes the optional argument as one string, followed by the script path and the original arguments after `argv[0]`.
 `execve` snapshots argv and envp with separate caches for pointer pages and string pages, using checked addresses and fallible allocation.

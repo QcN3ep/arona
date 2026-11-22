@@ -422,6 +422,7 @@ fn misc_guest(options: &BuildOptions, root: &Path, target: &Path) -> Result<Vec<
             "access.c",
             "chmod.c",
             "chown.c",
+            "open_access.c",
             "utimens.c",
             "sync.c",
             "sendfile.c",

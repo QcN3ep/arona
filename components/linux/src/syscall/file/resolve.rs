@@ -97,9 +97,7 @@ pub(super) fn start<'a>(
             } else {
                 Walk::new(lookup, follow, missing)?
             };
-            if number == abi::OPENAT && !open::is_tmpfile(flags) {
-                walk.operation = Some(open::native_options(flags, args[3], process.umask));
-            } else if number == abi::UNLINKAT {
+            if number == abi::UNLINKAT {
                 if args[2] as u32 & !0x200 != 0 {
                     return Err(EINVAL);
                 }

@@ -108,6 +108,7 @@ struct iovec { void *base; unsigned long length; };
 #define SYS_BRK 214
 #define SYS_WAIT4 260
 #define SYS_PRLIMIT64 261
+#define SYS_EXECVE 221
 #define SYS_STATX 291
 #define SYS_FACCESSAT2 439
 #define SYS_FCHMODAT2 452
@@ -177,6 +178,7 @@ struct iovec { void *base; unsigned long length; };
 #define EFAULT 14
 #define EEXIST 17
 #define ENOTDIR 20
+#define EISDIR 21
 #define EINVAL 22
 #define EMFILE 24
 #define EFBIG 27
