@@ -387,6 +387,40 @@ fn run_frame_access(mmu: &dyn Mmu, address: u64) {
     mmu.zero_frame(address).unwrap();
     mmu.read_frame(address, 0, &mut words).unwrap();
     assert_eq!(words, [0; PAGE_SIZE / size_of::<u64>()]);
+    run_mapped_copy(mmu, mapped);
+}
+
+fn run_mapped_copy(mmu: &dyn Mmu, first: usize) {
+    let second = first + PAGE_SIZE;
+    // SAFETY: `DATA` provides two exclusively owned writable pages in the boot mapping.
+    mmu.zero_mapped_frame(first).unwrap();
+    mmu.zero_mapped_frame(second).unwrap();
+    mmu.write_mapped_bytes(first, 4, &[1, 2, 3, 4, 5, 6])
+        .unwrap();
+    mmu.copy_mapped_bytes(first, 4, second, PAGE_SIZE - 6, 6)
+        .unwrap();
+    // Overlapping copy within the same page must preserve all source bytes.
+    mmu.copy_mapped_bytes(first, 4, first, 6, 4).unwrap();
+    let mut check_first = [0; 6];
+    let mut check_second = [0; 6];
+    mmu.read_mapped_bytes(first, 4, &mut check_first).unwrap();
+    mmu.read_mapped_bytes(second, PAGE_SIZE - 6, &mut check_second)
+        .unwrap();
+    assert_eq!(check_first, [1, 2, 1, 2, 3, 4]);
+    assert_eq!(check_second, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        mmu.copy_mapped_bytes(first + 1, 0, second, 0, 4),
+        Err(MmuError::InvalidAlignment)
+    );
+    assert_eq!(
+        mmu.copy_mapped_bytes(first, PAGE_SIZE - 2, second, PAGE_SIZE - 4, 4),
+        Err(MmuError::InvalidRange)
+    );
+    mmu.read_mapped_bytes(second, PAGE_SIZE - 6, &mut check_second)
+        .unwrap();
+    assert_eq!(check_second, [1, 2, 3, 4, 5, 6]);
+    mmu.zero_mapped_frame(first).unwrap();
+    mmu.zero_mapped_frame(second).unwrap();
 }
 
 fn read_test() -> u8 {

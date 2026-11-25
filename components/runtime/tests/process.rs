@@ -326,6 +326,7 @@ fn frame_io() {
     contiguous.read(PAGE_SIZE, &mut zeroed).unwrap();
     assert_eq!(zeroed, [0; PAGE_SIZE]);
     drop(contiguous);
+    overlapping_frame_copy();
     let observed = process::task()
         .allocate(1, Rights::READ | Rights::DUPLICATE)
         .unwrap();
@@ -353,6 +354,21 @@ fn frame_io() {
     }
     frames.read(expected.len(), &mut []).unwrap();
     frames.write(expected.len(), &[]).unwrap();
+}
+
+fn overlapping_frame_copy() {
+    let mut buffer = alloc::vec![0u8; 3 * PAGE_SIZE];
+    let address = buffer.as_ptr() as usize;
+    let split = (address + PAGE_SIZE) & !(PAGE_SIZE - 1);
+    let offset = split - address;
+    buffer[offset - 6..offset + 2].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    process::task()
+        .read_memory(split - 6, &mut buffer[offset - 4..offset + 4])
+        .unwrap();
+    assert_eq!(
+        &buffer[offset - 6..offset + 4],
+        &[1, 2, 1, 2, 3, 4, 5, 6, 7, 8]
+    );
 }
 
 pub fn child(startup: ReceivedMessage) {

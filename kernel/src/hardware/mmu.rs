@@ -203,6 +203,20 @@ pub trait Mmu: Sync {
         bytes: &[u8],
     ) -> Result<(), MmuError>;
 
+    /// Copies bytes between retained normal-memory page mappings.
+    ///
+    /// # Safety
+    ///
+    /// Retain the readable source and writable destination normal-memory mappings, ensure distinct `source` and `destination` page addresses do not map overlapping physical memory, and exclude conflicting references during access.
+    fn copy_mapped_bytes(
+        &self,
+        source: usize,
+        source_offset: usize,
+        destination: usize,
+        destination_offset: usize,
+        length: usize,
+    ) -> Result<(), MmuError>;
+
     fn zero_frame(&self, physical_address: u64) -> Result<(), MmuError>;
 
     /// # Safety

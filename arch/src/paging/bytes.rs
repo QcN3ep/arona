@@ -99,3 +99,31 @@ pub(super) fn write_mapped(
     };
     Ok(())
 }
+
+pub(super) fn copy_mapped(
+    mmu: &dyn Mmu,
+    source: usize,
+    source_offset: usize,
+    destination: usize,
+    destination_offset: usize,
+    length: usize,
+) -> Result<(), MmuError> {
+    validate_mapped_frame(mmu, source, 0, 0)?;
+    validate_mapped_frame(mmu, destination, 0, 0)?;
+    check(source_offset, length)?;
+    check(destination_offset, length)?;
+    if length == 0 || (source == destination && source_offset == destination_offset) {
+        return Ok(());
+    }
+    let _access = lock_memory();
+    let src = (source + source_offset) as *const u8;
+    let dst = (destination + destination_offset) as *mut u8;
+    if source == destination {
+        // SAFETY: Both ranges lie within the same retained writable normal-memory page, and `ptr::copy` permits overlap.
+        unsafe { core::ptr::copy(src, dst, length) };
+    } else {
+        // SAFETY: Distinct direct-mapped page frames do not overlap, and the caller retains readable source and writable destination mappings.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, length) };
+    }
+    Ok(())
+}

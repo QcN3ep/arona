@@ -939,56 +939,61 @@ impl AddressSpace {
         if length == 0 {
             return super::MemoryBuffer::new(0, 0).map_err(super::UserMemoryError);
         }
-        let pin = || -> Result<super::MemoryBuffer, MemoryError> {
-            let end = address
-                .checked_add(length)
-                .ok_or(MemoryError::InvalidRequest)?;
-            if !self.table.is_user() || address < self.bounds.start || end > self.bounds.end {
-                return Err(MemoryError::InvalidRequest);
-            }
-            let mut buffer = super::MemoryBuffer::new(address % PAGE_SIZE, length)?;
-            let state = self.state.lock();
-            for page in (address & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE) {
-                let record = state.mappings.get(page).ok_or(MemoryError::NotMapped)?;
-                if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
-                    return Err(MemoryError::InvalidRequest);
-                }
-                let mapping = self.table.query(page)?.ok_or(MemoryError::NotMapped)?;
-                let permissions = mapping.attributes.permissions;
-                if !mapping.attributes.user_accessible
-                    || mapping.attributes.memory_type != MemoryType::Normal
-                    || (write && !permissions.writable())
-                    || (!write
-                        && matches!(
-                            permissions,
-                            PagePermissions::NoAccess | PagePermissions::ExecuteOnly
-                        ))
-                {
-                    return Err(MemoryError::AccessConflict);
-                }
-                let frame = Frame::new(
-                    mapping.physical_address
-                        + u64::try_from(page - record.range.start)
-                            .map_err(|_| MemoryError::InvalidRequest)?,
-                )
-                .ok_or(MemoryError::InvalidFrame)?;
-                let head = manager().allocator().lock().allocation_of(frame)?;
-                buffer.push(
-                    manager()
-                        .reference(head, ReferenceKind::Temporary)?
-                        .access(
-                            frame,
-                            if write {
-                                FrameAccess::Write
-                            } else {
-                                FrameAccess::Read
-                            },
-                        )?,
-                );
-            }
-            Ok(buffer)
+        let end = address
+            .checked_add(length)
+            .ok_or(super::UserMemoryError(MemoryError::InvalidRequest))?;
+        if !self.table.is_user() || address < self.bounds.start || end > self.bounds.end {
+            return Err(super::UserMemoryError(MemoryError::InvalidRequest));
+        }
+        let mut buffer = super::MemoryBuffer::new(address % PAGE_SIZE, length)
+            .map_err(super::UserMemoryError)?;
+        let access = if write {
+            FrameAccess::Write
+        } else {
+            FrameAccess::Read
         };
-        pin().map_err(super::UserMemoryError)
+        let state = self.state.lock();
+        self.table
+            .edit(|table| {
+                let mut cached: Option<MappingRecord> = None;
+                for page in (address & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE) {
+                    let record = match cached.filter(|record| page < record.range.end) {
+                        Some(record) => record,
+                        None => {
+                            let record = state.mappings.get(page).ok_or(MemoryError::NotMapped)?;
+                            if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
+                                return Err(MemoryError::InvalidRequest);
+                            }
+                            cached = Some(record);
+                            record
+                        }
+                    };
+                    let mapping = match table.walk(page)?.entry {
+                        PageTableEntry::Empty => return Err(MemoryError::NotMapped),
+                        PageTableEntry::Mapping(mapping) => mapping,
+                        PageTableEntry::Table(_) => return Err(MmuError::InvalidTable.into()),
+                    };
+                    let permissions = mapping.attributes.permissions;
+                    if !mapping.attributes.user_accessible
+                        || mapping.attributes.memory_type != MemoryType::Normal
+                        || (write && !permissions.writable())
+                        || (!write
+                            && matches!(
+                                permissions,
+                                PagePermissions::NoAccess | PagePermissions::ExecuteOnly
+                            ))
+                    {
+                        return Err(MemoryError::AccessConflict);
+                    }
+                    let frame =
+                        Frame::new(mapping.physical_address + (page - record.range.start) as u64)
+                            .ok_or(MemoryError::InvalidFrame)?;
+                    buffer.push(manager().pin_temporary(frame, access)?);
+                }
+                Ok(())
+            })
+            .map_err(super::UserMemoryError)?;
+        Ok(buffer)
     }
 
     pub(super) fn map_device(&self, physical: PhysRange) -> Result<(VirtRange, u64), MemoryError> {

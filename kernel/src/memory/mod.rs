@@ -228,6 +228,74 @@ impl MemoryManager {
         Ok(FrameAllocationReference { head, kind })
     }
 
+    fn finish_access(
+        &self,
+        mut allocator: spin::MutexGuard<'_, FrameAllocator>,
+        head: u64,
+        frame: Frame,
+        kind: ReferenceKind,
+        access: FrameAccess,
+        release_ref_on_error: bool,
+    ) -> Result<FrameAccessReference, MemoryError> {
+        let direct_was_writable =
+            match self.reserve_access(&mut allocator, head, frame, kind, access) {
+                Ok(previous) => previous,
+                Err(error) => {
+                    if release_ref_on_error {
+                        allocator.release_reference(head, kind);
+                    }
+                    return Err(error);
+                }
+            };
+        if access.executable()
+            && let Err(error) = crate::hardware::mmu().synchronize_frame(frame)
+        {
+            allocator.release_access(frame, kind, access);
+            self.restore_direct_access(&allocator, frame, direct_was_writable);
+            if release_ref_on_error {
+                allocator.release_reference(head, kind);
+            }
+            return Err(error.into());
+        }
+        drop(allocator);
+        Ok(FrameAccessReference::from_parts(
+            FrameAllocationReference { head, kind },
+            frame,
+            access,
+            direct_was_writable,
+        ))
+    }
+
+    pub(super) fn access_allocation(
+        &self,
+        head: u64,
+        frame: Frame,
+        kind: ReferenceKind,
+        access: FrameAccess,
+    ) -> Result<FrameAccessReference, MemoryError> {
+        let mut allocator = self.allocator().lock();
+        allocator.reference(head, kind)?;
+        self.finish_access(allocator, head, frame, kind, access, true)
+    }
+
+    pub(super) fn pin_temporary(
+        &self,
+        frame: Frame,
+        access: FrameAccess,
+    ) -> Result<FrameAccessReference, MemoryError> {
+        let mut allocator = self.allocator().lock();
+        let head = allocator.allocation_of(frame)?;
+        allocator.reference(head, ReferenceKind::Temporary)?;
+        self.finish_access(
+            allocator,
+            head,
+            frame,
+            ReferenceKind::Temporary,
+            access,
+            true,
+        )
+    }
+
     pub fn borrow_reserved(&self, range: PhysRange) -> Result<ReservedRangeReference, MemoryError> {
         self.allocator().lock().borrow_reserved(range)?;
         Ok(ReservedRangeReference { range })

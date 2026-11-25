@@ -197,7 +197,7 @@ impl FrameAllocation {
         kind: ReferenceKind,
         access: FrameAccess,
     ) -> Result<FrameAccessReference, MemoryError> {
-        self.reference(kind)?.access(frame, access)
+        manager().access_allocation(self.head, frame, kind, access)
     }
 }
 
@@ -229,27 +229,32 @@ impl FrameAllocationReference {
         frame: Frame,
         access: FrameAccess,
     ) -> Result<FrameAccessReference, MemoryError> {
-        let mut allocator = manager().allocator().lock();
-        let direct_was_writable =
-            manager().reserve_access(&mut allocator, self.head, frame, self.kind, access)?;
-        if access.executable()
-            && let Err(error) = hardware::mmu().synchronize_frame(frame)
-        {
-            allocator.release_access(frame, self.kind, access);
-            manager().restore_direct_access(&allocator, frame, direct_was_writable);
-            return Err(error.into());
+        let allocator = manager().allocator().lock();
+        let head = self.head;
+        let kind = self.kind;
+        let result = manager().finish_access(allocator, head, frame, kind, access, false);
+        if result.is_ok() {
+            core::mem::forget(self);
         }
-        drop(allocator);
-        Ok(FrameAccessReference {
-            allocation: self,
-            frame,
-            access,
-            direct_was_writable,
-        })
+        result
     }
 }
 
 impl FrameAccessReference {
+    pub(super) const fn from_parts(
+        allocation: FrameAllocationReference,
+        frame: Frame,
+        access: FrameAccess,
+        direct_was_writable: bool,
+    ) -> Self {
+        Self {
+            allocation,
+            frame,
+            access,
+            direct_was_writable,
+        }
+    }
+
     pub fn frame(&self) -> Frame {
         self.frame
     }
@@ -300,6 +305,51 @@ impl FrameAccessReference {
         self.synchronize_written_code()
     }
 
+    pub(crate) fn copy_bytes(
+        &self,
+        offset: usize,
+        output: &Self,
+        output_offset: usize,
+        length: usize,
+    ) -> Result<(), MemoryError> {
+        if !output.access.writable() {
+            return Err(MemoryError::AccessConflict);
+        }
+        if let (Some(source), Some(destination)) =
+            (self.virtual_address(), output.virtual_address())
+        {
+            // SAFETY: `DirectMap::active_address` assigns a unique normal-memory page per physical frame, and `output.access.writable()` retains write permission.
+            hardware::mmu().copy_mapped_bytes(
+                source,
+                offset,
+                destination,
+                output_offset,
+                length,
+            )?;
+            return output.synchronize_written_code();
+        }
+        let mut chunk = [0; 256];
+        if self.frame == output.frame && output_offset > offset {
+            let mut remaining = length;
+            while remaining > 0 {
+                let count = remaining.min(chunk.len());
+                let pos = remaining - count;
+                self.read_bytes(offset + pos, &mut chunk[..count])?;
+                output.write_bytes(output_offset + pos, &chunk[..count])?;
+                remaining = pos;
+            }
+            return Ok(());
+        }
+        let mut done = 0;
+        while done < length {
+            let count = (length - done).min(chunk.len());
+            self.read_bytes(offset + done, &mut chunk[..count])?;
+            output.write_bytes(output_offset + done, &chunk[..count])?;
+            done += count;
+        }
+        Ok(())
+    }
+
     /// Atomically compares and exchanges one aligned 32-bit word in this frame.
     ///
     /// The operation needs the direct map, so it reports `InvalidRequest` when
@@ -334,10 +384,13 @@ impl FrameAccessReference {
 
 impl Drop for FrameAccessReference {
     fn drop(&mut self) {
-        manager()
-            .allocator()
-            .lock()
-            .release_access(self.frame, self.allocation.kind, self.access);
+        if self.access != FrameAccess::Read {
+            manager().allocator().lock().release_access(
+                self.frame,
+                self.allocation.kind,
+                self.access,
+            );
+        }
     }
 }
 

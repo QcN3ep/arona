@@ -585,6 +585,24 @@ impl<F: Format> Mmu for MmuBackend<F> {
         crate::paging::bytes::write_mapped(self, address, offset, bytes)
     }
 
+    fn copy_mapped_bytes(
+        &self,
+        source: usize,
+        source_offset: usize,
+        destination: usize,
+        destination_offset: usize,
+        length: usize,
+    ) -> Result<(), MmuError> {
+        crate::paging::bytes::copy_mapped(
+            self,
+            source,
+            source_offset,
+            destination,
+            destination_offset,
+            length,
+        )
+    }
+
     fn zero_frame(&self, physical_address: u64) -> Result<(), MmuError> {
         self.0.with_frame(
             physical_address,

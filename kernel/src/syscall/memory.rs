@@ -211,16 +211,10 @@ pub(super) fn frames(
     let write = method == memory::WRITE;
     let user = caller.pin_user_memory(args[1] as usize, args[2] as usize, !write)?;
     let data = MemoryBuffer::allocation(allocation, args[0] as usize, args[2] as usize, write)?;
-    let mut bytes = [0; 256];
-    for offset in (0..args[2] as usize).step_by(bytes.len()) {
-        let length = bytes.len().min(args[2] as usize - offset);
-        if write {
-            user.read(offset, &mut bytes[..length])?;
-            data.write(offset, &bytes[..length])?;
-        } else {
-            data.read(offset, &mut bytes[..length])?;
-            user.write(offset, &bytes[..length])?;
-        }
+    if write {
+        user.copy_to(&data)?;
+    } else {
+        data.copy_to(&user)?;
     }
     Ok([args[2], 0])
 }
