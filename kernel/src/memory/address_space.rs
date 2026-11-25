@@ -138,7 +138,11 @@ impl AddressSpace {
     }
 
     pub fn activate(&self) -> Result<(), MemoryError> {
-        hardware::mmu().switch_root(self.root())?;
+        let root = self.root();
+        if manager().active_root() != Some(root) {
+            hardware::mmu().switch_root(root)?;
+            manager().set_active_root(root);
+        }
         manager().direct_map.activate();
         Ok(())
     }
@@ -544,8 +548,12 @@ impl AddressSpace {
         // each step locks the frame allocator.
         let start = usize::try_from(frames.start).map_err(|_| MemoryError::InvalidRequest)?;
         let mut source = reference.frames().skip(start);
+        let mut branched = false;
         let result = (|| {
             self.table.edit(|table| {
+                let index_bits = hardware::mmu().layout().index_bits;
+                let block_shift = PAGE_SIZE.trailing_zeros() + index_bits * (leaf_level as u32 + 1);
+                let mut cached_block: Option<(usize, [Option<Frame>; 4])> = None;
                 for address in (range.start..range.end).step_by(leaf_size) {
                     let frame = if address == range.start {
                         source.next()
@@ -570,7 +578,23 @@ impl AddressSpace {
                         },
                     };
                     state.mappings.insert(record)?;
-                    record.journal.tables = table.prepare_leaf(address, leaf_level)?.tables;
+                    let block = address >> block_shift;
+                    record.journal.tables = match cached_block.filter(|(prev, _)| *prev == block) {
+                        Some((_, tables)) => {
+                            table.verify_empty_leaf(
+                                address,
+                                leaf_level,
+                                tables[leaf_level].unwrap(),
+                            )?;
+                            tables
+                        }
+                        None => {
+                            let (walk, created_branch) = table.prepare_leaf(address, leaf_level)?;
+                            branched |= created_branch;
+                            cached_block = Some((block, walk.tables));
+                            walk.tables
+                        }
+                    };
                     state.mappings.set(record);
                 }
                 Ok::<_, MemoryError>(())
@@ -615,7 +639,7 @@ impl AddressSpace {
                 .edit(|table| state.rollback_map(table, range, leaf_level))?;
             return result;
         }
-        hardware::mmu().invalidate_all();
+        self.table.invalidate_range(range, leaf_level, branched);
         for address in (range.start..range.end).step_by(leaf_size) {
             let mut record = state.record(address);
             record.kind = leaf.kind;
@@ -702,35 +726,49 @@ impl AddressSpace {
             state.clear_journals(range);
             return Err(error);
         }
+        let mut detached = false;
+        let mut huge = false;
         let result = self.table.edit(|table| {
             let mut cursor = range.start;
             while cursor < range.end {
                 let mut record = state.record(cursor);
                 let end = record.range.end;
+                huge |= record.kind == MappingKind::Huge;
                 write_record_leaf(cursor, &record, None)?;
                 record.journal.written = true;
                 state.mappings.set(record);
                 cursor = end;
             }
+            let index_bits = hardware::mmu().layout().index_bits;
+            let block_bits = PAGE_SIZE.trailing_zeros() + index_bits;
+            let mut previous_block = None;
             let mut cursor = range.start;
             while cursor < range.end {
-                let mut record = state.record(cursor);
-                let tables = record.journal.tables;
+                let record = state.record(cursor);
                 let end = record.range.end;
-                table.detach_empty(cursor, &tables, |level| {
-                    record.journal.detached |= 1 << level;
-                    state.mappings.set(record);
-                })?;
+                let is_huge = record.kind == MappingKind::Huge;
+                let block = cursor >> (block_bits + u32::from(is_huge) * index_bits);
+                if previous_block != Some((is_huge, block)) {
+                    let mut record = record;
+                    let tables = record.journal.tables;
+                    table.detach_empty(cursor, &tables, |level| {
+                        detached = true;
+                        record.journal.detached |= 1 << level;
+                        state.mappings.set(record);
+                    })?;
+                    previous_block = Some((is_huge, block));
+                }
                 cursor = end;
             }
             Ok(())
         });
         if let Err(error) = result {
-            state.restore_entries(range);
+            self.table.edit(|table| state.restore_entries(table, range));
             state.clear_journals(range);
             return Err(error);
         }
-        hardware::mmu().invalidate_all();
+        self.table
+            .invalidate_range(range, usize::from(huge), detached);
         self.table.edit(|table| {
             let mut cursor = range.start;
             while cursor < range.end {
@@ -774,12 +812,14 @@ impl AddressSpace {
         {
             return self.protect_device(record, range, permissions);
         }
+        let mut huge = false;
         let mut cursor = range.start;
         while cursor < range.end {
             let record = state.mappings.get(cursor).ok_or(MemoryError::NotMapped)?;
             if record.range.start != cursor || record.range.end > range.end {
                 return Err(MemoryError::InvalidRequest);
             }
+            huge |= record.kind == MappingKind::Huge;
             cursor = record.range.end;
         }
         let generation = state.next_generation()?;
@@ -790,8 +830,11 @@ impl AddressSpace {
             state.clear_journals(range);
             return Err(error);
         }
-        if let Err(error) = state.withdraw_entries(range) {
-            state.restore_entries(range);
+        if let Err(error) = self
+            .table
+            .edit(|table| state.withdraw_entries(table, range, huge))
+        {
+            self.table.edit(|table| state.restore_entries(table, range));
             state.clear_journals(range);
             return Err(error);
         }
@@ -837,13 +880,13 @@ impl AddressSpace {
             Ok(())
         })();
         if result.is_err() {
-            state
-                .withdraw_entries(range)
+            self.table
+                .edit(|table| state.withdraw_entries(table, range, huge))
                 .expect("failed to withdraw changed mappings");
             state.restore_access(&mut allocator, range, permissions);
-            state.restore_entries(range);
+            self.table.edit(|table| state.restore_entries(table, range));
         } else {
-            hardware::mmu().invalidate_all();
+            self.table.invalidate_range(range, usize::from(huge), false);
             let mut cursor = range.start;
             while cursor < range.end {
                 cursor = state.update_record(cursor, |record| {
@@ -898,7 +941,7 @@ impl AddressSpace {
                         .expect("failed to restore device permissions");
                 }
             }
-            hardware::mmu().invalidate_all();
+            table.invalidate_range(range, 0, false);
             result
         })
     }
@@ -1047,10 +1090,12 @@ impl AddressSpace {
         quota.0 = 0;
         self.table.edit(|table| {
             let mut attempted_end = range.start;
+            let mut branched = false;
             let result: Result<(), MemoryError> = (|| {
                 for address in pages(range) {
                     attempted_end = address + PAGE_SIZE;
-                    let walk = table.prepare(address)?;
+                    let (walk, created_branch) = table.prepare(address)?;
+                    branched |= created_branch;
                     PageTableState::write_leaf(
                         address,
                         walk.tables[0].unwrap(),
@@ -1062,7 +1107,7 @@ impl AddressSpace {
                 }
                 Ok(())
             })();
-            mmu.invalidate_all();
+            table.invalidate_range(range, 0, branched);
             if result.is_err() {
                 if let Err(error) = clear_device_pages(
                     table,
@@ -1263,7 +1308,12 @@ impl AddressSpaceState {
         }
     }
 
-    fn withdraw_entries(&mut self, range: VirtRange) -> Result<(), MemoryError> {
+    fn withdraw_entries(
+        &mut self,
+        table: &PageTableState,
+        range: VirtRange,
+        huge: bool,
+    ) -> Result<(), MemoryError> {
         let mut cursor = range.start;
         while cursor < range.end {
             let mut record = self.record(cursor);
@@ -1272,16 +1322,20 @@ impl AddressSpaceState {
             self.mappings.set(record);
             cursor = record.range.end;
         }
-        hardware::mmu().invalidate_all();
+        table.invalidate_range(range, usize::from(huge), false);
         Ok(())
     }
 
-    fn restore_entries(&self, range: VirtRange) {
+    fn restore_entries(&self, table: &PageTableState, range: VirtRange) {
+        let mut detached = false;
+        let mut huge = false;
         let mut cursor = range.end;
         while cursor > range.start {
             let Some(record) = self.mappings.get(cursor - 1) else {
                 break;
             };
+            detached |= record.journal.detached != 0;
+            huge |= record.kind == MappingKind::Huge;
             PageTableState::restore_tables(
                 record.range.start,
                 &record.journal.tables,
@@ -1300,7 +1354,7 @@ impl AddressSpaceState {
             }
             cursor = record.range.end;
         }
-        hardware::mmu().invalidate_all();
+        table.invalidate_range(range, usize::from(huge), detached);
     }
 
     fn rollback_map(
@@ -1318,7 +1372,7 @@ impl AddressSpaceState {
                 write_record_leaf(address, &record, None)?;
             }
         }
-        hardware::mmu().invalidate_all();
+        table.invalidate_range(range, leaf_level, false);
         for address in (range.start..range.end).step_by(leaf_size) {
             let Some(record) = self.mappings.get(address) else {
                 break;
@@ -1406,6 +1460,12 @@ impl AddressSpaceState {
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
+        if self.table.is_user() && manager().active_root() == Some(self.root()) {
+            manager()
+                .kernel_address_space()
+                .activate()
+                .expect("failed to restore kernel address space");
+        }
         ADDRESS_SPACES.fetch_sub(1, Ordering::Relaxed);
         if self.table.is_user() {
             manager().release_mapping_records(self.state.lock().mappings.len());
@@ -1423,7 +1483,7 @@ fn clear_device_pages(table: &mut PageTableState, range: VirtRange) -> Result<()
         }
         Ok(())
     })();
-    hardware::mmu().invalidate_all();
+    table.invalidate_range(range, 0, false);
     result?;
     let block_bits = PAGE_SIZE.trailing_zeros() + hardware::mmu().layout().index_bits;
     let mut previous = None;

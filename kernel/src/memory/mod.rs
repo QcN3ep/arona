@@ -15,7 +15,7 @@ mod stack;
 
 use core::alloc::Layout;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, Once};
 
 use crate::hardware::mmu::MmuError;
@@ -45,9 +45,12 @@ pub use abi::memory::HUGE_PAGE_SIZE;
 
 pub const HUGE_PAGE_FRAMES: u64 = (HUGE_PAGE_SIZE / crate::hardware::mmu::PAGE_SIZE) as u64;
 
+const NO_ACTIVE_ROOT: u64 = u64::MAX;
+
 static MEMORY_MANAGER: MemoryManager = MemoryManager {
     allocator: Once::new(),
     kernel_space: Once::new(),
+    active_root: AtomicU64::new(NO_ACTIVE_ROOT),
     mapping_records: AtomicUsize::new(0),
     direct_map: DirectMap::new(),
     heap_allocator: HeapAllocator::new(),
@@ -83,6 +86,7 @@ impl From<MmuError> for MemoryError {
 pub struct MemoryManager {
     allocator: Once<Mutex<FrameAllocator>>,
     kernel_space: Once<AddressSpace>,
+    active_root: AtomicU64,
     mapping_records: AtomicUsize,
     direct_map: DirectMap,
     heap_allocator: HeapAllocator,
@@ -125,6 +129,15 @@ impl MemoryManager {
         self.kernel_space
             .get()
             .expect("kernel address space is not initialized")
+    }
+
+    pub(crate) fn active_root(&self) -> Option<Frame> {
+        let raw = self.active_root.load(Ordering::Acquire);
+        (raw != NO_ACTIVE_ROOT).then(|| Frame::new(raw).expect("unaligned active root"))
+    }
+
+    pub(super) fn set_active_root(&self, root: Frame) {
+        self.active_root.store(root.address(), Ordering::Release);
     }
 
     fn reserve_mapping_records(&self, count: usize) -> Result<MappingQuota, MemoryError> {

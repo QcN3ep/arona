@@ -135,6 +135,7 @@ fn mappings() {
     let data = physical(core::ptr::addr_of!(DATA) as usize);
     run_entries(mmu, &first, data);
     run_empty_tables(mmu, &first, data);
+    run_mapped_tables(mmu, &first, data);
     run_frame_access(mmu, data);
     first
         .set(mmu, TEST_ADDRESS, mapping(data, PagePermissions::ReadWrite))
@@ -314,6 +315,71 @@ fn run_empty_tables(mmu: &dyn Mmu, tables: &Tables, data: u64) {
     assert_eq!(words, [u64::MAX]);
     mmu.write_frame(tables.leaf.address(), last, &[0]).unwrap();
     assert!(mmu.table_is_empty(tables.leaf, 0).unwrap());
+}
+
+fn run_mapped_tables(mmu: &dyn Mmu, first: &Tables, data: u64) {
+    let leaf = (first.leaf.address() as usize).wrapping_add(KERNEL_OFFSET);
+    let src_root = (data as usize).wrapping_add(KERNEL_OFFSET);
+    let dst_root = src_root + PAGE_SIZE;
+    let entry = mapping(data, PagePermissions::ReadWrite);
+    // SAFETY: The test exclusively owns `first.leaf` and both `DATA` pages in the boot mapping.
+    assert!(mmu.mapped_table_is_empty(leaf, 0).unwrap());
+    mmu.write_mapped_entry(leaf, 3, 0, entry).unwrap();
+    assert_eq!(mmu.read_mapped_entry(leaf, 3, 0).unwrap(), entry);
+    assert!(!mmu.mapped_table_is_empty(leaf, 0).unwrap());
+    assert_eq!(
+        mmu.write_mapped_entry(leaf + 1, 0, 0, entry),
+        Err(MmuError::InvalidAlignment)
+    );
+    assert_eq!(
+        mmu.write_mapped_entry(leaf, 3, 0, PageTableEntry::Table(first.root)),
+        Err(MmuError::InvalidTable)
+    );
+    assert_eq!(mmu.read_mapped_entry(leaf, 3, 0).unwrap(), entry);
+    mmu.write_mapped_entry(leaf, 3, 0, PageTableEntry::Empty)
+        .unwrap();
+    assert!(mmu.mapped_table_is_empty(leaf, 0).unwrap());
+
+    let levels = mmu.layout().levels;
+    let total = PAGE_SIZE / size_of::<u64>();
+    let upper = total / 2;
+    let branch = PageTableEntry::Table(first.leaf);
+    mmu.zero_mapped_frame(src_root).unwrap();
+    mmu.zero_mapped_frame(dst_root).unwrap();
+    for slot in upper..total {
+        mmu.write_mapped_entry(src_root, slot, levels - 1, branch)
+            .unwrap();
+    }
+    mmu.write_mapped_entry(src_root, upper, levels - 1, PageTableEntry::Empty)
+        .unwrap();
+    assert_eq!(
+        mmu.copy_mapped_kernel_entries(src_root, dst_root),
+        Err(MmuError::InvalidTable)
+    );
+    assert_eq!(
+        mmu.read_mapped_entry(dst_root, upper + 1, levels - 1)
+            .unwrap(),
+        PageTableEntry::Empty
+    );
+    mmu.write_mapped_entry(src_root, upper, levels - 1, branch)
+        .unwrap();
+    mmu.copy_mapped_kernel_entries(src_root, dst_root).unwrap();
+    assert_eq!(
+        mmu.read_mapped_entry(dst_root, upper - 1, levels - 1)
+            .unwrap(),
+        PageTableEntry::Empty
+    );
+    assert_eq!(
+        mmu.read_mapped_entry(dst_root, upper, levels - 1).unwrap(),
+        branch
+    );
+    assert_eq!(
+        mmu.read_mapped_entry(dst_root, total - 1, levels - 1)
+            .unwrap(),
+        branch
+    );
+    mmu.zero_mapped_frame(src_root).unwrap();
+    mmu.zero_mapped_frame(dst_root).unwrap();
 }
 
 fn run_device_entries(mmu: &dyn Mmu, tables: &Tables, data: u64) {

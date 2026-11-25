@@ -155,7 +155,7 @@ impl DirectMap {
                     let block = address
                         >> (PAGE_SIZE.trailing_zeros() + hardware::mmu().layout().index_bits);
                     if leaf.is_none_or(|(previous, _)| previous != block) {
-                        leaf = Some((block, table.prepare(address)?.tables[0].unwrap()));
+                        leaf = Some((block, table.prepare(address)?.0.tables[0].unwrap()));
                     }
                     let frame = Frame::new(physical).unwrap();
                     let writable = {

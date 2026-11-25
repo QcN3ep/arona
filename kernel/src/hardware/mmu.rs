@@ -154,6 +154,46 @@ pub trait Mmu: Sync {
         entry: PageTableEntry,
     ) -> Result<(), MmuError>;
 
+    /// Reads one entry from a direct-mapped page table frame.
+    ///
+    /// # Safety
+    ///
+    /// Retain the readable normal-memory mapping and exclude concurrent page table writes during access.
+    fn read_mapped_entry(
+        &self,
+        table: usize,
+        index: usize,
+        level: usize,
+    ) -> Result<PageTableEntry, MmuError>;
+
+    /// Writes one entry into a direct-mapped page table frame without flushing the TLB.
+    ///
+    /// # Safety
+    ///
+    /// Retain the writable normal-memory mapping and exclusive ownership of the page table entry during access.
+    fn write_mapped_entry(
+        &self,
+        table: usize,
+        index: usize,
+        level: usize,
+        entry: PageTableEntry,
+    ) -> Result<(), MmuError>;
+
+    /// Checks whether every entry of a direct-mapped page table frame is empty.
+    ///
+    /// # Safety
+    ///
+    /// Retain the readable normal-memory mapping and exclude concurrent page table writes during access.
+    fn mapped_table_is_empty(&self, table: usize, level: usize) -> Result<bool, MmuError>;
+
+    /// Copies the upper half of a direct-mapped root page table after validating that every entry is a branch.
+    ///
+    /// # Safety
+    ///
+    /// Retain readable source and writable destination normal-memory mappings and exclude concurrent writes during access.
+    fn copy_mapped_kernel_entries(&self, source: usize, destination: usize)
+    -> Result<(), MmuError>;
+
     /// Switches the root page table and synchronizes the local TLB; the original root is kept on failure.
     fn switch_root(&self, root: Frame) -> Result<(), MmuError>;
 

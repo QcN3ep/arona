@@ -5,7 +5,7 @@
 use arrayvec::ArrayVec;
 use spin::Mutex;
 
-use super::{Frame, FrameAllocation, FrameOwner, FramePurpose, MemoryError, manager};
+use super::{Frame, FrameAllocation, FrameOwner, FramePurpose, MemoryError, VirtRange, manager};
 use crate::hardware::{
     self,
     mmu::{
@@ -15,6 +15,7 @@ use crate::hardware::{
 };
 
 const MAX_LEVELS: usize = MAX_PAGE_TABLE_LEVELS;
+const INVALIDATE_PAGE_LIMIT: usize = 32;
 
 /// # Safety
 ///
@@ -67,18 +68,13 @@ impl PageTable {
         };
         if let Some(kernel) = shared_kernel {
             let kernel = kernel.state.lock();
-            hardware::mmu().copy_kernel_entries(kernel.root, root)?;
+            copy_kernel_root(kernel.root, root)?;
         } else {
             // Shared branches are all established before the user root is created and do not participate in runtime pruning.
             let mut branches = state.backing.frames().skip(1);
             for slot in first_shared..2 * first_shared {
                 let frame = branches.next().expect("missing shared kernel branch");
-                hardware::mmu().write_entry(
-                    root,
-                    slot,
-                    layout.levels - 1,
-                    PageTableEntry::Table(frame),
-                )?;
+                write_table_entry(root, slot, layout.levels - 1, PageTableEntry::Table(frame))?;
             }
             state.install_window(layout)?;
         }
@@ -97,6 +93,12 @@ impl PageTable {
 
     pub(super) fn edit<R>(&self, operation: impl FnOnce(&mut PageTableState) -> R) -> R {
         operation(&mut self.state.lock())
+    }
+
+    pub(super) fn invalidate_range(&self, range: VirtRange, leaf_level: usize, detached: bool) {
+        self.state
+            .lock()
+            .invalidate_range(range, leaf_level, detached);
     }
 
     #[inline(always)]
@@ -125,10 +127,44 @@ impl PageTable {
 }
 
 impl PageTableState {
+    pub(super) fn is_tlb_resident(&self) -> bool {
+        self.shared_kernel.is_none()
+            || super::MEMORY_MANAGER
+                .active_root()
+                .is_none_or(|active| active == self.root)
+    }
+
+    pub(super) fn invalidate_page(&self, address: usize) {
+        if !self.is_tlb_resident() {
+            return;
+        }
+        if hardware::mmu().invalidate_page(address).is_err() {
+            hardware::mmu().invalidate_all();
+        }
+    }
+
+    pub(super) fn invalidate_range(&self, range: VirtRange, leaf_level: usize, detached: bool) {
+        if !self.is_tlb_resident() {
+            return;
+        }
+        let pages = (range.end - range.start) / PAGE_SIZE;
+        if detached || leaf_level > 0 || pages > INVALIDATE_PAGE_LIMIT {
+            hardware::mmu().invalidate_all();
+            return;
+        }
+        let mmu = hardware::mmu();
+        for address in (range.start..range.end).step_by(PAGE_SIZE) {
+            if mmu.invalidate_page(address).is_err() {
+                mmu.invalidate_all();
+                return;
+            }
+        }
+    }
+
     fn install_window(&mut self, layout: PageTableLayout) -> Result<(), MemoryError> {
         let mut table = self.root;
         for level in ((layout.window.level + 1)..layout.levels).rev() {
-            if let PageTableEntry::Table(next) = hardware::mmu().read_entry(
+            if let PageTableEntry::Table(next) = read_table_entry(
                 table,
                 index(layout, layout.window.virtual_address, level),
                 level,
@@ -138,7 +174,7 @@ impl PageTableState {
             }
             let next = manager().allocate(FrameOwner::Kernel, FramePurpose::PageTable, 1)?;
             let frame = next.frames().next().expect("empty table allocation");
-            hardware::mmu().write_entry(
+            write_table_entry(
                 table,
                 index(layout, layout.window.virtual_address, level),
                 level,
@@ -147,13 +183,12 @@ impl PageTableState {
             self.backing.merge(next);
             table = frame;
         }
-        hardware::mmu().write_entry(
+        write_table_entry(
             table,
             index(layout, layout.window.virtual_address, layout.window.level),
             layout.window.level,
             PageTableEntry::Table(layout.window.table),
-        )?;
-        Ok(())
+        )
     }
 
     pub(super) fn walk(&self, address: usize) -> Result<PageWalk, MemoryError> {
@@ -175,7 +210,7 @@ impl PageTableState {
         let mut table = root;
         loop {
             walk.tables[walk.level] = Some(table);
-            walk.entry = mmu.read_entry(table, index(layout, address, walk.level), walk.level)?;
+            walk.entry = read_table_entry(table, index(layout, address, walk.level), walk.level)?;
             match walk.entry {
                 PageTableEntry::Table(next) if walk.level > 0 => {
                     table = next;
@@ -187,39 +222,44 @@ impl PageTableState {
     }
 
     fn map(&mut self, address: usize, mapping: PageMapping) -> Result<(), MemoryError> {
-        let walk = self.prepare(address)?;
+        let (walk, branched) = self.prepare(address)?;
         if let Err(error) = Self::write_leaf(address, walk.tables[0].unwrap(), Some(mapping)) {
             self.prune_empty(address)
                 .expect("failed to discard empty page tables");
             return Err(error);
         }
-        hardware::mmu().invalidate_all();
+        if branched {
+            if self.is_tlb_resident() {
+                hardware::mmu().invalidate_all();
+            }
+        } else {
+            self.invalidate_page(address);
+        }
         Ok(())
     }
 
-    pub(super) fn prepare(&mut self, address: usize) -> Result<PageWalk, MemoryError> {
+    pub(super) fn prepare(&mut self, address: usize) -> Result<(PageWalk, bool), MemoryError> {
         self.prepare_leaf(address, 0)
     }
 
-    /// Prepares the tables needed for a leaf at `leaf_level` without installing the leaf.
+    /// Prepares the tables needed for a leaf at `leaf_level` without installing the leaf, returning whether any non-leaf branch entry was written.
     pub(super) fn prepare_leaf(
         &mut self,
         address: usize,
         leaf_level: usize,
-    ) -> Result<PageWalk, MemoryError> {
+    ) -> Result<(PageWalk, bool), MemoryError> {
         let layout = hardware::mmu().layout();
         if leaf_level >= layout.levels {
             return Err(MemoryError::InvalidRequest);
         }
         validate_address(address, true)?;
         self.validate_edit(address)?;
-        let mmu = hardware::mmu();
-        let layout = mmu.layout();
         let mut walk = self.walk(address)?;
         if walk.entry != PageTableEntry::Empty || walk.level < leaf_level {
             return Err(MemoryError::AlreadyMapped);
         }
-        if walk.level != leaf_level {
+        let branched = walk.level != leaf_level;
+        if branched {
             let allocation = manager().allocate(
                 FrameOwner::Kernel,
                 FramePurpose::PageTable,
@@ -228,14 +268,14 @@ impl PageTableState {
             let frames: ArrayVec<Frame, MAX_LEVELS> = allocation.frames().collect();
             for slot in 1..frames.len() {
                 let level = leaf_level + slot;
-                mmu.write_entry(
+                write_table_entry(
                     frames[slot],
                     index(layout, address, level),
                     level,
                     PageTableEntry::Table(frames[slot - 1]),
                 )?;
             }
-            mmu.write_entry(
+            write_table_entry(
                 walk.tables[walk.level].expect("missing parent table"),
                 index(layout, address, walk.level),
                 walk.level,
@@ -247,9 +287,12 @@ impl PageTableState {
             walk.level = leaf_level;
             self.backing.merge(allocation);
         }
-        Ok(walk)
+        Ok((walk, branched))
     }
 
+    /// # Safety
+    ///
+    /// `table` must be a retained base-level page table frame, with accesses to `address`'s slot serialized by `PageTable::state`, `AddressSpace::state`, or the frame allocator lock for permanent direct-map leaves.
     pub(super) fn write_leaf(
         address: usize,
         table: Frame,
@@ -258,19 +301,36 @@ impl PageTableState {
         Self::write_leaf_at(address, 0, table, mapping)
     }
 
+    pub(super) fn verify_empty_leaf(
+        &self,
+        address: usize,
+        leaf_level: usize,
+        table: Frame,
+    ) -> Result<(), MemoryError> {
+        validate_address(address, true)?;
+        self.validate_edit(address)?;
+        let slot = index(hardware::mmu().layout(), address, leaf_level);
+        if read_table_entry(table, slot, leaf_level)? != PageTableEntry::Empty {
+            return Err(MemoryError::AlreadyMapped);
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// `table` must be a retained page table frame at `level`, with accesses to `address`'s slot serialized by `PageTable::state`, `AddressSpace::state`, or the frame allocator lock for permanent direct-map leaves.
     pub(super) fn write_leaf_at(
         address: usize,
         level: usize,
         table: Frame,
         mapping: Option<PageMapping>,
     ) -> Result<(), MemoryError> {
-        hardware::mmu().write_entry(
+        write_table_entry(
             table,
             index(hardware::mmu().layout(), address, level),
             level,
             mapping.map_or(PageTableEntry::Empty, PageTableEntry::Mapping),
-        )?;
-        Ok(())
+        )
     }
 
     fn validate_edit(&self, address: usize) -> Result<(), MemoryError> {
@@ -291,34 +351,35 @@ impl PageTableState {
         tables: &[Option<Frame>; MAX_LEVELS],
         mut detached: impl FnMut(usize),
     ) -> Result<(), MemoryError> {
-        let mmu = hardware::mmu();
-        let layout = mmu.layout();
+        let layout = hardware::mmu().layout();
         for level in 0..self.owned_levels(address) - 1 {
             let Some(table) = tables[level] else { continue };
             let parent = tables[level + 1].expect("missing parent table");
             let slot = index(layout, address, level + 1);
-            if mmu.read_entry(parent, slot, level + 1)? != PageTableEntry::Table(table) {
+            if read_table_entry(parent, slot, level + 1)? != PageTableEntry::Table(table) {
                 continue;
             }
-            if !mmu.table_is_empty(table, level)? {
+            if !is_table_empty(table, level)? {
                 return Ok(());
             }
-            mmu.write_entry(parent, slot, level + 1, PageTableEntry::Empty)?;
+            write_table_entry(parent, slot, level + 1, PageTableEntry::Empty)?;
             detached(level);
         }
         Ok(())
     }
 
+    /// # Safety
+    ///
+    /// Every frame referenced by `detached` in `tables` must remain retained in `PageTable::state` while the caller holds the page table lock.
     pub(super) fn restore_tables(
         address: usize,
         tables: &[Option<Frame>; MAX_LEVELS],
         detached: u64,
     ) {
-        let mmu = hardware::mmu();
-        let layout = mmu.layout();
+        let layout = hardware::mmu().layout();
         for level in (0..layout.levels - 1).rev() {
             if detached & (1 << level) != 0 {
-                mmu.write_entry(
+                write_table_entry(
                     tables[level + 1].unwrap(),
                     index(layout, address, level + 1),
                     level + 1,
@@ -344,41 +405,120 @@ impl PageTableState {
         if result.is_err() {
             Self::restore_tables(address, &walk.tables, detached);
         }
-        hardware::mmu().invalidate_all();
+        if detached != 0 && self.is_tlb_resident() {
+            hardware::mmu().invalidate_all();
+        }
         if result.is_ok() {
             self.release_tables(&walk.tables, detached);
         }
         result
     }
 
-    fn release_mappings(&self, table: Frame, level: usize) -> Result<(), MemoryError> {
-        let mmu = hardware::mmu();
-        let layout = mmu.layout();
-        for slot in 0..(1 << layout.index_bits) {
-            if level == layout.levels - 1
-                && self.shared_kernel.is_some()
-                && slot >= 1 << (layout.index_bits - 1)
-            {
-                continue;
-            }
-            match mmu.read_entry(table, slot, level)? {
-                PageTableEntry::Empty => {}
-                PageTableEntry::Table(next) if next == layout.window.table => {}
-                PageTableEntry::Table(next) => self.release_mappings(next, level - 1)?,
-                PageTableEntry::Mapping(mapping) => {
-                    let pages = 1u64 << (layout.index_bits * level as u32);
-                    for index in 0..pages {
-                        let frame = Frame::new(mapping.physical_address + index * PAGE_SIZE as u64)
-                            .ok_or(MemoryError::InvalidFrame)?;
-                        if manager().is_managed(frame.address()) {
-                            manager()
-                                .release_mapping(frame, mapping.attributes.permissions.into())?;
-                        }
+    fn release_entry(
+        &self,
+        entry: PageTableEntry,
+        level: usize,
+        layout: PageTableLayout,
+    ) -> Result<(), MemoryError> {
+        match entry {
+            PageTableEntry::Empty => {}
+            PageTableEntry::Table(next) if next == layout.window.table => {}
+            PageTableEntry::Table(next) => self.release_mappings(next, level - 1)?,
+            PageTableEntry::Mapping(mapping) => {
+                let pages = 1u64 << (layout.index_bits * level as u32);
+                for index in 0..pages {
+                    let frame = Frame::new(mapping.physical_address + index * PAGE_SIZE as u64)
+                        .ok_or(MemoryError::InvalidFrame)?;
+                    if manager().is_managed(frame.address()) {
+                        manager().release_mapping(frame, mapping.attributes.permissions.into())?;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn release_mappings(&self, table: Frame, level: usize) -> Result<(), MemoryError> {
+        let mmu = hardware::mmu();
+        let layout = mmu.layout();
+        let limit = if level == layout.levels - 1 && self.shared_kernel.is_some() {
+            1 << (layout.index_bits - 1)
+        } else {
+            1 << layout.index_bits
+        };
+        if let Some(mapped) = super::MEMORY_MANAGER.direct_map.active_address(table) {
+            let mut words = [0; 64];
+            for base in (0..limit).step_by(words.len()) {
+                let count = words.len().min(limit - base);
+                // SAFETY: Allocated page table frames remain mapped in the direct map until `PageTableState` drops `backing`.
+                mmu.read_mapped_frame(mapped, base, &mut words[..count])?;
+                for (offset, &raw) in words[..count].iter().enumerate() {
+                    if raw != 0 {
+                        let entry = mmu.read_mapped_entry(mapped, base + offset, level)?;
+                        self.release_entry(entry, level, layout)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for slot in 0..limit {
+            let entry = mmu.read_entry(table, slot, level)?;
+            self.release_entry(entry, level, layout)?;
+        }
+        Ok(())
+    }
+}
+
+fn read_table_entry(
+    table: Frame,
+    index: usize,
+    level: usize,
+) -> Result<PageTableEntry, MemoryError> {
+    let mmu = hardware::mmu();
+    if let Some(mapped) = super::MEMORY_MANAGER.direct_map.active_address(table) {
+        // SAFETY: Retained page table frames stay mapped in the direct map while `PageTable::state`, `AddressSpace::state`, or the allocator lock serializes access to the entry.
+        Ok(mmu.read_mapped_entry(mapped, index, level)?)
+    } else {
+        Ok(mmu.read_entry(table, index, level)?)
+    }
+}
+
+fn write_table_entry(
+    table: Frame,
+    index: usize,
+    level: usize,
+    entry: PageTableEntry,
+) -> Result<(), MemoryError> {
+    let mmu = hardware::mmu();
+    if let Some(mapped) = super::MEMORY_MANAGER.direct_map.active_address(table) {
+        // SAFETY: Kernel page table frames have no executors so their direct-map page stays writable, and `PageTable::state`, `AddressSpace::state`, or the allocator lock retains `table` and serializes this slot.
+        Ok(mmu.write_mapped_entry(mapped, index, level, entry)?)
+    } else {
+        Ok(mmu.write_entry(table, index, level, entry)?)
+    }
+}
+
+fn is_table_empty(table: Frame, level: usize) -> Result<bool, MemoryError> {
+    let mmu = hardware::mmu();
+    if let Some(mapped) = super::MEMORY_MANAGER.direct_map.active_address(table) {
+        // SAFETY: Retained page table frames stay mapped in the direct map while `PageTable::state` serializes access to the table.
+        Ok(mmu.mapped_table_is_empty(mapped, level)?)
+    } else {
+        Ok(mmu.table_is_empty(table, level)?)
+    }
+}
+
+fn copy_kernel_root(source: Frame, destination: Frame) -> Result<(), MemoryError> {
+    let mmu = hardware::mmu();
+    let direct_map = &super::MEMORY_MANAGER.direct_map;
+    if let (Some(src), Some(dst)) = (
+        direct_map.active_address(source),
+        direct_map.active_address(destination),
+    ) {
+        // SAFETY: Both root tables are allocated kernel frames mapped in the direct map, and the kernel root lock serializes reads.
+        Ok(mmu.copy_mapped_kernel_entries(src, dst)?)
+    } else {
+        Ok(mmu.copy_kernel_entries(source, destination)?)
     }
 }
 
@@ -406,7 +546,9 @@ pub(super) fn validate_address(address: usize, aligned: bool) -> Result<(), Memo
 impl Drop for PageTableState {
     fn drop(&mut self) {
         let mmu = hardware::mmu();
-        mmu.invalidate_all();
+        if self.is_tlb_resident() {
+            mmu.invalidate_all();
+        }
         self.release_mappings(self.root, mmu.layout().levels - 1)
             .expect("failed to release page table mappings");
     }
