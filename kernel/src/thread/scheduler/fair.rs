@@ -7,6 +7,7 @@ use super::{Scheduler, Thread, ThreadKind};
 const LATENCY_NS: u64 = 6_000_000;
 const MIN_GRANULARITY_NS: u64 = 750_000;
 const WAKEUP_GRANULARITY_NS: u64 = 1_000_000;
+const QUANTUM_JITTER_NS: u64 = 1_000;
 const NORMAL_WEIGHT: u64 = 1024;
 
 pub(in crate::thread) struct Entity {
@@ -130,7 +131,7 @@ impl Scheduler {
     }
 
     pub(super) fn refresh_slice(&mut self, now: u64) {
-        self.quantum_deadline = None;
+        let previous = self.quantum_deadline.take();
         let Some(current) = &self.current else { return };
         if self.ready.count == 0 || !matches!(current.0.kind, ThreadKind::User(_)) {
             return;
@@ -150,7 +151,16 @@ impl Scheduler {
         if remaining == 0 || (elapsed >= MIN_GRANULARITY_NS && ahead) {
             self.preemption_requested = true;
         } else {
-            self.quantum_deadline = Some(now.saturating_add(remaining));
+            let candidate = now.saturating_add(remaining);
+            // Retain a nearby deadline so integer accounting jitter does not rearm the hardware timer on every system call.
+            self.quantum_deadline = Some(match previous {
+                Some(existing)
+                    if existing >= now && existing.abs_diff(candidate) <= QUANTUM_JITTER_NS =>
+                {
+                    existing
+                }
+                _ => candidate,
+            });
         }
     }
 }

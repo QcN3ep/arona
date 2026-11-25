@@ -30,6 +30,7 @@ const UART: usize = 0xffff_ffc0_0040_0000;
 const UART: usize = 0xffff_8000_0060_01e0;
 
 const MILLISECOND: u64 = 1_000_000;
+static BOOT_CPU: AtomicUsize = AtomicUsize::new(0);
 static FIRMWARE: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
 static DEADLINE: AtomicU64 = AtomicU64::new(0);
@@ -45,12 +46,13 @@ unsafe extern "C" {
 ///
 /// May only be called by the test entry point when the higher-half mapping and boot stack are valid and local interrupts are disabled; the arguments must be the values delivered by the firmware.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __wrap__start_native(_cpu: usize, firmware: usize) -> ! {
+unsafe extern "C" fn __wrap__start_native(cpu: usize, firmware: usize) -> ! {
     let start = core::ptr::addr_of!(_sbss) as *mut u8;
     let length = core::ptr::addr_of!(_ebss) as usize - start as usize;
     // SAFETY: The range must be exclusive writable BSS not yet used by the boot entry point.
     unsafe { start.write_bytes(0, length) };
     uart().init().unwrap();
+    BOOT_CPU.store(cpu, Ordering::Relaxed);
     FIRMWARE.store(firmware, Ordering::Relaxed);
     test_main();
     loop {
@@ -72,9 +74,14 @@ fn deadlines() {
         )
         .unwrap();
     let timer = hardware::timer();
-    timer
-        .initialize(isa::frequency(FIRMWARE.load(Ordering::Relaxed)))
-        .unwrap();
+    // SAFETY: `BOOT_CPU` and `FIRMWARE` hold the executing hart ID and mapped firmware DTB recorded at boot entry.
+    let frequency = unsafe {
+        isa::configure_timer(
+            BOOT_CPU.load(Ordering::Relaxed),
+            FIRMWARE.load(Ordering::Relaxed),
+        )
+    };
+    timer.initialize(frequency).unwrap();
     assert!(timer.frequency_hz().unwrap() > 0);
     lifecycle();
     uart().write(format_args!("Timer tests passed\n")).unwrap();

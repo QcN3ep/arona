@@ -9,3 +9,5 @@ mod interrupt;
 pub mod paging;
 mod timer;
 mod trap;
+
+pub use timer::enable_sstc;

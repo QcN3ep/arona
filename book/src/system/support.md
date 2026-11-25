@@ -7,7 +7,7 @@ Architecture code handles machine differences such as boot handoff, page tables,
 
 | Platform | Rust target | Firmware handoff | Interrupts and time |
 |---|---|---|---|
-| QEMU RISC-V 64 `virt` | `riscv64gc-unknown-none-elf` | Default BIOS, hart ID, and DTB | PLIC, time counter, and SBI TIME |
+| QEMU RISC-V 64 `virt` | `riscv64gc-unknown-none-elf` | Default BIOS, hart ID, and DTB | PLIC, time counter, `stimecmp` (`Sstc`), and SBI TIME |
 | QEMU LoongArch 64 `virt` | `loongarch64-unknown-none` | `-kernel` system table, DTB, and initrd description | LoongArch external interrupt routing, stable counter, and timer CSRs |
 
 xtask starts an emulated machine with a single processor and 256 MiB of RAM by default.

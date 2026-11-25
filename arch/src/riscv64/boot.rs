@@ -90,6 +90,13 @@ pub unsafe extern "C" fn _start_native(hartid: usize, dtb: usize) -> ! {
     let external_initramfs = tree
         .initramfs()
         .unwrap_or_else(|error| panic!("failed to read initramfs description: {error}"));
+    if tree
+        .riscv_has_extension(hartid as u64, "sstc")
+        .unwrap_or_else(|error| panic!("failed to inspect CPU extensions: {error}"))
+    {
+        // SAFETY: The firmware DTB advertises `sstc` for this boot hart.
+        unsafe { super::timer::enable_sstc() };
+    }
     tree.dump(hardware)
         .unwrap_or_else(|error| panic!("failed to parse DTB: {error}"));
     hardware

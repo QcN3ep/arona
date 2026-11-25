@@ -22,16 +22,16 @@ fn run(perf: &mut Perf, case: fn(&mut Perf)) {
         .unwrap();
     #[cfg(target_arch = "riscv64")]
     let frequency = {
+        let cpu = super::BOOT_CPU.load(core::sync::atomic::Ordering::Relaxed);
         let firmware = super::FIRMWARE.load(core::sync::atomic::Ordering::Relaxed);
-        let pointer = (0xffff_ffc0_0060_0000 + (firmware & 0x1f_ffff)) as *const u32;
+        let address = 0xffff_ffc0_0060_0000 + (firmware & 0x1f_ffff);
         // SAFETY: The boot branch retains the firmware's immutable DTB mapping.
-        let tree = unsafe { fdt::Fdt::from_ptr_fallible(pointer) }.unwrap();
-        tree.root()
-            .unwrap()
-            .cpus()
-            .unwrap()
-            .common_timebase_frequency()
-            .unwrap()
+        let parsed = unsafe { arch::boot::dtb::Dtb::new(address as *const u8) }.unwrap();
+        if parsed.riscv_has_extension(cpu as u64, "sstc").unwrap() {
+            // SAFETY: The firmware DTB advertises `sstc` for the executing hart.
+            unsafe { arch::riscv64::enable_sstc() };
+        }
+        parsed.timebase_frequency().unwrap()
     };
     #[cfg(target_arch = "loongarch64")]
     let frequency = None;

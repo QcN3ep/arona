@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! RISC-V time counter and SBI TIME timer.
+//! RISC-V time counter, Sstc `stimecmp` timer, and SBI TIME fallback.
 
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use kernel::hardware::timer::{Timer, TimerError};
 
@@ -10,6 +13,17 @@ use crate::timer::{Clock, LocalClock};
 
 // REFERENCE: https://github.com/riscv-non-isa/riscv-sbi-doc/blob/v2.0/src/ext-time.adoc
 const SBI_TIME: usize = 0x5449_4d45;
+// REFERENCE: https://github.com/riscv/riscv-time-compare
+static SSTC: AtomicBool = AtomicBool::new(false);
+
+/// Enables direct `stimecmp` programming instead of `SBI_TIME` firmware calls.
+///
+/// # Safety
+///
+/// The current hart must implement `Sstc` and allow supervisor access to `stimecmp`.
+pub unsafe fn enable_sstc() {
+    SSTC.store(true, Ordering::Relaxed);
+}
 
 crate::declare_hardware!(
     static TIMER: RiscvTimer = RiscvTimer { clock: LocalClock::new() }
@@ -27,7 +41,7 @@ impl Timer for RiscvTimer {
             if frequency == 0 {
                 return Err(TimerError::InvalidFrequency);
             }
-            if sbi_call(0x10, 3, SBI_TIME)? == 0 {
+            if !SSTC.load(Ordering::Relaxed) && sbi_call(0x10, 3, SBI_TIME)? == 0 {
                 return Err(TimerError::Unsupported);
             }
             disarm()?;
@@ -50,7 +64,7 @@ impl Timer for RiscvTimer {
             let deadline = now
                 .checked_add(delay)
                 .ok_or(TimerError::DeadlineOutOfRange)?;
-            sbi_call(SBI_TIME, 0, deadline as usize)?;
+            program_deadline(deadline)?;
             // SAFETY: The current processor must exclusively own the supervisor timer interrupt, and the exception entry must be ready.
             unsafe { asm!("csrs sie, {}", in(reg) 1usize << 5, options(nostack)) };
             Ok(())
@@ -73,8 +87,18 @@ fn counter() -> u64 {
     ticks
 }
 
+fn program_deadline(deadline: u64) -> Result<(), TimerError> {
+    if SSTC.load(Ordering::Relaxed) {
+        // SAFETY: `enable_sstc` requires supervisor `stimecmp` (CSR 0x14d) support on this hart.
+        unsafe { asm!("csrw 0x14d, {}", in(reg) deadline as usize, options(nomem, nostack)) };
+        Ok(())
+    } else {
+        sbi_call(SBI_TIME, 0, deadline as usize).map(|_| ())
+    }
+}
+
 fn disarm() -> Result<(), TimerError> {
-    sbi_call(SBI_TIME, 0, usize::MAX)?;
+    program_deadline(u64::MAX)?;
     // SAFETY: The current processor must exclusively own the supervisor timer interrupt.
     unsafe { asm!("csrc sie, {}", in(reg) 1usize << 5, options(nostack)) };
     Ok(())

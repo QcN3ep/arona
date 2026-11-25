@@ -542,6 +542,10 @@ fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
 
 #[test]
 fn riscv_dtb_preserves_cpu_contexts_and_platform_devices() {
+    let parsed = Dtb::from_bytes(RISCV_DTB).unwrap();
+    assert!(parsed.riscv_has_extension(0, "sstc").unwrap());
+    assert!(!parsed.riscv_has_extension(0, "zfinx").unwrap());
+    assert!(parsed.riscv_has_extension(99, "sstc").is_err());
     let mut hardware = parse_hardware(RISCV_DTB);
     prepare_boot_info(
         0,
@@ -649,4 +653,27 @@ fn riscv_dtb_preserves_cpu_contexts_and_platform_devices() {
         .collect::<Vec<_>>();
     assert_eq!(contexts.len(), 1);
     assert_eq!(contexts[0].output, 1);
+}
+
+#[test]
+fn riscv_dtb_queries_isa_extensions_and_timebase() {
+    let parsed = Dtb::from_bytes(RISCV_DTB).unwrap();
+    assert_eq!(parsed.timebase_frequency().unwrap(), Some(10_000_000));
+    assert!(parsed.riscv_has_extension(0, "m").unwrap());
+    assert!(parsed.riscv_has_extension(0, "h").unwrap());
+    assert!(!parsed.riscv_has_extension(0, "v").unwrap());
+
+    let mut fallback = RISCV_DTB.to_vec();
+    let needle = b"riscv,isa-extensions\0";
+    let pos = fallback
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap();
+    fallback[pos] = b'x';
+    let parsed = Dtb::from_bytes(&fallback).unwrap();
+    assert!(parsed.riscv_has_extension(0, "sstc").unwrap());
+    assert!(parsed.riscv_has_extension(0, "m").unwrap());
+    assert!(parsed.riscv_has_extension(0, "h").unwrap());
+    assert!(!parsed.riscv_has_extension(0, "v").unwrap());
+    assert!(!parsed.riscv_has_extension(0, "zfinx").unwrap());
 }

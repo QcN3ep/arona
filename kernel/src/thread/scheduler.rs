@@ -166,19 +166,23 @@ pub fn set_preemption_deadline(deadline_ns: Option<u64>) -> Result<(), ThreadErr
 
 pub(super) fn preempt_if_requested() -> Result<(), ThreadError> {
     let _interrupts = InterruptGuard::new();
-    with_scheduler(|scheduler| scheduler.arm_timer())?;
-    let requested = with_scheduler(|scheduler| {
+    let requested = {
+        let now = hardware::timer().now_ns()?;
+        let mut scheduler = STATE.lock();
+        scheduler.account_current(now);
+        scheduler.arm_timer_at(now)?;
         if !scheduler.preemption_requested
             || !scheduler.current.as_ref().is_some_and(|thread| {
                 matches!(thread.0.kind, ThreadKind::User(_))
                     && thread.0.data.lock().state == ThreadState::Running
             })
         {
-            return false;
+            false
+        } else {
+            scheduler.preemption_requested = false;
+            true
         }
-        scheduler.preemption_requested = false;
-        true
-    });
+    };
     if requested && let Err(error) = suspend(SuspendReason::Preempt) {
         with_scheduler(|scheduler| scheduler.preemption_requested = true);
         return Err(error);
@@ -279,7 +283,7 @@ pub(crate) fn timer_interrupt() -> Result<(), ThreadError> {
         scheduler.quantum_deadline = None;
         scheduler.preemption_requested = true;
     }
-    scheduler.arm_timer()
+    scheduler.arm_timer_at(now)
 }
 
 pub(crate) fn refresh_timer() -> Result<(), ThreadError> {
@@ -555,9 +559,13 @@ pub(super) fn with_scheduler<T>(action: impl FnOnce(&mut Scheduler) -> T) -> T {
 
 impl Scheduler {
     fn arm_timer(&mut self) -> Result<(), ThreadError> {
-        let timer = hardware::timer();
-        let now = timer.now_ns()?;
+        let now = hardware::timer().now_ns()?;
         self.account_current(now);
+        self.arm_timer_at(now)
+    }
+
+    fn arm_timer_at(&mut self, now: u64) -> Result<(), ThreadError> {
+        let timer = hardware::timer();
         self.refresh_slice(now);
         let target = match (self.deadlines.next_deadline(), self.preemption_deadline) {
             (Some(wait), Some(preemption)) => Some(wait.min(preemption)),

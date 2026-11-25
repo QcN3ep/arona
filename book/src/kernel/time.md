@@ -12,7 +12,7 @@ The interface also provides frequency query, absolute deadline setting, cancella
 
 | Architecture | Counting and timing method |
 |---|---|
-| RISC-V 64 | Reads the time counter, uses the DTB timebase frequency, and programs timer events through SBI TIME |
+| RISC-V 64 | Reads the time counter, uses the DTB timebase frequency, and programs timer events through `stimecmp` when `Sstc` is present or SBI TIME otherwise |
 | LoongArch 64 | Reads a stable counter, derives the frequency from CPUCFG information, and programs events through timer CSRs |
 
 The common `Clock` implementation handles counter-to-nanosecond conversion, rounding deadlines up to hardware ticks, and overflow handling.

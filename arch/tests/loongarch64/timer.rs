@@ -2,7 +2,10 @@
 
 use core::arch::naked_asm;
 
-pub fn frequency(_firmware: usize) -> Option<u64> {
+/// # Safety
+///
+/// Reserved for cross-ISA parity with RISC-V boot timer configuration.
+pub unsafe fn configure_timer(_cpu: usize, _firmware: usize) -> Option<u64> {
     None
 }
 

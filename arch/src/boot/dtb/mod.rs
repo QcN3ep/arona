@@ -114,6 +114,14 @@ impl<'a> Dtb<'a> {
         self.bytes.len()
     }
 
+    pub fn riscv_has_extension(&self, hartid: u64, extension: &str) -> Result<bool> {
+        cpus::riscv_has_extension(self, hartid, extension)
+    }
+
+    pub fn timebase_frequency(&self) -> Result<Option<u64>> {
+        cpus::timebase_frequency(self)
+    }
+
     pub fn initramfs(&self) -> Result<Option<PhysRange>> {
         let Some(chosen) = self.root.child("chosen")? else {
             return Ok(None);
