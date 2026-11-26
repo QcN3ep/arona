@@ -40,23 +40,23 @@ init starts applications according to `/etc/init.toml` and enforces restart poli
 |---|---|
 | UART | NS16550-family MMIO UART, configuration, transmit/receive, and interrupt sessions |
 | Block devices | Legacy and modern VirtIO MMIO, modern PCI block, MBR primary partitions, reads and writes, completion confirmation, and flush |
-| Native sockets | IPv4 TCP/UDP loopback, readiness subscriptions, recoverable requests, and asynchronous close |
+| Native sockets | IPv4 and IPv6 TCP/UDP loopback, readiness subscriptions, recoverable requests, and asynchronous close |
 | Ethernet frames | Modern VirtIO PCI net, copied RX/TX, MTU, MAC, and link change waits |
 | Random numbers | Firmware-seeded ChaCha20 and modern VirtIO PCI RNG |
 | RTC | Goldfish and Loongson LS7A time reads and writes, Linux `/dev/rtc` ioctls |
 | Root file tree | Files, directories, and links in the cpio newc archive |
 | Temporary files | In-memory tmpfs mounted at `/tmp`, regular files, directories, links, and a size limit |
-| Persistent files | 4 KiB block ext4, extents, directory modification, JBD2 transactions and recovery |
+| Persistent files | 4 KiB block ext4 (extents, directory modification, JBD2 transactions and recovery) and FAT32 |
 | Huge page files | `/dev/hugepages` backed by 2 MiB physically contiguous mappings, sparse files, shared file mappings |
 | Log files | logger record append, history recovery, tail handling, and fsync |
 
 devmgr matches these devices from the boot hardware description and PCI enumeration results, and creates driver instances after obtaining resource authorization.
-For ext4's on-disk layout and transaction handling, see the [File Service](../services/fs.md).
+For ext4's on-disk layout, transaction handling, and FAT32 support, see the [File Service](../services/fs.md).
 
 ## Linux Program Environment
 
-The Linux compatibility service accepts static ELF64 `ET_EXEC` binaries for the current machine.
-It provides call paths for files, directories, pipes, terminals, processes and threads, signals, memory mapping, clocks, interval timers, random numbers, and POSIX message queues with their `/dev/mqueue` view.
+The Linux compatibility service accepts ELF64 `ET_EXEC` and `ET_DYN` binaries, dynamically linked programs with `PT_INTERP`, and `#!` interpreter scripts for the current machine.
+It provides call paths for files, directories, pipes, `epoll`, terminals, processes and threads, signals, memory mapping, clocks, interval timers, random numbers, and POSIX message queues with their `/dev/mqueue` view.
 For the exact range of calls and input forms, see the [Linux Compatibility Service](../services/linux.md).
 
 Interactive terminals use UART sessions and the compatibility layer's line discipline.
