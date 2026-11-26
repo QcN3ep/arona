@@ -14,11 +14,16 @@ use crate::{
 
 pub(super) const RUSAGE_SELF: i32 = 0;
 pub(super) const RUSAGE_CHILDREN: i32 = -1;
+pub(super) const RUSAGE_THREAD: i32 = 1;
 
 /// Size of `struct rusage` on 64-bit Linux.
 pub(super) const RUSAGE_SIZE: usize = 144;
 
-pub(super) fn process_usage(process: &Process<'_>, who: i32) -> Result<Usage, Errno> {
+pub(super) fn process_usage(
+    process: &Process<'_>,
+    index: usize,
+    who: i32,
+) -> Result<Usage, Errno> {
     match who {
         RUSAGE_SELF => Ok(Usage {
             cpu_ns: process.cpu_time_ns(),
@@ -32,7 +37,12 @@ pub(super) fn process_usage(process: &Process<'_>, who: i32) -> Result<Usage, Er
             .borrow()
             .get(&process.pid)
             .map_or(Usage::default(), |record| record.children)),
-        // TODO: Report per-thread accounting for RUSAGE_THREAD.
+        RUSAGE_THREAD => Ok(Usage {
+            cpu_ns: process.threads[index].native.cpu_time_ns().unwrap_or(0),
+            min_flt: 0,
+            maj_flt: 0,
+            max_rss: process.max_rss.max(process.resident_bytes()),
+        }),
         _ => Err(EINVAL),
     }
 }

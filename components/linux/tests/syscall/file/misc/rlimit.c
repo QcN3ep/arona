@@ -196,11 +196,39 @@ static void stack_and_cpu(void) {
     CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_CPU, P(&cpu), 0) == 0);
 }
 
+static void rusage_checks(void) {
+    struct rusage {
+        struct timespec utime;
+        struct timespec stime;
+        long maxrss;
+        long rest[13];
+    } thread_usage, self_usage, children_usage;
+    _Static_assert(sizeof(struct rusage) == 144, "unexpected rusage layout");
+
+    CHECK(SC(SYS_GETRUSAGE, 1, P(&thread_usage)) == 0);
+    CHECK(SC(SYS_GETRUSAGE, 0, P(&self_usage)) == 0);
+    CHECK(SC(SYS_GETRUSAGE, -1, P(&children_usage)) == 0);
+    CHECK_ERR(SC(SYS_GETRUSAGE, 2, P(&thread_usage)), EINVAL);
+    CHECK_ERR(SC(SYS_GETRUSAGE, 0, 8), EFAULT);
+
+    CHECK(thread_usage.utime.seconds >= 0 && thread_usage.utime.nanoseconds >= 0 &&
+          thread_usage.utime.nanoseconds < 1000000);
+    CHECK(self_usage.utime.seconds >= 0 && self_usage.utime.nanoseconds >= 0 &&
+          self_usage.utime.nanoseconds < 1000000);
+    CHECK(thread_usage.stime.seconds == 0 && thread_usage.stime.nanoseconds == 0);
+    CHECK(children_usage.utime.seconds >= 0 && children_usage.stime.seconds == 0);
+    CHECK(thread_usage.maxrss > 0 && thread_usage.maxrss == self_usage.maxrss);
+    long thread_us = thread_usage.utime.seconds * 1000000L + thread_usage.utime.nanoseconds;
+    long self_us = self_usage.utime.seconds * 1000000L + self_usage.utime.nanoseconds;
+    CHECK(thread_us <= self_us);
+}
+
 int rlimit_main(void) {
     nofile();
     file_size();
     address_space();
     stack_and_cpu();
+    rusage_checks();
     CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(path), 0) == 0);
     return 42;
 }

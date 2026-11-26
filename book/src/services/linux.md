@@ -557,6 +557,7 @@ They support `open`, `read` of one 36-byte `struct rtc_time`, and the `RTC_RD_TI
 The `RTC_AIE`, `RTC_UIE`, `RTC_PIE`, and `RTC_WIE` controls return `EINVAL` because alarm and interrupt support is not implemented, and other ioctls return `ENOTTY`.
 `clock_gettime`, `clock_getres`, `gettimeofday`, `nanosleep`, and `clock_nanosleep` handle time requests within their respective parameter ranges.
 `getrandom` obtains numbers through the random number device session.
+`getrusage` reports CPU time and peak resident set size for `RUSAGE_SELF`, `RUSAGE_CHILDREN`, and `RUSAGE_THREAD`, returning `EINVAL` for other targets.
 `uname` returns Linux compatibility identifiers, the Arona version, and the machine type.
 
 ## Interval Timers

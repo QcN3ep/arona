@@ -106,6 +106,7 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define SYS_RT_SIGPROCMASK 135
 #define SYS_SETRESUID 147
 #define SYS_SETRESGID 149
+#define SYS_GETRUSAGE 165
 #define SYS_UMASK 166
 #define SYS_GETPID 172
 #define SYS_GETUID 174

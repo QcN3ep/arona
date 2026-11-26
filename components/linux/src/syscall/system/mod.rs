@@ -27,6 +27,7 @@ pub(super) enum Pending {
 
 pub(super) fn dispatch<'a>(
     process: &mut Process<'a>,
+    index: usize,
     services: &Services<'_>,
     number: usize,
     args: [usize; 6],
@@ -45,7 +46,7 @@ pub(super) fn dispatch<'a>(
         abi::GETRANDOM => random::start(process, services, args),
         abi::SYSINFO => Outcome::Complete(usage::sysinfo(process, services, args[0])),
         abi::TIMES => Outcome::Complete(usage::times(process, args[0])),
-        abi::GETRUSAGE => Outcome::Complete(usage::getrusage(process, args[0], args[1])),
+        abi::GETRUSAGE => Outcome::Complete(usage::getrusage(process, index, args[0], args[1])),
         abi::SYSLOG => return syslog::dispatch(process, services, args),
         _ => return None,
     })

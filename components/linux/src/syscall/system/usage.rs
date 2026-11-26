@@ -76,8 +76,13 @@ pub(super) fn times(process: &Process<'_>, address: usize) -> SyscallResult {
     Ok(ticks(now) as usize)
 }
 
-pub(super) fn getrusage(process: &Process<'_>, who: usize, address: usize) -> SyscallResult {
-    let usage = rusage::process_usage(process, who as i32)?;
+pub(super) fn getrusage(
+    process: &Process<'_>,
+    index: usize,
+    who: usize,
+    address: usize,
+) -> SyscallResult {
+    let usage = rusage::process_usage(process, index, who as i32)?;
     let bytes = rusage::encode(usage);
     process
         .address_space

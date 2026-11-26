@@ -173,7 +173,7 @@ fn decode<'a>(
     if let Some(outcome) = file::dispatch(process, index, files, services, number, arguments) {
         return Ok(outcome);
     }
-    if let Some(outcome) = system::dispatch(process, services, number, arguments) {
+    if let Some(outcome) = system::dispatch(process, index, services, number, arguments) {
         return Ok(outcome);
     }
     if let Some(outcome) = process::dispatch(process, index, context, number, arguments, services) {
