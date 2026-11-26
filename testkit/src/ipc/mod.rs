@@ -4,6 +4,7 @@ mod call;
 mod channel;
 mod event;
 pub mod perf;
+mod port;
 mod reply;
 mod timer;
 mod wait;
@@ -15,6 +16,7 @@ pub fn run() {
     let frames = manager.stats();
     channel::run();
     event::run();
+    port::run();
     timer::run();
     wait::run();
     reply::run();

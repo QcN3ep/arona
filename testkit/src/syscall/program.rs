@@ -177,17 +177,7 @@ fn run_cases(
     manager.reclaim_heap();
     let mut before = manager.stats();
     let mut heap = manager.heap_stats();
-    let channels = kernel::ipc::active_channels();
-    let messages = kernel::ipc::queued_messages();
-    let selections = kernel::ipc::active_selections();
-    let tasks = kernel::task::registered_tasks();
-    let threads = kernel::thread::allocated_threads();
-    let events = kernel::ipc::active_events();
-    let timers = kernel::ipc::active_timers();
-    let replies = kernel::ipc::active_replies();
-    let grants = kernel::device::active_grant_tokens();
-    let records = kernel::task::allocated_task_records();
-    let task_resources = kernel::task::allocated_task_resources();
+    let resources = crate::resource_snapshot();
     let repeat = repeat_first.then(|| modes[0]);
     super::ACTIVE.store(true, Ordering::Relaxed);
     for (index, mode) in modes.iter().copied().chain(repeat).enumerate() {
@@ -200,17 +190,7 @@ fn run_cases(
         let deadline = hardware::timer().now_ns().unwrap() + 10_000_000_000;
         loop {
             manager.reclaim_heap();
-            let resources_reclaimed = kernel::ipc::active_selections() == selections
-                && kernel::task::registered_tasks() == tasks
-                && kernel::thread::allocated_threads() == threads
-                && kernel::ipc::active_events() == events
-                && kernel::ipc::active_timers() == timers
-                && kernel::ipc::active_replies() == replies
-                && kernel::device::active_grant_tokens() == grants
-                && kernel::task::allocated_task_records() == records
-                && kernel::task::allocated_task_resources() == task_resources
-                && kernel::ipc::active_channels() == channels
-                && kernel::ipc::queued_messages() == messages;
+            let resources_reclaimed = crate::resource_snapshot() == resources;
             let memory = manager.stats();
             let mut expected = before;
             expected.kernel.free_frames = memory.kernel.free_frames;

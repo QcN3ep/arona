@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use arrayvec::ArrayVec;
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use spin::Mutex;
 
-use super::{CallReference, ChannelError, ChannelReference, EventError, EventReference};
+use super::{
+    CallReference, ChannelError, ChannelReference, EventError, EventReference,
+    port::{PortReference, PortSubscription},
+};
 use crate::{
     hardware::{self, cpu::InterruptGuard},
     memory::{self, HeapArc, MemoryError},
@@ -18,6 +25,9 @@ pub const PEER_CLOSED: u64 = 1 << 2;
 pub const EXITED: u64 = 1 << 0;
 pub const DEAD: u64 = 1 << 0;
 
+const INLINE_SELECTION: usize = 5;
+const INLINE_WAITS: usize = 16;
+const MEDIUM_WAITS: usize = 256;
 const WAIT_BATCH: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -52,10 +62,12 @@ pub enum WaitManyError {
     Memory(MemoryError),
 }
 
-enum Source {
+#[derive(Clone)]
+pub(super) enum Source {
     Call(CallReference),
     Channel(ChannelReference),
     Event(EventReference),
+    Port(PortReference),
     Task(Task),
     Thread(thread::Thread),
     TrapPort(crate::trap::port::TrapPortReference),
@@ -66,16 +78,30 @@ struct ResolvedItem {
     condition_mask: u64,
 }
 
-#[derive(Clone)]
-pub(crate) struct Observer {
-    selection: HeapArc<Selection>,
-    index: usize,
+enum ResolvedItems {
+    Inline(ArrayVec<ResolvedItem, INLINE_SELECTION>),
+    Heap(Vec<ResolvedItem>),
 }
 
-pub(crate) struct Observers(Vec<Observer>);
+#[derive(Clone)]
+pub(crate) enum Observer {
+    Selection {
+        selection: HeapArc<Selection>,
+        index: u32,
+    },
+    Port(PortSubscription),
+}
 
-struct Selection {
-    items: Vec<ResolvedItem>,
+enum ObserverStorage {
+    Empty,
+    One(Observer),
+    Heap(Vec<Observer>),
+}
+
+pub(crate) struct Observers(ObserverStorage);
+
+pub(crate) struct Selection {
+    items: ResolvedItems,
     waker: Waker,
     result: Mutex<Option<Result<WaitManyResult, WaitManyError>>>,
 }
@@ -87,9 +113,20 @@ pub fn active_selections() -> usize {
 }
 
 struct Registrations {
-    observer: Observer,
+    selection: HeapArc<Selection>,
     count: usize,
     wait: Option<Wait>,
+}
+
+impl Deref for ResolvedItems {
+    type Target = [ResolvedItem];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline(items) => items.as_slice(),
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
 }
 
 pub(crate) fn wait_many(
@@ -98,52 +135,151 @@ pub(crate) fn wait_many(
     mut read: impl FnMut(usize) -> Result<WaitItem, WaitManyError>,
     mode: WaitMode,
 ) -> Result<WaitManyResult, WaitManyError> {
-    let resolved = resolve(task, count, &mut read)?;
+    if count == 0 || u32::try_from(count).is_err() {
+        return Err(WaitManyError::InvalidArgument);
+    }
+    if count <= INLINE_WAITS {
+        return wait_inline(task, count, &mut read, mode);
+    }
+    if count <= MEDIUM_WAITS {
+        return wait_medium(task, count, &mut read, mode);
+    }
+    let resolved = resolve_large(task, count, &mut read)?;
     drop(read);
-    wait_resolved(resolved, mode)
+    if let Some(result) = poll_ready(&resolved)? {
+        return Ok(result);
+    }
+    block_resolved(ResolvedItems::Heap(resolved), mode)
 }
 
-fn wait_resolved(
-    items: Vec<ResolvedItem>,
+fn wait_inline(
+    task: &Task,
+    count: usize,
+    read: &mut dyn FnMut(usize) -> Result<WaitItem, WaitManyError>,
     mode: WaitMode,
 ) -> Result<WaitManyResult, WaitManyError> {
+    let mut resolved = ArrayVec::<ResolvedItem, INLINE_WAITS>::new();
+    if count == 1 {
+        let item = read(0)?;
+        if item.condition_mask == 0 {
+            return Err(WaitManyError::InvalidArgument);
+        }
+        let object = if item.handle == Handle::CURRENT_THREAD {
+            ObjectReference::Thread(thread::current().ok_or(ThreadError::InvalidState)?)
+        } else {
+            task.with_handles(|handles| handles.get_any(item.handle, Rights::WAIT))??
+        };
+        resolved.push(ResolvedItem {
+            source: source(object, item.condition_mask)?,
+            condition_mask: item.condition_mask,
+        });
+    } else {
+        let mut identities = ArrayVec::<usize, INLINE_WAITS>::new();
+        resolve_batch::<INLINE_WAITS>(task, 0..count, read, |resolved_item| {
+            identities.push(resolved_item.source.identity());
+            resolved.push(resolved_item);
+        })?;
+        check_distinct(&mut identities)?;
+    }
+    if let Some(result) = poll_ready(&resolved)? {
+        return Ok(result);
+    }
+    block_inline(&mut resolved, mode)
+}
+
+#[inline(never)]
+fn block_inline(
+    resolved: &mut ArrayVec<ResolvedItem, INLINE_WAITS>,
+    mode: WaitMode,
+) -> Result<WaitManyResult, WaitManyError> {
+    let wait = prepare(mode)?;
+    let items = if resolved.len() <= INLINE_SELECTION {
+        let mut inline = ArrayVec::new();
+        inline.extend(resolved.drain(..));
+        ResolvedItems::Inline(inline)
+    } else {
+        let mut heap = Vec::new();
+        heap.try_reserve_exact(resolved.len())
+            .map_err(|_| MemoryError::NoMemory)?;
+        heap.extend(resolved.drain(..));
+        ResolvedItems::Heap(heap)
+    };
+    block_with_wait(items, mode, wait)
+}
+
+#[inline(never)]
+fn wait_medium(
+    task: &Task,
+    count: usize,
+    read: &mut dyn FnMut(usize) -> Result<WaitItem, WaitManyError>,
+    mode: WaitMode,
+) -> Result<WaitManyResult, WaitManyError> {
+    let mut resolved = ArrayVec::<ResolvedItem, MEDIUM_WAITS>::new();
+    let mut identities = ArrayVec::<usize, MEDIUM_WAITS>::new();
+    for base in (0..count).step_by(WAIT_BATCH) {
+        checkpoint(base)?;
+        let end = (base + WAIT_BATCH).min(count);
+        resolve_batch::<WAIT_BATCH>(task, base..end, read, |resolved_item| {
+            identities.push(resolved_item.source.identity());
+            resolved.push(resolved_item);
+        })?;
+    }
+    check_distinct(&mut identities)?;
+    if let Some(result) = poll_ready(&resolved)? {
+        return Ok(result);
+    }
+    let wait = prepare(mode)?;
+    let mut heap = Vec::new();
+    heap.try_reserve_exact(resolved.len())
+        .map_err(|_| MemoryError::NoMemory)?;
+    heap.extend(resolved);
+    block_with_wait(ResolvedItems::Heap(heap), mode, wait)
+}
+
+fn poll_ready(items: &[ResolvedItem]) -> Result<Option<WaitManyResult>, WaitManyError> {
     for (index, item) in items.iter().enumerate() {
         checkpoint(index)?;
         let _interrupts = InterruptGuard::new();
-        match item.ready(index) {
-            Ok(Some(result)) => {
-                consume(&items, result)?;
-                return Ok(result);
-            }
-            Ok(None) => {}
-            Err(error) => return Err(error),
+        if let Some(result) = item.ready(index)? {
+            consume(items, result)?;
+            return Ok(Some(result));
         }
     }
+    Ok(None)
+}
+
+fn block_resolved(items: ResolvedItems, mode: WaitMode) -> Result<WaitManyResult, WaitManyError> {
     let wait = prepare(mode)?;
+    block_with_wait(items, mode, wait)
+}
+
+fn block_with_wait(
+    items: ResolvedItems,
+    mode: WaitMode,
+    wait: Wait,
+) -> Result<WaitManyResult, WaitManyError> {
     SELECTIONS.fetch_add(1, Ordering::Relaxed);
     let selection = memory::manager().allocate_arc(Selection {
         items,
         waker: wait.waker(),
         result: Mutex::new(None),
     })?;
-    let observer = Observer {
-        selection,
-        index: 0,
-    };
     let mut registrations = Registrations {
-        observer,
+        selection,
         count: 0,
         wait: Some(wait),
     };
-    let mut observer = registrations.observer.clone();
-    let selection = &*registrations.observer.selection;
+    let selection = &registrations.selection;
     for index in 0..selection.items.len() {
         checkpoint(index)?;
         let _interrupts = InterruptGuard::new();
         if selection.result.lock().is_some() {
             break;
         }
-        observer.index = index;
+        let observer = Observer::Selection {
+            selection: selection.clone(),
+            index: index as u32,
+        };
         selection.items[index].source.register(observer.clone())?;
         registrations.count += 1;
         observer.notify();
@@ -170,48 +306,105 @@ pub(crate) fn notify_observers(mut get: impl FnMut(usize) -> Option<Observer>) {
 
 impl Observers {
     pub(crate) const fn new() -> Self {
-        Self(Vec::new())
+        Self(ObserverStorage::Empty)
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self.0, ObserverStorage::Empty)
     }
 
     pub(crate) fn insert(&mut self, observer: Observer) -> Result<(), MemoryError> {
-        self.0.try_reserve(1).map_err(|_| MemoryError::NoMemory)?;
-        self.0.push(observer);
+        match &mut self.0 {
+            ObserverStorage::Empty => {
+                self.0 = ObserverStorage::One(observer);
+            }
+            ObserverStorage::One(_) => {
+                let mut heap = Vec::new();
+                heap.try_reserve(2).map_err(|_| MemoryError::NoMemory)?;
+                let ObserverStorage::One(first) =
+                    core::mem::replace(&mut self.0, ObserverStorage::Empty)
+                else {
+                    unreachable!()
+                };
+                heap.push(first);
+                heap.push(observer);
+                self.0 = ObserverStorage::Heap(heap);
+            }
+            ObserverStorage::Heap(heap) => {
+                heap.try_reserve(1).map_err(|_| MemoryError::NoMemory)?;
+                heap.push(observer);
+            }
+        }
         Ok(())
     }
 
     pub(crate) fn remove(&mut self, observer: &Observer) {
-        self.0
-            .retain(|current| !HeapArc::ptr_eq(&current.selection, &observer.selection));
+        match &mut self.0 {
+            ObserverStorage::Empty => {}
+            ObserverStorage::One(current) => {
+                if current.same(observer) {
+                    self.0 = ObserverStorage::Empty;
+                }
+            }
+            ObserverStorage::Heap(heap) => {
+                heap.retain(|current| !current.same(observer));
+            }
+        }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        match &mut self.0 {
+            ObserverStorage::Empty => {}
+            ObserverStorage::One(_) => self.0 = ObserverStorage::Empty,
+            ObserverStorage::Heap(heap) => heap.clear(),
+        }
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<Observer> {
-        self.0.get(index).cloned()
+        match &self.0 {
+            ObserverStorage::Empty => None,
+            ObserverStorage::One(current) => (index == 0).then(|| current.clone()),
+            ObserverStorage::Heap(heap) => heap.get(index).cloned(),
+        }
     }
 }
 
 impl Observer {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Selection { selection: a, .. }, Self::Selection { selection: b, .. }) => {
+                HeapArc::ptr_eq(a, b)
+            }
+            (Self::Port(a), Self::Port(b)) => a.same(b),
+            _ => false,
+        }
+    }
+
     pub(crate) fn notify(&self) {
-        let _interrupts = InterruptGuard::new();
-        let mut result = self.selection.result.lock();
-        if result.is_some() {
-            return;
+        match self {
+            Self::Selection { selection, index } => notify_selection(selection, *index as usize),
+            Self::Port(subscription) => subscription.notify(),
         }
-        let selected = match self.selection.items[self.index].ready(self.index) {
-            Ok(Some(selected)) => Ok(selected),
-            Ok(None) => return,
-            Err(error) => Err(error),
-        };
-        // Thread wakeup is the commit point for the wait result.
-        if self.selection.waker.wake() {
-            *result = Some(selected.and_then(|selected| {
-                consume(&self.selection.items, selected)?;
-                Ok(selected)
-            }));
-        }
+    }
+}
+
+fn notify_selection(selection: &HeapArc<Selection>, index: usize) {
+    let _interrupts = InterruptGuard::new();
+    let mut result = selection.result.lock();
+    if result.is_some() {
+        return;
+    }
+    let selected = match selection.items[index].ready(index) {
+        Ok(Some(selected)) => Ok(selected),
+        Ok(None) => return,
+        Err(error) => Err(error),
+    };
+    // Thread wakeup is the commit point for the wait result.
+    if selection.waker.wake() {
+        *result = Some(selected.and_then(|selected| {
+            consume(&selection.items, selected)?;
+            Ok(selected)
+        }));
     }
 }
 
@@ -222,89 +415,162 @@ impl Drop for Selection {
 }
 
 impl Source {
-    fn register(&self, observer: Observer) -> Result<(), MemoryError> {
+    pub(super) fn register(&self, observer: Observer) -> Result<(), MemoryError> {
         match self {
             Self::Call(call) => call.register_observer(observer),
             Self::Channel(channel) => channel.register_observer(observer),
             Self::Event(event) => event.register_observer(observer),
+            Self::Port(port) => port.register_observer(observer),
             Self::Task(task) => task.register_observer(observer),
             Self::Thread(thread) => thread.register_observer(observer),
             Self::TrapPort(port) => port.register_observer(observer),
         }
     }
 
-    fn unregister(&self, observer: &Observer) {
+    pub(super) fn unregister(&self, observer: &Observer) {
         match self {
             Self::Call(call) => call.unregister_observer(observer),
             Self::Channel(channel) => channel.unregister_observer(observer),
             Self::Event(event) => event.unregister_observer(observer),
+            Self::Port(port) => port.unregister_observer(observer),
             Self::Task(task) => task.unregister_observer(observer),
             Self::Thread(thread) => thread.unregister_observer(observer),
             Self::TrapPort(port) => port.unregister_observer(observer),
         }
     }
 
-    fn identity(&self) -> usize {
+    pub(super) fn identity(&self) -> usize {
         // The reference keeps the storage alive; Channel additionally uses the lowest bit to distinguish endpoints.
         match self {
             Self::Call(call) => call.identity(),
             Self::Channel(channel) => channel.identity(),
             Self::Event(event) => event.identity(),
+            Self::Port(port) => port.identity(),
             Self::Task(task) => task.identity(),
             Self::Thread(thread) => thread.identity(),
             Self::TrapPort(port) => port.identity(),
         }
+    }
+
+    pub(super) fn readiness(&self, condition_mask: u64) -> Result<u64, WaitManyError> {
+        let ready = match self {
+            Self::Call(call) => call.readiness()?,
+            Self::Channel(channel) => channel.readiness(condition_mask)?,
+            Self::Event(event) => event.readiness(condition_mask)?,
+            Self::Port(port) => port.readiness().map_err(|_| WaitManyError::Closed)?,
+            Self::TrapPort(port) => port.readiness().map_err(|_| WaitManyError::Closed)?,
+            Self::Task(task) => {
+                if matches!(task.state(), TaskState::Dead(_)) {
+                    EXITED
+                } else {
+                    0
+                }
+            }
+            Self::Thread(thread) => {
+                if matches!(thread.state(), ThreadState::Dead(_)) {
+                    DEAD
+                } else {
+                    0
+                }
+            }
+        };
+        Ok(ready & condition_mask)
     }
 }
 
 impl Drop for Registrations {
     fn drop(&mut self) {
         drop(self.wait.take());
-        for (index, item) in self.observer.selection.items[..self.count]
-            .iter()
-            .enumerate()
-        {
+        let observer = Observer::Selection {
+            selection: self.selection.clone(),
+            index: 0,
+        };
+        for (index, item) in self.selection.items[..self.count].iter().enumerate() {
             let _ = checkpoint(index);
             let _interrupts = InterruptGuard::new();
-            item.source.unregister(&self.observer);
+            item.source.unregister(&observer);
         }
     }
 }
 
-fn resolve(
+fn resolve_one(
+    item: WaitItem,
+    current: Option<&thread::Thread>,
+    handles: Option<&HandleTable>,
+) -> Result<ResolvedItem, WaitManyError> {
+    let object = if item.handle == Handle::CURRENT_THREAD {
+        ObjectReference::Thread(current.unwrap().clone())
+    } else {
+        handles.unwrap().get_any(item.handle, Rights::WAIT)?
+    };
+    Ok(ResolvedItem {
+        source: source(object, item.condition_mask)?,
+        condition_mask: item.condition_mask,
+    })
+}
+
+fn resolve_batch<const BATCH: usize>(
+    task: &Task,
+    range: core::ops::Range<usize>,
+    read: &mut dyn FnMut(usize) -> Result<WaitItem, WaitManyError>,
+    mut push: impl FnMut(ResolvedItem),
+) -> Result<(), WaitManyError> {
+    let mut batch = ArrayVec::<WaitItem, BATCH>::new();
+    let mut current = None;
+    let mut needs_handles = false;
+    for index in range {
+        let item = read(index)?;
+        if item.condition_mask == 0 {
+            return Err(WaitManyError::InvalidArgument);
+        }
+        if item.handle == Handle::CURRENT_THREAD {
+            current = Some(thread::current().ok_or(ThreadError::InvalidState)?);
+        } else {
+            needs_handles = true;
+        }
+        batch.push(item);
+    }
+    if needs_handles {
+        task.with_handles(|handles| {
+            for item in &batch {
+                push(resolve_one(*item, current.as_ref(), Some(handles))?);
+            }
+            Ok::<_, WaitManyError>(())
+        })??;
+    } else {
+        for item in &batch {
+            push(resolve_one(*item, current.as_ref(), None)?);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_large(
     task: &Task,
     count: usize,
     read: &mut dyn FnMut(usize) -> Result<WaitItem, WaitManyError>,
 ) -> Result<Vec<ResolvedItem>, WaitManyError> {
-    if count == 0 {
-        return Err(WaitManyError::InvalidArgument);
-    }
     let mut resolved = Vec::<ResolvedItem>::new();
     resolved
         .try_reserve_exact(count)
         .map_err(|_| MemoryError::NoMemory)?;
-    if count == 1 {
-        let item = read(0)?;
-        if item.condition_mask == 0 {
-            return Err(WaitManyError::InvalidArgument);
-        }
-        let object = if item.handle == Handle::CURRENT_THREAD {
-            ObjectReference::Thread(thread::current().ok_or(ThreadError::InvalidState)?)
-        } else {
-            task.with_handles(|handles| handles.get_any(item.handle, Rights::WAIT))??
-        };
-        resolved.push(ResolvedItem {
-            source: source(object, item.condition_mask)?,
-            condition_mask: item.condition_mask,
-        });
-        return Ok(resolved);
-    }
     let mut identities = Vec::new();
     identities
         .try_reserve_exact(count)
         .map_err(|_| MemoryError::NoMemory)?;
-    resolve_batches(task, count, read, &mut resolved, &mut identities)?;
-    let identities = identities.as_mut_slice();
+    for base in (0..count).step_by(WAIT_BATCH) {
+        checkpoint(base)?;
+        let end = (base + WAIT_BATCH).min(count);
+        resolve_batch::<WAIT_BATCH>(task, base..end, read, |resolved_item| {
+            identities.push(resolved_item.source.identity());
+            resolved.push(resolved_item);
+        })?;
+    }
+    check_distinct(&mut identities)?;
+    Ok(resolved)
+}
+
+fn check_distinct(identities: &mut [usize]) -> Result<(), WaitManyError> {
     for root in (0..identities.len() / 2).rev() {
         checkpoint(root)?;
         sift_down(identities, root);
@@ -319,74 +585,13 @@ fn resolve(
             return Err(WaitManyError::InvalidArgument);
         }
     }
-    Ok(resolved)
-}
-
-fn resolve_batches(
-    task: &Task,
-    count: usize,
-    read: &mut dyn FnMut(usize) -> Result<WaitItem, WaitManyError>,
-    resolved: &mut Vec<ResolvedItem>,
-    identities: &mut Vec<usize>,
-) -> Result<(), WaitManyError> {
-    for base in (0..count).step_by(WAIT_BATCH) {
-        checkpoint(base)?;
-        let mut batch = arrayvec::ArrayVec::<WaitItem, WAIT_BATCH>::new();
-        let mut current = None;
-        let mut needs_handles = false;
-        for index in base..(base + WAIT_BATCH).min(count) {
-            let item = read(index)?;
-            if item.condition_mask == 0 {
-                return Err(WaitManyError::InvalidArgument);
-            }
-            if item.handle == Handle::CURRENT_THREAD {
-                current = Some(thread::current().ok_or(ThreadError::InvalidState)?);
-            } else {
-                needs_handles = true;
-            }
-            batch.push(item);
-        }
-        if needs_handles {
-            task.with_handles(|handles| {
-                resolve_batch(
-                    &batch,
-                    current.as_ref(),
-                    Some(handles),
-                    resolved,
-                    identities,
-                )
-            })??;
-        } else {
-            resolve_batch(&batch, current.as_ref(), None, resolved, identities)?;
-        }
-    }
     Ok(())
 }
 
-fn resolve_batch(
-    batch: &[WaitItem],
-    current: Option<&thread::Thread>,
-    handles: Option<&HandleTable>,
-    resolved: &mut Vec<ResolvedItem>,
-    identities: &mut Vec<usize>,
-) -> Result<(), WaitManyError> {
-    for item in batch {
-        let object = if item.handle == Handle::CURRENT_THREAD {
-            ObjectReference::Thread(current.unwrap().clone())
-        } else {
-            handles.unwrap().get_any(item.handle, Rights::WAIT)?
-        };
-        let source = source(object, item.condition_mask)?;
-        identities.push(source.identity());
-        resolved.push(ResolvedItem {
-            source,
-            condition_mask: item.condition_mask,
-        });
-    }
-    Ok(())
-}
-
-fn source(object: ObjectReference, condition_mask: u64) -> Result<Source, WaitManyError> {
+pub(super) fn source(
+    object: ObjectReference,
+    condition_mask: u64,
+) -> Result<Source, WaitManyError> {
     Ok(match object {
         ObjectReference::Call(call) if condition_mask == READABLE => Source::Call(call),
         ObjectReference::Channel(channel) => {
@@ -396,6 +601,7 @@ fn source(object: ObjectReference, condition_mask: u64) -> Result<Source, WaitMa
             Source::Channel(channel)
         }
         ObjectReference::Event(event) => Source::Event(event),
+        ObjectReference::Port(port) if condition_mask == READABLE => Source::Port(port),
         ObjectReference::TrapPort(port) if condition_mask == READABLE => Source::TrapPort(port),
         ObjectReference::Task(target) if condition_mask == EXITED => Source::Task(target),
         ObjectReference::Thread(target) if condition_mask == DEAD => Source::Thread(target),
@@ -430,26 +636,7 @@ fn checkpoint(index: usize) -> Result<(), ThreadError> {
 
 impl ResolvedItem {
     fn ready(&self, index: usize) -> Result<Option<WaitManyResult>, WaitManyError> {
-        let ready = match &self.source {
-            Source::Call(call) => call.readiness()?,
-            Source::Channel(channel) => channel.readiness(self.condition_mask)?,
-            Source::Event(event) => event.readiness(self.condition_mask)?,
-            Source::TrapPort(port) => port.readiness().map_err(|_| WaitManyError::Closed)?,
-            Source::Task(task) => {
-                if matches!(task.state(), TaskState::Dead(_)) {
-                    EXITED
-                } else {
-                    0
-                }
-            }
-            Source::Thread(thread) => {
-                if matches!(thread.state(), ThreadState::Dead(_)) {
-                    DEAD
-                } else {
-                    0
-                }
-            }
-        } & self.condition_mask;
+        let ready = self.source.readiness(self.condition_mask)?;
         if ready == 0 {
             Ok(None)
         } else {

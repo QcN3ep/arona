@@ -492,13 +492,19 @@ impl TrapDelivery {
         let _interrupts = InterruptGuard::new();
         let entry = self.entry.take().unwrap();
         let token = entry.token;
-        let mut state = self.port.0.lock();
-        state.delivering -= 1;
-        if !state.closed {
+        let notify = {
+            let mut state = self.port.0.lock();
+            state.delivering -= 1;
+            if state.closed {
+                drop(state);
+                drop(entry);
+                return token;
+            }
             state.delivered.push(entry);
-        } else {
-            drop(state);
-            drop(entry);
+            !state.queue.is_empty() && !state.observers.is_empty()
+        };
+        if notify {
+            self.port.notify_observers();
         }
         token
     }

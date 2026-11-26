@@ -48,7 +48,7 @@ For example, `components/fs/` contains both the File client and the fs binary: i
 | `kernel/src/memory/` | Page frames, allocator, mapping, address space, direct mapping, and kernel heap |
 | `kernel/src/task/` | Task lifecycle, objects, and handle table |
 | `kernel/src/thread/` | Threads, scheduling, waiting, deadlines, and user-space execution |
-| `kernel/src/ipc/` | Channels, calls, replies, events, timers, and multi-object waiting |
+| `kernel/src/ipc/` | Channels, calls, replies, events, ports, timers, and multi-object waiting |
 | `kernel/src/device/` | Device resource registration, authorization, PCI and DMA lifecycle |
 | `kernel/src/syscall/` | Permission checking and dispatch of native object methods |
 | `kernel/src/logger/` | Kernel logging, Sink, and record buffers |

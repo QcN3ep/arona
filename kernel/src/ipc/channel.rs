@@ -278,7 +278,7 @@ impl ChannelReference {
                 }
                 let direction = &mut state.directions[self.side];
                 if direction.messages.len() < CAPACITY {
-                    // Handle transfer acquires the TASKS, handle table, and Channel locks in order.
+                    // Handle transfer acquires the task resource, handle table, and Channel locks in order.
                     drop(state);
                     let handles = match transfer() {
                         Ok(handles) => handles,
@@ -296,8 +296,9 @@ impl ChannelReference {
                     });
                     QUEUED_MESSAGES.fetch_add(1, Ordering::Relaxed);
                     direction.receivers.wake_one();
+                    let observers = state.observer_mask();
                     drop(state);
-                    self.notify_observers();
+                    self.notify_observers(observers);
                     return Ok(());
                 }
                 self.register(&mut state, self.side, Condition::Writable, mode)?
@@ -355,10 +356,10 @@ impl ChannelReference {
                     let has_reply = queued.has_reply;
                     drop(queued);
                     let mut state = self.channel.lock();
-                    let direction = &mut state.directions[incoming];
-                    direction.senders.wake_one();
+                    state.directions[incoming].senders.wake_one();
+                    let observers = state.observer_mask();
                     drop(state);
-                    self.notify_observers();
+                    self.notify_observers(observers);
                     return Ok(ReceivedMessage::new(message, handles, has_reply));
                 }
                 if state.credits[incoming] == 0 {
@@ -448,9 +449,11 @@ impl ChannelReference {
         self.channel.lock().observers[self.side].remove(observer);
     }
 
-    fn notify_observers(&self) {
+    fn notify_observers(&self, mask: u8) {
         for side in 0..2 {
-            notify_observers(|index| self.channel.lock().observers[side].get(index));
+            if mask & (1 << side) != 0 {
+                notify_observers(|index| self.channel.lock().observers[side].get(index));
+            }
         }
     }
 
@@ -525,6 +528,10 @@ impl ChannelState {
                 drop(entry);
             }
         }
+    }
+
+    fn observer_mask(&self) -> u8 {
+        u8::from(!self.observers[0].is_empty()) | (u8::from(!self.observers[1].is_empty()) << 1)
     }
 
     fn clear_observers(&mut self) {
@@ -714,7 +721,7 @@ impl Drop for Channel {
     fn drop(&mut self) {
         let _interrupts = InterruptGuard::new();
         let endpoint = &self.reference;
-        let (discard, closed) = {
+        let (discard, closed, observers) = {
             let mut state = endpoint.channel.lock();
             state.credits[endpoint.side] -= 1;
             if state.credits[endpoint.side] != 0 {
@@ -727,9 +734,10 @@ impl Drop for Channel {
             (
                 !state.directions[1 - endpoint.side].messages.is_empty(),
                 state.credits[1 - endpoint.side] == 0,
+                state.observer_mask(),
             )
         };
-        endpoint.notify_observers();
+        endpoint.notify_observers(observers);
         if discard {
             ChannelState::discard(&endpoint.channel);
         }

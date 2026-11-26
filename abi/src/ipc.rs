@@ -8,6 +8,7 @@ pub const READABLE: u64 = 1;
 pub const WRITABLE: u64 = 2;
 pub const PEER_CLOSED: u64 = 4;
 pub const EXITED: u64 = 1;
+pub const PORT_ONCE: u64 = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HandleDescriptor {
@@ -102,6 +103,30 @@ impl WaitItem {
         Self {
             handle: Handle::from_raw(u64::from_le_bytes(bytes[..8].try_into().unwrap())),
             conditions: u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PortPacket {
+    pub key: u64,
+    pub signals: u64,
+}
+
+impl PortPacket {
+    pub const SIZE: usize = 16;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.key.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.signals.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+        Self {
+            key: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            signals: u64::from_le_bytes(bytes[8..].try_into().unwrap()),
         }
     }
 }

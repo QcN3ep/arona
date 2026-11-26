@@ -123,3 +123,6 @@ fn wait_for_message(
 
 When the peer closes, there may still be a final batch of messages in the queue, so the channel reports both readable and closed.
 The event loop first receives queued messages and then handles connection termination; with multiple receiving threads, which message is actually obtained is determined by the receive operation.
+
+For long-lived event loops that watch many sources across iterations, `Task::port` creates a `Handle<Port>`.
+`Port::bind` registers persistent or `once` keyed subscriptions, `Port::queue` posts user packets, `Port::unbind` removes a key and discards any queued packet for it, and `Port::wait` dequeues ready `PortPacket` batches directly by key.

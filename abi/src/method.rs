@@ -3,8 +3,8 @@
 //! Object call numbers, parameter counts, and handle rights.
 //!
 //! Methods execute synchronously. Only Channel SEND/RECEIVE/CALL, TrapPort
-//! RECEIVE/RESUME_WAIT, and WAIT_MANY may block. A deadline is absolute monotonic
-//! nanoseconds: zero polls and u64::MAX waits indefinitely. Waiting thread
+//! RECEIVE/RESUME_WAIT, Port WAIT, and WAIT_MANY may block. A deadline is
+//! absolute monotonic nanoseconds: zero polls and u64::MAX waits indefinitely. Waiting thread
 //! termination abandons the call. Unknown methods return Unsupported. Invalid
 //! inputs return InvalidArgument, missing rights return Denied, and invalid
 //! lifecycle states return InvalidState. Errors carry zero values except
@@ -74,6 +74,8 @@ methods!(task {
     /// Returns a disarmed Timer bound to the Event, which additionally requires
     /// SIGNAL. The mask must be nonzero. The Timer retains the Event reference.
     TIMER = 31 => CREATE_TIMER (event_handle, signal_mask, handle_rights);
+    /// Returns an empty event Port handle. Failure publishes no handle.
+    PORT = 36 => CREATE_EVENT (handle_rights);
     /// Copies bytes from the target Task to the caller and returns the copied length.
     /// Address and access failures return BadAddress. No capability is transferred.
     READ_MEMORY = 32 => READ_MEMORY (remote_address, local_address, length);
@@ -110,8 +112,8 @@ methods!(thread {
     /// Waits on distinct sources until one is ready or the deadline expires.
     /// Each target requires WAIT. Events consume selected signal bits; other
     /// sources remain ready until their contents or lifecycle change.
-    /// TrapPort is readable while its queue is nonempty. Empty waits require
-    /// a zero items address: polling returns WouldBlock, finite deadlines
+    /// Port and TrapPort are readable while their queues are nonempty. Empty waits
+    /// require a zero items address: polling returns WouldBlock, finite deadlines
     /// return TimedOut, and an infinite wait lasts until termination.
     /// Count must not exceed the caller's handle count plus CURRENT_THREAD.
     WAIT_MANY = 24 => NONE (items_address, item_count, deadline);
@@ -170,9 +172,24 @@ methods!(reply {
     /// Failure before submission leaves the handles owned by the caller.
     SEND = 16 => WRITE (message_address); });
 methods!(event {
-    /// Sets nonzero signal bits and wakes matching waiters. WAIT_MANY consumes
-    /// observed bits. A closed Event returns Closed.
+    /// Sets nonzero signal bits and wakes matching waiters. WAIT_MANY and Port
+    /// bindings consume observed bits. A closed Event returns Closed.
     SIGNAL = 16 => SIGNAL (signal_mask); });
+methods!(port {
+    /// Binds source_handle (requiring WAIT; Port targets are rejected) under
+    /// nonzero key for nonzero valid conditions. Options accepts zero (persistent)
+    /// or PORT_ONCE (auto-unbind on delivery). Rebinding an existing key replaces
+    /// its source and conditions.
+    BIND = 16 => WRITE (source_handle, key, conditions, options);
+    /// Removes the binding and any queued packet for nonzero key, returning
+    /// InvalidState when neither exists.
+    UNBIND = 17 => WRITE (key);
+    /// Queues or coalesces nonzero signals under nonzero key, waking one waiter.
+    QUEUE = 18 => WRITE (key, signals);
+    /// Dequeues up to capacity (1..=4096) PortPacket records, waiting up to
+    /// deadline for the first packet, and returns `[packet_count, 0]`.
+    WAIT = 19 => READ (output_address, capacity, deadline);
+});
 methods!(timer {
     /// Arms one notification at an absolute deadline; a past deadline signals
     /// immediately. u64::MAX is invalid. Rearming replaces the existing deadline.
@@ -265,6 +282,7 @@ pub const fn required_rights(kind: ObjectType, method: u64, topic: u64) -> Optio
             ObjectType::KernelLog => kernel_log::required(method),
             ObjectType::DmaDomain => dma::required(method),
             ObjectType::TrapPort => trap_port::required(method),
+            ObjectType::Port => port::required(method),
             ObjectType::Entropy => entropy::required(method),
             ObjectType::Clock | ObjectType::SystemInfo => None,
         },
@@ -288,6 +306,7 @@ pub const fn argument_count(kind: ObjectType, method: u64) -> Option<usize> {
             ObjectType::Timer => timer::argument_count(method),
             ObjectType::KernelLog => kernel_log::argument_count(method),
             ObjectType::TrapPort => trap_port::argument_count(method),
+            ObjectType::Port => port::argument_count(method),
             ObjectType::DeviceSet => device_set::argument_count(method),
             ObjectType::Device => device::argument_count(method),
             ObjectType::DmaDomain => dma::argument_count(method),

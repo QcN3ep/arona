@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use crate::{
-    AnyHandle, Call, Channel, Error, Event, Handle, Object, Reply, Rights, Task, Timer, call,
+    AnyHandle, Call, Channel, Error, Event, Handle, Object, Port, Reply, Rights, Task, Timer, call,
     thread,
 };
-pub use abi::ipc::{EXITED, MESSAGE_HANDLES, MESSAGE_WORDS, PEER_CLOSED, READABLE, WRITABLE};
+pub use abi::ipc::{
+    EXITED, MESSAGE_HANDLES, MESSAGE_WORDS, PEER_CLOSED, PORT_ONCE, PortPacket, READABLE, WRITABLE,
+};
 use abi::method;
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
@@ -232,6 +234,15 @@ impl Handle<Task> {
         // SAFETY: A successful TIMER delivers an exclusive Timer handle.
         Ok(unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) })
     }
+    pub fn port(&self, rights: Rights) -> Result<Handle<Port>, Error> {
+        // SAFETY: PORT takes only handles and scalar values, with no local buffers.
+        let [raw, _] = unsafe {
+            self.borrow()
+                .invoke(method::task::PORT, [rights.bits(), 0, 0, 0, 0])
+        }?;
+        // SAFETY: A successful PORT delivers an exclusive Port handle.
+        Ok(unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) })
+    }
 }
 impl Handle<Channel> {
     pub fn start_call(&self, message: &mut Message) -> Result<Handle<Call>, Error> {
@@ -373,6 +384,84 @@ impl Handle<Timer> {
         unsafe { self.borrow().invoke(method::timer::CANCEL, [0; 5]) }.map(|_| ())
     }
 }
+impl Handle<Port> {
+    pub fn bind<T: Object>(
+        &self,
+        source: &Handle<T>,
+        key: u64,
+        conditions: u64,
+        once: bool,
+    ) -> Result<(), Error> {
+        let options = if once { PORT_ONCE } else { 0 };
+        // SAFETY: BIND takes only handles and scalar values, with no local buffers.
+        unsafe {
+            self.borrow().invoke(
+                method::port::BIND,
+                [source.borrow().raw().raw(), key, conditions, options, 0],
+            )
+        }
+        .map(|_| ())
+    }
+    pub fn unbind(&self, key: u64) -> Result<(), Error> {
+        // SAFETY: UNBIND takes only scalar values, with no local buffers.
+        unsafe {
+            self.borrow()
+                .invoke(method::port::UNBIND, [key, 0, 0, 0, 0])
+        }
+        .map(|_| ())
+    }
+    pub fn queue(&self, key: u64, signals: u64) -> Result<(), Error> {
+        // SAFETY: QUEUE takes only scalar values, with no local buffers.
+        unsafe {
+            self.borrow()
+                .invoke(method::port::QUEUE, [key, signals, 0, 0, 0])
+        }
+        .map(|_| ())
+    }
+    pub fn wait(&self, packets: &mut [PortPacket], mode: WaitMode) -> Result<usize, Error> {
+        let deadline = mode.raw()?;
+        let length = packets
+            .len()
+            .checked_mul(PortPacket::SIZE)
+            .filter(|length| *length != 0)
+            .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
+        let mut inline = [0u8; 32 * PortPacket::SIZE];
+        let mut heap = Vec::new();
+        let buffer = if length <= inline.len() {
+            &mut inline[..length]
+        } else {
+            heap.try_reserve_exact(length)
+                .map_err(|_| Error::Kernel(abi::Error::NoMemory))?;
+            heap.resize(length, 0);
+            heap.as_mut_slice()
+        };
+        // SAFETY: The output buffer remains exclusively borrowed until the call returns.
+        let [count, _] = unsafe {
+            self.borrow().invoke(
+                method::port::WAIT,
+                [
+                    buffer.as_mut_ptr() as u64,
+                    packets.len() as u64,
+                    deadline,
+                    0,
+                    0,
+                ],
+            )
+        }?;
+        let count = usize::try_from(count).map_err(|_| Error::Protocol)?;
+        if count == 0 || count > packets.len() {
+            return Err(Error::Protocol);
+        }
+        for (slot, chunk) in packets[..count].iter_mut().zip(
+            buffer[..count * PortPacket::SIZE]
+                .as_chunks::<{ PortPacket::SIZE }>()
+                .0,
+        ) {
+            *slot = PortPacket::decode(chunk);
+        }
+        Ok(count)
+    }
+}
 
 pub struct WaitItem<'a> {
     raw: abi::ipc::WaitItem,
@@ -400,13 +489,22 @@ pub fn wait_many(items: &[WaitItem<'_>], mode: WaitMode) -> Result<WaitResult, E
         .len()
         .checked_mul(abi::ipc::WaitItem::SIZE)
         .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| Error::Kernel(abi::Error::NoMemory))?;
-    for item in items {
-        bytes.extend_from_slice(&item.raw.encode());
-    }
+    let mut inline = [0u8; 16 * abi::ipc::WaitItem::SIZE];
+    let mut heap = Vec::new();
+    let encoded = if length <= inline.len() {
+        for (index, item) in items.iter().enumerate() {
+            let offset = index * abi::ipc::WaitItem::SIZE;
+            inline[offset..offset + abi::ipc::WaitItem::SIZE].copy_from_slice(&item.raw.encode());
+        }
+        &inline[..length]
+    } else {
+        heap.try_reserve_exact(length)
+            .map_err(|_| Error::Kernel(abi::Error::NoMemory))?;
+        for item in items {
+            heap.extend_from_slice(&item.raw.encode());
+        }
+        heap.as_slice()
+    };
     // SAFETY: The encoded wait items and their borrowed handles remain alive until the call returns.
     let [index, ready] = unsafe {
         thread::current().invoke(
@@ -415,7 +513,7 @@ pub fn wait_many(items: &[WaitItem<'_>], mode: WaitMode) -> Result<WaitResult, E
                 if items.is_empty() {
                     0
                 } else {
-                    bytes.as_ptr() as u64
+                    encoded.as_ptr() as u64
                 },
                 items.len() as u64,
                 deadline,

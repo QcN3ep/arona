@@ -39,6 +39,7 @@ ordinary_errors!(
     crate::memory::UserMemoryError,
     crate::trap::port::ForwardError,
     crate::ipc::EventError,
+    crate::ipc::PortError,
     crate::ipc::TimerError,
     crate::device::DeviceError,
 );
@@ -178,6 +179,21 @@ impl From<crate::ipc::EventError> for Error {
             crate::ipc::EventError::InvalidArgument => Self::InvalidArgument,
             crate::ipc::EventError::Closed => Self::Closed,
             crate::ipc::EventError::Memory(error) => error.into(),
+        }
+    }
+}
+impl From<crate::ipc::PortError> for Error {
+    fn from(error: crate::ipc::PortError) -> Self {
+        use crate::ipc::PortError as E;
+        match error {
+            E::InvalidArgument => Self::InvalidArgument,
+            E::InvalidState => Self::InvalidState,
+            E::Closed => Self::Closed,
+            E::WouldBlock => Self::WouldBlock,
+            E::TimedOut => Self::TimedOut,
+            E::Handle(error) => error.into(),
+            E::Memory(error) => error.into(),
+            E::Thread(error) => error.into(),
         }
     }
 }

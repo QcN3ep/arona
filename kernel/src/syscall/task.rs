@@ -55,7 +55,7 @@ pub(super) fn invoke(
             target.terminate(args[0] as usize);
             Ok([0; 2])
         }
-        task::CHANNEL | task::EVENT | task::TIMER => {
+        task::CHANNEL | task::EVENT | task::TIMER | task::PORT => {
             super::ipc::create(caller, target, method, args)
         }
         _ => super::memory::task(caller, target, method, args),

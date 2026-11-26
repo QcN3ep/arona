@@ -103,8 +103,11 @@ impl EventReference {
             return Err(EventError::Closed);
         }
         state.pending |= mask;
+        let has_observers = !state.observers.is_empty();
         drop(state);
-        self.notify_observers();
+        if has_observers {
+            self.notify_observers();
+        }
         Ok(())
     }
 

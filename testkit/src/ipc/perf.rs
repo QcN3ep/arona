@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::hint::black_box;
 use kernel::{
     ipc::{self, Channel, Message, READABLE, WaitItem},
-    task::{self, Handle, Object, ObjectType, Rights, Task, TransferRequest},
+    task::{Handle, Object, ObjectType, Rights, Task, TransferRequest},
     thread::{self, ThreadState},
 };
 
@@ -47,22 +47,9 @@ impl Drop for Peers {
 
 /// Check object reclamation after the measured thread and its fixtures have exited.
 pub fn run(perf: &mut Perf, case: fn(&mut Perf)) {
-    let before = resources();
+    let before = crate::resource_snapshot();
     crate::perf::in_thread(perf, case);
-    assert_eq!(resources(), before);
-}
-
-fn resources() -> [usize; 8] {
-    [
-        ipc::active_channels(),
-        ipc::queued_messages(),
-        ipc::active_events(),
-        ipc::active_replies(),
-        ipc::active_selections(),
-        task::registered_tasks(),
-        task::allocated_task_records() as usize,
-        thread::allocated_threads(),
-    ]
+    assert_eq!(crate::resource_snapshot(), before);
 }
 
 /// Send and receive a 64-byte message in both directions without Task handles.

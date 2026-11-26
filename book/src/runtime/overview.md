@@ -81,7 +81,7 @@ See [Using Kernel Capabilities](capabilities.md) for this ownership and rights u
 
 ## IPC and Service Interfaces
 
-The runtime provides channel messages, handle passing, synchronous calls, asynchronous calls, events, timers, and multi-object waiting.
+The runtime provides channel messages, handle passing, synchronous calls, asynchronous calls, events, ports, timers, and multi-object waiting.
 Callers can choose polling, infinite waiting, or an absolute deadline.
 
 The meaning of the `tag` and data words in a message is agreed upon by the specific service.

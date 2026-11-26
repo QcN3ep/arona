@@ -2,7 +2,10 @@
 
 use super::error::CallError;
 use crate::{
-    ipc::{Channel, Event, MESSAGE_HANDLES, Message, ReceivedMessage, Timer, WaitItem, WaitMode},
+    ipc::{
+        Channel, Event, MESSAGE_HANDLES, Message, Port, PortReference, ReceivedMessage, Timer,
+        WaitItem, WaitMode,
+    },
     memory::MemoryBuffer,
     task::{Object, ObjectReference, Task, TaskError, TaskState, TransferRequest},
 };
@@ -45,6 +48,12 @@ pub(super) fn create(
                 Ok([Object::Timer(Timer::new(event, args[1])?)])
             })?;
             Ok([timer.raw(), 0])
+        }
+        method::task::PORT => {
+            let rights = rights(args[0], ObjectType::Port)?;
+            let [port] =
+                super::object::create(caller, [rights], || Ok([Object::Port(Port::new()?)]))?;
+            Ok([port.raw(), 0])
         }
         _ => Err(Error::Unsupported.into()),
     }
@@ -103,6 +112,15 @@ pub(super) fn invoke(
             caller.reply(handle, message, &transfers)?;
         }
         ObjectReference::Event(event) => event.signal(args[0])?,
+        ObjectReference::Port(port) => match method {
+            method::port::BIND => {
+                port.bind(caller, Handle::from_raw(args[0]), args[1], args[2], args[3])?
+            }
+            method::port::UNBIND => port.unbind(args[0])?,
+            method::port::QUEUE => port.queue(args[0], args[1])?,
+            method::port::WAIT => return port_wait(caller, &port, args),
+            _ => return Err(Error::Unsupported.into()),
+        },
         ObjectReference::Timer(timer) => match method {
             method::timer::ARM => timer.arm(args[0])?,
             method::timer::CANCEL => timer.cancel()?,
@@ -214,6 +232,41 @@ pub(super) fn mode(deadline: u64) -> WaitMode {
         u64::MAX => WaitMode::Blocking,
         deadline => WaitMode::Deadline(deadline),
     }
+}
+
+fn port_wait(caller: &Task, port: &PortReference, args: [u64; 5]) -> Result<Return, CallError> {
+    let capacity = usize::try_from(args[1]).map_err(|_| Error::InvalidArgument)?;
+    if capacity == 0 || capacity > crate::ipc::MAX_PORT_PACKETS {
+        return Err(Error::InvalidArgument.into());
+    }
+    let output = caller.pin_user_memory(
+        args[0] as usize,
+        capacity * abi::ipc::PortPacket::SIZE,
+        true,
+    )?;
+    let mut batch = [abi::ipc::PortPacket::default(); 32];
+    let first = batch.len().min(capacity);
+    let mut written = port.wait_with(&mut batch[..first], mode(args[2]))?;
+    for (index, packet) in batch[..written].iter().enumerate() {
+        output.write(index * abi::ipc::PortPacket::SIZE, &packet.encode())?;
+    }
+    while written < capacity {
+        let next = batch.len().min(capacity - written);
+        let Ok(count) = port.wait_with(&mut batch[..next], WaitMode::NonBlocking) else {
+            break;
+        };
+        for (index, packet) in batch[..count].iter().enumerate() {
+            output.write(
+                (written + index) * abi::ipc::PortPacket::SIZE,
+                &packet.encode(),
+            )?;
+        }
+        written += count;
+        if count < next {
+            break;
+        }
+    }
+    Ok(Return::success([written as u64, 0]))
 }
 
 pub(super) fn wait_many(caller: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {

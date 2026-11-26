@@ -42,12 +42,12 @@ Object-specific methods start at 16 and reuse numbers by type.
 
 | Type | Operations and queries |
 |---|---|
-| Task | Allocate page frames, map, reserve, and query addresses, read or write target memory, create Task, Thread, Channel, Event, Timer, install handles, set Traps, terminate, and query lifecycle |
+| Task | Allocate page frames, map, reserve, and query addresses, read or write target memory, create Task, Thread, Channel, Event, Port, Timer, install handles, set Traps, terminate, and query lifecycle |
 | Thread | Start, terminate, yield, multi-object wait, lifecycle and execution queries, user state setup, interrupt, scheduling parameters |
 | FrameAllocation | Size, read, and write |
 | Channel | Send, receive, synchronous call, start asynchronous call |
 | Call, Reply | Receive result, cancel call, send one-shot reply |
-| Event, Timer | Merged bit notification, set or cancel deadline |
+| Event, Port, Timer | Merged bit notification, keyed event packet binding and dequeue, set or cancel deadline |
 | DeviceSet | Enumerate, describe, read fields, grant device groups |
 | Device | Map, unmap, bind interrupt, unbind, acknowledge, revoke, create DMA object |
 | DmaDomain | Status, map, unmap, enable, quiesce, and revoke |

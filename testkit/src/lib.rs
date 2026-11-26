@@ -80,3 +80,20 @@ fn run_thread(entry: kernel::thread::ThreadEntry) {
         kernel::hardware::cpu().idle_until_interrupt();
     }
 }
+
+pub(crate) fn resource_snapshot() -> [usize; 12] {
+    [
+        kernel::ipc::active_channels(),
+        kernel::ipc::queued_messages(),
+        kernel::ipc::active_events(),
+        kernel::ipc::active_ports(),
+        kernel::ipc::active_timers(),
+        kernel::ipc::active_replies(),
+        kernel::ipc::active_selections(),
+        kernel::device::active_grant_tokens(),
+        kernel::task::registered_tasks(),
+        kernel::task::allocated_task_records() as usize,
+        kernel::task::allocated_task_resources() as usize,
+        kernel::thread::allocated_threads(),
+    ]
+}

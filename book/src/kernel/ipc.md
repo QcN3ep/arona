@@ -66,14 +66,20 @@ For how Event, Timer, and thread waits relate in time, see [Time and Timers](tim
 |---|---|
 | Channel | `READABLE`, `WRITABLE`, `PEER_CLOSED` |
 | Event | Pending bits specified by the caller |
+| Port, TrapPort | `READABLE` while queued items remain |
 | Task, Thread | Exit |
 | Call | A result or an end state is available |
 
 The same underlying source may appear only once in a single selection.
 The implementation first resolves object references, checks for duplicates by sorting on stable identity, and then registers observers.
-The duplicate check in this step has `O(n log n)` complexity.
+The duplicate check in this step has `O(n log n)` complexity, and small selections stay on the stack without heap allocation.
 Long lists set scheduling checkpoints in batches, and critical operations on a single object are protected by `InterruptGuard`.
 
 Registration and wakeup are connected through a wait generation and a single completion result.
 When the result is ready, the deadline expires, the object is closed, or the current thread exits, the wait registration is removed along the cleanup path.
 When several threads wait on the same channel, they can all observe the readable state; actual receives compete for messages according to queue state, and a poll that gets no message returns `WouldBlock`.
+
+## Event Ports
+
+A `Port` maintains persistent or one-shot (`PORT_ONCE`) observer bindings keyed by nonzero `u64` identifiers alongside user-submitted `QUEUE` packets.
+Binding samples initial readiness immediately, consumes matching `Event` bits, and coalesces repeated signals per key into a single `PortPacket` until `WAIT` dequeues a batch or `UNBIND` removes the key.

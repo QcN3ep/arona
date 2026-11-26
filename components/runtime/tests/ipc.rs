@@ -22,6 +22,11 @@ pub fn run() {
     calls();
     cancelled_calls();
     call_backpressure();
+    ports();
+    wait_channels();
+}
+
+fn wait_channels() {
     let rights = Rights::READ_WRITE | Rights::WAIT;
     let mut senders = Vec::new();
     let mut receivers = Vec::new();
@@ -232,5 +237,144 @@ fn call_backpressure() {
     assert_eq!(
         pending.try_receive().unwrap_err(),
         Error::Kernel(KernelError::ServerGone)
+    );
+}
+
+fn ports() {
+    let port = process::task()
+        .port(runtime::ObjectType::Port.supported_rights())
+        .unwrap();
+    let event = process::task()
+        .event(Rights::WAIT | Rights::SIGNAL)
+        .unwrap();
+    let mut packets = [ipc::PortPacket::default(); 4];
+    assert_eq!(
+        port.wait(&mut packets, WaitMode::Poll),
+        Err(Error::Kernel(KernelError::WouldBlock))
+    );
+    port.bind(&event, 11, 0b111, false).unwrap();
+    event.signal(0b001).unwrap();
+    event.signal(0b100).unwrap();
+    port.queue(22, 9).unwrap();
+    let count = port.wait(&mut packets, WaitMode::Poll).unwrap();
+    assert_eq!(
+        &packets[..count],
+        &[
+            ipc::PortPacket {
+                key: 11,
+                signals: 0b101
+            },
+            ipc::PortPacket {
+                key: 22,
+                signals: 9
+            },
+        ]
+    );
+    let rights = Rights::READ_WRITE | Rights::WAIT;
+    let (client, server) = process::task().channel(rights, rights).unwrap();
+    let call = client
+        .start_call(&mut Message::new(7, &[19]).unwrap())
+        .unwrap();
+    port.bind(&call, 33, ipc::READABLE, true).unwrap();
+    let worker = thread::spawn(move || {
+        let mut request = server.receive(WaitMode::Forever).unwrap();
+        let reply = request.take_reply().unwrap();
+        reply
+            .send(&mut Message::new(8, request.words()).unwrap())
+            .unwrap();
+    })
+    .unwrap();
+    let count = port.wait(&mut packets[..1], WaitMode::Forever).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        packets[0],
+        ipc::PortPacket {
+            key: 33,
+            signals: ipc::READABLE
+        }
+    );
+    assert_eq!(call.try_receive().unwrap().words(), &[19]);
+    assert_eq!(
+        port.unbind(33),
+        Err(Error::Kernel(KernelError::InvalidState))
+    );
+    port.unbind(11).unwrap();
+    worker.join().unwrap();
+    port_batches_and_closure(&port, &event);
+}
+
+fn port_batches_and_closure(
+    port: &runtime::Handle<runtime::Port>,
+    first: &runtime::Handle<runtime::Event>,
+) {
+    let replacement = process::task()
+        .event(Rights::WAIT | Rights::SIGNAL)
+        .unwrap();
+    port.bind(first, 11, 0b01, false).unwrap();
+    port.bind(&replacement, 11, 0b10, false).unwrap();
+    first.signal(0b01).unwrap();
+    let mut small = [ipc::PortPacket::default(); 2];
+    assert_eq!(
+        port.wait(&mut small, WaitMode::Poll),
+        Err(Error::Kernel(KernelError::WouldBlock))
+    );
+    replacement.signal(0b10).unwrap();
+    assert_eq!(port.wait(&mut small, WaitMode::Poll).unwrap(), 1);
+    assert_eq!(
+        small[0],
+        ipc::PortPacket {
+            key: 11,
+            signals: 0b10
+        }
+    );
+    port.unbind(11).unwrap();
+
+    for key in 1..=40u64 {
+        port.queue(key, key).unwrap();
+    }
+    let mut batch = [ipc::PortPacket::default(); 40];
+    assert_eq!(port.wait(&mut batch, WaitMode::Poll).unwrap(), 40);
+    for (index, packet) in batch.iter().enumerate() {
+        let key = (index + 1) as u64;
+        assert_eq!(*packet, ipc::PortPacket { key, signals: key });
+    }
+    assert_eq!(
+        port.wait(
+            &mut small,
+            WaitMode::Until(thread::now_ns().unwrap() + 1_000_000),
+        ),
+        Err(Error::Kernel(KernelError::TimedOut))
+    );
+
+    let shared = Arc::new(
+        process::task()
+            .port(runtime::ObjectType::Port.supported_rights())
+            .unwrap(),
+    );
+    let rights = Rights::READ_WRITE | Rights::WAIT;
+    let (sender, receiver) = process::task().channel(rights, rights).unwrap();
+    shared.bind(&receiver, 44, ipc::PEER_CLOSED, true).unwrap();
+    let entered = Arc::new(runtime::sync::Semaphore::new(0));
+    let ready = Arc::clone(&entered);
+    let waiter_port = Arc::clone(&shared);
+    let waiter = thread::spawn(move || {
+        ready.post().unwrap();
+        let mut out = [ipc::PortPacket::default(); 1];
+        let count = waiter_port.wait(&mut out, WaitMode::Forever)?;
+        Ok::<_, Error>((count, out[0]))
+    })
+    .unwrap();
+    entered.wait(WaitMode::Forever).unwrap();
+    thread::yield_now().unwrap();
+    drop(sender);
+    assert_eq!(
+        waiter.join().unwrap(),
+        Ok((
+            1,
+            ipc::PortPacket {
+                key: 44,
+                signals: ipc::PEER_CLOSED,
+            }
+        ))
     );
 }

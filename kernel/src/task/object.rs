@@ -5,8 +5,8 @@ use crate::{
     device::dma::DmaDomain,
     device::{Device, DeviceReference, DeviceSet},
     ipc::{
-        Call, CallReference, Channel, ChannelReference, Event, EventReference, Reply,
-        ReplyReference, Timer, TimerReference,
+        Call, CallReference, Channel, ChannelReference, Event, EventReference, Port, PortReference,
+        Reply, ReplyReference, Timer, TimerReference,
     },
     logger::KernelLog,
     memory::{self, HeapArc},
@@ -121,7 +121,13 @@ macro_rules! referenced_payload {
         }
     )* };
 }
-referenced_payload!(Channel => ChannelReference, Event => EventReference, Timer => TimerReference, TrapPort => TrapPortReference);
+referenced_payload!(
+    Channel => ChannelReference,
+    Event => EventReference,
+    Port => PortReference,
+    Timer => TimerReference,
+    TrapPort => TrapPortReference
+);
 
 impl ObjectPayload for Reply {
     type Reference = ReplyReference;

@@ -5,6 +5,7 @@
 mod call;
 mod channel;
 mod event;
+mod port;
 mod reply;
 mod timer;
 pub(crate) mod wait;
@@ -16,6 +17,8 @@ pub use channel::{
     queued_messages,
 };
 pub use event::{Event, EventError, EventReference, active_events};
+pub(crate) use port::MAX_PORT_PACKETS;
+pub use port::{Port, PortError, PortReference, active_ports};
 pub use reply::{Reply, ReplyReference, active_replies};
 pub use timer::{Timer, TimerError, TimerReference, active_timers};
 pub(crate) use wait::WaitMode;
