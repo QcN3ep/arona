@@ -17,8 +17,7 @@ macro_rules! objects {
             Device = 9 => [DUPLICATE, TRANSFER, READ, MAP, DEVICE_CONTROL, IRQ_ACK, REVOKE];
             KernelLog = 10 => [DUPLICATE, TRANSFER, READ];
             DmaDomain = 11 => [DUPLICATE, TRANSFER, READ, DMA_MAP, DEVICE_CONTROL, REVOKE];
-            TrapPort = 12 => [DUPLICATE, TRANSFER, WAIT, READ];
-            TrapContinuation = 13 => [TRANSFER, READ, SET_STATE];
+            TrapPort = 12 => [DUPLICATE, TRANSFER, WAIT, READ, SET_STATE];
             Call = 14 => [WAIT, READ, WRITE];
             Clock = 15 => [DUPLICATE, TRANSFER, READ];
             SystemInfo = 16 => [DUPLICATE, TRANSFER, READ];

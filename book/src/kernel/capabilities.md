@@ -22,8 +22,7 @@ The ABI's type enumerations, along with the kernel's object and reference types,
 | `Device` | Device group authorization |
 | `KernelLog` | Entry point for reading kernel logs |
 | `DmaDomain` | DMA mappings and start/stop state for a device |
-| `TrapPort` | Receiving end for forwarded execution events |
-| `TrapContinuation` | Permission to resume a suspended execution |
+| `TrapPort` | Receiving and resumption endpoint for forwarded execution events |
 | `Call` | Result and cancellation entry point for an asynchronous call |
 | `Clock` | Direct reads of the monotonic deadline timebase |
 | `SystemInfo` | Global physical memory and scheduler measurements |

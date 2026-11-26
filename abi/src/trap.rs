@@ -48,6 +48,40 @@ impl TrapInfo {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrapFrame {
+    pub token: u64,
+    pub info: TrapInfo,
+    pub general: crate::register::General,
+}
+
+impl TrapFrame {
+    pub const SIZE: usize = 8 + TrapInfo::SIZE + crate::register::General::SIZE;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.token.to_le_bytes());
+        bytes[8..8 + TrapInfo::SIZE].copy_from_slice(&self.info.encode());
+        bytes[8 + TrapInfo::SIZE..].copy_from_slice(&self.general.encode());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+        let token = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if token == 0 {
+            return None;
+        }
+        let info = TrapInfo::decode(bytes[8..8 + TrapInfo::SIZE].try_into().unwrap())?;
+        let general =
+            crate::register::General::decode(bytes[8 + TrapInfo::SIZE..].try_into().unwrap());
+        Some(Self {
+            token,
+            info,
+            general,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum FaultAccess {

@@ -77,6 +77,7 @@ impl From<crate::trap::port::ForwardError> for Error {
         match error {
             ForwardError::Closed => Self::Closed,
             ForwardError::WouldBlock => Self::WouldBlock,
+            ForwardError::TimedOut => Self::TimedOut,
             ForwardError::InvalidState => Self::InvalidState,
             ForwardError::Memory(error) => error.into(),
             ForwardError::Thread(error) => error.into(),

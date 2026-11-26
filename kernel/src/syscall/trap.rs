@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+//! Syscall dispatch for trap port creation, binding, delivery, and resumption.
+
 use super::error::CallError;
 use crate::{
     task::{Object, ObjectReference, Task},
-    trap::port::{TrapContinuationReference, TrapPortReference},
+    trap::port::TrapPortReference,
 };
-use abi::{Error, Handle, ObjectType, Rights, method, trap::TrapInfo};
+use abi::{
+    Error, Handle, ObjectType, Return, Rights, method,
+    register::{General, Write},
+    trap::TrapFrame,
+};
 
 pub(super) fn task(
     caller: &Task,
@@ -40,37 +46,89 @@ pub(super) fn task(
     }
 }
 
-pub(super) fn receive(
+pub(super) fn invoke(
     caller: &Task,
     port: &TrapPortReference,
-    args: [u64; 5],
-) -> Result<[u64; 2], CallError> {
-    let delivery = port.try_receive()?;
-    let output = caller.pin_user_memory(args[0] as usize, TrapInfo::SIZE, true)?;
-    let rights = Rights::READ | Rights::SET_STATE | Rights::TRANSFER;
-    let [handle] = super::object::create(caller, [rights], || {
-        output.write(0, &delivery.info().encode())?;
-        Ok([Object::TrapContinuation(delivery.commit())])
-    })?;
-    Ok([handle.raw(), TrapInfo::SIZE as u64])
-}
-
-pub(super) fn continuation(
-    caller: &Task,
-    target: &TrapContinuationReference,
     method: u64,
     args: [u64; 5],
-) -> Result<[u64; 2], CallError> {
+) -> Result<Return, CallError> {
     match method {
-        method::trap_continuation::RESUME => {
-            super::register::apply(
-                caller,
-                args,
-                |group| target.register_size(group),
-                |groups| target.resume_registers(groups),
-            )?;
-            Ok([0; 2])
+        method::trap_port::RECEIVE => {
+            let output = caller.pin_user_memory(args[0] as usize, TrapFrame::SIZE, true)?;
+            let delivery = port.receive(super::ipc::mode(args[1]))?;
+            output.write(0, &delivery.frame().encode())?;
+            delivery.commit();
+            Ok(Return::success([TrapFrame::SIZE as u64, 0]))
+        }
+        method::trap_port::RESUME => {
+            let token = args[0];
+            if args[1] != 0 {
+                if args[2] != 0 || args[3] != 0 {
+                    return Err(Error::InvalidArgument.into());
+                }
+                resume_general(caller, port, token, args[1])?;
+            } else {
+                super::register::apply(
+                    caller,
+                    [args[2], args[3], 0, 0, 0],
+                    |group| port.register_size(token, group),
+                    |groups| port.resume_registers(token, groups),
+                )?;
+            }
+            Ok(Return::success([0; 2]))
+        }
+        method::trap_port::RESUME_WAIT => resume_wait(caller, port, args),
+        method::trap_port::DROP => {
+            port.cancel(args[0])?;
+            Ok(Return::success([0; 2]))
         }
         _ => Err(Error::Unsupported.into()),
     }
+}
+
+fn resume_wait(
+    caller: &Task,
+    port: &TrapPortReference,
+    args: [u64; 5],
+) -> Result<Return, CallError> {
+    let output = caller.pin_user_memory(args[2] as usize, TrapFrame::SIZE, true)?;
+    if args[1] != 0 {
+        resume_general(caller, port, args[0], args[1])?;
+    } else {
+        port.resume_registers(args[0], &[])?;
+    }
+    match port.receive(super::ipc::mode(args[3])) {
+        Ok(delivery) => {
+            if let Err(error) = output.write(0, &delivery.frame().encode()) {
+                let failure = CallError::from(crate::memory::UserMemoryError(error));
+                return Ok(Return::failure(failure.code, [0, 1]));
+            }
+            delivery.commit();
+            Ok(Return::success([TrapFrame::SIZE as u64, 1]))
+        }
+        Err(error) => {
+            let failure = CallError::from(error);
+            Ok(Return::failure(failure.code, [0, 1]))
+        }
+    }
+}
+
+fn resume_general(
+    caller: &Task,
+    port: &TrapPortReference,
+    token: u64,
+    address: u64,
+) -> Result<(), CallError> {
+    let mut bytes = [0; General::SIZE];
+    caller
+        .pin_user_memory(address as usize, General::SIZE, false)?
+        .read(0, &mut bytes)?;
+    port.resume_registers(
+        token,
+        &[Write {
+            group: abi::register::GENERAL,
+            bytes: &bytes,
+        }],
+    )?;
+    Ok(())
 }

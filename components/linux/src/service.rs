@@ -59,7 +59,7 @@ pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
         shm: Rc::new(RefCell::new(crate::shm::Table::new())),
         mappings: Rc::default(),
     };
-    let port = alloc::rc::Rc::new(task.trap_port(Rights::READ | Rights::WAIT)?);
+    let port = alloc::rc::Rc::new(task.trap_port(Rights::READ | Rights::WAIT | Rights::SET_STATE)?);
     reply.send(&mut Message::new(0, &[])?)?;
     let mut guests = Guests {
         loading: Vec::new(),

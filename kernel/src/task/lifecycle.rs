@@ -1103,12 +1103,15 @@ impl Drop for TaskResources {
 pub(crate) fn thread_exited(thread: &Thread, status: usize) {
     let _interrupts = InterruptGuard::new();
     if let Some(task) = thread.task() {
-        let empty = {
+        let (empty, trap_port) = {
             let mut guard = task.0.resources.lock();
             let resources = guard.as_mut().expect("missing thread task");
             resources.remove_thread(thread);
-            resources.threads.is_none()
+            (resources.threads.is_none(), resources.trap.clone())
         };
+        if let Some(port) = trap_port {
+            port.remove_thread(thread);
+        }
         if empty && task.state() == TaskState::Active {
             TASKS
                 .lock()

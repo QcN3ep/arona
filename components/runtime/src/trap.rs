@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 pub use crate::register::UserState;
-use crate::{
-    Error, Handle, Rights, Task, Thread, TrapContinuation, TrapPort,
-    ipc::{self, WaitItem, WaitMode},
-};
-use abi::method;
+use crate::{Error, Handle, Rights, Task, Thread, TrapPort, call, ipc::WaitMode};
 pub use abi::trap::{ExceptionClass, TrapInfo};
+use abi::{method, trap::TrapFrame};
 
 #[derive(Debug)]
 pub struct Trap {
     pub info: TrapInfo,
-    continuation: Handle<TrapContinuation>,
+    general: abi::register::General,
+    port: abi::Handle,
+    token: u64,
 }
 
 impl Handle<Task> {
@@ -78,80 +77,150 @@ impl Handle<Thread> {
 
 impl Handle<TrapPort> {
     pub fn receive(&self, mode: WaitMode) -> Result<Trap, Error> {
-        mode.validate()?;
-        loop {
-            let mut bytes = [0; TrapInfo::SIZE];
-            // SAFETY: The output buffer remains exclusively borrowed until the call returns.
-            let result = unsafe {
-                self.borrow().invoke(
-                    method::trap_port::RECEIVE,
-                    [bytes.as_mut_ptr() as u64, 0, 0, 0, 0],
-                )
-            };
-            match result {
-                Ok([raw, length]) => {
-                    // SAFETY: A successful RECEIVE must deliver an exclusive TrapContinuation handle.
-                    let continuation = unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) };
-                    if length != TrapInfo::SIZE as u64 {
-                        return Err(Error::Protocol);
-                    }
-                    return Ok(Trap {
-                        info: TrapInfo::decode(&bytes).ok_or(Error::Protocol)?,
-                        continuation,
-                    });
-                }
-                Err(Error::Kernel(abi::Error::WouldBlock)) if !matches!(mode, WaitMode::Poll) => {
-                    ipc::wait_many(&[WaitItem::new(self, ipc::READABLE)], mode)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        receive_raw(self.borrow().raw(), mode)
     }
 }
 
-impl Trap {
-    pub fn general_state(&self) -> Result<UserState, Error> {
-        crate::register::state(
-            self.continuation.borrow(),
-            abi::info::trap_continuation::REGISTERS,
-            false,
+fn receive_raw(port: abi::Handle, mode: WaitMode) -> Result<Trap, Error> {
+    let deadline = mode.raw()?;
+    let mut bytes = [0; TrapFrame::SIZE];
+    // SAFETY: The output buffer remains exclusively borrowed until the call returns.
+    let [length, _] = unsafe {
+        call::invoke(
+            port,
+            method::trap_port::RECEIVE,
+            [bytes.as_mut_ptr() as u64, deadline, 0, 0, 0],
         )
+    }?;
+    decode_trap(port, length, &bytes)
+}
+
+fn decode_trap(
+    port: abi::Handle,
+    length: u64,
+    bytes: &[u8; TrapFrame::SIZE],
+) -> Result<Trap, Error> {
+    if length != TrapFrame::SIZE as u64 {
+        return Err(Error::Protocol);
+    }
+    let frame = TrapFrame::decode(bytes).ok_or(Error::Protocol)?;
+    Ok(Trap {
+        info: frame.info,
+        general: frame.general,
+        port,
+        token: frame.token,
+    })
+}
+
+impl Trap {
+    pub fn is_pending(&self) -> bool {
+        self.token != 0
+    }
+    pub fn general_state(&self) -> Result<UserState, Error> {
+        if self.token == 0 {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
+        Ok(UserState::from_general(self.general.clone()))
     }
     pub fn state(&self) -> Result<UserState, Error> {
-        crate::register::state(
-            self.continuation.borrow(),
-            abi::info::trap_continuation::REGISTERS,
-            true,
-        )
+        let mut state = self.general_state()?;
+        state.floating = Some(crate::register::read_trap_floating(self.port, self.token)?);
+        Ok(state)
     }
     pub fn load_floating(&self, state: &mut UserState) -> Result<(), Error> {
+        if self.token == 0 {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
         if state.floating.is_none() {
-            state.floating = Some(crate::register::read_floating(
-                self.continuation.borrow(),
-                abi::info::trap_continuation::REGISTERS,
-            )?);
+            state.floating = Some(crate::register::read_trap_floating(self.port, self.token)?);
         }
         Ok(())
     }
-    pub fn resume_registers(
-        self,
-        groups: &[crate::register::Write<'_>],
-    ) -> Result<(), (Error, Self)> {
-        self.apply_registers(groups).map_err(|error| (error, self))
+    pub fn resume_registers(&mut self, groups: &[crate::register::Write<'_>]) -> Result<(), Error> {
+        if self.token == 0 {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
+        self.apply_registers(groups)?;
+        self.token = 0;
+        Ok(())
     }
-    pub fn resume(self, state: &UserState) -> Result<(), (Error, Self)> {
-        let result = crate::register::float_size()
-            .and_then(|size| state.with_groups(size, |groups| self.apply_registers(groups))?);
-        result.map_err(|error| (error, self))
+    pub fn resume(&mut self, state: &UserState) -> Result<(), Error> {
+        if self.token == 0 {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
+        if state.floating.is_none() {
+            self.apply_general(&state.general())?;
+        } else {
+            let size = crate::register::float_size()?;
+            state.with_groups(size, |groups| self.apply_registers(groups))??;
+        }
+        self.token = 0;
+        Ok(())
+    }
+
+    pub fn resume_and_wait(&mut self, state: &UserState, mode: WaitMode) -> Result<Self, Error> {
+        if self.token == 0 {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
+        let deadline = mode.raw()?;
+        if state.floating.is_some() {
+            let port = self.port;
+            self.resume(state)?;
+            return receive_raw(port, mode);
+        }
+        let general = state.general().encode();
+        let mut output = [0; TrapFrame::SIZE];
+        // SAFETY: The input general buffer remains borrowed and output remains exclusively borrowed for the call.
+        let result = unsafe {
+            call::invoke_return(
+                self.port,
+                method::trap_port::RESUME_WAIT,
+                [
+                    self.token,
+                    general.as_ptr() as u64,
+                    output.as_mut_ptr() as u64,
+                    deadline,
+                    0,
+                ],
+            )
+        };
+        match call::check(result) {
+            Ok([length, _]) => {
+                self.token = 0;
+                decode_trap(self.port, length, &output)
+            }
+            Err(error) => {
+                if result.values[1] != 0 {
+                    self.token = 0;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn apply_general(&self, general: &abi::register::General) -> Result<(), Error> {
+        let bytes = general.encode();
+        // SAFETY: The general register buffer remains borrowed until the call returns.
+        unsafe {
+            call::invoke(
+                self.port,
+                method::trap_port::RESUME,
+                [self.token, bytes.as_ptr() as u64, 0, 0, 0],
+            )
+        }?;
+        Ok(())
     }
 
     fn apply_registers(&self, groups: &[crate::register::Write<'_>]) -> Result<(), Error> {
         let records = crate::register::requests(groups)?;
         // SAFETY: The request records and the register slices they reference remain borrowed until the call returns.
         unsafe {
-            self.continuation.borrow().invoke(
-                method::trap_continuation::RESUME,
+            call::invoke(
+                self.port,
+                method::trap_port::RESUME,
                 [
+                    self.token,
+                    0,
                     if records.is_empty() {
                         0
                     } else {
@@ -159,11 +228,20 @@ impl Trap {
                     },
                     records.len() as u64,
                     0,
-                    0,
-                    0,
                 ],
             )
         }?;
         Ok(())
+    }
+}
+
+impl Drop for Trap {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            // SAFETY: DROP takes only a scalar token, with no buffer arguments.
+            let _ = unsafe {
+                call::invoke(self.port, method::trap_port::DROP, [self.token, 0, 0, 0, 0])
+            };
+        }
     }
 }

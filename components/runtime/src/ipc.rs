@@ -17,11 +17,7 @@ pub enum WaitMode {
     Until(u64),
 }
 impl WaitMode {
-    pub(crate) fn validate(self) -> Result<(), Error> {
-        self.raw().map(|_| ())
-    }
-
-    fn raw(self) -> Result<u64, Error> {
+    pub(crate) fn raw(self) -> Result<u64, Error> {
         match self {
             Self::Poll => Ok(0),
             Self::Forever => Ok(u64::MAX),

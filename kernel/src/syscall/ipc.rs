@@ -208,7 +208,7 @@ fn write_message(
         .map_err(|_| crate::ipc::ChannelError::InvalidMessage)?;
     Ok(output.write(0, &bytes)?)
 }
-fn mode(deadline: u64) -> WaitMode {
+pub(super) fn mode(deadline: u64) -> WaitMode {
     match deadline {
         0 => WaitMode::NonBlocking,
         u64::MAX => WaitMode::Blocking,

@@ -38,7 +38,7 @@ impl Semaphore {
     ///
     /// A permit committed to this waiter wins a racing timeout or wait error.
     pub fn wait(&self, mode: WaitMode) -> Result<(), Error> {
-        mode.validate()?;
+        let _ = mode.raw()?;
         {
             let mut state = state_lock(&self.state);
             if state.take() {

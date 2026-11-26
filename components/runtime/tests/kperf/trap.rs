@@ -39,7 +39,7 @@ fn roundtrip(perf: &mut Perf, floating: bool) {
     worker.start().unwrap();
     let mut trap = Some(port.receive(WaitMode::Forever).unwrap());
     perf.iter(|| {
-        let current = trap.take().unwrap();
+        let mut current = trap.take().unwrap();
         let state = if floating {
             current.state().unwrap()
         } else {
@@ -47,16 +47,10 @@ fn roundtrip(perf: &mut Perf, floating: bool) {
         };
         if floating {
             current.resume(&state).unwrap();
+            trap = Some(port.receive(WaitMode::Forever).unwrap());
         } else {
-            let bytes = state.general().encode();
-            current
-                .resume_registers(&[runtime::register::Write {
-                    group: abi::register::GENERAL,
-                    bytes: &bytes,
-                }])
-                .unwrap();
+            trap = Some(current.resume_and_wait(&state, WaitMode::Forever).unwrap());
         }
-        trap = Some(port.receive(WaitMode::Forever).unwrap());
     });
     let trap = trap.unwrap();
     assert_eq!(trap.info.kind, runtime::trap::TrapInfo::ILLEGAL_INSTRUCTION);

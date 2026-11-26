@@ -51,7 +51,7 @@ Object-specific methods start at 16 and reuse numbers by type.
 | DeviceSet | Enumerate, describe, read fields, grant device groups |
 | Device | Map, unmap, bind interrupt, unbind, acknowledge, revoke, create DMA object |
 | DmaDomain | Status, map, unmap, enable, quiesce, and revoke |
-| TrapPort, TrapContinuation | Receive event, read user state, resume |
+| TrapPort | Receive event and general registers, query register groups, resume, atomic resume-and-wait, and drop unresumed traps |
 | KernelLog | Read records by cursor, query capacity |
 | Clock, SystemInfo | Query monotonic time or global resource measurements |
 | Entropy | Generate random bytes |

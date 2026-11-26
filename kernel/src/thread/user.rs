@@ -7,7 +7,7 @@ use crate::{
     hardware::{self, cpu::InterruptGuard, execution::RegisterWrite},
     trap::{
         Trap, TrapEvent, TrapOutcome,
-        port::{ForwardError, TrapContinuation, TrapPortReference},
+        port::{Completion, ForwardError, TrapPortReference},
     },
 };
 use abi::trap::TrapInfo;
@@ -208,9 +208,24 @@ impl Thread {
             .user_entry()?
             .pc;
         drop(data);
-        let continuation = TrapContinuation::interrupted(self.clone(), generation, pc)?;
         scheduler::suspend_interrupted(self, generation)?;
-        port.publish(continuation)
+        if let Err(error) = port.publish(
+            self.clone(),
+            generation,
+            TrapInfo {
+                thread: self.id(),
+                kind: TrapInfo::INTERRUPTED,
+                pc: pc as u64,
+                successor: pc as u64,
+                detail: 0,
+                address: 0,
+            },
+            Completion::Interrupted,
+        ) {
+            self.cancel_trap(generation);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn has_trap(&self, generation: u64) -> bool {
@@ -276,19 +291,25 @@ impl Thread {
         if self.has_trap(generation) {
             self.0.data.lock().trapped = None;
             scheduler::terminate(self, FAULT_STATUS);
+            scheduler::reap_terminated();
+            crate::task::reclaim_finished();
         }
     }
 
     fn forward(&self, port: &TrapPortReference, info: TrapInfo) -> Result<(), ForwardError> {
         let wait = prepare_wait()?;
         let generation = wait.generation();
-        let continuation = TrapContinuation::new(self.clone(), generation, info, wait.waker())?;
+        let waker = wait.waker();
         {
             let mut data = self.0.data.lock();
             data.trapped = Some(generation);
             data.interrupted = false;
         }
-        port.publish(continuation)?;
+        if let Err(error) = port.publish(self.clone(), generation, info, Completion::Waiting(waker))
+        {
+            self.0.data.lock().trapped = None;
+            return Err(error);
+        }
         let result = wait.wait();
         self.0.data.lock().trapped = None;
         result.map_err(|error: ThreadError| error.into())

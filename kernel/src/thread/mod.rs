@@ -26,7 +26,7 @@ use crate::{
 pub use scheduler::{current, exit, yield_now};
 pub(crate) use user::handle_trap;
 pub use wait::{Wait, WaitOutcome, Waker, prepare_wait, sleep_until};
-pub(crate) use wait::{finish_task_exit, wait_for_task};
+pub(crate) use wait::{WaiterQueue, finish_task_exit, wait_for_task, wake_one_waiter};
 
 pub const MAX_THREADS: usize = 4096;
 // Debug frames are large, and a system call can nest heap growth and mapping bookkeeping.

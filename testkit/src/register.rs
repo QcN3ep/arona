@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! State comparisons over the real context and continuation register interfaces.
+//! State comparisons over the real context and trap port register interfaces.
 
 use kernel::{
     hardware::{
         self,
         execution::{Context, ExecutionError, UserEntry},
     },
-    trap::port::{ForwardError, TrapContinuationReference},
+    trap::port::{ForwardError, TrapPortReference},
 };
 pub use runtime::register::UserState;
 
@@ -57,18 +57,17 @@ impl ContextState for Context {
     }
 }
 
-pub fn read_continuation(
-    continuation: &TrapContinuationReference,
-) -> Result<UserState, ForwardError> {
-    read_state(|group, output| continuation.read_registers(group, output))
+pub fn read_trap(port: &TrapPortReference, token: u64) -> Result<UserState, ForwardError> {
+    read_state(|group, output| port.read_registers(token, group, output))
 }
 
-pub fn resume_continuation(
-    continuation: &TrapContinuationReference,
+pub fn resume_trap(
+    port: &TrapPortReference,
+    token: u64,
     state: &UserState,
 ) -> Result<(), ForwardError> {
     state
-        .with_groups(float_size(), |groups| continuation.resume_registers(groups))
+        .with_groups(float_size(), |groups| port.resume_registers(token, groups))
         .map_err(|_| ExecutionError::InvalidState)?
 }
 

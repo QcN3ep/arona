@@ -2,9 +2,9 @@
 
 //! Register group access and convenience state for supported native ISAs.
 
-use crate::{BorrowedHandle, Error, Object};
+use crate::Error;
 pub use abi::register::{ScalarFloat, Write};
-use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UserState {
@@ -40,7 +40,7 @@ impl UserState {
             .map(|floating| floating.encode(float_size))
             .transpose()
             .map_err(Error::Kernel)?;
-        let mut groups = arrayvec::ArrayVec::<Write<'_>, 2>::new();
+        let mut groups = ArrayVec::<Write<'_>, 2>::new();
         groups.push(Write {
             group: abi::register::GENERAL,
             bytes: &general,
@@ -72,64 +72,35 @@ pub(crate) fn float_size() -> Result<usize, Error> {
 
 pub(crate) fn requests(
     groups: &[Write<'_>],
-) -> Result<Vec<[u8; abi::register::WriteRequest::SIZE]>, Error> {
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(groups.len())
-        .map_err(|_| Error::Kernel(abi::Error::NoMemory))?;
-    records.extend(groups.iter().map(|group| {
-        abi::register::WriteRequest {
-            group: group.group,
-            address: group.bytes.as_ptr() as u64,
-            length: group.bytes.len() as u64,
-        }
-        .encode()
-    }));
+) -> Result<ArrayVec<[u8; abi::register::WriteRequest::SIZE], 2>, Error> {
+    let mut records = ArrayVec::new();
+    for group in groups {
+        records
+            .try_push(
+                abi::register::WriteRequest {
+                    group: group.group,
+                    address: group.bytes.as_ptr() as u64,
+                    length: group.bytes.len() as u64,
+                }
+                .encode(),
+            )
+            .map_err(|_| Error::Kernel(abi::Error::InvalidArgument))?;
+    }
     Ok(records)
 }
 
-pub(crate) fn state<T: Object>(
-    handle: BorrowedHandle<'_, T>,
-    topic: u64,
-    floating: bool,
-) -> Result<UserState, Error> {
-    let query = abi::register::GENERAL.to_le_bytes();
-    let mut bytes = [0; abi::register::General::SIZE];
-    // SAFETY: The query stays borrowed and the output buffer stays exclusively borrowed for the call.
-    let [written, _] = unsafe {
-        handle.invoke(
-            abi::method::INFO,
-            [
-                topic,
-                query.as_ptr() as u64,
-                query.len() as u64,
-                bytes.as_mut_ptr() as u64,
-                bytes.len() as u64,
-            ],
-        )
-    }?;
-    if written != bytes.len() as u64 {
-        return Err(Error::Protocol);
-    }
-    let mut state = UserState::from_general(abi::register::General::decode(&bytes));
-    if floating {
-        state.floating = Some(read_floating(handle, topic)?);
-    }
-    Ok(state)
-}
-
-pub(crate) fn read_floating<T: Object>(
-    handle: BorrowedHandle<'_, T>,
-    topic: u64,
-) -> Result<ScalarFloat, Error> {
-    let query = abi::register::FLOAT.to_le_bytes();
+pub(crate) fn read_trap_floating(port: abi::Handle, token: u64) -> Result<ScalarFloat, Error> {
+    let mut query = [0; 16];
+    query[..8].copy_from_slice(&token.to_le_bytes());
+    query[8..].copy_from_slice(&abi::register::FLOAT.to_le_bytes());
     let mut bytes = [0; ScalarFloat::LOONGARCH_SIZE];
     // SAFETY: The query stays borrowed and the output buffer stays exclusively borrowed for the call.
     let [written, _] = unsafe {
-        handle.invoke(
+        crate::call::invoke(
+            port,
             abi::method::INFO,
             [
-                topic,
+                abi::info::trap_port::REGISTERS,
                 query.as_ptr() as u64,
                 query.len() as u64,
                 bytes.as_mut_ptr() as u64,

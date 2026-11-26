@@ -148,37 +148,12 @@ fn supervised() {
             Err(Error::Kernel(abi::Error::InvalidArgument))
         ));
     }
-    let trap = port
+    let mut trap = port
         .receive(WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000))
         .unwrap();
     assert_eq!(trap.info.thread, id);
     assert_eq!(trap.info.kind, runtime::trap::TrapInfo::ILLEGAL_INSTRUCTION);
-    let state = trap.state().unwrap();
-    assert_eq!(state.pc, text_range.start);
-    #[cfg(target_arch = "riscv64")]
-    let trap = {
-        let mut invalid = state.clone();
-        invalid.floating.as_mut().unwrap().conditions[0] = 1;
-        let (error, trap) = trap.resume(&invalid).unwrap_err();
-        assert_eq!(error, Error::Kernel(abi::Error::InvalidArgument));
-        assert_eq!(trap.state().unwrap(), state);
-        trap
-    };
-    let mut invalid = state.clone();
-    invalid.pc = usize::MAX;
-    let (_, trap) = trap.resume(&invalid).unwrap_err();
-    assert_eq!(trap.state().unwrap(), state);
-    let mut invalid = state.clone();
-    invalid.registers[12] ^= 73;
-    invalid.floating.as_mut().unwrap().control = u32::MAX;
-    let (_, trap) = trap.resume(&invalid).unwrap_err();
-    assert_eq!(trap.state().unwrap(), state);
-    trap.resume(&state).unwrap();
-    let trap = port
-        .receive(WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000))
-        .unwrap();
-    assert_eq!(trap.info.thread, id);
-    drop(trap);
+    check_trap_resumption(&port, &mut trap, text_range.start, id);
     assert_eq!(
         thread
             .wait(thread::now_ns().unwrap() + 2_000_000_000)
@@ -192,6 +167,65 @@ fn supervised() {
             .unwrap(),
         usize::MAX
     );
+}
+
+fn check_trap_resumption(
+    port: &runtime::Handle<runtime::TrapPort>,
+    trap: &mut runtime::trap::Trap,
+    entry: usize,
+    id: u64,
+) {
+    let state = trap.state().unwrap();
+    assert_eq!(state.pc, entry);
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut invalid = state.clone();
+        invalid.floating.as_mut().unwrap().conditions[0] = 1;
+        assert_eq!(
+            trap.resume(&invalid),
+            Err(Error::Kernel(abi::Error::InvalidArgument))
+        );
+        assert_eq!(trap.state().unwrap(), state);
+    }
+    let mut invalid = state.clone();
+    invalid.floating = None;
+    invalid.pc = usize::MAX;
+    assert!(matches!(
+        trap.resume_and_wait(&invalid, WaitMode::Poll),
+        Err(Error::Kernel(abi::Error::InvalidArgument))
+    ));
+    assert!(trap.is_pending());
+    let mut invalid = state.clone();
+    invalid.registers[12] ^= 73;
+    invalid.floating.as_mut().unwrap().control = u32::MAX;
+    assert_eq!(
+        trap.resume(&invalid),
+        Err(Error::Kernel(abi::Error::InvalidArgument))
+    );
+    trap.resume_registers(&[]).unwrap();
+    assert!(!trap.is_pending());
+    let mut resumed = port
+        .receive(WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000))
+        .unwrap();
+    assert_eq!(resumed.state().unwrap(), state);
+    let mut integer = state;
+    integer.floating = None;
+    assert!(matches!(
+        resumed.resume_and_wait(&integer, WaitMode::Poll),
+        Err(Error::Kernel(abi::Error::WouldBlock))
+    ));
+    assert!(!resumed.is_pending());
+    let mut next = port
+        .receive(WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000))
+        .unwrap();
+    let final_trap = next
+        .resume_and_wait(
+            &integer,
+            WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000),
+        )
+        .unwrap();
+    assert!(!next.is_pending());
+    assert_eq!(final_trap.info.thread, id);
 }
 
 fn remote_memory() {

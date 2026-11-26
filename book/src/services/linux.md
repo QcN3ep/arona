@@ -30,12 +30,12 @@ When a random number session is available, 16 bytes of random data are also gene
 
 ## Traps and Asynchronous Dispatch
 
-When a Linux program traps, the kernel publishes a TrapInfo and a continuation and suspends the calling thread.
-The compatibility service reads the general register group to obtain the Linux system call number and arguments, then dispatches to the corresponding module.
-Fork, clone, and signal delivery also read the scalar floating-point group when preserving the interrupted context.
-On completion, the return value or negative errno is written to the registers, and execution resumes through the continuation.
+When a Linux program traps, the kernel suspends the calling thread and publishes a `TrapFrame` (port token, `TrapInfo`, and inline general registers) to the `TrapPort`.
+The compatibility service inspects the delivered general registers to obtain the Linux system call number and arguments, then dispatches to the corresponding module.
+Fork, clone, and signal delivery query the scalar floating-point group on demand when preserving the interrupted context.
+On completion, the return value or negative errno is written to the registers, and execution resumes through the `TrapPort` using the trap token.
 
-For example, when the Shell waits for a line of terminal input, the continuation for `read` is saved as Pending together with the input request.
+For example, when the Shell waits for a line of terminal input, the delivered `Trap` context for `read` is saved as `Pending` together with the input request.
 After a character arrives on the UART, the service continues this read, writes the data and return value back to the program, and then resumes execution.
 Files, child processes, futexes, and timed waits are also saved as pending operations.
 The main loop continues to handle control requests, Traps from other programs, and suspended operations.

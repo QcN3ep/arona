@@ -2,12 +2,13 @@
 
 //! Object call numbers, parameter counts, and handle rights.
 //!
-//! Methods execute synchronously. Only Channel SEND/RECEIVE/CALL and WAIT_MANY
-//! may block. A deadline is absolute monotonic nanoseconds: zero polls and
-//! u64::MAX waits indefinitely. Waiting thread termination abandons the call.
-//! Unknown methods return Unsupported. Invalid inputs return InvalidArgument,
-//! missing rights return Denied, and invalid lifecycle states return InvalidState.
-//! Errors carry zero values except BufferTooSmall and CALL's submission flag.
+//! Methods execute synchronously. Only Channel SEND/RECEIVE/CALL, TrapPort
+//! RECEIVE/RESUME_WAIT, and WAIT_MANY may block. A deadline is absolute monotonic
+//! nanoseconds: zero polls and u64::MAX waits indefinitely. Waiting thread
+//! termination abandons the call. Unknown methods return Unsupported. Invalid
+//! inputs return InvalidArgument, missing rights return Denied, and invalid
+//! lifecycle states return InvalidState. Errors carry zero values except
+//! BufferTooSmall and CALL/RESUME_WAIT submission flags.
 
 use crate::{ObjectType, Rights};
 
@@ -84,7 +85,7 @@ methods!(task {
     TRAP_PORT = 34 => SET_TRAP (handle_rights);
     /// Binds a created Task to a different Task's port before it owns ports or starts.
     /// Binding is single-use. Forwarded user events suspend the source thread.
-    /// Failed delivery or an abandoned continuation terminates the source thread.
+    /// Failed delivery or a dropped trap terminates the source thread.
     /// Closing the last port owner terminates all Tasks still bound to it.
     SET_TRAP = 35 => SET_TRAP (port_handle);
     /// Compares and exchanges one aligned writable u32, returning [previous, exchanged].
@@ -126,15 +127,20 @@ methods!(thread {
 });
 
 methods!(trap_port {
-    /// Returns `[continuation_handle, 48]` without waiting. WouldBlock leaves the
-    /// queue unchanged. The output holds one TrapInfo record. Failure leaves the
-    /// event queued and publishes no continuation handle.
-    RECEIVE = 16 => READ (output_address);
-});
-methods!(trap_continuation {
-    /// Updates register groups and resumes atomically.
-    /// An empty batch preserves registers. Failure retains the continuation.
-    RESUME = 17 => SET_STATE (groups_address, groups_count);
+    /// Receives one TrapFrame, waiting up to deadline, and returns `[320, 0]`.
+    /// Polling or timing out leaves queued events intact.
+    RECEIVE = 16 => READ (output_address, deadline);
+    /// Updates registers and resumes the delivered trap identified by token.
+    /// A nonzero general_address writes one General record with zero group arguments;
+    /// otherwise groups_address and groups_count supply register::WriteRequest records.
+    /// Failure preserves the delivered trap.
+    RESUME = 17 => SET_STATE (token, general_address, groups_address, groups_count);
+    /// Resumes token (updating General when general_address is nonzero) and waits up
+    /// to deadline for the next TrapFrame, returning `[320, 1]`. Errors report
+    /// whether token was resumed in the second return value.
+    RESUME_WAIT = 18 => READ_SET_STATE (token, general_address, output_address, deadline);
+    /// Cancels an unresumed delivered trap identified by token and terminates its thread.
+    DROP = 19 => READ (token);
 });
 
 methods!(channel {
@@ -259,7 +265,6 @@ pub const fn required_rights(kind: ObjectType, method: u64, topic: u64) -> Optio
             ObjectType::KernelLog => kernel_log::required(method),
             ObjectType::DmaDomain => dma::required(method),
             ObjectType::TrapPort => trap_port::required(method),
-            ObjectType::TrapContinuation => trap_continuation::required(method),
             ObjectType::Entropy => entropy::required(method),
             ObjectType::Clock | ObjectType::SystemInfo => None,
         },
@@ -283,7 +288,6 @@ pub const fn argument_count(kind: ObjectType, method: u64) -> Option<usize> {
             ObjectType::Timer => timer::argument_count(method),
             ObjectType::KernelLog => kernel_log::argument_count(method),
             ObjectType::TrapPort => trap_port::argument_count(method),
-            ObjectType::TrapContinuation => trap_continuation::argument_count(method),
             ObjectType::DeviceSet => device_set::argument_count(method),
             ObjectType::Device => device::argument_count(method),
             ObjectType::DmaDomain => dma::argument_count(method),

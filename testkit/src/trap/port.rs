@@ -44,7 +44,10 @@ fn scenario(_: usize) -> usize {
     let owner = Task::new().unwrap();
     let port = owner.create_trap_port().unwrap();
     let handle = owner
-        .insert(Object::TrapPort(port.clone()), Rights::READ | Rights::WAIT)
+        .insert(
+            Object::TrapPort(port.clone()),
+            Rights::READ | Rights::WAIT | Rights::SET_STATE,
+        )
         .unwrap();
     let child = owner.create_child().unwrap();
     child.bind_trap(&port).unwrap();
@@ -55,12 +58,12 @@ fn scenario(_: usize) -> usize {
     assert_eq!(user.state(), ThreadState::Blocked);
     let interrupted = port.try_receive().unwrap();
     assert_eq!(interrupted.info().kind, abi::trap::TrapInfo::INTERRUPTED);
-    let continuation = interrupted.commit();
-    let initial = crate::register::read_continuation(&continuation.reference()).unwrap();
+    assert_eq!(interrupted.frame().general.pc, pc as u64);
+    let token = interrupted.commit();
+    let initial = crate::register::read_trap(&port, token).unwrap();
     assert_eq!(initial.pc, pc);
     let stack = crate::register::state_entry(&initial).stack_pointer;
-    crate::register::resume_continuation(&continuation.reference(), &initial).unwrap();
-    drop(continuation);
+    crate::register::resume_trap(&port, token, &initial).unwrap();
     forward_syscalls(&owner, &child, &user, &port, handle);
     owner
         .wait_many(&[WaitItem {
@@ -71,7 +74,9 @@ fn scenario(_: usize) -> usize {
     let fault = port.try_receive().unwrap();
     assert_eq!(fault.info().kind, abi::trap::TrapInfo::PAGE_FAULT);
     assert_eq!(fault.info().address, (stack - 8) as u64);
-    drop(fault.commit());
+    let fault_token = fault.commit();
+    port.cancel(fault_token).unwrap();
+    assert_eq!(port.cancel(fault_token), Err(ForwardError::InvalidState));
     assert_eq!(user.wait().unwrap(), usize::MAX);
     assert_eq!(child.state(), TaskState::Dead(usize::MAX));
     owner.close(handle).unwrap();
@@ -160,16 +165,12 @@ fn forward_syscalls(
         assert_eq!(info.kind, abi::trap::TrapInfo::SYSCALL);
         drop(delivery);
         assert_eq!(owner.try_wait_many(&items).unwrap(), ready);
-        let continuation = port.try_receive().unwrap().commit();
-        let reference = continuation.reference();
-        let mut state = crate::register::read_continuation(&reference).unwrap();
+        let token = port.try_receive().unwrap().commit();
+        let mut state = crate::register::read_trap(port, token).unwrap();
         let mut invalid = state.clone();
         invalid.pc = usize::MAX;
-        assert!(crate::register::resume_continuation(&reference, &invalid).is_err());
-        assert_eq!(
-            crate::register::read_continuation(&reference).unwrap(),
-            state
-        );
+        assert!(crate::register::resume_trap(port, token, &invalid).is_err());
+        assert_eq!(crate::register::read_trap(port, token).unwrap(), state);
         state.pc = info.successor as usize;
         RETURN.get().unwrap()(&mut state, [0, 73, remaining]);
         if remaining == 1 {
@@ -181,12 +182,11 @@ fn forward_syscalls(
                 })
                 .unwrap();
         }
-        crate::register::resume_continuation(&reference, &state).unwrap();
+        crate::register::resume_trap(port, token, &state).unwrap();
         assert_eq!(
-            crate::register::resume_continuation(&reference, &state),
+            crate::register::resume_trap(port, token, &state),
             Err(ForwardError::InvalidState)
         );
-        drop(continuation);
         thread::yield_now().unwrap();
     }
 }
@@ -209,7 +209,7 @@ fn queue_readiness(owner: &Task) {
         user
     });
     assert_eq!(owner.try_wait_many(&items).unwrap().ready, 1);
-    let first = port.try_receive().unwrap();
+    let first = port.try_receive().unwrap().commit();
     assert_eq!(owner.try_wait_many(&items).unwrap().ready, 1);
     let second = port.try_receive().unwrap();
     assert_eq!(
@@ -218,7 +218,7 @@ fn queue_readiness(owner: &Task) {
     );
     drop(second);
     assert_eq!(owner.try_wait_many(&items).unwrap().ready, 1);
-    let second = port.try_receive().unwrap();
+    let second = port.try_receive().unwrap().commit();
     assert_eq!(
         owner.try_wait_many(&items),
         Err(TaskError::Wait(WaitManyError::WouldBlock))
@@ -226,8 +226,8 @@ fn queue_readiness(owner: &Task) {
     for child in &children {
         child.terminate(0);
     }
-    drop(first.commit());
-    drop(second.commit());
+    port.cancel(first).unwrap();
+    port.cancel(second).unwrap();
     for user in users {
         assert_eq!(user.wait().unwrap(), 0);
     }
@@ -256,6 +256,34 @@ fn queue_readiness(owner: &Task) {
     drop(port);
     assert_eq!(waiter.wait().unwrap(), 0);
     WAITING.lock().take();
+    cancel_unexecuted_trap(owner);
+}
+
+fn cancel_unexecuted_trap(owner: &Task) {
+    let port = owner.create_trap_port().unwrap();
+    let child = owner.create_child().unwrap();
+    child.bind_trap(&port).unwrap();
+    let before_threads = thread::allocated_threads();
+    let (user, _) = create_user(&child);
+    user.start().unwrap();
+    user.interrupt().unwrap();
+    let token = port.try_receive().unwrap().commit();
+    port.cancel(token).unwrap();
+    assert_eq!(user.state(), ThreadState::Dead(usize::MAX));
+    assert_eq!(child.state(), TaskState::Dead(usize::MAX));
+    drop(user);
+    assert_eq!(thread::allocated_threads(), before_threads);
+
+    let child = owner.create_child().unwrap();
+    child.bind_trap(&port).unwrap();
+    let (user, _) = create_user(&child);
+    user.start().unwrap();
+    user.interrupt().unwrap();
+    let token = port.try_receive().unwrap().commit();
+    drop(user);
+    child.terminate(0);
+    assert_eq!(thread::allocated_threads(), before_threads);
+    port.cancel(token).unwrap();
 }
 
 fn close_ports(owner: &Task) {

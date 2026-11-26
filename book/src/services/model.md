@@ -49,7 +49,7 @@ These messages are handed over through the native ABI's channels, page frames, a
 CALL leaves the initiating thread waiting on a single request.
 When a service handles multiple sources at the same time, it uses START_CALL to save pending objects and then waits together with control channels, device events, and exit notifications.
 
-For example, when a program waits for file or terminal input, the Linux service saves the continuation and the pending operation and continues handling Traps from other programs.
+For example, when a program waits for file or terminal input, the Linux service saves the delivered `Trap` and the pending operation and continues handling Traps from other programs.
 Device services reply to the original request after I/O completes, while init observes both application run results and service exits.
 
 The completion point of a request is defined by the corresponding service.

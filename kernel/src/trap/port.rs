@@ -1,25 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+//! Forwarded user trap queueing, token-addressed register access, and direct resumption.
+
 use alloc::{collections::VecDeque, vec::Vec};
 use core::ops::Deref;
 use spin::Mutex;
 
 use crate::{
     hardware::{
+        self,
         cpu::InterruptGuard,
         execution::{ExecutionError, RegisterWrite},
     },
-    ipc::wait::{Observer, Observers, READABLE, notify_observers},
+    ipc::wait::{Observer, Observers, READABLE, WaitMode, notify_observers},
     memory::{self, HeapArc, MemoryError},
     task::Task,
-    thread::{Thread, ThreadError, Waker},
+    thread::{Thread, ThreadError, WaitOutcome, WaiterQueue, Waker, prepare_wait, wake_one_waiter},
 };
-use abi::trap::TrapInfo;
+use abi::trap::{TrapFrame, TrapInfo};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardError {
     Closed,
     WouldBlock,
+    TimedOut,
     InvalidState,
     Memory(MemoryError),
     Execution(ExecutionError),
@@ -52,35 +56,39 @@ pub struct TrapPortReference(HeapArc<Mutex<PortState>>);
 struct PortState {
     credits: usize,
     closed: bool,
+    next_token: u64,
     observers: Observers,
+    waiters: WaiterQueue,
     owner: Task,
     bindings: Vec<Task>,
-    queue: VecDeque<TrapContinuation>,
-    deliveries: usize,
+    queue: VecDeque<TrapEntry>,
+    delivered: Vec<TrapEntry>,
+    delivering: usize,
 }
 
-pub struct TrapContinuation {
-    reference: TrapContinuationReference,
-}
-
-#[derive(Clone)]
-pub struct TrapContinuationReference(HeapArc<Mutex<ContinuationState>>);
-
-struct ContinuationState {
-    thread: Thread,
-    generation: u64,
-    info: TrapInfo,
-    completion: Option<Completion>,
-}
-
-enum Completion {
+pub(crate) enum Completion {
     Waiting(Waker),
     Interrupted,
 }
 
+struct TrapEntry {
+    thread: Option<Thread>,
+    generation: u64,
+    token: u64,
+    info: TrapInfo,
+    completion: Option<Completion>,
+}
+
 pub struct TrapDelivery {
     port: TrapPortReference,
-    continuation: Option<TrapContinuation>,
+    entry: Option<TrapEntry>,
+    frame: TrapFrame,
+}
+
+struct WaiterGuard<'a> {
+    port: &'a TrapPortReference,
+    id: u64,
+    notified: bool,
 }
 
 impl TrapPort {
@@ -90,11 +98,14 @@ impl TrapPort {
                 PortState {
                     credits: 1,
                     closed: false,
+                    next_token: 0,
                     observers: Observers::new(),
+                    waiters: WaiterQueue::new(),
                     owner,
                     bindings: Vec::new(),
                     queue: VecDeque::new(),
-                    deliveries: 0,
+                    delivered: Vec::new(),
+                    delivering: 0,
                 },
             ))?),
         })
@@ -178,28 +189,78 @@ impl TrapPortReference {
         notify_observers(|index| self.0.lock().observers.get(index));
     }
 
+    fn wake_one(&self) {
+        wake_one_waiter(|| self.0.lock().waiters.pop_any());
+    }
+
     pub(crate) fn unbind(&self, task: &Task) {
         let _interrupts = InterruptGuard::new();
         self.0.lock().bindings.retain(|bound| !bound.same(task));
     }
 
-    pub(crate) fn publish(&self, continuation: TrapContinuation) -> Result<(), ForwardError> {
+    pub(crate) fn remove_thread(&self, thread: &Thread) {
+        let _interrupts = InterruptGuard::new();
+        let mut state = self.0.lock();
+        for entry in &mut state.queue {
+            if entry.matches_thread(thread) {
+                entry.completion = None;
+                entry.thread = None;
+            }
+        }
+        state.queue.retain(|entry| entry.thread.is_some());
+        for entry in &mut state.delivered {
+            if entry.matches_thread(thread) {
+                entry.completion = None;
+                entry.thread = None;
+            }
+        }
+    }
+
+    pub(crate) fn publish(
+        &self,
+        thread: Thread,
+        generation: u64,
+        info: TrapInfo,
+        completion: Completion,
+    ) -> Result<(), ForwardError> {
         let _interrupts = InterruptGuard::new();
         {
             let mut state = self.0.lock();
             if state.closed {
                 return Err(ForwardError::Closed);
             }
-            let additional = state
-                .deliveries
+            let token = state
+                .next_token
+                .checked_add(1)
+                .ok_or(MemoryError::NoMemory)?;
+            let queue_needed = state
+                .delivering
                 .checked_add(1)
                 .ok_or(MemoryError::NoMemory)?;
             state
                 .queue
-                .try_reserve(additional)
+                .try_reserve(queue_needed)
                 .map_err(|_| MemoryError::NoMemory)?;
-            state.queue.push_back(continuation);
+            let delivered_needed = state
+                .queue
+                .len()
+                .checked_add(queue_needed)
+                .ok_or(MemoryError::NoMemory)?;
+            state.reclaim_dead_delivered(delivered_needed);
+            state
+                .delivered
+                .try_reserve(delivered_needed)
+                .map_err(|_| MemoryError::NoMemory)?;
+            state.next_token = token;
+            state.queue.push_back(TrapEntry {
+                thread: Some(thread),
+                generation,
+                token,
+                info,
+                completion: Some(completion),
+            });
         }
+        self.wake_one();
         self.notify_observers();
         Ok(())
     }
@@ -207,29 +268,165 @@ impl TrapPortReference {
     pub fn try_receive(&self) -> Result<TrapDelivery, ForwardError> {
         let _interrupts = InterruptGuard::new();
         loop {
-            let continuation = {
+            let entry = {
                 let mut state = self.0.lock();
                 if state.closed {
                     return Err(ForwardError::Closed);
                 }
-                let continuation = state.queue.pop_front().ok_or(ForwardError::WouldBlock)?;
-                state.deliveries += 1;
-                continuation
+                let entry = state.queue.pop_front().ok_or(ForwardError::WouldBlock)?;
+                state.delivering += 1;
+                entry
             };
-            if continuation.reference.is_pending() {
+            if let Some(frame) = entry.read_frame() {
+                let more = !self.0.lock().queue.is_empty();
+                if more {
+                    self.wake_one();
+                }
                 return Ok(TrapDelivery {
                     port: self.clone(),
-                    continuation: Some(continuation),
+                    entry: Some(entry),
+                    frame,
                 });
             }
-            self.0.lock().deliveries -= 1;
-            drop(continuation);
+            self.0.lock().delivering -= 1;
+            drop(entry);
         }
+    }
+
+    pub(crate) fn receive(&self, mode: WaitMode) -> Result<TrapDelivery, ForwardError> {
+        loop {
+            match self.try_receive() {
+                Ok(delivery) => return Ok(delivery),
+                Err(ForwardError::WouldBlock) => {}
+                Err(error) => return Err(error),
+            }
+            match mode {
+                WaitMode::NonBlocking => return Err(ForwardError::WouldBlock),
+                WaitMode::Deadline(deadline)
+                    if hardware::timer().now_ns().map_err(ThreadError::from)? >= deadline =>
+                {
+                    return Err(ForwardError::TimedOut);
+                }
+                _ => {}
+            }
+            let wait = prepare_wait()?;
+            let id = {
+                let _interrupts = InterruptGuard::new();
+                let mut state = self.0.lock();
+                if state.closed {
+                    return Err(ForwardError::Closed);
+                }
+                if !state.queue.is_empty() {
+                    continue;
+                }
+                state.waiters.insert(wait.waker())?
+            };
+            let mut guard = WaiterGuard {
+                port: self,
+                id,
+                notified: false,
+            };
+            match wait.block(mode.deadline())? {
+                WaitOutcome::Notified => guard.notified = true,
+                WaitOutcome::TimedOut => return Err(ForwardError::TimedOut),
+            }
+        }
+    }
+
+    pub fn register_size(&self, token: u64, group: u64) -> Result<usize, ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let (thread, generation) = self.lookup_delivered(token)?;
+        thread.trap_register_size(generation, group)
+    }
+
+    pub fn read_registers(
+        &self,
+        token: u64,
+        group: u64,
+        output: &mut [u8],
+    ) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let (thread, generation) = self.lookup_delivered(token)?;
+        thread.trap_registers(generation, group, output)
+    }
+
+    pub fn resume_registers(
+        &self,
+        token: u64,
+        groups: &[RegisterWrite<'_>],
+    ) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let (thread, completion) = {
+            let mut state = self.0.lock();
+            if state.closed {
+                return Err(ForwardError::Closed);
+            }
+            let index = state
+                .delivered
+                .iter()
+                .rposition(|entry| entry.token == token)
+                .ok_or(ForwardError::InvalidState)?;
+            let generation = state.delivered[index].generation;
+            state.delivered[index]
+                .thread
+                .as_ref()
+                .ok_or(ForwardError::InvalidState)?
+                .resume_trap(generation, groups)?;
+            let mut entry = state.delivered.swap_remove(index);
+            let thread = entry.thread.take().unwrap();
+            let completion = entry.completion.take().unwrap();
+            (thread, completion)
+        };
+        match completion {
+            Completion::Waiting(waker) => {
+                waker.wake();
+            }
+            Completion::Interrupted => crate::thread::scheduler::resume_interrupted(&thread),
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&self, token: u64) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let entry = {
+            let mut state = self.0.lock();
+            if state.closed {
+                return Err(ForwardError::Closed);
+            }
+            let index = state
+                .delivered
+                .iter()
+                .rposition(|entry| entry.token == token)
+                .ok_or(ForwardError::InvalidState)?;
+            state.delivered.swap_remove(index)
+        };
+        drop(entry);
+        Ok(())
+    }
+
+    fn lookup_delivered(&self, token: u64) -> Result<(Thread, u64), ForwardError> {
+        let state = self.0.lock();
+        if state.closed {
+            return Err(ForwardError::Closed);
+        }
+        let entry = state
+            .delivered
+            .iter()
+            .rev()
+            .find(|entry| entry.token == token)
+            .ok_or(ForwardError::InvalidState)?;
+        if entry.completion.is_none() {
+            return Err(ForwardError::InvalidState);
+        }
+        Ok((
+            entry.thread.clone().ok_or(ForwardError::InvalidState)?,
+            entry.generation,
+        ))
     }
 
     pub(crate) fn close(&self) {
         let _interrupts = InterruptGuard::new();
-        let (owner, bindings, queue) = {
+        let (owner, bindings, queue, delivered, mut waiters) = {
             let mut state = self.0.lock();
             if state.closed {
                 return;
@@ -239,145 +436,130 @@ impl TrapPortReference {
                 state.owner.clone(),
                 core::mem::take(&mut state.bindings),
                 core::mem::take(&mut state.queue),
+                core::mem::take(&mut state.delivered),
+                state.waiters.take_all(),
             )
         };
+        waiters.wake_all();
         self.notify_observers();
         owner.remove_trap_port(self);
         drop(queue);
+        drop(delivered);
         for task in bindings {
             task.terminate(usize::MAX);
         }
     }
 }
 
+impl PortState {
+    fn reclaim_dead_delivered(&mut self, needed: usize) {
+        if self.delivered.capacity() - self.delivered.len() < needed {
+            for entry in &mut self.delivered {
+                if !entry.is_pending() {
+                    entry.completion = None;
+                    entry.thread = None;
+                }
+            }
+            self.delivered.retain(|entry| entry.completion.is_some());
+        }
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let _interrupts = InterruptGuard::new();
+        let wake_next = {
+            let mut state = self.port.0.lock();
+            state.waiters.remove(self.id);
+            !self.notified && !state.closed && !state.queue.is_empty()
+        };
+        if wake_next {
+            self.port.wake_one();
+        }
+    }
+}
+
 impl TrapDelivery {
     pub fn info(&self) -> TrapInfo {
-        let _interrupts = InterruptGuard::new();
-        self.continuation.as_ref().unwrap().reference.0.lock().info
+        self.frame.info
     }
-    pub fn commit(mut self) -> TrapContinuation {
+
+    pub fn frame(&self) -> &TrapFrame {
+        &self.frame
+    }
+
+    pub fn commit(mut self) -> u64 {
         let _interrupts = InterruptGuard::new();
-        self.port.0.lock().deliveries -= 1;
-        self.continuation.take().unwrap()
+        let entry = self.entry.take().unwrap();
+        let token = entry.token;
+        let mut state = self.port.0.lock();
+        state.delivering -= 1;
+        if !state.closed {
+            state.delivered.push(entry);
+        } else {
+            drop(state);
+            drop(entry);
+        }
+        token
     }
 }
 
 impl Drop for TrapDelivery {
     fn drop(&mut self) {
         let _interrupts = InterruptGuard::new();
-        if let Some(continuation) = self.continuation.take() {
+        if let Some(entry) = self.entry.take() {
             let mut state = self.port.0.lock();
-            state.deliveries -= 1;
-            if !state.closed {
-                state.queue.push_front(continuation);
+            state.delivering -= 1;
+            if !state.closed && entry.is_pending() {
+                state.queue.push_front(entry);
                 drop(state);
+                self.port.wake_one();
                 self.port.notify_observers();
             } else {
                 drop(state);
-                drop(continuation);
+                drop(entry);
             }
         }
     }
 }
 
-impl TrapContinuation {
-    pub(crate) fn new(
-        thread: Thread,
-        generation: u64,
-        info: TrapInfo,
-        waker: Waker,
-    ) -> Result<Self, ForwardError> {
-        Ok(Self {
-            reference: TrapContinuationReference(memory::manager().allocate_arc(Mutex::new(
-                ContinuationState {
-                    thread,
-                    generation,
-                    info,
-                    completion: Some(Completion::Waiting(waker)),
-                },
-            ))?),
-        })
-    }
-    pub fn reference(&self) -> TrapContinuationReference {
-        self.reference.clone()
+impl TrapEntry {
+    fn matches_thread(&self, target: &Thread) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| thread.same(target))
     }
 
-    pub(crate) fn interrupted(
-        thread: Thread,
-        generation: u64,
-        pc: usize,
-    ) -> Result<Self, ForwardError> {
-        let info = TrapInfo {
-            thread: thread.id(),
-            kind: TrapInfo::INTERRUPTED,
-            pc: pc as u64,
-            successor: pc as u64,
-            detail: 0,
-            address: 0,
-        };
-        Ok(Self {
-            reference: TrapContinuationReference(memory::manager().allocate_arc(Mutex::new(
-                ContinuationState {
-                    thread,
-                    generation,
-                    info,
-                    completion: Some(Completion::Interrupted),
-                },
-            ))?),
+    fn is_pending(&self) -> bool {
+        self.completion.is_some()
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.has_trap(self.generation))
+    }
+
+    fn read_frame(&self) -> Option<TrapFrame> {
+        self.completion.as_ref()?;
+        let thread = self.thread.as_ref()?;
+        let mut bytes = [0; abi::register::General::SIZE];
+        thread
+            .trap_registers(self.generation, abi::register::GENERAL, &mut bytes)
+            .ok()?;
+        Some(TrapFrame {
+            token: self.token,
+            info: self.info,
+            general: abi::register::General::decode(&bytes),
         })
     }
 }
 
-impl TrapContinuationReference {
-    pub(crate) fn is_pending(&self) -> bool {
-        let state = self.0.lock();
-        state.completion.is_some() && state.thread.has_trap(state.generation)
-    }
-
-    pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let state = self.0.lock();
-        if state.completion.is_none() {
-            return Err(ForwardError::InvalidState);
-        }
-        state.thread.trap_register_size(state.generation, group)
-    }
-
-    pub fn read_registers(&self, group: u64, output: &mut [u8]) -> Result<(), ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let state = self.0.lock();
-        if state.completion.is_none() {
-            return Err(ForwardError::InvalidState);
-        }
-        state.thread.trap_registers(state.generation, group, output)
-    }
-
-    pub fn resume_registers(&self, groups: &[RegisterWrite<'_>]) -> Result<(), ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let mut state = self.0.lock();
-        if state.completion.is_none() {
-            return Err(ForwardError::InvalidState);
-        }
-        state.thread.resume_trap(state.generation, groups)?;
-        match state.completion.take().unwrap() {
-            Completion::Waiting(waker) => {
-                waker.wake();
-            }
-            Completion::Interrupted => crate::thread::scheduler::resume_interrupted(&state.thread),
-        }
-        Ok(())
-    }
-}
-
-impl Drop for TrapContinuation {
+impl Drop for TrapEntry {
     fn drop(&mut self) {
         let _interrupts = InterruptGuard::new();
-        let mut state = self.reference.0.lock();
-        if state.completion.take().is_some() {
-            let thread = state.thread.clone();
-            let generation = state.generation;
-            drop(state);
-            thread.cancel_trap(generation);
+        if self.completion.take().is_some()
+            && let Some(thread) = self.thread.take()
+        {
+            thread.cancel_trap(self.generation);
         }
     }
 }

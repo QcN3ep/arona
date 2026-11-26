@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Handoff between signals and user trap continuations.
+//! Handoff between signals and forwarded user traps.
 
 use super::{Action, Info, KILL, NODEFER, RESETHAND, STOP, bit, frame, ignored};
 use crate::{
@@ -148,13 +148,10 @@ pub fn resume(process: &mut Process<'_>, index: usize, mut context: Context) -> 
     }
     match context.trap.resume(&context.state) {
         Ok(()) => Ok(()),
-        Err((
-            runtime::Error::Kernel(
-                runtime::KernelError::InvalidArgument | runtime::KernelError::BadAddress,
-            ),
-            _,
+        Err(runtime::Error::Kernel(
+            runtime::KernelError::InvalidArgument | runtime::KernelError::BadAddress,
         )) => terminate(process, 11),
-        Err((error, _)) => Err(error.into()),
+        Err(error) => Err(error.into()),
     }
 }
 

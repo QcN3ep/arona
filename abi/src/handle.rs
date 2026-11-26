@@ -74,6 +74,7 @@ rights! {
 impl Rights {
     pub const NONE: Self = Self(0);
     pub const READ_WRITE: Self = Self::READ.union(Self::WRITE);
+    pub const READ_SET_STATE: Self = Self::READ.union(Self::SET_STATE);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)

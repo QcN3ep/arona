@@ -99,9 +99,8 @@ fn invoke(handle: Handle, arguments: [u64; 6]) -> Result<Return, CallError> {
                 ObjectReference::Thread(target) => {
                     thread::invoke(&caller, &target, arguments[0], args)?
                 }
-                ObjectReference::TrapPort(target) => trap::receive(&caller, &target, args)?,
-                ObjectReference::TrapContinuation(target) => {
-                    trap::continuation(&caller, &target, arguments[0], args)?
+                ObjectReference::TrapPort(target) => {
+                    return trap::invoke(&caller, &target, arguments[0], args);
                 }
                 ObjectReference::FrameAllocation(allocation) => {
                     memory::frames(&caller, &allocation, arguments[0], args)?

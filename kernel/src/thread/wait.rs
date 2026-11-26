@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+use alloc::vec::Vec;
+use arrayvec::ArrayVec;
+
 use super::{
     ExitWait, Thread, ThreadError, ThreadState, WaitState,
     scheduler::{self, Scheduler, SuspendReason},
 };
 use crate::{
     hardware,
+    memory::MemoryError,
     task::{Task, TaskState},
 };
 
@@ -333,6 +337,86 @@ impl Scheduler {
         if let Some(next) = exit.next {
             let mut next = next.0.data.lock();
             next.wait.as_mut().unwrap().exit.as_mut().unwrap().previous = exit.previous;
+        }
+    }
+}
+
+enum WaiterStorage {
+    Inline(ArrayVec<(u64, Waker), 2>),
+    Heap(Vec<(u64, Waker)>),
+}
+
+pub(crate) struct WaiterQueue {
+    next_id: u64,
+    storage: WaiterStorage,
+}
+
+impl WaiterQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next_id: 0,
+            storage: WaiterStorage::Inline(ArrayVec::new_const()),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, waker: Waker) -> Result<u64, MemoryError> {
+        let id = self.next_id.checked_add(1).ok_or(MemoryError::NoMemory)?;
+        match &mut self.storage {
+            WaiterStorage::Inline(inline) => {
+                if let Err(overflow) = inline.try_push((id, waker)) {
+                    let mut heap = Vec::new();
+                    heap.try_reserve(inline.len() + 1)
+                        .map_err(|_| MemoryError::NoMemory)?;
+                    heap.extend(inline.drain(..));
+                    heap.push(overflow.element());
+                    self.storage = WaiterStorage::Heap(heap);
+                }
+            }
+            WaiterStorage::Heap(heap) => {
+                heap.try_reserve(1).map_err(|_| MemoryError::NoMemory)?;
+                heap.push((id, waker));
+            }
+        }
+        self.next_id = id;
+        Ok(id)
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) {
+        match &mut self.storage {
+            WaiterStorage::Inline(inline) => inline.retain(|(current, _)| *current != id),
+            WaiterStorage::Heap(heap) => heap.retain(|(current, _)| *current != id),
+        }
+    }
+
+    pub(crate) fn pop_any(&mut self) -> Option<Waker> {
+        match &mut self.storage {
+            WaiterStorage::Inline(inline) if !inline.is_empty() => Some(inline.remove(0).1),
+            WaiterStorage::Heap(heap) if !heap.is_empty() => Some(heap.remove(0).1),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_all(&mut self) -> Self {
+        Self {
+            next_id: self.next_id,
+            storage: core::mem::replace(
+                &mut self.storage,
+                WaiterStorage::Inline(ArrayVec::new_const()),
+            ),
+        }
+    }
+
+    pub(crate) fn wake_all(&mut self) {
+        while let Some(waker) = self.pop_any() {
+            waker.wake();
+        }
+    }
+}
+
+pub(crate) fn wake_one_waiter(mut pop: impl FnMut() -> Option<Waker>) {
+    while let Some(waker) = pop() {
+        if waker.wake() {
+            break;
         }
     }
 }

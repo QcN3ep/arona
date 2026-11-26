@@ -74,8 +74,8 @@ topics!(system {
     RUNNABLE_INTEGRAL = 17 => READ;
 });
 
-topics!(trap_continuation {
-    /// Queries a u64 group ID while this continuation is pending.
+topics!(trap_port {
+    /// Queries u64 `{token, group_id}` and writes the ISA register record while the delivered trap is pending.
     REGISTERS = 16 => READ;
 });
 
@@ -114,7 +114,7 @@ pub const fn required_rights(kind: ObjectType, topic: u64) -> Option<Rights> {
         ObjectType::DeviceSet | ObjectType::Device => device::required(topic),
         ObjectType::Clock => clock::required(topic),
         ObjectType::SystemInfo => system::required(topic),
-        ObjectType::TrapContinuation => trap_continuation::required(topic),
+        ObjectType::TrapPort => trap_port::required(topic),
         _ => None,
     }
 }

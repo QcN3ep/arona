@@ -86,9 +86,9 @@ The VirtIO driver in devmgr uses this layer to establish device queues and data 
 
 ## Trap and Kernel Log
 
-`trap_port` creates an event receiving endpoint, and `bind_trap` binds a supervised Task.
-The receive result contains event information and a continuation.
-The continuation reads, modifies, and restores user register state; on restore failure it returns the error together with the original object.
+`trap_port` creates a trap receiving and resumption endpoint, and `bind_trap` binds a supervised Task.
+Receiving from a `TrapPort` yields a `Trap` holding `TrapInfo`, the inline general-register snapshot, and a port token; floating-point registers are queried on demand.
+Resumption methods (`resume`, `resume_registers`, `resume_and_wait`, requiring `SET_STATE`) take `&mut Trap` and retain the pending trap on failure; dropping an unresumed `Trap` cancels it on the port.
 
 KernelLog's `read` accepts a cursor and an output slice and returns an optional borrowed record.
 The record text borrows the output slice; after the reader has processed this record, it reuses this storage and obtains the next record with a new cursor.
@@ -105,4 +105,4 @@ Without that seed, the call returns `InvalidState`, and services can use a devmg
 
 `runtime::Error::Kernel` contains the ABI error code, while `Error::Protocol` indicates that handoff or kernel-returned data does not conform to the wrapper's conventions.
 Error returns also preserve resource ownership.
-For example, a failed `install` returns the original Handle, and a failed continuation restore returns the original continuation, so the caller can continue processing the objects it holds.
+For example, a failed `install` returns the original Handle, and a failed `Trap::resume` leaves the `Trap` pending on `&mut self`, so the caller can continue processing the objects it holds.

@@ -109,18 +109,29 @@ pub(super) fn info(
     target: &ObjectReference,
     args: [u64; 5],
 ) -> Result<[u64; 2], CallError> {
-    let group = u64::from_le_bytes(super::info::query(caller, args[1], args[2])?);
+    let (token, group) = match target {
+        ObjectReference::Thread(_) => (
+            0,
+            u64::from_le_bytes(super::info::query(caller, args[1], args[2])?),
+        ),
+        ObjectReference::TrapPort(_) => {
+            let query: [u8; 16] = super::info::query(caller, args[1], args[2])?;
+            (
+                u64::from_le_bytes(query[..8].try_into().unwrap()),
+                u64::from_le_bytes(query[8..].try_into().unwrap()),
+            )
+        }
+        _ => return Err(Error::Unsupported.into()),
+    };
     let layout = match target {
         ObjectReference::Thread(thread) => thread.register_size(group)?,
-        ObjectReference::TrapContinuation(continuation) => continuation.register_size(group)?,
-        _ => return Err(Error::Unsupported.into()),
+        ObjectReference::TrapPort(port) => port.register_size(token, group)?,
+        _ => unreachable!(),
     };
     with_bytes(layout, |bytes| {
         match target {
             ObjectReference::Thread(thread) => thread.read_registers(group, bytes)?,
-            ObjectReference::TrapContinuation(continuation) => {
-                continuation.read_registers(group, bytes)?
-            }
+            ObjectReference::TrapPort(port) => port.read_registers(token, group, bytes)?,
             _ => unreachable!(),
         }
         super::info::output(caller, args[3], args[4], bytes)
