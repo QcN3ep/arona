@@ -17,6 +17,10 @@ name = "devmgr"
 test = false
 bench = false
 
+[[test]]
+name = "mbr"
+path = "tests/mbr/mod.rs"
+
 [[bin]]
 name = "devmgr"
 path = "src/main.rs"

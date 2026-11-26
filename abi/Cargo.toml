@@ -13,3 +13,7 @@ workspace = true
 name = "abi"
 test = false
 bench = false
+
+[[test]]
+name = "abi"
+path = "tests/abi/mod.rs"
