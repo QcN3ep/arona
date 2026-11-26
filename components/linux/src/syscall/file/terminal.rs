@@ -169,7 +169,7 @@ impl Output {
 
 impl Read<'_> {
     pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        if self.buffers.length() == 0 {
+        if self.buffers.total_length() == 0 {
             return Some(Ok(0));
         }
         let OpenFileDescription::Terminal { terminal, .. } = self.description.as_ref() else {
@@ -210,10 +210,10 @@ impl Read<'_> {
             }
         };
         if ready || terminal.failed() && available != 0 {
-            let mut bytes = terminal.snapshot(self.buffers.length());
+            let bytes = terminal.snapshot(self.buffers.total_length());
             return Some(
                 self.buffers
-                    .scatter(process, &mut bytes)
+                    .scatter(process, &bytes)
                     .inspect(|&count| terminal.consume(count)),
             );
         }
@@ -244,11 +244,11 @@ impl Read<'_> {
                     group == process.namespace.group(process.pid)
                 });
         if foreground && terminal.termios()[12] & 2 == 0 && terminal.available() != 0 {
-            let mut bytes = terminal.snapshot(self.buffers.length());
+            let bytes = terminal.snapshot(self.buffers.total_length());
             return (
                 false,
                 self.buffers
-                    .scatter(process, &mut bytes)
+                    .scatter(process, &bytes)
                     .inspect(|&count| terminal.consume(count)),
             );
         }
@@ -268,7 +268,7 @@ impl Read<'_> {
         let Some(ReadMode::Raw { minimum, time }) = self.mode else {
             unreachable!()
         };
-        let minimum = usize::from(minimum).min(self.buffers.length());
+        let minimum = usize::from(minimum).min(self.buffers.total_length());
         if time == 0 {
             return Ok(available >= minimum);
         }

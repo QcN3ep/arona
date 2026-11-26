@@ -6,7 +6,11 @@ use super::super::{
     Outcome,
     abi::{EBADF, EFBIG, EINVAL, EIO, EISDIR, EOPNOTSUPP, EOVERFLOW, EROFS, ESPIPE, SyscallResult},
 };
-use super::{Buffer, Pending, buffer::IoVectors, completion, fd, filesystem_error, outcome};
+use super::{
+    Buffer, Pending,
+    buffer::{CHUNK_SIZE, IoVectors},
+    completion, fd, filesystem_error, outcome,
+};
 use crate::{
     file::{FilePosition, O_APPEND, O_DSYNC, OpenFileDescription},
     process::Process,
@@ -17,6 +21,8 @@ use runtime::{Call, Handle};
 pub(in crate::syscall) struct Read<'a> {
     description: Rc<OpenFileDescription<'a>>,
     buffers: IoVectors,
+    transferred: usize,
+    requested: usize,
     offset: Option<usize>,
     position: Option<FilePosition<'a>>,
     request: Option<fs::client::PendingRead>,
@@ -32,7 +38,11 @@ pub(in crate::syscall) struct Seek<'a> {
 
 pub(in crate::syscall) struct Write<'a> {
     description: Rc<OpenFileDescription<'a>>,
-    input: Vec<u8>,
+    buffers: IoVectors,
+    chunk: Vec<u8>,
+    transferred: usize,
+    requested: usize,
+    capped: bool,
     offset: Option<usize>,
     limit: Option<usize>,
     position: Option<FilePosition<'a>>,
@@ -42,10 +52,7 @@ pub(in crate::syscall) struct Write<'a> {
 enum WriteRequest {
     At(fs::client::PendingWrite),
     Append(fs::client::PendingAppend),
-    Flush {
-        request: fs::client::Pending<()>,
-        count: usize,
-    },
+    Flush(fs::client::Pending<()>),
 }
 
 pub(in crate::syscall) fn read<'a>(
@@ -67,7 +74,7 @@ pub(in crate::syscall) fn read<'a>(
             return super::super::socket::io(process, fd_raw, buffer, offset, false);
         }
         OpenFileDescription::Pipe { .. } => {
-            return super::pipe::start(process, fd_raw, buffer, offset, false);
+            return super::pipe::start(process, index, fd_raw, buffer, offset, false);
         }
         OpenFileDescription::Virtual { .. } => {
             return virtual_read(process, fd_raw, buffer, offset, services);
@@ -115,23 +122,42 @@ pub(in crate::syscall) fn read<'a>(
         }
         OpenFileDescription::VirtualFile { .. } => unreachable!(),
     }
+    regular_read(process, &descriptor.description, buffer, offset)
+}
+
+fn regular_read<'a>(
+    process: &Process<'a>,
+    description: &Rc<OpenFileDescription<'a>>,
+    buffer: Buffer,
+    offset: Option<usize>,
+) -> Outcome<'a> {
     let operation = (|| {
-        let flags = descriptor.description.flags();
-        if flags & 3 == 1 || descriptor.description.path_only() {
+        let flags = description.flags();
+        if flags & 3 == 1 || description.path_only() {
             return Err(EBADF);
         }
         if offset.is_some_and(|offset| offset > i64::MAX as usize) {
             return Err(EINVAL);
         }
-        Ok(Pending::Read(Read {
-            description: Rc::clone(&descriptor.description),
-            buffers: buffer.import(process)?,
+        let buffers = buffer.import(process)?;
+        if buffers.total_length() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Pending::Read(Read {
+            description: Rc::clone(description),
+            buffers,
+            transferred: 0,
+            requested: 0,
             offset,
             position: None,
             request: None,
-        }))
+        })))
     })();
-    outcome(operation)
+    match operation {
+        Ok(Some(operation)) => Outcome::Pending(super::super::Operation::File(operation)),
+        Ok(None) => Outcome::Complete(Ok(0)),
+        Err(error) => Outcome::Complete(Err(error)),
+    }
 }
 
 fn block_read<'a>(
@@ -158,18 +184,38 @@ fn block_read<'a>(
             Some(offset) => u64::try_from(offset).map_err(|_| EINVAL)?,
             None => position.get() as u64,
         };
-        let mut data = alloc::vec![0; buffers.length()];
-        let count = device.read(start, &mut data)?;
-        let count = buffers.scatter(process, &mut data[..count])?;
+        let total = buffers.total_length();
+        let mut data = alloc::vec![0; total.min(CHUNK_SIZE)];
+        let mut done = 0usize;
+        while done < total {
+            let step = (total - done).min(CHUNK_SIZE);
+            let count = match device.read(start + done as u64, &mut data[..step]) {
+                Ok(count) => count,
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
+            };
+            if count == 0 {
+                break;
+            }
+            let copied = match buffers.scatter_at(process, done, &data[..count]) {
+                Ok(copied) => copied,
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
+            };
+            done += copied;
+            if copied < count || count < step {
+                break;
+            }
+        }
         if offset.is_none() {
             position.set(
                 usize::try_from(start)
                     .map_err(|_| EOVERFLOW)?
-                    .checked_add(count)
+                    .checked_add(done)
                     .ok_or(EOVERFLOW)?,
             );
         }
-        Ok(count)
+        Ok(done)
     })();
     Outcome::Complete(operation)
 }
@@ -194,21 +240,46 @@ fn block_write<'a>(
             unreachable!()
         };
         let buffers = buffer.import(process)?;
-        let input = buffers.gather(process, buffers.length())?;
+        let total = buffers.total_length();
         let start = match offset {
             Some(offset) => u64::try_from(offset).map_err(|_| EINVAL)?,
             None => position.get() as u64,
         };
-        let count = device.write(start, &input)?;
+        if total > 0 {
+            let end = start
+                .checked_add(u64::try_from(total).map_err(|_| EINVAL)?)
+                .ok_or(EINVAL)?;
+            if start >= device.capacity() || end > device.capacity() {
+                return Err(EINVAL);
+            }
+        }
+        let mut done = 0usize;
+        while done < total {
+            let step = (total - done).min(CHUNK_SIZE);
+            let input = match buffers.gather_at(process, done, step) {
+                Ok(input) => input,
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
+            };
+            let count = match device.write(start + done as u64, &input) {
+                Ok(count) => count,
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
+            };
+            done += count;
+            if input.len() < step || count < input.len() {
+                break;
+            }
+        }
         if offset.is_none() {
             position.set(
                 usize::try_from(start)
                     .map_err(|_| EOVERFLOW)?
-                    .checked_add(count)
+                    .checked_add(done)
                     .ok_or(EOVERFLOW)?,
             );
         }
-        Ok(count)
+        Ok(done)
     })();
     Outcome::Complete(operation)
 }
@@ -230,37 +301,65 @@ fn virtual_read<'a>(
         let OpenFileDescription::Virtual { kind, .. } = descriptor.description.as_ref() else {
             unreachable!()
         };
+        let total = buffers.total_length();
         Ok(match kind {
             crate::file::Virtual::Null => 0,
-            crate::file::Virtual::Zero => {
-                let mut zeros = alloc::vec![0; buffers.length()];
-                buffers.scatter(process, &mut zeros)?
-            }
-            crate::file::Virtual::Random => {
-                let mut bytes = alloc::vec![0; buffers.length()];
-                if let Some(entropy) = &services.entropy {
-                    let deadline = runtime::thread::now_ns()
-                        .map_err(|_| EIO)?
-                        .saturating_add(1_000_000_000);
-                    entropy.fill(&mut bytes, deadline).map_err(|_| EIO)?;
-                } else {
-                    services
-                        .generator
-                        .as_ref()
-                        .ok_or(EOPNOTSUPP)?
-                        .random(&mut bytes)
-                        .map_err(|error| match error {
-                            runtime::Error::Kernel(runtime::KernelError::InvalidState) => {
-                                EOPNOTSUPP
-                            }
-                            _ => EIO,
-                        })?;
-                }
-                buffers.scatter(process, &mut bytes)?
-            }
+            crate::file::Virtual::Zero => stream_virtual(process, &buffers, total, |_| Ok(()))?,
+            crate::file::Virtual::Random => stream_virtual(process, &buffers, total, |bytes| {
+                fill_random(services, bytes)
+            })?,
         })
     })();
     Outcome::Complete(result)
+}
+
+fn stream_virtual(
+    process: &Process<'_>,
+    buffers: &IoVectors,
+    total: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<(), super::super::abi::Errno>,
+) -> SyscallResult {
+    let mut chunk = alloc::vec![0; total.min(CHUNK_SIZE)];
+    let mut done = 0;
+    while done < total {
+        let step = (total - done).min(CHUNK_SIZE);
+        if let Err(error) = fill(&mut chunk[..step]) {
+            return if done > 0 { Ok(done) } else { Err(error) };
+        }
+        match buffers.scatter_at(process, done, &chunk[..step]) {
+            Ok(copied) => {
+                done += copied;
+                if copied < step {
+                    break;
+                }
+            }
+            Err(_) if done > 0 => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(done)
+}
+
+fn fill_random(
+    services: &crate::Services<'_>,
+    bytes: &mut [u8],
+) -> Result<(), super::super::abi::Errno> {
+    if let Some(entropy) = &services.entropy {
+        let deadline = runtime::thread::now_ns()
+            .map_err(|_| EIO)?
+            .saturating_add(1_000_000_000);
+        entropy.fill(bytes, deadline).map_err(|_| EIO)
+    } else {
+        services
+            .generator
+            .as_ref()
+            .ok_or(EOPNOTSUPP)?
+            .random(bytes)
+            .map_err(|error| match error {
+                runtime::Error::Kernel(runtime::KernelError::InvalidState) => EOPNOTSUPP,
+                _ => EIO,
+            })
+    }
 }
 
 fn virtual_write<'a>(process: &Process<'a>, raw: usize, buffer: Buffer) -> Outcome<'a> {
@@ -269,7 +368,7 @@ fn virtual_write<'a>(process: &Process<'a>, raw: usize, buffer: Buffer) -> Outco
         if descriptor.description.flags() & 3 == 0 {
             return Err(EBADF);
         }
-        Ok(buffer.import(process)?.length())
+        Ok(buffer.import(process)?.total_length())
     })();
     Outcome::Complete(result)
 }
@@ -295,7 +394,7 @@ pub(in crate::syscall) fn write<'a>(
             return super::terminal::write_output(process, index, fd_raw, buffer, offset);
         }
         OpenFileDescription::Pipe { .. } => {
-            return super::pipe::start(process, fd_raw, buffer, offset, true);
+            return super::pipe::start(process, index, fd_raw, buffer, offset, true);
         }
         OpenFileDescription::Virtual { .. } => return virtual_write(process, fd_raw, buffer),
         OpenFileDescription::Rtc { .. } => {
@@ -330,13 +429,17 @@ pub(in crate::syscall) fn write<'a>(
             return Err(EINVAL);
         }
         let buffers = buffer.import(process)?;
-        let input = buffers.gather(process, buffers.length())?;
-        if input.is_empty() {
+        if buffers.total_length() == 0 {
             return Ok(None);
         }
+        let chunk = buffers.gather_at(process, 0, CHUNK_SIZE)?;
         Ok(Some(Pending::Write(Write {
             description: Rc::clone(&descriptor.description),
-            input,
+            buffers,
+            chunk,
+            transferred: 0,
+            requested: 0,
+            capped: false,
             offset,
             limit: process.limits.file_size(),
             position: None,
@@ -582,41 +685,66 @@ impl Read<'_> {
     }
 
     pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        if self.buffers.length() == 0 {
+        let total = self.buffers.total_length();
+        if total == 0 {
             return Some(Ok(0));
         }
         let OpenFileDescription::Regular { file, .. } = self.description.as_ref() else {
             unreachable!()
         };
-        if self.request.is_none() {
-            let offset = if let Some(offset) = self.offset {
-                offset
-            } else {
-                let position = self.description.position()?;
-                let offset = position.get();
-                self.position = Some(position);
-                offset
-            };
-            match file.start_read_at(
-                offset,
-                self.buffers.length().min(i64::MAX as usize - offset),
-            ) {
-                Ok(request) => self.request = Some(request),
+        while self.transferred < total {
+            if self.request.is_none() {
+                let offset = if let Some(offset) = self.offset {
+                    offset.saturating_add(self.transferred)
+                } else {
+                    if self.position.is_none() {
+                        self.position = Some(self.description.position()?);
+                    }
+                    self.position.as_ref().unwrap().get()
+                };
+                let length = (total - self.transferred)
+                    .min(CHUNK_SIZE)
+                    .min((i64::MAX as usize).saturating_sub(offset));
+                if length == 0 {
+                    break;
+                }
+                match file.start_read_at(offset, length) {
+                    Ok(request) => {
+                        self.requested = length;
+                        self.request = Some(request);
+                    }
+                    Err(_) if self.transferred > 0 => break,
+                    Err(error) => return Some(Err(filesystem_error(error))),
+                }
+            }
+            let bytes = match completion(self.request.as_mut().unwrap().try_complete())? {
+                Ok(bytes) => {
+                    self.request = None;
+                    bytes
+                }
+                Err(_) if self.transferred > 0 => {
+                    self.request = None;
+                    break;
+                }
                 Err(error) => return Some(Err(filesystem_error(error))),
+            };
+            if bytes.is_empty() {
+                break;
+            }
+            let copied = match self.buffers.scatter_at(process, self.transferred, &bytes) {
+                Ok(copied) => copied,
+                Err(_) if self.transferred > 0 => break,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(position) = &self.position {
+                position.set(position.get() + copied);
+            }
+            self.transferred += copied;
+            if copied < bytes.len() || bytes.len() < self.requested {
+                break;
             }
         }
-        let mut bytes = match completion(self.request.as_mut().unwrap().try_complete())? {
-            Ok(bytes) => bytes,
-            Err(error) => return Some(Err(filesystem_error(error))),
-        };
-        let count = match self.buffers.scatter(process, &mut bytes) {
-            Ok(count) => count,
-            Err(error) => return Some(Err(error)),
-        };
-        if let Some(position) = &self.position {
-            position.set(position.get() + count);
-        }
-        Some(Ok(count))
+        Some(Ok(self.transferred))
     }
 }
 
@@ -625,78 +753,150 @@ impl Write<'_> {
         match &self.request {
             Some(WriteRequest::At(request)) => Some(request.call()),
             Some(WriteRequest::Append(request)) => Some(request.call()),
-            Some(WriteRequest::Flush { request, .. }) => Some(request.call()),
+            Some(WriteRequest::Flush(request)) => Some(request.call()),
             None => None,
         }
     }
 
-    pub fn poll(&mut self) -> Option<SyscallResult> {
-        let OpenFileDescription::Regular { file, .. } = self.description.as_ref() else {
+    pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
+        let description = Rc::clone(&self.description);
+        let OpenFileDescription::Regular { file, .. } = description.as_ref() else {
             unreachable!()
         };
-        if self.request.is_none() {
-            if self.offset.is_none() {
-                self.position = Some(self.description.position()?);
+        loop {
+            if self.request.is_none() {
+                match self.start_next(process, file) {
+                    Ok(true) => {}
+                    Ok(false) => return self.finish(file),
+                    Err(error) => return Some(Err(error)),
+                }
             }
-            let request = if self.description.flags() & O_APPEND != 0 {
-                // REFERENCE: https://man7.org/linux/man-pages/man2/pwrite.2.html
-                file.start_append(&self.input).map(WriteRequest::Append)
-            } else {
-                let offset = self
-                    .offset
-                    .unwrap_or_else(|| self.position.as_ref().unwrap().get());
-                let mut length = self.input.len().min(i64::MAX as usize - offset);
-                if let Some(limit) = self.limit {
-                    if offset >= limit {
-                        return Some(Err(EFBIG));
+            let (offset, count) = match self.request.as_mut().unwrap() {
+                WriteRequest::At(request) => match completion(request.try_complete())? {
+                    Ok(count) => (self.current_offset(), count),
+                    Err(_) if self.transferred > 0 => {
+                        self.request = None;
+                        return self.finish(file);
                     }
-                    length = length.min(limit - offset);
+                    Err(error) => return Some(Err(filesystem_error(error))),
+                },
+                WriteRequest::Append(request) => match completion(request.try_complete())? {
+                    Ok(result) => result,
+                    Err(_) if self.transferred > 0 => {
+                        self.request = None;
+                        return self.finish(file);
+                    }
+                    Err(error) => return Some(Err(filesystem_error(error))),
+                },
+                WriteRequest::Flush(request) => {
+                    return Some(
+                        completion(request.try_complete())?
+                            .map(|()| self.transferred)
+                            .map_err(filesystem_error),
+                    );
                 }
-                if length == 0 {
-                    return Some(Err(EFBIG));
-                }
-                file.start_write_at(offset, &self.input[..length])
-                    .map(WriteRequest::At)
             };
-            match request {
-                Ok(request) => self.request = Some(request),
-                Err(error) => return Some(Err(filesystem_error(error))),
+            self.request = None;
+            if let Some(position) = &self.position {
+                position.set(offset + count);
+            }
+            self.transferred += count;
+            let partial_gather =
+                self.chunk.len() < CHUNK_SIZE && self.transferred < self.buffers.total_length();
+            self.chunk.clear();
+            if count < self.requested
+                || self.capped
+                || partial_gather
+                || self.transferred >= self.buffers.total_length()
+            {
+                return self.finish(file);
             }
         }
-        let (offset, count) = match self.request.as_mut().unwrap() {
-            WriteRequest::At(request) => match completion(request.try_complete())? {
-                Ok(count) => (
-                    self.offset
-                        .unwrap_or_else(|| self.position.as_ref().unwrap().get()),
-                    count,
-                ),
-                Err(error) => return Some(Err(filesystem_error(error))),
-            },
-            WriteRequest::Append(request) => match completion(request.try_complete())? {
-                Ok(result) => result,
-                Err(error) => return Some(Err(filesystem_error(error))),
-            },
-            WriteRequest::Flush { request, count } => {
-                return Some(
-                    completion(request.try_complete())?
-                        .map(|()| *count)
-                        .map_err(filesystem_error),
-                );
+    }
+
+    fn current_offset(&self) -> usize {
+        self.offset
+            .map(|offset| offset + self.transferred)
+            .unwrap_or_else(|| self.position.as_ref().unwrap().get())
+    }
+
+    fn start_next(
+        &mut self,
+        process: &Process<'_>,
+        file: &fs::File<'_>,
+    ) -> Result<bool, super::super::abi::Errno> {
+        if self.offset.is_none() && self.position.is_none() {
+            self.position = Some(self.description.position().ok_or(EIO)?);
+        }
+        if self.chunk.is_empty() {
+            let remaining = self.buffers.total_length().saturating_sub(self.transferred);
+            if remaining == 0 {
+                return Ok(false);
             }
+            match self
+                .buffers
+                .gather_at(process, self.transferred, CHUNK_SIZE)
+            {
+                Ok(chunk) if !chunk.is_empty() => self.chunk = chunk,
+                Ok(_) => return Ok(false),
+                Err(_) if self.transferred > 0 => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        let request = if self.description.flags() & O_APPEND != 0 {
+            // REFERENCE: https://man7.org/linux/man-pages/man2/pwrite.2.html
+            self.requested = self.chunk.len();
+            self.capped = false;
+            file.start_append(&self.chunk).map(WriteRequest::Append)
+        } else {
+            let offset = self.current_offset();
+            let mut length = self
+                .chunk
+                .len()
+                .min((i64::MAX as usize).saturating_sub(offset));
+            if let Some(limit) = self.limit {
+                if offset >= limit {
+                    return if self.transferred > 0 {
+                        Ok(false)
+                    } else {
+                        Err(EFBIG)
+                    };
+                }
+                length = length.min(limit - offset);
+            }
+            if length == 0 {
+                return if self.transferred > 0 {
+                    Ok(false)
+                } else {
+                    Err(EFBIG)
+                };
+            }
+            self.requested = length;
+            self.capped = length < self.chunk.len();
+            file.start_write_at(offset, &self.chunk[..length])
+                .map(WriteRequest::At)
         };
-        if let Some(position) = &self.position {
-            position.set(offset + count);
+        match request {
+            Ok(request) => {
+                self.request = Some(request);
+                Ok(true)
+            }
+            Err(_) if self.transferred > 0 => Ok(false),
+            Err(error) => Err(filesystem_error(error)),
         }
-        if self.description.flags() & O_DSYNC != 0 {
+    }
+
+    fn finish(&mut self, file: &fs::File<'_>) -> Option<SyscallResult> {
+        if self.description.flags() & O_DSYNC != 0 && self.transferred > 0 {
             return match file.start_fsync() {
                 Ok(request) => {
-                    self.request = Some(WriteRequest::Flush { request, count });
+                    self.request = Some(WriteRequest::Flush(request));
                     None
                 }
                 Err(error) => Some(Err(filesystem_error(error))),
             };
         }
-        Some(Ok(count))
+        Some(Ok(self.transferred))
     }
 }
 impl Seek<'_> {

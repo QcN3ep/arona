@@ -99,16 +99,17 @@ pub(super) fn read_bytes(
     address: usize,
     length: usize,
 ) -> Result<Vec<u8>, Errno> {
+    const CHUNK: usize = 64 * 1024;
     if length > isize::MAX as usize || address.checked_add(length).is_none() {
         return Err(EFAULT);
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|_| ENOMEM)?;
     bytes.resize(length, 0);
-    for (index, chunk) in bytes.chunks_mut(4096).enumerate() {
+    for (index, chunk) in bytes.chunks_mut(CHUNK).enumerate() {
         process
             .address_space
-            .read(address + index * 4096, chunk)
+            .read(address + index * CHUNK, chunk)
             .map_err(|_| EFAULT)?;
     }
     Ok(bytes)
@@ -119,11 +120,12 @@ pub(super) fn write_bytes(
     address: usize,
     bytes: &[u8],
 ) -> Result<(), Errno> {
+    const CHUNK: usize = 64 * 1024;
     address.checked_add(bytes.len()).ok_or(EFAULT)?;
-    for (index, chunk) in bytes.chunks(4096).enumerate() {
+    for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
         process
             .address_space
-            .write(address + index * 4096, chunk)
+            .write(address + index * CHUNK, chunk)
             .map_err(|_| EFAULT)?;
     }
     Ok(())

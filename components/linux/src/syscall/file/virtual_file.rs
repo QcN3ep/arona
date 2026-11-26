@@ -44,12 +44,11 @@ pub(super) fn read(
     }
     let buffers = buffer.import(process)?;
     let start = offset.unwrap_or_else(|| position.get());
-    let length = data.len().saturating_sub(start).min(buffers.length());
+    let length = data.len().saturating_sub(start).min(buffers.total_length());
     if length == 0 {
         return Ok(0);
     }
-    let mut bytes = data[start..start + length].to_vec();
-    let count = buffers.scatter(process, &mut bytes)?;
+    let count = buffers.scatter(process, &data[start..start + length])?;
     if offset.is_none() {
         position.set(start + count);
     }

@@ -2,13 +2,13 @@
 
 //! File descriptor readiness waiting.
 
-use super::{Pending, outcome};
+use super::Pending;
 use crate::{
     file::OpenFileDescription,
     process::Process,
     syscall::{
         Outcome,
-        abi::{EBADF, EINVAL, Errno, SyscallResult},
+        abi::{EBADF, EINTR, EINVAL, Errno, SyscallResult},
         wait::{self, Deadline},
     },
 };
@@ -50,8 +50,13 @@ enum Output {
     },
 }
 
-pub(super) fn start<'a>(process: &Process<'a>, args: [usize; 6], select: bool) -> Outcome<'a> {
-    outcome((|| {
+pub(super) fn start<'a>(
+    process: &Process<'a>,
+    index: usize,
+    args: [usize; 6],
+    select: bool,
+) -> Outcome<'a> {
+    let setup = (|| {
         let (entries, output, timeout) = if select {
             let (entries, output) = select_entries(process, args)?;
             (entries, output, args[4])
@@ -59,14 +64,43 @@ pub(super) fn start<'a>(process: &Process<'a>, args: [usize; 6], select: bool) -
             let (entries, output) = poll_entries(process, args[0], args[1])?;
             (entries, output, args[2])
         };
-        let deadline = Deadline::new(process.supervisor, wait::duration(process, timeout)?)?;
-        Ok(Pending::Poll(Poll {
+        let duration = wait::duration(process, timeout)?;
+        Ok((entries, output, timeout, duration))
+    })();
+    let (mut entries, mut output, timeout, duration) = match setup {
+        Ok(setup) => setup,
+        Err(error) => return Outcome::Complete(Err(error)),
+    };
+    if crate::process::signal::delivery::next(process, index).is_some() {
+        return Outcome::Complete((|| {
+            if timeout != 0
+                && let Some(remaining) = duration
+            {
+                wait::write_duration(process, timeout, remaining)?;
+            }
+            Err(EINTR)
+        })());
+    }
+    let (ready, unresolved) = evaluate(&mut entries, &output, process, index);
+    if !unresolved && (ready > 0 || duration == Some(0)) {
+        return Outcome::Complete(finish(
+            &entries,
+            &mut output,
+            process,
+            ready,
+            timeout,
+            duration,
+        ));
+    }
+    match Deadline::new(process.supervisor, duration) {
+        Ok(deadline) => Outcome::Pending(super::super::Operation::File(Pending::Poll(Poll {
             entries,
             output,
             deadline,
             timeout,
-        }))
-    })())
+        }))),
+        Err(error) => Outcome::Complete(Err(error)),
+    }
 }
 
 fn poll_entries<'a>(
@@ -234,38 +268,7 @@ impl Poll<'_> {
     }
 
     pub fn poll(&mut self, process: &Process<'_>, index: usize) -> Option<SyscallResult> {
-        let mut ready = 0;
-        let mut unresolved = false;
-        for entry in &mut self.entries {
-            entry.revents = if entry.negative {
-                0
-            } else {
-                entry.description.as_ref().map_or(INVALID, |description| {
-                    let state =
-                        if let OpenFileDescription::Socket { state, .. } = description.as_ref() {
-                            let buffered = if state.readable() { INPUT } else { 0 };
-                            match entry.watch.poll(state) {
-                                Ok(Some(ready)) => socket_readiness(ready) | buffered,
-                                Ok(None) => {
-                                    unresolved = true;
-                                    buffered
-                                }
-                                Err(_) => ERROR | HANGUP,
-                            }
-                        } else {
-                            readiness(description, process, index)
-                        };
-                    state
-                        & (entry.events
-                            | if matches!(self.output, Output::Poll { .. }) {
-                                ERROR | HANGUP | INVALID
-                            } else {
-                                0
-                            })
-                })
-            };
-            ready += usize::from(entry.revents != 0);
-        }
+        let (ready, unresolved) = evaluate(&mut self.entries, &self.output, process, index);
         if ready == 0 {
             if unresolved {
                 return None;
@@ -276,52 +279,113 @@ impl Poll<'_> {
                 Ok(true) => {}
             }
         }
-        Some(self.finish(process, ready))
-    }
-
-    fn finish(&mut self, process: &Process<'_>, ready: usize) -> SyscallResult {
-        let count = match &mut self.output {
-            Output::Poll { address, bytes } => {
-                for entry in &self.entries {
-                    bytes[entry.index * 8 + 6..entry.index * 8 + 8]
-                        .copy_from_slice(&entry.revents.to_le_bytes());
-                }
-                wait::write_bytes(process, *address, bytes)?;
-                ready
-            }
-            Output::Select {
-                addresses,
-                bytes,
-                requested,
-            } => {
-                let mut count = 0;
-                for ((address, mask), requested) in addresses
-                    .iter()
-                    .zip([INPUT | ERROR | HANGUP, OUTPUT | ERROR, 2])
-                    .zip(requested)
-                {
-                    if *address == 0 {
-                        continue;
-                    }
-                    let mut output = alloc::vec![0; *bytes];
-                    for entry in &self.entries {
-                        if requested[entry.index / 8] & (1 << (entry.index % 8)) != 0
-                            && entry.revents & mask != 0
-                        {
-                            output[entry.index / 8] |= 1 << (entry.index % 8);
-                            count += 1;
-                        }
-                    }
-                    wait::write_bytes(process, *address, &output)?;
-                }
-                count
-            }
+        let remaining = match self.deadline.remaining() {
+            Ok(remaining) => remaining,
+            Err(error) => return Some(Err(error)),
         };
-        if self.timeout != 0 {
-            wait::write_duration(process, self.timeout, self.deadline.remaining()?.unwrap())?;
-        }
-        Ok(count)
+        Some(finish(
+            &self.entries,
+            &mut self.output,
+            process,
+            ready,
+            self.timeout,
+            remaining,
+        ))
     }
+}
+
+fn evaluate(
+    entries: &mut [Entry<'_>],
+    output: &Output,
+    process: &Process<'_>,
+    index: usize,
+) -> (usize, bool) {
+    let mut ready = 0;
+    let mut unresolved = false;
+    for entry in entries {
+        entry.revents = if entry.negative {
+            0
+        } else {
+            entry.description.as_ref().map_or(INVALID, |description| {
+                let state = if let OpenFileDescription::Socket { state, .. } = description.as_ref()
+                {
+                    let buffered = if state.readable() { INPUT } else { 0 };
+                    match entry.watch.poll(state) {
+                        Ok(Some(ready)) => socket_readiness(ready) | buffered,
+                        Ok(None) => {
+                            unresolved = true;
+                            buffered
+                        }
+                        Err(_) => ERROR | HANGUP,
+                    }
+                } else {
+                    readiness(description, process, index)
+                };
+                state
+                    & (entry.events
+                        | if matches!(output, Output::Poll { .. }) {
+                            ERROR | HANGUP | INVALID
+                        } else {
+                            0
+                        })
+            })
+        };
+        ready += usize::from(entry.revents != 0);
+    }
+    (ready, unresolved)
+}
+
+fn finish(
+    entries: &[Entry<'_>],
+    output: &mut Output,
+    process: &Process<'_>,
+    ready: usize,
+    timeout: usize,
+    remaining: Option<u64>,
+) -> SyscallResult {
+    let count = match output {
+        Output::Poll { address, bytes } => {
+            for entry in entries {
+                bytes[entry.index * 8 + 6..entry.index * 8 + 8]
+                    .copy_from_slice(&entry.revents.to_le_bytes());
+            }
+            wait::write_bytes(process, *address, bytes)?;
+            ready
+        }
+        Output::Select {
+            addresses,
+            bytes,
+            requested,
+        } => {
+            let mut count = 0;
+            for ((address, mask), requested) in addresses
+                .iter()
+                .zip([INPUT | ERROR | HANGUP, OUTPUT | ERROR, 2])
+                .zip(requested)
+            {
+                if *address == 0 {
+                    continue;
+                }
+                let mut mask_bytes = alloc::vec![0; *bytes];
+                for entry in entries {
+                    if requested[entry.index / 8] & (1 << (entry.index % 8)) != 0
+                        && entry.revents & mask != 0
+                    {
+                        mask_bytes[entry.index / 8] |= 1 << (entry.index % 8);
+                        count += 1;
+                    }
+                }
+                wait::write_bytes(process, *address, &mask_bytes)?;
+            }
+            count
+        }
+    };
+    if timeout != 0
+        && let Some(remaining) = remaining
+    {
+        wait::write_duration(process, timeout, remaining)?;
+    }
+    Ok(count)
 }
 
 fn socket_readiness(state: net::Readiness) -> u16 {

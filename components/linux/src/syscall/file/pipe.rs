@@ -5,10 +5,15 @@
 use super::super::{
     Outcome,
     abi::{
-        EAGAIN, EBADF, EBUSY, EFAULT, EINVAL, EMFILE, ENOMEM, EPERM, EPIPE, ESPIPE, SyscallResult,
+        EAGAIN, EBADF, EBUSY, EFAULT, EINTR, EINVAL, EMFILE, ENOMEM, EPERM, EPIPE, ESPIPE,
+        SyscallResult,
     },
 };
-use super::{Buffer, O_CLOEXEC, Pending, buffer::IoVectors, fd, outcome};
+use super::{
+    Buffer, O_CLOEXEC, Pending,
+    buffer::{CHUNK_SIZE, IoVectors},
+    fd,
+};
 use crate::{
     file::{
         Descriptor, O_NONBLOCK, OpenFileDescription,
@@ -16,7 +21,7 @@ use crate::{
     },
     process::Process,
 };
-use alloc::{rc::Rc, vec::Vec};
+use alloc::rc::Rc;
 use core::cell::Cell;
 
 pub(in crate::syscall) enum PipeIo<'a> {
@@ -26,7 +31,8 @@ pub(in crate::syscall) enum PipeIo<'a> {
     },
     Write {
         description: Rc<OpenFileDescription<'a>>,
-        bytes: Vec<u8>,
+        buffers: IoVectors,
+        written: usize,
         atomic: bool,
     },
 }
@@ -81,12 +87,13 @@ pub(super) fn set_capacity(description: &OpenFileDescription<'_>, size: usize) -
 
 pub(super) fn start<'a>(
     process: &Process<'a>,
+    index: usize,
     raw: usize,
     buffer: Buffer,
     offset: Option<usize>,
     write: bool,
 ) -> Outcome<'a> {
-    outcome((|| {
+    let setup = (|| {
         let description = Rc::clone(&process.files.get(fd(raw)?).ok_or(EBADF)?.description);
         let OpenFileDescription::Pipe { end, .. } = description.as_ref() else {
             unreachable!()
@@ -98,23 +105,61 @@ pub(super) fn start<'a>(
             return Err(ESPIPE);
         }
         let buffers = buffer.import(process)?;
-        Ok(Pending::Pipe(if write {
+        Ok((description, buffers))
+    })();
+    let (description, buffers) = match setup {
+        Ok(setup) => setup,
+        Err(error) => return Outcome::Complete(Err(error)),
+    };
+    if crate::process::signal::delivery::next(process, index).is_some() {
+        return Outcome::Restart;
+    }
+    let OpenFileDescription::Pipe { end, .. } = description.as_ref() else {
+        unreachable!()
+    };
+    let nonblocking = description.flags() & O_NONBLOCK != 0;
+    if write {
+        let atomic = buffers.total_length() <= PIPE_BUF;
+        let mut written = 0;
+        if let Some(result) = try_write(
+            process,
+            index,
+            end,
+            &buffers,
+            &mut written,
+            atomic,
+            nonblocking,
+        ) {
+            return Outcome::Complete(result);
+        }
+        Outcome::Pending(super::super::Operation::File(Pending::Pipe(
             PipeIo::Write {
-                atomic: buffers.total_length() <= PIPE_BUF,
-                bytes: buffers.gather(process, buffers.length())?,
-                description,
-            }
-        } else {
-            PipeIo::Read {
                 description,
                 buffers,
-            }
-        }))
-    })())
+                written,
+                atomic,
+            },
+        )))
+    } else {
+        if let Some(result) = try_read(process, end, &buffers, nonblocking) {
+            return Outcome::Complete(result);
+        }
+        Outcome::Pending(super::super::Operation::File(Pending::Pipe(PipeIo::Read {
+            description,
+            buffers,
+        })))
+    }
 }
 
 impl PipeIo<'_> {
-    pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
+    pub fn interrupt(&self) -> (bool, SyscallResult) {
+        match self {
+            Self::Write { written, .. } if *written > 0 => (false, Ok(*written)),
+            _ => (true, Err(EINTR)),
+        }
+    }
+
+    pub fn poll(&mut self, process: &Process<'_>, index: usize) -> Option<SyscallResult> {
         let description = match self {
             Self::Read { description, .. } | Self::Write { description, .. } => {
                 Rc::clone(description)
@@ -125,40 +170,113 @@ impl PipeIo<'_> {
         };
         let nonblocking = description.flags() & O_NONBLOCK != 0;
         match self {
-            Self::Read { buffers, .. } => {
-                let length = buffers.length();
-                if length == 0 {
-                    return Some(Ok(0));
-                }
-                let mut bytes = end.snapshot(length);
-                if bytes.is_empty() {
-                    return if end.peer_closed() {
-                        Some(Ok(0))
-                    } else if nonblocking {
-                        Some(Err(EAGAIN))
-                    } else {
-                        None
-                    };
-                }
-                Some(buffers.scatter(process, &mut bytes).inspect(|&count| {
-                    end.consume(count);
-                }))
+            Self::Read { buffers, .. } => try_read(process, end, buffers, nonblocking),
+            Self::Write {
+                buffers,
+                written,
+                atomic,
+                ..
+            } => try_write(process, index, end, buffers, written, *atomic, nonblocking),
+        }
+    }
+}
+
+fn try_read(
+    process: &Process<'_>,
+    end: &PipeEnd,
+    buffers: &IoVectors,
+    nonblocking: bool,
+) -> Option<SyscallResult> {
+    let total = buffers.total_length();
+    if total == 0 {
+        return Some(Ok(0));
+    }
+    if end.available() == 0 {
+        return if end.peer_closed() {
+            Some(Ok(0))
+        } else if nonblocking {
+            Some(Err(EAGAIN))
+        } else {
+            None
+        };
+    }
+    let result = end.slices(|head, tail| -> SyscallResult {
+        let first = head.len().min(total);
+        let mut copied = buffers.scatter(process, &head[..first])?;
+        if copied == first && copied < total && !tail.is_empty() {
+            let second = tail.len().min(total - copied);
+            match buffers.scatter_at(process, copied, &tail[..second]) {
+                Ok(more) => copied += more,
+                Err(_) if copied > 0 => {}
+                Err(error) => return Err(error),
             }
-            Self::Write { bytes, atomic, .. } => {
-                if bytes.is_empty() {
-                    return Some(Ok(0));
-                }
-                if end.peer_closed() {
-                    return Some(Err(EPIPE));
-                }
-                let free = end.free();
-                if free == 0 || *atomic && free < bytes.len() {
-                    return if nonblocking { Some(Err(EAGAIN)) } else { None };
-                }
-                let count = free.min(bytes.len());
-                end.write(&bytes[..count]);
-                Some(Ok(count))
+        }
+        Ok(copied)
+    });
+    if let Ok(count) = result {
+        end.consume(count);
+    }
+    Some(result)
+}
+
+fn try_write(
+    process: &Process<'_>,
+    index: usize,
+    end: &PipeEnd,
+    buffers: &IoVectors,
+    written: &mut usize,
+    atomic: bool,
+    nonblocking: bool,
+) -> Option<SyscallResult> {
+    let total = buffers.total_length();
+    if total == 0 {
+        return Some(Ok(0));
+    }
+    loop {
+        if end.peer_closed() {
+            if *written == 0 {
+                return Some(Err(EPIPE));
             }
+            let _ = process.threads[index].signals.borrow_mut().pending.push(
+                crate::process::signal::Info {
+                    number: 13,
+                    code: 0,
+                    sender: process.pid,
+                    uid: process.credentials.uid,
+                    address: 0,
+                    value: 0,
+                },
+            );
+            return Some(Ok(*written));
+        }
+        let remaining = total - *written;
+        if remaining == 0 {
+            return Some(Ok(*written));
+        }
+        let free = end.free();
+        if free == 0 || atomic && free < remaining {
+            return if *written > 0 {
+                if nonblocking {
+                    Some(Ok(*written))
+                } else {
+                    None
+                }
+            } else if nonblocking {
+                Some(Err(EAGAIN))
+            } else {
+                None
+            };
+        }
+        let target = remaining.min(free).min(CHUNK_SIZE);
+        let chunk = match buffers.gather_at(process, *written, target) {
+            Ok(chunk) => chunk,
+            Err(_) if *written > 0 => return Some(Ok(*written)),
+            Err(error) => return Some(Err(error)),
+        };
+        end.write(&chunk);
+        *written += chunk.len();
+        if chunk.len() < target {
+            return Some(Ok(*written));
         }
     }
 }

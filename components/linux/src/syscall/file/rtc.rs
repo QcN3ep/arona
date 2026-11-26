@@ -68,8 +68,8 @@ pub(super) fn read<'a>(
             return Err(EINVAL);
         }
         let time = now(services)?;
-        let mut bytes = rtc_time(time)?;
-        buffers.scatter(process, &mut bytes)?;
+        let bytes = rtc_time(time)?;
+        buffers.scatter(process, &bytes)?;
         Ok(RTC_TIME_SIZE)
     })())
 }

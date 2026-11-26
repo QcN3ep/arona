@@ -440,8 +440,8 @@ impl Receive {
         let available = pair.available();
         let length = self.buffers.total_length();
         let count = length.min(available);
-        let mut bytes = pair.snapshot(count);
-        let copied = match self.buffers.scatter(process, &mut bytes) {
+        let bytes = pair.snapshot(count);
+        let copied = match self.buffers.scatter(process, &bytes) {
             Ok(copied) => copied,
             Err(error) => return Some(Err(error)),
         };

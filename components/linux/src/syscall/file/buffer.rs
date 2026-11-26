@@ -9,6 +9,7 @@ use crate::{elf::PAGE_SIZE, process::Process};
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/linux/uio.h?h=v6.12
 const IOV_MAX: usize = 1024;
+pub(in crate::syscall) const CHUNK_SIZE: usize = 64 * 1024;
 
 pub(in crate::syscall) enum Buffer {
     Slice { address: usize, length: usize },
@@ -65,73 +66,106 @@ impl IoVectors {
         self.vectors.iter().map(|vector| vector.length).sum()
     }
 
-    pub fn length(&self) -> usize {
-        self.vectors
-            .iter()
-            .map(|vector| vector.length)
-            .sum::<usize>()
-            .min(PAGE_SIZE)
+    pub fn gather(&self, process: &Process<'_>, limit: usize) -> Result<Vec<u8>, Errno> {
+        self.gather_at(process, 0, limit)
     }
 
-    pub fn gather(&self, process: &Process<'_>, limit: usize) -> Result<Vec<u8>, Errno> {
-        let length = self.total_length().min(limit);
+    pub fn gather_at(
+        &self,
+        process: &Process<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, Errno> {
+        let length = self.total_length().saturating_sub(offset).min(limit);
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length).map_err(|_| ENOMEM)?;
         bytes.resize(length, 0);
-        let count = self.copy(0, &mut bytes, |address, output| {
-            process.address_space.read(address, output)
-        })?;
+        let count = self.read_at(process, offset, &mut bytes)?;
         bytes.truncate(count);
         Ok(bytes)
     }
 
-    pub fn scatter(&self, process: &Process<'_>, bytes: &mut [u8]) -> SyscallResult {
-        self.copy(0, bytes, |address, input| {
-            process.address_space.write(address, input)
-        })
+    pub fn scatter(&self, process: &Process<'_>, bytes: &[u8]) -> SyscallResult {
+        self.scatter_at(process, 0, bytes)
     }
 
     pub fn scatter_at(
         &self,
         process: &Process<'_>,
-        offset: usize,
-        bytes: &mut [u8],
-    ) -> SyscallResult {
-        self.copy(offset, bytes, |address, input| {
-            process.address_space.write(address, input)
-        })
-    }
-
-    fn copy(
-        &self,
         mut offset: usize,
-        bytes: &mut [u8],
-        mut copy: impl FnMut(usize, &mut [u8]) -> Result<(), runtime::Error>,
+        bytes: &[u8],
     ) -> SyscallResult {
         let mut copied = 0;
         for vector in &self.vectors {
             let mut inside = offset.min(vector.length);
             offset -= inside;
             while inside < vector.length && copied < bytes.len() {
-                let result = vector
-                    .address
-                    .checked_add(inside)
-                    .ok_or(EFAULT)
-                    .and_then(|address| {
-                        let length = (vector.length - inside)
-                            .min(bytes.len() - copied)
-                            .min(PAGE_SIZE - address % PAGE_SIZE);
-                        copy(address, &mut bytes[copied..copied + length]).map_err(|_| EFAULT)?;
-                        Ok(length)
-                    });
-                match result {
-                    Ok(length) => {
-                        copied += length;
-                        inside += length;
-                    }
-                    Err(error) if copied == 0 => return Err(error),
-                    Err(_) => return Ok(copied),
+                let Some(address) = vector.address.checked_add(inside) else {
+                    return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
+                };
+                let span = (vector.length - inside)
+                    .min(bytes.len() - copied)
+                    .min(CHUNK_SIZE);
+                if process
+                    .address_space
+                    .write(address, &bytes[copied..copied + span])
+                    .is_ok()
+                {
+                    copied += span;
+                    inside += span;
+                    continue;
                 }
+                let step = span.min(PAGE_SIZE - address % PAGE_SIZE);
+                if process
+                    .address_space
+                    .write(address, &bytes[copied..copied + step])
+                    .is_err()
+                {
+                    return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
+                }
+                copied += step;
+                inside += step;
+            }
+        }
+        Ok(copied)
+    }
+
+    fn read_at(
+        &self,
+        process: &Process<'_>,
+        mut offset: usize,
+        output: &mut [u8],
+    ) -> SyscallResult {
+        let mut copied = 0;
+        for vector in &self.vectors {
+            let mut inside = offset.min(vector.length);
+            offset -= inside;
+            while inside < vector.length && copied < output.len() {
+                let Some(address) = vector.address.checked_add(inside) else {
+                    return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
+                };
+                let span = (vector.length - inside)
+                    .min(output.len() - copied)
+                    .min(CHUNK_SIZE);
+                if process
+                    .address_space
+                    .read(address, &mut output[copied..copied + span])
+                    .is_ok()
+                {
+                    copied += span;
+                    inside += span;
+                    continue;
+                }
+                let step = span.min(PAGE_SIZE - address % PAGE_SIZE);
+                if process
+                    .address_space
+                    .read(address, &mut output[copied..copied + step])
+                    .is_err()
+                {
+                    return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
+                }
+                copied += step;
+                inside += step;
             }
         }
         Ok(copied)

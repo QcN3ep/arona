@@ -2,7 +2,7 @@
 
 //! Pipe byte queues and endpoint lifetime.
 
-use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use alloc::{collections::VecDeque, rc::Rc};
 use core::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
@@ -67,14 +67,10 @@ impl PipeEnd {
         self.pipe.borrow().id
     }
 
-    pub fn snapshot(&self, count: usize) -> Vec<u8> {
-        self.pipe
-            .borrow()
-            .bytes
-            .iter()
-            .copied()
-            .take(count)
-            .collect()
+    pub fn slices<R>(&self, f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
+        let pipe = self.pipe.borrow();
+        let (head, tail) = pipe.bytes.as_slices();
+        f(head, tail)
     }
 
     pub fn consume(&self, count: usize) {

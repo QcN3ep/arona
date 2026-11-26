@@ -30,6 +30,7 @@ struct statx {
 };
 struct termios { unsigned char bytes[36]; };
 struct winsize { unsigned short rows, columns, x, y; };
+struct iovec { void *base; unsigned long length; };
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/unistd.h?h=v6.12
 #define SYS_FCNTL 25
@@ -45,6 +46,8 @@ struct winsize { unsigned short rows, columns, x, y; };
 #define SYS_LSEEK 62
 #define SYS_READ 63
 #define SYS_WRITE 64
+#define SYS_READV 65
+#define SYS_WRITEV 66
 #define SYS_SENDFILE 71
 #define SYS_SYNC 81
 #define SYS_UTIMENSAT 88

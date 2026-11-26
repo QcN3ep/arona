@@ -3,12 +3,73 @@
 #include "misc.h"
 
 static const char path[] = "/var/misc-sync";
-static unsigned char payload[8192];
-static unsigned char buffer[8192];
+static unsigned char payload[131072];
+static unsigned char buffer[131072];
 
 static void fill(void) {
     for (unsigned index = 0; index < sizeof(payload); ++index) {
-        payload[index] = (unsigned char)('a' + index % 26);
+        payload[index] = (unsigned char)('a' + (index * 7 + index / 251) % 26);
+    }
+}
+
+static void check_streaming_io(void) {
+    long null_fd = misc_open("/dev/null", O_WRONLY, 0);
+    CHECK(null_fd >= 0);
+    CHECK(misc_write(null_fd, payload, sizeof(payload)) == (long)sizeof(payload));
+    CHECK(misc_close(null_fd) == 0);
+
+    for (unsigned index = 0; index < sizeof(buffer); ++index) {
+        buffer[index] = 0x5a;
+    }
+    long zero_fd = misc_open("/dev/zero", O_RDONLY, 0);
+    CHECK(zero_fd >= 0);
+    CHECK(misc_read(zero_fd, buffer, sizeof(buffer)) == (long)sizeof(buffer));
+    for (unsigned index = 0; index < sizeof(buffer); ++index) {
+        CHECK(buffer[index] == 0);
+    }
+    CHECK(misc_close(zero_fd) == 0);
+
+    long descriptor = misc_open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(descriptor >= 0);
+    struct iovec out_vecs[2] = {
+        {payload, 70000},
+        {payload + 70000, 10000},
+    };
+    CHECK(SC(SYS_WRITEV, descriptor, P(out_vecs), 2) == 80000);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 0) == 0);
+    struct iovec in_vecs[2] = {
+        {buffer, 10000},
+        {buffer + 10000, 70000},
+    };
+    CHECK(SC(SYS_READV, descriptor, P(in_vecs), 2) == 80000);
+    for (unsigned index = 0; index < 80000; ++index) {
+        CHECK(buffer[index] == payload[index]);
+    }
+    CHECK(misc_close(descriptor) == 0);
+
+    int fds[2];
+    CHECK(SC(SYS_PIPE2, P(fds), 0) == 0);
+    long child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(misc_close(fds[0]) == 0);
+        CHECK(misc_write(fds[1], payload, sizeof(payload)) == (long)sizeof(payload));
+        CHECK(misc_close(fds[1]) == 0);
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    CHECK(misc_close(fds[1]) == 0);
+    for (unsigned index = 0; index < sizeof(buffer); ++index) {
+        buffer[index] = 0;
+    }
+    CHECK(misc_read_all(fds[0], buffer, sizeof(buffer)) == (long)sizeof(buffer));
+    CHECK(misc_read(fds[0], buffer, 1) == 0);
+    CHECK(misc_close(fds[0]) == 0);
+    int status = 0;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child);
+    CHECK(status == 0);
+    for (unsigned index = 0; index < sizeof(buffer); ++index) {
+        CHECK(buffer[index] == payload[index]);
     }
 }
 
@@ -19,19 +80,21 @@ int sync_main(void) {
 
     long descriptor = misc_open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     CHECK(descriptor >= 0);
-    CHECK(misc_write_all(descriptor, payload, sizeof(payload)) == (long)sizeof(payload));
+    CHECK(misc_write(descriptor, payload, sizeof(payload)) == (long)sizeof(payload));
     CHECK(SC(SYS_SYNC) == 0);
     CHECK(misc_close(descriptor) == 0);
 
-    // The flushed contents are readable through a new descriptor.
+    // The flushed contents are readable through a single full-length read.
     descriptor = misc_open(path, O_RDONLY, 0);
     CHECK(descriptor >= 0);
-    CHECK(misc_read_all(descriptor, buffer, sizeof(buffer)) == (long)sizeof(buffer));
+    CHECK(misc_read(descriptor, buffer, sizeof(buffer)) == (long)sizeof(buffer));
     for (unsigned index = 0; index < sizeof(buffer); ++index) {
         CHECK(buffer[index] == payload[index]);
     }
     CHECK(misc_read(descriptor, buffer, 1) == 0);
     CHECK(misc_close(descriptor) == 0);
+
+    check_streaming_io();
 
     // Truncation and unlinking are flushed by the same call.
     descriptor = misc_open(path, O_RDWR, 0);

@@ -256,8 +256,8 @@ files_vector:
     la.pcrel $t2, letters
     iov 16, $t2, 2
     vectors 66, 2
-    expect 4096
-    position 4096
+    expect 4098
+    position 4098
     rewind
     vectors 65, 2
     expect 4096

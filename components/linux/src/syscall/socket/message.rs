@@ -80,7 +80,7 @@ impl Receive {
             .data
             .read(pending.offset, &mut bytes)
             .map_err(super::error)?;
-        let count = self.buffers.scatter(process, &mut bytes)?;
+        let count = self.buffers.scatter(process, &bytes)?;
         if datagram && count != length {
             return Err(EFAULT);
         }

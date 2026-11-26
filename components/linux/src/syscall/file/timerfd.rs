@@ -164,7 +164,7 @@ pub(in crate::syscall) fn read<'a>(
     let result = (|| {
         let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
         let buffers = buffer.import(process)?;
-        if buffers.length() < 8 {
+        if buffers.total_length() < 8 {
             return Err(EINVAL);
         }
         Ok(Outcome::Pending(Operation::File(Pending::Timerfd(Read {
@@ -206,8 +206,8 @@ impl Read<'_> {
             .checked_div(state.interval.get())
             .unwrap_or(0)
             .saturating_add(1);
-        let mut bytes = count.to_le_bytes();
-        match self.buffers.scatter(process, &mut bytes) {
+        let bytes = count.to_le_bytes();
+        match self.buffers.scatter(process, &bytes) {
             Ok(8) => {}
             Ok(_) => return Some(Err(EFAULT)),
             Err(error) => return Some(Err(error)),

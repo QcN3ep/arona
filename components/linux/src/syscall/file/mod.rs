@@ -129,8 +129,8 @@ fn dispatch_resolved<'a>(
         )),
         abi::IOCTL => terminal::start(process, index, arguments[0], arguments[1], arguments[2]),
         abi::PIPE2 => Outcome::Complete(pipe::create(process, arguments[0], arguments[1])),
-        abi::PPOLL => poll::start(process, arguments, false),
-        abi::PSELECT6 => poll::start(process, arguments, true),
+        abi::PPOLL => poll::start(process, index, arguments, false),
+        abi::PSELECT6 => poll::start(process, index, arguments, true),
         abi::DUP => Outcome::Complete(duplicate(process, arguments[0], 0, false)),
         abi::DUP3 => Outcome::Complete(dup3(process, arguments[0], arguments[1], arguments[2])),
         abi::FCNTL => Outcome::Complete(fcntl(process, arguments[0], arguments[1], arguments[2])),
@@ -326,11 +326,10 @@ impl<'a> Pending<'a> {
             Self::Resolve(resolve) => resolve.interrupt(process),
             Self::Terminal(read) => Some(read.interrupt(process)),
             Self::TerminalOutput(output) => output.interrupt(),
-            Self::TerminalWrite(_)
-            | Self::Pipe(_)
-            | Self::Eventfd(_)
-            | Self::Timerfd(_)
-            | Self::Signalfd(_) => Some((true, Err(abi::EINTR))),
+            Self::Pipe(pipe) => Some(pipe.interrupt()),
+            Self::TerminalWrite(_) | Self::Eventfd(_) | Self::Timerfd(_) | Self::Signalfd(_) => {
+                Some((true, Err(abi::EINTR)))
+            }
             Self::Poll(poll) => Some((false, poll.interrupt(process))),
             _ => None,
         }
@@ -399,14 +398,14 @@ impl<'a> Pending<'a> {
             Self::Timerfd(read) => read.poll(process),
             Self::Signalfd(read) => read.poll(process, index),
             Self::TerminalChange(change) => change.poll(),
-            Self::Pipe(pipe) => pipe.poll(process),
+            Self::Pipe(pipe) => pipe.poll(process, index),
             Self::Poll(poll) => poll.poll(process, index),
             Self::Open(open) => open.poll(process, files),
             Self::Mount(mount) => mount.poll(),
             Self::MountTable(read) => read.poll(process, files),
             Self::Path(path) => path.poll(process),
             Self::Read(read) => read.poll(process),
-            Self::Write(write) => write.poll(),
+            Self::Write(write) => write.poll(process),
             Self::Seek(seek) => seek.poll(),
             Self::Access(access) => access.poll(),
             Self::Sendfile(sendfile) => sendfile.poll(process),

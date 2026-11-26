@@ -705,9 +705,8 @@ pub(in crate::syscall) fn read_attribute(
         return Ok(0);
     }
     let buffers = buffer.import(process)?;
-    let length = (data.len() - offset).min(buffers.length());
-    let mut bytes = data[offset..offset + length].to_vec();
-    buffers.scatter(process, &mut bytes)
+    let length = (data.len() - offset).min(buffers.total_length());
+    buffers.scatter(process, &data[offset..offset + length])
 }
 
 pub(in crate::syscall) fn read_attribute_file(

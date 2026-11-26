@@ -69,7 +69,7 @@ pub(in crate::syscall) fn read<'a>(
     let result = (|| {
         let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
         let buffers = buffer.import(process)?;
-        if buffers.length() < SIZE {
+        if buffers.total_length() < SIZE {
             return Err(EINVAL);
         }
         Ok(Outcome::Pending(Operation::File(Pending::Signalfd(Read {
@@ -91,7 +91,7 @@ impl Read<'_> {
             unreachable!()
         };
         let mut copied = 0;
-        while copied + SIZE <= self.buffers.length() {
+        while copied + SIZE <= self.buffers.total_length() {
             let thread = &process.threads[index].signals;
             let next = thread
                 .borrow()
@@ -107,7 +107,7 @@ impl Read<'_> {
                         .map(|info| (info, false))
                 });
             let Some((info, local)) = next else { break };
-            let result = self.buffers.scatter_at(process, copied, &mut encode(info));
+            let result = self.buffers.scatter_at(process, copied, &encode(info));
             if !matches!(result, Ok(SIZE)) {
                 return Some(if copied == 0 { Err(EFAULT) } else { Ok(copied) });
             }

@@ -51,7 +51,7 @@ pub(in crate::syscall) fn read<'a>(
     let result = (|| {
         let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
         let buffers = buffer.import(process)?;
-        if buffers.length() < 8 {
+        if buffers.total_length() < 8 {
             return Err(EINVAL);
         }
         Ok(Pending::Read {
@@ -70,7 +70,7 @@ pub(in crate::syscall) fn write<'a>(
     let result = (|| {
         let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
         let buffers = buffer.import(process)?;
-        if buffers.length() < 8 {
+        if buffers.total_length() < 8 {
             return Err(EINVAL);
         }
         let bytes = buffers.gather(process, 8)?;
@@ -118,7 +118,7 @@ impl Pending<'_> {
                     return None;
                 }
                 let value = if *semaphore { 1u64 } else { previous };
-                let result = buffers.scatter(process, &mut value.to_le_bytes());
+                let result = buffers.scatter(process, &value.to_le_bytes());
                 Some(match result {
                     Ok(8) => {
                         counter.set(previous - value);
