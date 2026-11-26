@@ -5,7 +5,11 @@ pub(crate) mod files;
 // TODO: Support demand paging, page reclamation, and swapping.
 
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
-use core::{cell::RefCell, ops::Range};
+use core::{
+    cell::RefCell,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use runtime::{
     FrameAllocation, Handle, Rights, Task, TrapPort,
     memory::{HUGE_PAGE_SIZE, Permissions, PermissionsExt},
@@ -19,8 +23,15 @@ use crate::{
 };
 
 const HUGE_FRAMES: u64 = (HUGE_PAGE_SIZE / PAGE_SIZE) as u64;
+static NEXT_ADDRESS_SPACE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SHARED_BACKING_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_address_space_id() -> u64 {
+    NEXT_ADDRESS_SPACE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) struct AddressSpace {
+    id: u64,
     pub native: Rc<SupervisedTask>,
     heap: Range<usize>,
     pages: Rc<RefCell<BTreeMap<usize, Page>>>,
@@ -116,11 +127,17 @@ pub(super) struct Region {
 #[derive(Clone, Copy)]
 pub(super) enum PageBacking {
     Anonymous,
-    Shared,
+    Shared(u64),
     SystemV(usize),
     File,
     ReadOnlyFile,
     BeyondEof(Permissions),
+}
+
+impl PageBacking {
+    pub(crate) fn new_shared() -> Self {
+        Self::Shared(NEXT_SHARED_BACKING_ID.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 /// A mapped page together with the permissions observed in the native page table.
@@ -195,6 +212,7 @@ impl AddressSpace {
             .end;
         let native = Rc::new(SupervisedTask::new(parent, port)?);
         let address_space = Self {
+            id: next_address_space_id(),
             pages: registry.register(&native),
             native,
             registry,
@@ -820,7 +838,7 @@ impl AddressSpace {
                 frames: Rc::new(frames),
                 offset: 0,
                 backing: if shared {
-                    PageBacking::Shared
+                    PageBacking::new_shared()
                 } else {
                     PageBacking::Anonymous
                 },
@@ -1250,23 +1268,28 @@ impl AddressSpace {
 
     pub fn futex_key(
         &self,
-        pid: usize,
         address: usize,
         private: bool,
-    ) -> Result<(crate::process::futex::Key, Rc<Handle<FrameAllocation>>), crate::syscall::abi::Errno>
-    {
-        use crate::syscall::abi::{EFAULT, EINVAL};
+    ) -> Result<(crate::process::futex::Key, u32), crate::syscall::abi::Errno> {
+        use crate::{
+            process::futex::Key,
+            syscall::abi::{EFAULT, EINVAL},
+        };
         if address & 3 != 0 {
             return Err(EINVAL);
         }
         let mut value = [0; 4];
         self.read(address, &mut value).map_err(|_| EFAULT)?;
+        let word = u32::from_le_bytes(value);
+        if private {
+            return Ok((Key::Private(self.id, address), word));
+        }
         let pages = self.pages.borrow();
         let page = pages.get(&(address & !(PAGE_SIZE - 1))).ok_or(EFAULT)?;
-        use crate::process::futex::Key;
-        let key = if private {
-            Key::Private(pid, address)
-        } else if let Some(view) = &page.file
+        // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/futex/core.c
+        // Private mappings always key by virtual address space identity so private
+        // and non-private futex operations, including CLONE_CHILD_CLEARTID, match.
+        let key = if let Some(view) = &page.file
             && view.file.shared
         {
             Key::File(
@@ -1276,30 +1299,30 @@ impl AddressSpace {
             )
         } else if let PageBacking::SystemV(id) = page.backing {
             Key::SystemV(id, page.offset as usize * PAGE_SIZE + address % PAGE_SIZE)
+        } else if let PageBacking::Shared(id) = page.backing {
+            Key::Shared(id, page.offset as usize * PAGE_SIZE + address % PAGE_SIZE)
         } else {
-            Key::Anonymous(
-                Rc::as_ptr(&page.frames) as usize,
-                page.offset as usize * PAGE_SIZE + address % PAGE_SIZE,
-            )
+            Key::Private(self.id, address)
         };
-        Ok((key, Rc::clone(&page.frames)))
+        Ok((key, word))
     }
 
-    pub fn prepare_clear_tid(
-        &self,
-        pid: usize,
-        address: usize,
-    ) -> Option<crate::process::futex::ClearTid> {
+    pub fn prepare_clear_tid(&self, address: usize) -> Option<crate::process::futex::ClearTid> {
+        if address == 0 || address & 3 != 0 {
+            return None;
+        }
         let info = self.native.task().query(address).ok()??;
         if !info.permissions?.writable() {
             return None;
         }
-        let (key, frames) = self.futex_key(pid, address, false).ok()?;
+        let (shared, _) = self.futex_key(address, false).ok()?;
+        let private = crate::process::futex::Key::Private(self.id, address);
         let pages = self.pages.borrow();
         let page = pages.get(&(address & !(PAGE_SIZE - 1)))?;
         Some(crate::process::futex::ClearTid {
-            key,
-            frames,
+            shared,
+            private,
+            frames: Rc::clone(&page.frames),
             offset: page.offset as usize * PAGE_SIZE + address % PAGE_SIZE,
         })
     }
@@ -1332,6 +1355,11 @@ impl AddressSpace {
     ) -> Result<Self, runtime::Error> {
         let native = Rc::new(SupervisedTask::new(parent, port)?);
         let child = Self {
+            id: if share {
+                self.id
+            } else {
+                next_address_space_id()
+            },
             pages: self.registry.register(&native),
             native,
             registry: Rc::clone(&self.registry),
@@ -1404,8 +1432,10 @@ impl AddressSpace {
             }
             let (frames, offset) = if share
                 || page.file.as_ref().is_some_and(|view| view.file.shared)
-                || matches!(page.backing, PageBacking::Shared | PageBacking::SystemV(_))
-            {
+                || matches!(
+                    page.backing,
+                    PageBacking::Shared(_) | PageBacking::SystemV(_)
+                ) {
                 (Rc::clone(&page.frames), page.offset)
             } else {
                 let mut bytes = [0; PAGE_SIZE];

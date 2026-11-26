@@ -262,11 +262,7 @@ fn anonymous_huge_mapping(process: &Process<'_>, request: HugeRequest) -> Syscal
     }
     let start = reserve_huge_start(process, &request)?;
     let count = request.length / HUGE_PAGE_SIZE;
-    let backing = if request.flags & 3 == MAP_SHARED {
-        PageBacking::Shared
-    } else {
-        PageBacking::Anonymous
-    };
+    let shared = request.flags & 3 == MAP_SHARED;
     let mut blocks = Vec::new();
     blocks.try_reserve(count).map_err(|_| ENOMEM)?;
     for index in 0..count {
@@ -274,7 +270,11 @@ fn anonymous_huge_mapping(process: &Process<'_>, request: HugeRequest) -> Syscal
             address: huge_block_address(start, index)?,
             frames: Rc::new(allocate_huge(process, HUGE_RIGHTS)?),
             permissions: request.permissions,
-            backing,
+            backing: if shared {
+                PageBacking::new_shared()
+            } else {
+                PageBacking::Anonymous
+            },
         });
     }
     process
@@ -511,14 +511,14 @@ fn extension(pages: &[MappedPage]) -> Result<(Permissions, bool), Errno> {
     ) {
         return Err(ENOMEM);
     }
-    let shared = matches!(first.page.backing, PageBacking::Shared);
+    let shared = matches!(first.page.backing, PageBacking::Shared(_));
     for mapped in &pages[1..] {
         if mapped.permissions != first.permissions
             || matches!(
                 mapped.page.backing,
                 PageBacking::File | PageBacking::ReadOnlyFile | PageBacking::BeyondEof(_)
             )
-            || matches!(mapped.page.backing, PageBacking::Shared) != shared
+            || matches!(mapped.page.backing, PageBacking::Shared(_)) != shared
         {
             return Err(EFAULT);
         }

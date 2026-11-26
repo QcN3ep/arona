@@ -83,7 +83,7 @@ wake_requeued:
     invoke 98
     expect 0
     move $a0, $s5
-    li.d $a1, 138
+    li.d $a1, 10
     li.d $a5, 4
     invoke 98
     expect 1
@@ -91,7 +91,7 @@ wait_child:
     ld.w $t0, $s2, 4
     beqz $t0, child_finished
     addi.d $a0, $s2, 4
-    li.d $a1, 0
+    li.d $a1, 128
     move $a2, $t0
     li.d $a3, 0
     li.d $a4, 0
@@ -128,6 +128,14 @@ child:
     li.d $a4, 0
     li.d $a5, 4
     invoke 98
+    expect 0
+    addi.d $sp, $sp, -16
+    st.d $zero, $sp, 0
+    li.d $t0, 20000000
+    st.d $t0, $sp, 8
+    move $a0, $sp
+    li.d $a1, 0
+    invoke 101
     expect 0
     li.d $a0, 0
     invoke 93

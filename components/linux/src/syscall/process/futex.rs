@@ -9,7 +9,7 @@ use crate::{
     process::{Process, futex::Registration},
     syscall::{
         Operation, Outcome,
-        abi::{EAGAIN, EFAULT, EINVAL, EIO, EOPNOTSUPP, ETIMEDOUT, Errno, SyscallResult},
+        abi::{EAGAIN, EINVAL, EIO, EOPNOTSUPP, ETIMEDOUT, Errno, SyscallResult},
         wait::{self, Deadline},
     },
 };
@@ -46,16 +46,14 @@ pub(super) fn start<'a>(
         if operation & !511 != 0 || realtime && command != 9 {
             return Err(EOPNOTSUPP);
         }
-        let (key, frames) = process
-            .address_space
-            .futex_key(process.pid, address, private)?;
+        let (key, word) = process.address_space.futex_key(address, private)?;
         match command {
             0 | 9 => {
                 let mask = if command == 9 { bits as u32 } else { u32::MAX };
                 if mask == 0 {
                     return Err(EINVAL);
                 }
-                if read(process, address)? != value as u32 {
+                if word != value as u32 {
                     return Err(EAGAIN);
                 }
                 let Wait {
@@ -63,7 +61,7 @@ pub(super) fn start<'a>(
                     clock,
                     realtime: realtime_deadline,
                 } = wait_deadline(process, services, command, timeout, realtime, restart)?;
-                let registration = process.namespace.futexes.register(key, mask, frames);
+                let registration = process.namespace.futexes.register(key, mask);
                 Ok(Outcome::Pending(Operation::Futex(Pending {
                     registration,
                     deadline,
@@ -86,24 +84,17 @@ pub(super) fn start<'a>(
                 if (value as i32) < 0 || (timeout as i32) < 0 {
                     return Err(EINVAL);
                 }
-                if command == 4 && read(process, address)? != bits as u32 {
+                if command == 4 && word != bits as u32 {
                     return Err(EAGAIN);
                 }
-                let (target, target_frames) =
-                    process
-                        .address_space
-                        .futex_key(process.pid, second, private)?;
+                let (target, _) = process.address_space.futex_key(second, private)?;
                 if key == target {
                     return Err(EINVAL);
                 }
                 let count = process.namespace.futexes.wake(key, value, u32::MAX);
-                Ok(Outcome::Complete(Ok(count
-                    + process.namespace.futexes.requeue(
-                        key,
-                        target,
-                        target_frames,
-                        timeout,
-                    ))))
+                Ok(Outcome::Complete(Ok(
+                    count + process.namespace.futexes.requeue(key, target, timeout)
+                )))
             }
             _ => Err(EOPNOTSUPP),
         }
@@ -155,15 +146,6 @@ fn wait_deadline(
         clock,
         realtime: realtime_deadline,
     })
-}
-
-fn read(process: &Process<'_>, address: usize) -> Result<u32, Errno> {
-    let mut bytes = [0; 4];
-    process
-        .address_space
-        .read(address, &mut bytes)
-        .map_err(|_| EFAULT)?;
-    Ok(u32::from_le_bytes(bytes))
 }
 
 impl Pending {

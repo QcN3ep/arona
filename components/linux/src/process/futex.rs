@@ -11,8 +11,8 @@ use runtime::{FrameAllocation, Handle};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Key {
-    Private(usize, usize),
-    Anonymous(usize, usize),
+    Private(u64, usize),
+    Shared(u64, usize),
     SystemV(usize, usize),
     File(u64, u64, u64),
 }
@@ -38,7 +38,6 @@ struct Waiter {
     key: Cell<Key>,
     mask: u32,
     ready: Cell<bool>,
-    frames: RefCell<Rc<Handle<FrameAllocation>>>,
 }
 
 pub(crate) struct Registration {
@@ -48,31 +47,29 @@ pub(crate) struct Registration {
 
 /// Retains the writable TID word while the exiting native Task is reclaimed.
 pub(crate) struct ClearTid {
-    pub key: Key,
+    pub shared: Key,
+    pub private: Key,
     pub frames: Rc<Handle<FrameAllocation>>,
     pub offset: usize,
 }
 
 impl ClearTid {
     pub fn complete(self, futexes: &Futexes) {
-        if self.frames.borrow().write(self.offset, &[0; 4]).is_ok() {
-            futexes.wake(self.key, 1, u32::MAX);
+        if self.frames.borrow().write(self.offset, &[0; 4]).is_ok()
+            && futexes.wake(self.shared, 1, u32::MAX) == 0
+            && self.private != self.shared
+        {
+            futexes.wake(self.private, 1, u32::MAX);
         }
     }
 }
 
 impl Futexes {
-    pub fn register(
-        self: &Rc<Self>,
-        key: Key,
-        mask: u32,
-        frames: Rc<Handle<FrameAllocation>>,
-    ) -> Registration {
+    pub fn register(self: &Rc<Self>, key: Key, mask: u32) -> Registration {
         let waiter = Rc::new(Waiter {
             key: Cell::new(key),
             mask,
             ready: Cell::new(false),
-            frames: RefCell::new(frames),
         });
         self.queues
             .borrow_mut()
@@ -109,13 +106,7 @@ impl Futexes {
         woken
     }
 
-    pub fn requeue(
-        &self,
-        source: Key,
-        target: Key,
-        frames: Rc<Handle<FrameAllocation>>,
-        count: usize,
-    ) -> usize {
+    pub fn requeue(&self, source: Key, target: Key, count: usize) -> usize {
         if source == target {
             return 0;
         }
@@ -131,7 +122,6 @@ impl Futexes {
             };
             if let Some(waiter) = entry.upgrade() {
                 waiter.key.set(target);
-                *waiter.frames.borrow_mut() = Rc::clone(&frames);
                 target_queue.push_back(entry);
                 moved += 1;
             }

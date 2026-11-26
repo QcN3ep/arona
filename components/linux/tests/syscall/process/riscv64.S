@@ -83,7 +83,7 @@ wake_requeued:
     invoke 98
     expect 0
     mv a0, s5
-    li a1, 138
+    li a1, 10
     li a5, 4
     invoke 98
     expect 1
@@ -91,7 +91,7 @@ wait_child:
     lw t0, 4(s2)
     beqz t0, child_finished
     addi a0, s2, 4
-    li a1, 0
+    li a1, 128
     mv a2, t0
     li a3, 0
     li a4, 0
@@ -128,6 +128,14 @@ child:
     li a4, 0
     li a5, 4
     invoke 98
+    expect 0
+    addi sp, sp, -16
+    sd zero, 0(sp)
+    li t0, 20000000
+    sd t0, 8(sp)
+    mv a0, sp
+    li a1, 0
+    invoke 101
     expect 0
     li a0, 0
     invoke 93

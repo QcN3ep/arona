@@ -420,17 +420,17 @@ impl<'a> Process<'a> {
         }
     }
 
-    /// Clear the exiting thread's TID word and wake one process-shared waiter.
+    /// Clear the exiting thread's TID word and wake one waiter.
     pub(crate) fn clear_tid_cleanup(&mut self, index: usize) {
         let address = core::mem::take(&mut self.threads[index].clear_tid);
-        if let Some(clear) = self.address_space.prepare_clear_tid(self.pid, address) {
+        if let Some(clear) = self.address_space.prepare_clear_tid(address) {
             clear.complete(&self.namespace.futexes);
         }
     }
 
     pub(crate) fn terminate_thread(&mut self, index: usize, status: usize) -> Result<(), Error> {
         let address = self.threads[index].clear_tid;
-        let clear = self.address_space.prepare_clear_tid(self.pid, address);
+        let clear = self.address_space.prepare_clear_tid(address);
         self.threads[index].native.terminate(status)?;
         self.threads[index].clear_tid = 0;
         if let Some(clear) = clear {
@@ -443,10 +443,7 @@ impl<'a> Process<'a> {
         let targets: Vec<_> = self
             .threads
             .iter()
-            .map(|thread| {
-                self.address_space
-                    .prepare_clear_tid(self.pid, thread.clear_tid)
-            })
+            .map(|thread| self.address_space.prepare_clear_tid(thread.clear_tid))
             .collect();
         for thread in &self.threads {
             thread.native.terminate(status)?;
@@ -544,12 +541,16 @@ impl<'a> Process<'a> {
 
     /// Wake one waiter on a robust futex without changing its word.
     fn robust_wake(&self, address: usize) {
-        // A robust list does not record FUTEX_PRIVATE_FLAG, while arona derives
-        // the wait key from it. Wake both interpretations of the futex word.
-        for private in [true, false] {
-            if let Ok((key, _)) = self.address_space.futex_key(self.pid, address, private) {
-                self.namespace.futexes.wake(key, 1, u32::MAX);
-            }
+        let Ok((shared, _)) = self.address_space.futex_key(address, false) else {
+            return;
+        };
+        if self.namespace.futexes.wake(shared, 1, u32::MAX) != 0 {
+            return;
+        }
+        if let Ok((private, _)) = self.address_space.futex_key(address, true)
+            && private != shared
+        {
+            self.namespace.futexes.wake(private, 1, u32::MAX);
         }
     }
 
