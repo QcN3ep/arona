@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use spin::Mutex;
 
@@ -43,12 +43,20 @@ pub fn allocated_task_resources() -> u64 {
 }
 
 pub fn registered_tasks() -> usize {
+    let _interrupts = InterruptGuard::new();
     let registry = TASKS.lock();
     let mut count = 0;
-    let mut cursor = registry.first.as_deref();
-    while let Some(resources) = cursor {
+    let mut cursor = registry.first.clone();
+    while let Some(task) = cursor {
         count += 1;
-        cursor = resources.next.as_deref();
+        cursor = task
+            .0
+            .resources
+            .lock()
+            .as_ref()
+            .expect("registered task missing resources")
+            .next
+            .clone();
     }
     count
 }
@@ -112,7 +120,10 @@ const INACTIVE_SPACE_ROOT: u64 = u64::MAX;
 struct TaskRecord {
     id: u64,
     space_root: AtomicU64,
+    live: AtomicBool,
+    supervised: AtomicBool,
     data: Mutex<TaskData>,
+    resources: Mutex<Option<HeapBox<TaskResources>>>,
 }
 
 struct TaskData {
@@ -122,7 +133,7 @@ struct TaskData {
 }
 
 struct TaskRegistry {
-    first: Option<HeapBox<TaskResources>>,
+    first: Option<Task>,
 }
 
 struct TaskResources {
@@ -133,7 +144,8 @@ struct TaskResources {
     threads: Option<Thread>,
     trap: Option<TrapPortReference>,
     ports: Vec<TrapPortReference>,
-    next: Option<HeapBox<TaskResources>>,
+    next: Option<Task>,
+    reclaim_next: Option<HeapBox<TaskResources>>,
 }
 
 enum Creator {
@@ -147,14 +159,44 @@ pub(crate) struct ReservedHandles {
 }
 
 impl Task {
+    fn is_live(&self) -> bool {
+        self.0.live.load(Ordering::Acquire)
+    }
+
+    fn ensure_live(&self) -> Result<(), TaskError> {
+        if self.is_live() {
+            Ok(())
+        } else {
+            Err(TaskError::InvalidState)
+        }
+    }
+
+    fn active_resources(
+        &self,
+    ) -> Result<spin::MutexGuard<'_, Option<HeapBox<TaskResources>>>, TaskError> {
+        if !self.is_live() {
+            return Err(TaskError::InvalidState);
+        }
+        let guard = self.0.resources.lock();
+        if !self.is_live() || guard.is_none() {
+            return Err(TaskError::InvalidState);
+        }
+        Ok(guard)
+    }
+
+    fn active_space(&self) -> Result<HeapArc<AddressSpace>, TaskError> {
+        let guard = self.active_resources()?;
+        Ok(guard.as_ref().unwrap().space.clone())
+    }
+
     pub fn create_trap_port(&self) -> Result<TrapPort, ForwardError> {
         let _interrupts = InterruptGuard::new();
         let port = TrapPort::new(self.clone())?;
         {
-            let mut registry = TASKS.lock();
-            let resources = registry
-                .find_mut(self)
+            let mut guard = self
+                .active_resources()
                 .map_err(|_| ForwardError::InvalidState)?;
+            let resources = guard.as_mut().unwrap();
             if resources.trap.is_some() {
                 return Err(ForwardError::InvalidState);
             }
@@ -168,18 +210,18 @@ impl Task {
     }
 
     pub(crate) fn remove_trap_port(&self, port: &TrapPortReference) {
-        let mut registry = TASKS.lock();
-        if let Ok(resources) = registry.find_mut(self) {
+        let mut guard = self.0.resources.lock();
+        if let Some(resources) = guard.as_mut() {
             resources.ports.retain(|owned| !owned.same(port));
         }
     }
 
     pub fn bind_trap(&self, port: &TrapPortReference) -> Result<(), ForwardError> {
         let _interrupts = InterruptGuard::new();
-        let mut registry = TASKS.lock();
-        let resources = registry
-            .find_mut(self)
+        let mut guard = self
+            .active_resources()
             .map_err(|_| ForwardError::InvalidState)?;
+        let resources = guard.as_mut().unwrap();
         if self.state() != TaskState::Created
             || resources.trap.is_some()
             || !resources.ports.is_empty()
@@ -188,16 +230,22 @@ impl Task {
         }
         port.bind(self)?;
         resources.trap = Some(port.clone());
+        self.0.supervised.store(true, Ordering::Release);
         Ok(())
     }
 
     pub(crate) fn forwarding_port(&self) -> Result<Option<TrapPortReference>, ForwardError> {
-        let registry = TASKS.lock();
-        Ok(registry
-            .find(self)
-            .map_err(|_| ForwardError::InvalidState)?
-            .trap
-            .clone())
+        if !self.0.supervised.load(Ordering::Acquire) {
+            return if self.is_live() {
+                Ok(None)
+            } else {
+                Err(ForwardError::InvalidState)
+            };
+        }
+        let guard = self
+            .active_resources()
+            .map_err(|_| ForwardError::InvalidState)?;
+        Ok(guard.as_ref().unwrap().trap.clone())
     }
 
     pub fn new() -> Result<Self, TaskError> {
@@ -238,13 +286,18 @@ impl Task {
         operation: impl FnOnce(&HandleTable) -> T,
     ) -> Result<T, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(operation(&registry.find(self)?.handles))
+        let guard = self.active_resources()?;
+        Ok(operation(&guard.as_ref().unwrap().handles))
     }
 
     pub(crate) fn handle_info(&self, handle: Handle) -> Result<(ObjectType, Rights), TaskError> {
         let _interrupts = InterruptGuard::new();
-        Ok(TASKS.lock().find(self)?.handles.info(handle)?)
+        Ok(self
+            .active_resources()?
+            .as_ref()
+            .unwrap()
+            .handles
+            .info(handle)?)
     }
 
     pub fn get(
@@ -254,21 +307,26 @@ impl Task {
         rights: Rights,
     ) -> Result<ObjectReference, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(registry.find(self)?.handles.get(handle, kind, rights)?)
+        let guard = self.active_resources()?;
+        Ok(guard.as_ref().unwrap().handles.get(handle, kind, rights)?)
     }
 
     pub fn close(&self, handle: Handle) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
-        let entry = TASKS.lock().find(self)?.handles.remove(handle)?;
+        let entry = self
+            .active_resources()?
+            .as_ref()
+            .unwrap()
+            .handles
+            .remove(handle)?;
         drop(entry);
         Ok(())
     }
 
     pub fn duplicate(&self, handle: Handle, rights: Rights) -> Result<Handle, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(registry.find(self)?.handles.duplicate(handle, rights)?)
+        let guard = self.active_resources()?;
+        Ok(guard.as_ref().unwrap().handles.duplicate(handle, rights)?)
     }
 
     pub fn install_handle(
@@ -277,14 +335,24 @@ impl Task {
         request: TransferRequest,
     ) -> Result<Handle, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        let resources = registry.find(self)?;
+        // Multiple TaskRecord::resources locks must be acquired in ascending TaskRecord::id order.
+        let (target_guard, source_guard) = if self.same(source) {
+            (self.active_resources()?, None)
+        } else if self.0.id < source.0.id {
+            (self.active_resources()?, Some(source.active_resources()?))
+        } else {
+            let source_guard = source.active_resources()?;
+            let target_guard = self.active_resources()?;
+            (target_guard, Some(source_guard))
+        };
         if self.state() != TaskState::Created {
             return Err(TaskError::InvalidState);
         }
-        let source = &registry.find(source)?.handles;
-        let target = &resources.handles;
-        let transfer = source.prepare_transfer(target, &[request])?;
+        let target_handles = &target_guard.as_ref().unwrap().handles;
+        let source_handles = source_guard
+            .as_ref()
+            .map_or(target_handles, |guard| &guard.as_ref().unwrap().handles);
+        let transfer = source_handles.prepare_transfer(target_handles, &[request])?;
         let handle = transfer.handles().next().unwrap();
         transfer.commit()?;
         Ok(handle)
@@ -413,16 +481,16 @@ impl Task {
         let deadline = mode.deadline();
         let _interrupts = InterruptGuard::new();
         let channel = self.channel(handle, Rights::READ | Rights::WRITE)?;
-        TASKS
-            .lock()
-            .find(self)?
+        self.active_resources()?
+            .as_ref()
+            .unwrap()
             .handles
             .validate_transfer::<{ MESSAGE_HANDLES - 1 }>(transfers)?;
         let (call, reply) = Call::new(self, deadline)?;
         let mut reply = Some(reply);
         channel.send_with(message, mode, true, || {
-            let registry = TASKS.lock();
-            let table = &registry.find(self)?.handles;
+            let guard = self.active_resources()?;
+            let table = &guard.as_ref().unwrap().handles;
             table.get(handle, ObjectType::Channel, Rights::READ | Rights::WRITE)?;
             if let Some(deadline) = deadline
                 && hardware::timer().now_ns().map_err(ThreadError::from)? >= deadline
@@ -448,8 +516,8 @@ impl Task {
             return Err(HandleError::Denied.into());
         }
         let result = {
-            let registry = TASKS.lock();
-            call.receive_with(&registry.find(self)?.handles, deliver)
+            let guard = self.active_resources()?;
+            call.receive_with(&guard.as_ref().unwrap().handles, deliver)
         };
         call.notify();
         result
@@ -468,10 +536,10 @@ impl Task {
         };
         let result = {
             let target = reply.destination()?;
-            let registry = TASKS.lock();
-            registry.find(&target)?;
-            registry
-                .find(self)?
+            target.ensure_live()?;
+            self.active_resources()?
+                .as_ref()
+                .unwrap()
                 .handles
                 .reply_to(handle, &reply, message, transfers)
         };
@@ -483,16 +551,25 @@ impl Task {
         let _interrupts = InterruptGuard::new();
         Ok(ReservedHandles {
             task: self.clone(),
-            handles: TASKS.lock().find(self)?.handles.reserve_handles(count)?,
+            handles: self
+                .active_resources()?
+                .as_ref()
+                .unwrap()
+                .handles
+                .reserve_handles(count)?,
         })
     }
 
     pub(crate) fn reserve_reply_handles(&self) -> Result<ReservedHandles, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
         Ok(ReservedHandles {
             task: self.clone(),
-            handles: registry.find(self)?.handles.reserve_reply_handles()?,
+            handles: self
+                .active_resources()?
+                .as_ref()
+                .unwrap()
+                .handles
+                .reserve_reply_handles()?,
         })
     }
 
@@ -535,15 +612,15 @@ impl Task {
         let channel = self.channel(handle, Rights::WRITE)?;
         {
             let _interrupts = InterruptGuard::new();
-            TASKS
-                .lock()
-                .find(self)?
+            self.active_resources()?
+                .as_ref()
+                .unwrap()
                 .handles
                 .validate_transfer::<MESSAGE_HANDLES>(transfers)?;
         }
         channel.send_with(message, mode, false, || {
-            let registry = TASKS.lock();
-            let table = &registry.find(self)?.handles;
+            let guard = self.active_resources()?;
+            let table = &guard.as_ref().unwrap().handles;
             table.get(handle, ObjectType::Channel, Rights::WRITE)?;
             table.transfer_out::<MESSAGE_HANDLES, _>(transfers, None, |objects| {
                 channel.check_transfer(objects).map_err(Into::into)
@@ -592,7 +669,7 @@ impl Task {
 
     pub fn allocate_frames(&self, frames: u64) -> Result<FrameAllocation, TaskError> {
         let _interrupts = InterruptGuard::new();
-        TASKS.lock().find(self)?;
+        self.ensure_live()?;
         Ok(memory::manager().allocate(
             memory::FrameOwner::User(self.0.id),
             memory::FramePurpose::Data,
@@ -610,7 +687,7 @@ impl Task {
             return Err(MemoryError::InvalidRequest.into());
         }
         let _interrupts = InterruptGuard::new();
-        TASKS.lock().find(self)?;
+        self.ensure_live()?;
         Ok(memory::manager().allocate_contiguous(
             memory::FrameOwner::User(self.0.id),
             memory::FramePurpose::Data,
@@ -626,16 +703,12 @@ impl Task {
         options: MappingOptions,
     ) -> Result<VirtRange, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(registry
-            .find(self)?
-            .space
-            .map(allocation, frames, options)?)
+        Ok(self.active_space()?.map(allocation, frames, options)?)
     }
 
     pub(crate) fn address_space(&self) -> Result<HeapArc<AddressSpace>, TaskError> {
         let _interrupts = InterruptGuard::new();
-        Ok(TASKS.lock().find(self)?.space.clone())
+        self.active_space()
     }
 
     pub(crate) fn pin_user_memory(
@@ -645,11 +718,10 @@ impl Task {
         write: bool,
     ) -> Result<crate::memory::MemoryBuffer, crate::memory::UserMemoryError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        let resources = registry
-            .find(self)
+        let space = self
+            .active_space()
             .map_err(|_| crate::memory::UserMemoryError(MemoryError::NotMapped))?;
-        resources.space.pin_user_memory(address, length, write)
+        space.pin_user_memory(address, length, write)
     }
 
     pub fn map_at(
@@ -660,10 +732,8 @@ impl Task {
         options: MappingOptions,
     ) -> Result<VirtRange, TaskError> {
         let _interrupts = InterruptGuard::new();
-        Ok(TASKS
-            .lock()
-            .find(self)?
-            .space
+        Ok(self
+            .active_space()?
             .map_at(address, allocation, frames, options)?)
     }
 
@@ -674,11 +744,7 @@ impl Task {
         options: MappingOptions,
     ) -> Result<VirtRange, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(registry
-            .find(self)?
-            .space
-            .map_huge(allocation, frames, options)?)
+        Ok(self.active_space()?.map_huge(allocation, frames, options)?)
     }
 
     pub fn map_huge_at(
@@ -689,16 +755,14 @@ impl Task {
         options: MappingOptions,
     ) -> Result<VirtRange, TaskError> {
         let _interrupts = InterruptGuard::new();
-        Ok(TASKS
-            .lock()
-            .find(self)?
-            .space
+        Ok(self
+            .active_space()?
             .map_huge_at(address, allocation, frames, options)?)
     }
 
     pub fn protect(&self, range: VirtRange, permissions: PagePermissions) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
-        Ok(TASKS.lock().find(self)?.space.protect(range, permissions)?)
+        Ok(self.active_space()?.protect(range, permissions)?)
     }
 
     pub fn reserve(
@@ -714,8 +778,7 @@ impl Task {
             return Err(MemoryError::InvalidRequest.into());
         }
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        let space = &registry.find(self)?.space;
+        let space = self.active_space()?;
         if let Some(start) = address {
             let range = VirtRange {
                 start,
@@ -732,32 +795,27 @@ impl Task {
 
     pub fn unreserve(&self, range: VirtRange) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
-        Ok(TASKS.lock().find(self)?.space.unreserve(range)?)
+        Ok(self.active_space()?.unreserve(range)?)
     }
 
     pub fn unmap(&self, range: VirtRange) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(registry.find(self)?.space.unmap(range)?)
+        Ok(self.active_space()?.unmap(range)?)
     }
 
     pub fn query(&self, address: usize) -> Result<Option<MappingInfo>, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(registry.find(self)?.space.query(address)?)
+        Ok(self.active_space()?.query(address)?)
     }
 
     pub fn query_next(&self, address: usize) -> Result<Option<MappingInfo>, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let registry = TASKS.lock();
-        Ok(registry.find(self)?.space.query_next(address)?)
+        Ok(self.active_space()?.query_next(address)?)
     }
 
     pub fn terminate(&self, status: usize) {
         let _interrupts = InterruptGuard::new();
-        TASKS
-            .lock()
-            .signal(|resources| resources.task.same(self), status);
+        TASKS.lock().signal(|task, _| task.same(self), status);
         scheduler::reap_terminated();
         reclaim_finished();
     }
@@ -772,10 +830,12 @@ impl Task {
 
     pub fn create_thread(&self, entry: UserEntry) -> Result<Thread, TaskError> {
         let _interrupts = InterruptGuard::new();
-        let mut registry = TASKS.lock();
-        registry.find(self)?.validate_entry(entry)?;
+        self.active_space()?
+            .validate_user_entry(entry)
+            .map_err(ThreadError::from)?;
         let thread = Thread::new_user(self.clone(), entry)?;
-        let resources = registry.find_mut(self)?;
+        let mut guard = self.active_resources()?;
+        let resources = guard.as_mut().unwrap();
         thread.set_task_next(resources.threads.take());
         resources.threads = Some(thread.clone());
         Ok(thread)
@@ -783,16 +843,22 @@ impl Task {
 
     pub(crate) fn start_thread(&self, thread: &Thread) -> Result<(), ThreadError> {
         let _interrupts = InterruptGuard::new();
-        let mut registry = TASKS.lock();
-        let resources = registry.find(self).map_err(|_| ThreadError::InvalidState)?;
+        let mut guard = self
+            .active_resources()
+            .map_err(|_| ThreadError::InvalidState)?;
         if thread.state() != ThreadState::Created {
             return Err(ThreadError::InvalidState);
         }
-        resources.validate_entry(thread.initial_entry().ok_or(ThreadError::InvalidState)?)?;
+        guard
+            .as_ref()
+            .unwrap()
+            .validate_entry(thread.initial_entry().ok_or(ThreadError::InvalidState)?)?;
         scheduler::start(thread)?;
-        if self.state() == TaskState::Created {
-            self.0.data.lock().state = TaskState::Active;
-            registry.find_mut(self).unwrap().creator = None;
+        let mut data = self.0.data.lock();
+        if data.state == TaskState::Created {
+            data.state = TaskState::Active;
+            drop(data);
+            guard.as_mut().unwrap().creator = None;
         }
         Ok(())
     }
@@ -811,11 +877,15 @@ impl Task {
         if self.is_active_space() {
             return Ok(());
         }
-        let mut registry = TASKS.lock();
-        let resources = registry
-            .find_mut(self)
-            .map_err(|_| ThreadError::InvalidState)?;
-        resources.space.activate()?;
+        let space = self
+            .0
+            .resources
+            .lock()
+            .as_ref()
+            .ok_or(ThreadError::InvalidState)?
+            .space
+            .clone();
+        space.activate()?;
         Ok(())
     }
 
@@ -855,9 +925,10 @@ impl ReservedHandles {
         entries: &mut alloc::vec::Vec<super::HandleEntry>,
     ) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
-        TASKS
-            .lock()
-            .find(&self.task)?
+        self.task
+            .active_resources()?
+            .as_ref()
+            .unwrap()
             .handles
             .publish_received(&self.handles, entries)?;
         self.handles.clear();
@@ -869,9 +940,10 @@ impl ReservedHandles {
         entries: &mut ArrayVec<super::HandleEntry, N>,
     ) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
-        TASKS
-            .lock()
-            .find(&self.task)?
+        self.task
+            .active_resources()?
+            .as_ref()
+            .unwrap()
             .handles
             .publish_reserved(&self.handles, entries)?;
         self.handles.clear();
@@ -882,26 +954,22 @@ impl ReservedHandles {
 impl Drop for ReservedHandles {
     fn drop(&mut self) {
         let _interrupts = InterruptGuard::new();
-        let entries = {
-            let mut registry = TASKS.lock();
-            registry
-                .find_mut(&self.task)
-                .map(|resources| resources.handles.release_reply_handles(&self.handles))
-        };
+        let entries = self
+            .task
+            .0
+            .resources
+            .lock()
+            .as_ref()
+            .map(|resources| resources.handles.release_reply_handles(&self.handles));
         drop(entries);
     }
 }
 
 impl TaskRegistry {
     fn create(&mut self, creator: Option<Creator>) -> Result<Task, TaskError> {
-        // Child Tasks are ordered after their creator so that termination can process Tasks in ancestor-first order in a single pass.
-        let position = match &creator {
-            None | Some(Creator::Thread(_)) => &mut self.first,
-            Some(Creator::Task(parent)) => {
-                self.find(parent)?;
-                &mut self.find_mut(parent)?.next
-            }
-        };
+        if let Some(Creator::Task(parent)) = &creator {
+            parent.active_resources()?;
+        }
         let space = memory::manager().allocate_arc(AddressSpace::new()?)?;
         let id = NEXT_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -910,85 +978,105 @@ impl TaskRegistry {
         let task = Task(memory::manager().allocate_arc(TaskRecord {
             id,
             space_root: AtomicU64::new(space.root().address()),
+            live: AtomicBool::new(true),
+            supervised: AtomicBool::new(false),
             data: Mutex::new(TaskData {
                 state: TaskState::Created,
                 exit_waiters: None,
                 observers: Observers::new(),
             }),
+            resources: Mutex::new(None),
         })?);
         TASK_RESOURCES.fetch_add(1, Ordering::Relaxed);
         let mut resources = HeapBox::try_new(TaskResources {
             task: task.clone(),
-            creator,
+            creator: None,
             space,
             handles: HandleTable::new(),
             threads: None,
             trap: None,
             ports: Vec::new(),
             next: None,
+            reclaim_next: None,
         })
         .map_err(|_| MemoryError::NoMemory)?;
-        resources.next = position.take();
-        *position = Some(resources);
+        // Child Tasks are ordered after their creator so that termination can process Tasks in ancestor-first order in a single pass.
+        match &creator {
+            None | Some(Creator::Thread(_)) => {
+                resources.next = self.first.replace(task.clone());
+            }
+            Some(Creator::Task(parent)) => {
+                let mut parent_guard = parent.0.resources.lock();
+                let parent_res = parent_guard.as_mut().ok_or(TaskError::InvalidState)?;
+                resources.next = parent_res.next.replace(task.clone());
+            }
+        }
+        resources.creator = creator;
+        *task.0.resources.lock() = Some(resources);
         Ok(task)
     }
 
-    fn find(&self, task: &Task) -> Result<&TaskResources, TaskError> {
-        if !matches!(task.state(), TaskState::Created | TaskState::Active) {
-            return Err(TaskError::InvalidState);
-        }
-        let mut cursor = self.first.as_deref();
-        while let Some(resources) = cursor {
-            if resources.task.same(task) {
-                return Ok(resources);
+    fn signal(&mut self, matches: impl Fn(&Task, &TaskResources) -> bool, status: usize) {
+        let mut cursor = self.first.clone();
+        while let Some(task) = cursor {
+            let (next, threads) = {
+                let guard = task.0.resources.lock();
+                let resources = guard.as_ref().expect("registered task missing resources");
+                let parent_dying = matches!(
+                    &resources.creator,
+                    Some(Creator::Task(parent)) if matches!(parent.state(), TaskState::Dying(_))
+                );
+                let threads = if (matches(&task, resources) || parent_dying)
+                    && !matches!(task.state(), TaskState::Dying(_))
+                {
+                    task.0.live.store(false, Ordering::Release);
+                    task.0.data.lock().state = TaskState::Dying(status);
+                    resources.threads.clone()
+                } else {
+                    None
+                };
+                (resources.next.clone(), threads)
+            };
+            let mut thread = threads;
+            while let Some(current) = thread {
+                thread = current.task_next();
+                scheduler::terminate(&current, status);
             }
-            cursor = resources.next.as_deref();
-        }
-        Err(TaskError::InvalidState)
-    }
-
-    fn find_mut(&mut self, task: &Task) -> Result<&mut TaskResources, TaskError> {
-        let mut cursor = self.first.as_deref_mut();
-        while let Some(resources) = cursor {
-            if resources.task.same(task) {
-                return Ok(resources);
-            }
-            cursor = resources.next.as_deref_mut();
-        }
-        Err(TaskError::InvalidState)
-    }
-
-    fn signal(&mut self, matches: impl Fn(&TaskResources) -> bool, status: usize) {
-        let mut cursor = self.first.as_deref();
-        while let Some(resources) = cursor {
-            let parent_dying = matches!(&resources.creator, Some(Creator::Task(task)) if matches!(task.state(), TaskState::Dying(_)));
-            if (matches(resources) || parent_dying)
-                && !matches!(resources.task.state(), TaskState::Dying(_))
-            {
-                resources.task.0.data.lock().state = TaskState::Dying(status);
-                let mut thread = resources.threads.clone();
-                while let Some(current) = thread {
-                    thread = current.task_next();
-                    scheduler::terminate(&current, status);
-                }
-            }
-            cursor = resources.next.as_deref();
+            cursor = next;
         }
     }
 
     fn detach_finished(&mut self) -> Option<HeapBox<TaskResources>> {
         let mut cleanup = None;
-        let mut cursor = &mut self.first;
-        while let Some(resources) = cursor.as_ref() {
-            if matches!(resources.task.state(), TaskState::Dying(_)) && resources.threads.is_none()
-            {
-                let mut resources = cursor.take().unwrap();
-                *cursor = resources.next.take();
-                resources.next = cleanup;
+        let mut previous: Option<Task> = None;
+        let mut cursor = self.first.clone();
+        while let Some(task) = cursor {
+            let (detach, next) = {
+                let guard = task.0.resources.lock();
+                let resources = guard.as_ref().expect("registered task missing resources");
+                let detach =
+                    matches!(task.state(), TaskState::Dying(_)) && resources.threads.is_none();
+                (detach, resources.next.clone())
+            };
+            if detach {
+                if let Some(prev) = &previous {
+                    prev.0
+                        .resources
+                        .lock()
+                        .as_mut()
+                        .expect("registered task missing resources")
+                        .next = next.clone();
+                } else {
+                    self.first = next.clone();
+                }
+                let mut resources = task.0.resources.lock().take().unwrap();
+                resources.next = None;
+                resources.reclaim_next = cleanup;
                 cleanup = Some(resources);
             } else {
-                cursor = &mut cursor.as_mut().unwrap().next;
+                previous = Some(task);
             }
+            cursor = next;
         }
         cleanup
     }
@@ -1014,15 +1102,28 @@ impl Drop for TaskResources {
 
 pub(crate) fn thread_exited(thread: &Thread, status: usize) {
     let _interrupts = InterruptGuard::new();
-    let mut registry = TASKS.lock();
     if let Some(task) = thread.task() {
-        let resources = registry.find_mut(&task).expect("missing thread task");
-        resources.remove_thread(thread);
-        if resources.threads.is_none() && task.state() == TaskState::Active {
-            registry.signal(|resources| resources.task.same(&task), status);
+        let empty = {
+            let mut guard = task.0.resources.lock();
+            let resources = guard.as_mut().expect("missing thread task");
+            resources.remove_thread(thread);
+            resources.threads.is_none()
+        };
+        if empty && task.state() == TaskState::Active {
+            TASKS
+                .lock()
+                .signal(|candidate, _| candidate.same(&task), status);
         }
     } else {
-        registry.signal(|resources| matches!(&resources.creator, Some(Creator::Thread(creator)) if creator.same(thread)), status);
+        TASKS.lock().signal(
+            |_, resources| {
+                matches!(
+                    &resources.creator,
+                    Some(Creator::Thread(creator)) if creator.same(thread)
+                )
+            },
+            status,
+        );
     }
 }
 
@@ -1059,7 +1160,7 @@ impl TaskResources {
 
 fn reclaim(mut cleanup: Option<HeapBox<TaskResources>>) {
     while let Some(mut resources) = cleanup {
-        cleanup = resources.next.take();
+        cleanup = resources.reclaim_next.take();
         let task = resources.task.clone();
         let TaskState::Dying(status) = task.state() else {
             unreachable!("invalid task cleanup state");
