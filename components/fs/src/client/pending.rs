@@ -248,7 +248,7 @@ impl File<'_> {
                     .map_err(|_| Error::InvalidData)?;
                 Ok(super::MappingSource {
                     channel,
-                    state,
+                    state: runtime::memory::AtomicPageReader::new(&state)?,
                     granule: granule as usize,
                     device,
                     inode,

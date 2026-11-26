@@ -350,6 +350,15 @@ hwclock_test:
     expect 0
     addi.d $s0, $sp, 96
     bl hwclock_check_target
+    li.d $a0, 0
+    addi.d $a1, $sp, 160
+    invoke 113
+    expect 0
+    ld.d $t0, $sp, 160
+    li.d $t1, 1741523696
+    bltu $t0, $t1, system_failure
+    addi.d $t1, $t1, 60
+    bltu $t1, $t0, system_failure
 
     # Alarm controls are unsupported and unknown commands are not RTC ioctls.
     move $a0, $s6
@@ -400,6 +409,15 @@ hwclock_test:
     bne $a0, $t0, system_failure
     addi.d $s0, $sp, 96
     bl hwclock_check_target
+    li.d $a0, 0
+    addi.d $a1, $sp, 160
+    invoke 113
+    expect 0
+    ld.d $t0, $sp, 160
+    li.d $t1, 1741523696
+    bltu $t0, $t1, system_failure
+    addi.d $t1, $t1, 60
+    bltu $t1, $t0, system_failure
     move $a0, $s6
     addi.d $a1, $sp, 136
     li.d $a2, 8
@@ -440,6 +458,15 @@ hwclock_test:
     expect 0
     addi.d $s0, $sp, 96
     bl hwclock_check_target
+    li.d $a0, 0
+    addi.d $a1, $sp, 160
+    invoke 113
+    expect 0
+    ld.d $t0, $sp, 160
+    li.d $t1, 1741523696
+    bltu $t0, $t1, system_failure
+    addi.d $t1, $t1, 60
+    bltu $t1, $t0, system_failure
     move $a0, $s6
     invoke 57
     expect 0

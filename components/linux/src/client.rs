@@ -20,8 +20,14 @@ pub struct Program<'a> {
 }
 
 #[derive(Default)]
+pub struct RealtimeClock {
+    offset_ns: core::cell::Cell<Option<i128>>,
+}
+
+#[derive(Default)]
 pub struct Services<'a> {
     pub loads: core::cell::Cell<[u32; 3]>,
+    pub realtime: RealtimeClock,
     pub system: Option<Handle<runtime::SystemInfo>>,
     pub generator: Option<Handle<runtime::Entropy>>,
     pub clock: Option<devmgr::rtc::Session>,
@@ -134,10 +140,48 @@ impl BlockDevices {
 
 impl Services<'_> {
     pub(crate) fn initialize(&mut self, task: &Handle<Task>) -> Result<(), Error> {
+        if let Some(clock) = &self.clock {
+            let deadline = runtime::thread::now_ns()?
+                .checked_add(10_000_000_000)
+                .ok_or(runtime::Error::Protocol)?;
+            let timestamp = clock.now(deadline)?;
+            let monotonic = runtime::thread::now_ns()?;
+            self.set_realtime(timestamp, monotonic);
+        }
         if let Some(control) = self.devices.take() {
             self.blocks = Some(BlockDevices::discover(task, control, self.reserved)?);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_realtime(&self, timestamp: devmgr::rtc::Timestamp, monotonic_ns: u64) {
+        let wall_ns =
+            i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanoseconds);
+        self.realtime
+            .offset_ns
+            .set(Some(wall_ns - i128::from(monotonic_ns)));
+    }
+
+    pub(crate) fn realtime(
+        &self,
+    ) -> Result<(devmgr::rtc::Timestamp, u64), crate::syscall::abi::Errno> {
+        let offset = self
+            .realtime
+            .offset_ns
+            .get()
+            .ok_or(crate::syscall::abi::EOPNOTSUPP)?;
+        let monotonic = runtime::thread::now_ns().map_err(|_| crate::syscall::abi::EIO)?;
+        let total = i128::from(monotonic) + offset;
+        let seconds =
+            i64::try_from(total.div_euclid(1_000_000_000)).map_err(|_| crate::syscall::abi::EIO)?;
+        let nanoseconds = total.rem_euclid(1_000_000_000) as u32;
+        Ok((
+            devmgr::rtc::Timestamp {
+                seconds,
+                nanoseconds,
+            },
+            monotonic,
+        ))
     }
 }
 

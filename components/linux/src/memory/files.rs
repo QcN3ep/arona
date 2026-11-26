@@ -49,6 +49,9 @@ impl Registry {
     }
 
     pub fn synchronize(&self) -> Result<(), runtime::Error> {
+        if self.files.borrow().is_empty() {
+            return Ok(());
+        }
         let mut changes = Vec::new();
         for file in self.files.borrow().iter().filter_map(Weak::upgrade) {
             let state = file.source.state().map_err(error)?;

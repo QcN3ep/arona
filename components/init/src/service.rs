@@ -181,7 +181,7 @@ pub fn start_linux(
             mounts: Some(filesystem.mount_control(deadline()?)?),
             devices: Some(devices.try_clone(Rights::READ_WRITE | Rights::WAIT | Rights::TRANSFER)?),
             reserved,
-            blocks: None,
+            ..Default::default()
         },
         deadline()?,
     )?;

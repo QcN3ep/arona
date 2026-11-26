@@ -8,8 +8,8 @@ use core::cell::Cell;
 use super::{
     Outcome,
     abi::{
-        self, EACCES, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EIO, EMFILE, EMSGSIZE, ENAMETOOLONG,
-        ENOENT, ENOMEM, EOPNOTSUPP, ETIMEDOUT, Errno, SyscallResult,
+        self, EACCES, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EMFILE, EMSGSIZE, ENAMETOOLONG, ENOENT,
+        ENOMEM, EOPNOTSUPP, ETIMEDOUT, Errno, SyscallResult,
     },
     wait::{self, Deadline},
 };
@@ -428,11 +428,7 @@ fn deadline(
         return Deadline::new(process.supervisor, None);
     }
     let target = absolute(process, address)?;
-    let clock = services.clock.as_ref().ok_or(EOPNOTSUPP)?;
-    let now = runtime::thread::now_ns().map_err(|_| EIO)?;
-    let timestamp = clock
-        .now(now.saturating_add(1_000_000_000))
-        .map_err(|_| EIO)?;
+    let (timestamp, _) = services.realtime()?;
     let current = i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanoseconds);
     let remaining = u64::try_from((i128::from(target) - current).max(0)).unwrap_or(u64::MAX);
     Deadline::new(process.supervisor, Some(remaining))

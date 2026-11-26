@@ -137,7 +137,10 @@ fn set(services: &crate::Services<'_>, time: Timestamp) -> Result<(), Errno> {
     let deadline = runtime::thread::now_ns()
         .map_err(|_| EIO)?
         .saturating_add(IOCTL_TIMEOUT_NS);
-    clock.set(time, deadline).map_err(call_error)
+    clock.set(time, deadline).map_err(call_error)?;
+    let monotonic = runtime::thread::now_ns().map_err(|_| EIO)?;
+    services.set_realtime(time, monotonic);
+    Ok(())
 }
 
 fn call_error(error: devmgr::Error) -> Errno {

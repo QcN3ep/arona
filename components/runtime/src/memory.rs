@@ -439,3 +439,180 @@ fn decode_range(start: u64, length: u64) -> Result<Range<usize>, Error> {
     Ok(usize::try_from(start).map_err(|_| Error::Protocol)?
         ..usize::try_from(end).map_err(|_| Error::Protocol)?)
 }
+
+/// Single-writer mapped status page backed by aligned 64-bit atomic words.
+pub struct AtomicPageWriter {
+    inner: AtomicWriterInner,
+}
+
+/// Read-only mapped view of one page accessed through aligned 64-bit loads.
+pub struct AtomicPageReader {
+    inner: AtomicReaderInner,
+}
+
+#[cfg(all(feature = "program", target_os = "none"))]
+struct AtomicWriterInner {
+    _mapping: Mapping<'static>,
+    base: usize,
+}
+
+#[cfg(not(all(feature = "program", target_os = "none")))]
+enum AtomicWriterInner {}
+
+#[cfg(all(feature = "program", target_os = "none"))]
+struct AtomicReaderInner {
+    _mapping: Mapping<'static>,
+    base: usize,
+}
+
+#[cfg(not(all(feature = "program", target_os = "none")))]
+enum AtomicReaderInner {}
+
+impl AtomicPageWriter {
+    /// Allocates one page, maps it writable in the current Task, and returns a read-only handle.
+    pub fn new() -> Result<(Self, Handle<FrameAllocation>), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            let task = crate::process::task();
+            let raw = task.allocate(
+                1,
+                Rights::READ_WRITE
+                    .union(Rights::MAP)
+                    .union(Rights::TRANSFER)
+                    .union(Rights::DUPLICATE),
+            )?;
+            let mapping = task.map(&raw, 0, 1, None, Permissions::ReadWrite)?;
+            let range = mapping.range().ok_or(Error::Protocol)?;
+            if range.len() != 4096 {
+                return Err(Error::Protocol);
+            }
+            let shared = raw.try_clone(
+                Rights::READ
+                    .union(Rights::MAP)
+                    .union(Rights::TRANSFER)
+                    .union(Rights::DUPLICATE),
+            )?;
+            drop(raw);
+            Ok((
+                Self {
+                    inner: AtomicWriterInner {
+                        _mapping: mapping,
+                        base: range.start,
+                    },
+                },
+                shared,
+            ))
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            Err(Error::Kernel(abi::Error::Unsupported))
+        }
+    }
+
+    /// Reads the 64-bit word at `index` (`0..512`).
+    pub fn load_u64(&self, index: usize) -> Option<u64> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if index >= 512 {
+                return None;
+            }
+            let ptr = (self.inner.base + index * 8) as *const core::sync::atomic::AtomicU64;
+            // SAFETY: _mapping keeps one 4 KiB page mapped ReadWrite in the current Task,
+            // and dropping the writable capability handle leaves self as the sole writer.
+            Some(unsafe { (*ptr).load(core::sync::atomic::Ordering::Acquire) })
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = index;
+            match self.inner {}
+        }
+    }
+
+    /// Writes `value` to the 64-bit word at `index` (`0..512`).
+    pub fn store_u64(&self, index: usize, value: u64) -> bool {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if index >= 512 {
+                return false;
+            }
+            let ptr = (self.inner.base + index * 8) as *const core::sync::atomic::AtomicU64;
+            // SAFETY: Same as load_u64; index < 512 keeps the 8-byte-aligned word in bounds.
+            unsafe { (*ptr).store(value, core::sync::atomic::Ordering::Release) };
+            true
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (index, value);
+            match self.inner {}
+        }
+    }
+}
+
+impl AtomicPageReader {
+    /// Maps the first page of `frames` read-only in the current Task.
+    pub fn new(frames: &Handle<FrameAllocation>) -> Result<Self, Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if frames.frames()? == 0 {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            let mapping = crate::process::task().map(frames, 0, 1, None, Permissions::ReadOnly)?;
+            let range = mapping.range().ok_or(Error::Protocol)?;
+            if range.len() != 4096 {
+                return Err(Error::Protocol);
+            }
+            Ok(Self {
+                inner: AtomicReaderInner {
+                    _mapping: mapping,
+                    base: range.start,
+                },
+            })
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = frames;
+            Err(Error::Kernel(abi::Error::Unsupported))
+        }
+    }
+
+    /// Performs an acquire-ordered 64-bit load of the word at `index` (`0..512`).
+    pub fn load_u64(&self, index: usize) -> Option<u64> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if index >= 512 {
+                return None;
+            }
+            let address = self.inner.base + index * 8;
+            let value: u64;
+            #[cfg(target_arch = "riscv64")]
+            // SAFETY: _mapping keeps one 4 KiB page mapped ReadOnly in the current Task,
+            // and index < 512 selects an 8-byte-aligned u64 within that page.
+            unsafe {
+                core::arch::asm!(
+                    "ld {out}, 0({addr})",
+                    addr = in(reg) address,
+                    out = lateout(reg) value,
+                    options(nostack, preserves_flags),
+                );
+            }
+            #[cfg(target_arch = "loongarch64")]
+            // SAFETY: _mapping keeps one 4 KiB page mapped ReadOnly in the current Task,
+            // and index < 512 selects an 8-byte-aligned u64 within that page.
+            unsafe {
+                core::arch::asm!(
+                    "ld.d {out}, {addr}, 0",
+                    addr = in(reg) address,
+                    out = lateout(reg) value,
+                    options(nostack, preserves_flags),
+                );
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            Some(value)
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = index;
+            match self.inner {}
+        }
+    }
+}

@@ -8,28 +8,10 @@ use crate::{
     process::Process,
     syscall::{
         Outcome,
-        abi::{self, EFAULT, EINVAL, EIO, EOPNOTSUPP, SyscallResult},
+        abi::{self, EFAULT, EINVAL, SyscallResult},
         wait::{self, Deadline},
     },
 };
-use runtime::{Call, Handle};
-
-pub(in crate::syscall) struct Pending {
-    request: devmgr::device::Pending<devmgr::rtc::Timestamp>,
-    output: Output,
-}
-
-enum Output {
-    Time {
-        address: usize,
-        timeval: bool,
-        zone: usize,
-    },
-    Sleep {
-        deadline: u64,
-        timer: Option<Deadline>,
-    },
-}
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/time/posix-stubs.c?h=v6.12
 pub(super) fn dispatch<'a>(
@@ -43,14 +25,7 @@ pub(super) fn dispatch<'a>(
         return sleep(process, services, number, args);
     }
     if number == abi::GETTIMEOFDAY {
-        return realtime(
-            services,
-            Output::Time {
-                address: clock,
-                timeval: true,
-                zone: address,
-            },
-        );
+        return Outcome::Complete(gettimeofday(process, services, clock, address));
     }
     if !matches!(clock as i32, 0 | 1 | 4 | 5 | 6 | 7) {
         return Outcome::Complete(Err(EINVAL));
@@ -60,36 +35,35 @@ pub(super) fn dispatch<'a>(
         return Outcome::Complete(if address == 0 {
             Ok(0)
         } else {
-            write_time(
-                process,
-                address,
-                if realtime_clock { 1_000_000_000 } else { 1 },
-                false,
-            )
+            write_time(process, address, 1, false)
         });
     }
-    if realtime_clock {
-        realtime(
-            services,
-            Output::Time {
-                address,
-                timeval: false,
-                zone: 0,
-            },
-        )
+    Outcome::Complete(if realtime_clock {
+        services
+            .realtime()
+            .and_then(|(timestamp, _)| write_timestamp(process, address, timestamp, false))
     } else {
-        Outcome::Complete(wait::now().and_then(|time| write_time(process, address, time, false)))
-    }
+        wait::now().and_then(|time| write_time(process, address, time, false))
+    })
 }
 
-fn realtime<'a>(services: &Services<'_>, output: Output) -> Outcome<'a> {
-    outcome((|| {
-        let clock = services.clock.as_ref().ok_or(EOPNOTSUPP)?;
-        Ok(Operation::Clock(Pending {
-            request: clock.start_now().map_err(|_| EIO)?,
-            output,
-        }))
-    })())
+fn gettimeofday(
+    process: &Process<'_>,
+    services: &Services<'_>,
+    address: usize,
+    zone: usize,
+) -> SyscallResult {
+    let (timestamp, _) = services.realtime()?;
+    if address != 0 {
+        write_timestamp(process, address, timestamp, true)?;
+    }
+    if zone != 0 {
+        process
+            .address_space
+            .write(zone, &[0; 8])
+            .map_err(|_| EFAULT)?;
+    }
+    Ok(0)
 }
 
 fn sleep<'a>(
@@ -111,110 +85,33 @@ fn sleep<'a>(
         Ok(None) => return Outcome::Complete(Err(EFAULT)),
         Err(error) => return Outcome::Complete(Err(error)),
     };
-    if flags == 1 && clock == 0 {
-        return realtime(
-            services,
-            Output::Sleep {
-                deadline: duration,
-                timer: None,
-            },
-        );
-    }
-    outcome(
-        wait::now()
-            .and_then(|now| {
-                Deadline::new(
-                    process.supervisor,
-                    Some(if flags == 1 {
-                        duration.saturating_sub(now)
-                    } else {
-                        duration
-                    }),
-                )
-            })
-            .map(|deadline| Operation::Sleep {
-                deadline,
-                remaining: if flags == 1 {
-                    0
-                } else if number == abi::NANOSLEEP {
-                    args[1]
-                } else {
-                    args[3]
-                },
-            }),
-    )
-}
-
-impl Pending {
-    pub fn sleeping(&self) -> bool {
-        matches!(self.output, Output::Sleep { .. })
-    }
-    pub fn call(&self) -> &Handle<Call> {
-        self.request.call()
-    }
-    pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        if let Output::Sleep {
-            timer: Some(timer), ..
-        } = &self.output
-        {
-            return match timer.expired() {
-                Ok(true) => Some(Ok(0)),
-                Ok(false) => None,
-                Err(error) => Some(Err(error)),
-            };
-        }
-        let timestamp = match self.request.try_complete() {
-            Err(devmgr::Error::Runtime(runtime::Error::Kernel(
-                runtime::KernelError::WouldBlock,
-            ))) => return None,
-            Err(_) => return Some(Err(EIO)),
-            Ok(timestamp) => timestamp,
-        };
-        match &mut self.output {
-            Output::Time {
-                address,
-                timeval,
-                zone,
-            } => Some((|| {
-                if *address != 0 || !*timeval {
-                    write_timestamp(process, *address, timestamp, *timeval)?;
-                }
-                if *timeval && *zone != 0 {
-                    process
-                        .address_space
-                        .write(*zone, &[0; 8])
-                        .map_err(|_| EFAULT)?;
-                }
-                Ok(0)
-            })()),
-            Output::Sleep { deadline, timer } => {
+    outcome((|| {
+        let relative = match (clock, flags == 1) {
+            (0, true) => {
+                let (timestamp, _) = services.realtime()?;
                 let now = i128::from(timestamp.seconds) * 1_000_000_000
                     + i128::from(timestamp.nanoseconds);
-                let remaining =
-                    u64::try_from((i128::from(*deadline) - now).max(0)).unwrap_or(u64::MAX);
-                match Deadline::new(process.supervisor, Some(remaining)) {
-                    Ok(deadline) => {
-                        *timer = Some(deadline);
-                        None
-                    }
-                    Err(error) => Some(Err(error)),
-                }
+                u64::try_from((i128::from(duration) - now).max(0)).unwrap_or(u64::MAX)
             }
-        }
-    }
-    pub fn waits<'a>(&'a self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'a>>) {
-        if let Output::Sleep {
-            timer: Some(timer), ..
-        } = &self.output
-        {
-            timer.waits(items);
-        } else {
-            items.push(runtime::ipc::WaitItem::new(
-                self.call(),
-                runtime::ipc::READABLE,
-            ));
-        }
-    }
+            (0, false) => {
+                services.realtime()?;
+                duration
+            }
+            (_, true) => duration.saturating_sub(wait::now()?),
+            (_, false) => duration,
+        };
+        let deadline = Deadline::new(process.supervisor, Some(relative))?;
+        Ok(Operation::Sleep {
+            deadline,
+            remaining: if flags == 1 {
+                0
+            } else if number == abi::NANOSLEEP {
+                args[1]
+            } else {
+                args[3]
+            },
+        })
+    })())
 }
 
 fn write_time(process: &Process<'_>, address: usize, time: u64, timeval: bool) -> SyscallResult {

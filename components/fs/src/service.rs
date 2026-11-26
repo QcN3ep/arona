@@ -540,7 +540,11 @@ fn file_request(
                 protocol::SUCCESS,
                 &[file.hugepage_size(), metadata.device, metadata.inode],
             )?;
-            protocol::transfer(&mut response, file.mapping_state(task)?, Rights::READ)?;
+            protocol::transfer(
+                &mut response,
+                file.mapping_state(task)?,
+                Rights::READ | Rights::MAP,
+            )?;
             Ok(response)
         }
         (protocol::MAP_PAGE, [offset, writable])

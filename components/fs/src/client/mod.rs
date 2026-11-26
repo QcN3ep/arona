@@ -332,7 +332,7 @@ impl Directory<'_> {
 /// An open file identity and the state shared with its mapped views.
 pub struct MappingSource {
     channel: Handle<Channel>,
-    state: Handle<FrameAllocation>,
+    state: runtime::memory::AtomicPageReader,
     pub granule: usize,
     pub device: u64,
     pub inode: u64,
@@ -341,13 +341,22 @@ pub struct MappingSource {
 impl MappingSource {
     /// Returns the byte length and truncation generation of the file.
     pub fn state(&self) -> Result<(usize, u64), Error> {
-        let mut bytes = [0; 16];
-        self.state.read(0, &mut bytes)?;
-        Ok((
-            usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
-                .map_err(|_| Error::FileTooLarge)?,
-            u64::from_le_bytes(bytes[8..].try_into().unwrap()),
-        ))
+        loop {
+            let first = self.state.load_u64(0).ok_or(Error::InvalidData)?;
+            if first & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let length = self.state.load_u64(1).ok_or(Error::InvalidData)?;
+            let generation = self.state.load_u64(2).ok_or(Error::InvalidData)?;
+            if self.state.load_u64(0) == Some(first) {
+                return Ok((
+                    usize::try_from(length).map_err(|_| Error::FileTooLarge)?,
+                    generation,
+                ));
+            }
+            core::hint::spin_loop();
+        }
     }
 
     pub fn start_map(

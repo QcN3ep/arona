@@ -4,7 +4,7 @@
 
 use super::super::{
     Outcome,
-    abi::{EBADF, EINVAL, EIO, ENOENT, EOPNOTSUPP, EPERM, Errno, SyscallResult},
+    abi::{EBADF, EINVAL, ENOENT, EPERM, Errno, SyscallResult},
 };
 use super::{Pending, completion, filesystem_error, open, outcome};
 use crate::{Services, file::OpenFileDescription, process::Process};
@@ -33,7 +33,7 @@ enum Target<'a> {
 pub(in crate::syscall) struct Utimens<'a> {
     target: Target<'a>,
     times: [Time; 2],
-    now: Option<fs::Timestamp>,
+    now: fs::Timestamp,
     phase: Phase<'a>,
     uid: u32,
     gid: u32,
@@ -41,7 +41,6 @@ pub(in crate::syscall) struct Utimens<'a> {
 
 enum Phase<'a> {
     Resolve(fs::client::PendingNode<'a>),
-    Clock(devmgr::device::Pending<devmgr::rtc::Timestamp>),
     Metadata(fs::client::PendingMetadata),
     Update(fs::client::Pending<()>),
 }
@@ -93,16 +92,20 @@ pub(in crate::syscall) fn start<'a>(
                 follow: flags & AT_SYMLINK_NOFOLLOW == 0,
             }
         };
-        let phase = if matches!(times, [Time::Omit, Time::Omit]) {
-            start_target(&target, files)?
+        let now = if matches!(times, [Time::Omit, Time::Omit]) {
+            fs::Timestamp::default()
         } else {
-            let clock = services.clock.as_ref().ok_or(EOPNOTSUPP)?;
-            Phase::Clock(clock.start_now().map_err(|_| EIO)?)
+            let (timestamp, _) = services.realtime()?;
+            fs::Timestamp {
+                seconds: timestamp.seconds,
+                nanoseconds: timestamp.nanoseconds,
+            }
         };
+        let phase = start_target(&target, files)?;
         Ok(Pending::Utimens(Utimens {
             target,
             times,
-            now: None,
+            now,
             phase,
             uid: process.credentials.euid,
             gid: process.credentials.egid,
@@ -199,13 +202,12 @@ impl<'a> Utimens<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
             Phase::Resolve(request) => Some(request.call()),
-            Phase::Clock(request) => Some(request.call()),
             Phase::Metadata(request) => Some(request.call()),
             Phase::Update(request) => Some(request.call()),
         }
     }
 
-    pub fn poll(&mut self, files: &fs::Client<'a>) -> Option<SyscallResult> {
+    pub fn poll(&mut self, _files: &fs::Client<'a>) -> Option<SyscallResult> {
         match &mut self.phase {
             Phase::Resolve(request) => {
                 let node = match completion(request.try_complete())? {
@@ -218,25 +220,6 @@ impl<'a> Utimens<'a> {
                     Err(error) => return Some(Err(error)),
                 };
                 self.phase = Phase::Metadata(request);
-                None
-            }
-            Phase::Clock(request) => {
-                let timestamp = match request.try_complete() {
-                    Err(devmgr::Error::Runtime(runtime::Error::Kernel(
-                        runtime::KernelError::WouldBlock,
-                    ))) => return None,
-                    Err(_) => return Some(Err(EIO)),
-                    Ok(timestamp) => timestamp,
-                };
-                self.now = Some(fs::Timestamp {
-                    seconds: timestamp.seconds,
-                    nanoseconds: timestamp.nanoseconds,
-                });
-                let phase = match start_target(&self.target, files) {
-                    Ok(request) => request,
-                    Err(error) => return Some(Err(error)),
-                };
-                self.phase = phase;
                 None
             }
             Phase::Metadata(request) => {
@@ -257,7 +240,7 @@ impl<'a> Utimens<'a> {
                         return Some(Err(error));
                     }
                 }
-                let now = self.now.unwrap_or_default();
+                let now = self.now;
                 let resolve = |time: &Time, current: fs::Timestamp| match time {
                     Time::Now => now,
                     Time::Omit => current,

@@ -341,8 +341,7 @@ impl Context {
 impl Operation<'_> {
     fn interrupt(&mut self, process: &Process<'_>) -> Option<(bool, SyscallResult)> {
         let result = match self {
-            Self::WaitChild(_) => return Some((true, Err(abi::EINTR))),
-            Self::Futex(futex) => return Some((futex.restartable(), Err(abi::EINTR))),
+            Self::WaitChild(_) | Self::Futex(_) => return Some((true, Err(abi::EINTR))),
             Self::Exec(_) | Self::Signal(_) => return Some((false, Err(abi::EINTR))),
             Self::File(file) => return file.interrupt(process),
             Self::Socket(socket) => return socket.interrupt(),

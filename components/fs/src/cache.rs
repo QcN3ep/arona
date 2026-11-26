@@ -27,7 +27,7 @@ pub(crate) struct Cached {
 #[derive(Default)]
 struct State {
     pages: BTreeMap<usize, Page>,
-    status: Option<Handle<FrameAllocation>>,
+    status: Option<(runtime::memory::AtomicPageWriter, Handle<FrameAllocation>)>,
     generation: u64,
     task: Option<&'static Handle<Task>>,
 }
@@ -35,6 +35,15 @@ struct State {
 struct Page {
     frames: Handle<FrameAllocation>,
     writable: bool,
+}
+
+fn write_status(writer: &runtime::memory::AtomicPageWriter, length: u64, generation: u64) {
+    let sequence = writer.load_u64(0).unwrap_or(0);
+    writer.store_u64(0, sequence.wrapping_add(1));
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    writer.store_u64(1, length);
+    writer.store_u64(2, generation);
+    writer.store_u64(0, sequence.wrapping_add(2));
 }
 
 impl Cache {
@@ -89,9 +98,8 @@ impl Cached {
             state.generation = state.generation.checked_add(1).ok_or(Error::Unavailable)?;
         }
         let generation = state.generation;
-        if let Some(status) = &mut state.status {
-            status.write(0, &(self.file.len() as u64).to_le_bytes())?;
-            status.write(8, &generation.to_le_bytes())?;
+        if let Some((writer, _)) = &state.status {
+            write_status(writer, self.file.len() as u64, generation);
         }
         Ok(())
     }
@@ -258,17 +266,16 @@ impl backend::File for Rc<Cached> {
         let mut state = self.state.borrow_mut();
         state.task = Some(task);
         if state.status.is_none() {
-            let mut status =
-                task.allocate(1, Rights::READ_WRITE | Rights::TRANSFER | Rights::DUPLICATE)?;
-            status.write(0, &(self.file.len() as u64).to_le_bytes())?;
-            status.write(8, &state.generation.to_le_bytes())?;
-            state.status = Some(status);
+            let (writer, status) = runtime::memory::AtomicPageWriter::new()?;
+            write_status(&writer, self.file.len() as u64, state.generation);
+            state.status = Some((writer, status));
         }
         Ok(state
             .status
             .as_ref()
             .unwrap()
-            .try_clone(Rights::READ | Rights::TRANSFER)?)
+            .1
+            .try_clone(Rights::READ | Rights::MAP | Rights::TRANSFER)?)
     }
     fn map_page(
         &self,

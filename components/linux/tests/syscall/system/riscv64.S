@@ -357,6 +357,15 @@ hwclock_test:
     expect 0
     addi s0, sp, 96
     jal ra, hwclock_check_target
+    li a0, 0
+    addi a1, sp, 160
+    invoke 113
+    expect 0
+    ld t0, 160(sp)
+    li t1, 1741523696
+    bltu t0, t1, system_failure
+    addi t1, t1, 60
+    bgtu t0, t1, system_failure
 
     # Alarm controls are unsupported and unknown commands are not RTC ioctls.
     mv a0, s6
@@ -415,6 +424,15 @@ hwclock_test:
     bne a0, t0, system_failure
     addi s0, sp, 96
     jal ra, hwclock_check_target
+    li a0, 0
+    addi a1, sp, 160
+    invoke 113
+    expect 0
+    ld t0, 160(sp)
+    li t1, 1741523696
+    bltu t0, t1, system_failure
+    addi t1, t1, 60
+    bgtu t0, t1, system_failure
     mv a0, s6
     addi a1, sp, 136
     li a2, 8
@@ -461,6 +479,15 @@ hwclock_test:
     expect 0
     addi s0, sp, 96
     jal ra, hwclock_check_target
+    li a0, 0
+    addi a1, sp, 160
+    invoke 113
+    expect 0
+    ld t0, 160(sp)
+    li t1, 1741523696
+    bltu t0, t1, system_failure
+    addi t1, t1, 60
+    bgtu t0, t1, system_failure
     mv a0, s6
     li a7, 57
     ecall

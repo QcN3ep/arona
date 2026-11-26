@@ -18,7 +18,6 @@ use alloc::vec::Vec;
 use runtime::ipc::WaitItem;
 
 pub(super) enum Pending {
-    Clock(clock::Pending),
     Sleep {
         deadline: Deadline,
         remaining: usize,
@@ -98,14 +97,12 @@ impl Pending {
                 }
                 Err(abi::EINTR)
             })()),
-            Self::Clock(clock) if clock.sleeping() => Some(Err(abi::EINTR)),
-            _ => None,
+            Self::Random(_) => None,
         }
     }
 
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
         match self {
-            Self::Clock(clock) => clock.waits(items),
             Self::Random(random) => {
                 items.push(WaitItem::new(random.call(), runtime::ipc::READABLE))
             }
@@ -114,7 +111,6 @@ impl Pending {
     }
     pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
         match self {
-            Self::Clock(clock) => clock.poll(process),
             Self::Random(random) => random.poll(process),
             Self::Sleep { deadline, .. } => match deadline.expired() {
                 Ok(true) => Some(Ok(0)),

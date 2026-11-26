@@ -189,5 +189,6 @@ pub fn resources(
                 .try_clone(Rights::READ | Rights::TRANSFER)
                 .unwrap(),
         )),
+        ..Default::default()
     }
 }
