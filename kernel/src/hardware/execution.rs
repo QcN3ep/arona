@@ -74,11 +74,44 @@ impl ContextStorage {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ContextTarget {
+    address: usize,
+    layout: Layout,
+}
+
+impl ContextTarget {
+    pub fn address(self) -> usize {
+        self.address
+    }
+
+    pub fn layout(self) -> Layout {
+        self.layout
+    }
+
+    /// Switches from the processor's currently active context to this target.
+    ///
+    /// # Safety
+    ///
+    /// Both the departing and target contexts and their privileged stacks must remain alive until the switch completes, with local interrupts disabled and no locks held across the switch.
+    pub(crate) fn switch_from_current(self) -> Result<(), ExecutionError> {
+        check_interrupts()?;
+        execution().switch_current(self)
+    }
+}
+
 pub struct Context {
     storage: ContextStorage,
 }
 
 impl Context {
+    pub(crate) fn target(&self) -> ContextTarget {
+        ContextTarget {
+            address: self.storage.address(),
+            layout: self.storage.layout(),
+        }
+    }
+
     pub fn user_entry(&self) -> Result<UserEntry, ExecutionError> {
         check_interrupts()?;
         execution().user_entry(&self.storage)
@@ -137,8 +170,7 @@ impl Context {
     ///
     /// The execution environment is as for switch_to; the current context and its stack must be held by the resumer until the switch-out completes.
     pub fn switch_from_current(&self) -> Result<(), ExecutionError> {
-        check_interrupts()?;
-        execution().switch_current(&self.storage)
+        self.target().switch_from_current()
     }
 
     /// Abandons the current control flow and restores next; the abandoned context is no longer usable.
@@ -161,8 +193,8 @@ fn check_interrupts() -> Result<(), ExecutionError> {
 
 /// # Safety
 ///
-/// Implementations may interpret only storage matching their declared layout; all validation must complete before switching, and failure must not modify entry state or registers.
-/// A switch must not retain pointers to the Context wrapper object and may run only on the same processor with interrupts and scalar floating-point disabled.
+/// Implementations may interpret only storage or `ContextTarget` addresses matching their declared layout while retained by the caller; all validation must complete before switching, and failure must not modify entry state or registers.
+/// A switch must not retain pointers to the `Context` wrapper object and may run only on the same processor with interrupts and scalar floating-point disabled.
 pub trait Execution: Sync {
     fn context_layout(&self) -> Layout;
     fn register_groups(&self) -> &'static [u64];
@@ -188,9 +220,10 @@ pub trait Execution: Sync {
         storage: &ContextStorage,
         start: ContextStart,
     ) -> Result<(), ExecutionError>;
+    fn validate_switch(&self) -> Result<(), ExecutionError>;
     fn switch(&self, current: &ContextStorage, next: &ContextStorage)
     -> Result<(), ExecutionError>;
-    fn switch_current(&self, next: &ContextStorage) -> Result<(), ExecutionError>;
+    fn switch_current(&self, next: ContextTarget) -> Result<(), ExecutionError>;
     fn restore(
         &self,
         current: &ContextStorage,

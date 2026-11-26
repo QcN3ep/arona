@@ -107,8 +107,11 @@ impl From<ThreadError> for TaskError {
 #[derive(Clone)]
 pub struct Task(HeapArc<TaskRecord>);
 
+const INACTIVE_SPACE_ROOT: u64 = u64::MAX;
+
 struct TaskRecord {
     id: u64,
+    space_root: AtomicU64,
     data: Mutex<TaskData>,
 }
 
@@ -794,7 +797,20 @@ impl Task {
         Ok(())
     }
 
+    pub(crate) fn is_active_space(&self) -> bool {
+        let root = self.0.space_root.load(Ordering::Acquire);
+        root != INACTIVE_SPACE_ROOT
+            && memory::try_manager().is_some_and(|manager| {
+                manager
+                    .active_root()
+                    .is_some_and(|active| active.address() == root)
+            })
+    }
+
     pub(crate) fn activate(&self) -> Result<(), ThreadError> {
+        if self.is_active_space() {
+            return Ok(());
+        }
         let mut registry = TASKS.lock();
         let resources = registry
             .find_mut(self)
@@ -893,6 +909,7 @@ impl TaskRegistry {
         TASK_RECORDS.fetch_add(1, Ordering::Relaxed);
         let task = Task(memory::manager().allocate_arc(TaskRecord {
             id,
+            space_root: AtomicU64::new(space.root().address()),
             data: Mutex::new(TaskData {
                 state: TaskState::Created,
                 exit_waiters: None,
@@ -1048,6 +1065,9 @@ fn reclaim(mut cleanup: Option<HeapBox<TaskResources>>) {
             unreachable!("invalid task cleanup state");
         };
         crate::device::release_space(&resources.space);
+        task.0
+            .space_root
+            .store(INACTIVE_SPACE_ROOT, Ordering::Release);
         drop(resources);
         thread::finish_task_exit(&task, status);
     }

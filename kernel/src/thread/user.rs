@@ -140,7 +140,7 @@ impl Thread {
     pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
         let _interrupts = InterruptGuard::new();
         let data = self.0.data.lock();
-        if self.task().is_none() || data.resources.is_none() && data.state != ThreadState::Running {
+        if self.task().is_none() || data.resources.is_none() {
             return Err(ForwardError::InvalidState);
         }
         Ok(hardware::execution().register_size(group)?)

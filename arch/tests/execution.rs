@@ -257,6 +257,21 @@ fn run_execution(manager: &'static MemoryManager) {
         context(0).switch_to(retired),
         Err(ExecutionError::InvalidState)
     );
+    assert_eq!(
+        retired.switch_from_current(),
+        Err(ExecutionError::InvalidState)
+    );
+    assert_eq!(
+        context(0).switch_from_current(),
+        Err(ExecutionError::InvalidState)
+    );
+    assert_eq!(hardware::execution().validate_switch(), Ok(()));
+    isa::set_floating_enabled(true);
+    assert_eq!(
+        hardware::execution().validate_switch(),
+        Err(ExecutionError::ExtensionsEnabled)
+    );
+    isa::set_floating_enabled(false);
     uart()
         .write(format_args!("Execution tests passed\n"))
         .unwrap();

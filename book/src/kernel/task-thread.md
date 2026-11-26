@@ -73,7 +73,8 @@ Wakeup requests preemption when the running thread is sufficiently ahead, using 
 An explicit yield gives another ready thread a turn without clearing the yielding thread's history.
 
 The scheduler handles four kinds of switch-out reasons: yield, block, exit, and preemption.
-After each dispatch, it returns to the scheduling stack to process state commits and resource reclamation, and gives pending interrupts a chance to enter the handling path.
+Yield, block, and preemption commit the departing thread's state and switch directly to the next ready thread when one is available, opening a brief interrupt window between kernel thread slices.
+Thread exit and idle transitions return to the scheduling stack so exited contexts and kernel stacks are reclaimed after leaving them.
 
 The preemption mechanism provides `request_preemption` and `set_preemption_deadline`.
 The former requests rescheduling at the user return boundary; the latter registers a one-shot absolute time event and sets a preemption request when it expires.

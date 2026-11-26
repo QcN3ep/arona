@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Completely Fair Scheduler with virtual runtime and deadline-driven user preemption.
+//! Completely Fair Scheduler with virtual runtime, direct thread switching, and deadline-driven user preemption.
 
 // TODO: Support CPU affinity and multiprocessor scheduling.
 
@@ -11,13 +11,13 @@ pub(super) use fair::Placement;
 use spin::{Mutex, Once};
 
 use super::{
-    Thread, ThreadError, ThreadKind, ThreadResources, ThreadState, WaitOutcome,
-    deadline::DeadlineQueue, ready::ReadyQueue,
+    Thread, ThreadError, ThreadKind, ThreadState, WaitOutcome, deadline::DeadlineQueue,
+    ready::ReadyQueue,
 };
 use crate::hardware::{
     self,
     cpu::{InterruptGuard, InterruptState},
-    execution::{Context, ContextStart},
+    execution::{Context, ContextStart, ContextTarget},
     timer::TimerError,
 };
 
@@ -32,7 +32,7 @@ static STATE: Mutex<Scheduler> = Mutex::new(Scheduler {
     live: None,
     reap: None,
     current: None,
-    request: None,
+    exiting: None,
     preemption_requested: false,
     preemption_deadline: None,
     quantum_deadline: None,
@@ -47,7 +47,7 @@ pub(super) struct Scheduler {
     live: Option<Thread>,
     reap: Option<Thread>,
     pub current: Option<Thread>,
-    request: Option<SuspendReason>,
+    exiting: Option<(Thread, usize)>,
     preemption_requested: bool,
     preemption_deadline: Option<u64>,
     quantum_deadline: Option<u64>,
@@ -64,6 +64,31 @@ pub(super) enum SuspendReason {
     Preempt,
     Block,
     Exit(usize),
+}
+
+struct PreparedSwitch {
+    activate_task: Option<crate::task::Task>,
+    target: ContextTarget,
+    previous: ThreadState,
+    executed: bool,
+}
+
+enum SuspendAction {
+    Exited,
+    Stay,
+    Idle {
+        departing_id: u64,
+        ready: bool,
+        was_runnable: bool,
+        now: u64,
+    },
+    Switch {
+        departing_id: u64,
+        ready: bool,
+        was_runnable: bool,
+        now: u64,
+        prepared: PreparedSwitch,
+    },
 }
 
 /// # Safety
@@ -193,67 +218,196 @@ pub(super) fn preempt_if_requested() -> Result<(), ThreadError> {
 pub(super) fn suspend(reason: SuspendReason) -> Result<(), ThreadError> {
     let _interrupts = InterruptGuard::new();
     let dispatcher = dispatcher()?;
-    {
+    let action = {
         let mut scheduler = STATE.lock();
-        let thread = scheduler
-            .current
-            .as_ref()
-            .ok_or(ThreadError::InvalidState)?;
-        let data = thread.0.data.lock();
-        if matches!(data.state, ThreadState::Dying(_)) && !matches!(reason, SuspendReason::Exit(_))
-        {
-            return Err(ThreadError::Terminated);
+        let (kernel_window, arm_timer) = scheduler.validate_suspend(reason)?;
+        if kernel_window {
+            if arm_timer {
+                scheduler.arm_timer()?;
+            }
+            drop(scheduler);
+            // Open a brief interrupt window between kernel thread slices so pending interrupts can fire.
+            hardware::cpu().restore_interrupts(InterruptState::Enabled);
+            hardware::cpu().disable_interrupts();
+            STATE.lock().plan_suspend(reason)?
+        } else {
+            scheduler.plan_suspend(reason)?
         }
-        if !matches!(data.state, ThreadState::Running | ThreadState::Dying(_))
-            || scheduler.request.is_some()
-        {
-            return Err(ThreadError::InvalidState);
+    };
+    match action {
+        SuspendAction::Stay => Ok(()),
+        SuspendAction::Exited => {
+            // SAFETY: Interrupts are disabled, no locks are held, and `STATE.exiting` retains the departing context and stack until the dispatcher reclaims them.
+            dispatcher.switch_from_current()?;
+            Ok(())
         }
-        drop(data);
-        scheduler.account_current(hardware::timer().now_ns()?);
-        scheduler
-            .current
-            .as_ref()
-            .unwrap()
-            .0
-            .data
-            .lock()
-            .dispatched_ns = None;
-        scheduler.request = Some(reason);
+        SuspendAction::Idle {
+            departing_id,
+            ready,
+            was_runnable,
+            now,
+        } => {
+            // SAFETY: Interrupts are disabled, no locks are held, and `STATE.live` retains the departing context and stack.
+            if let Err(error) = dispatcher.switch_from_current() {
+                abort_to_departing(departing_id, ready, was_runnable, now);
+                return Err(error.into());
+            }
+            Ok(())
+        }
+        SuspendAction::Switch {
+            departing_id,
+            ready,
+            was_runnable,
+            now,
+            prepared,
+        } => {
+            if let Err(error) = execute_switch(prepared) {
+                abort_to_departing(departing_id, ready, was_runnable, now);
+                return Err(error);
+            }
+            Ok(())
+        }
     }
-    if let Err(error) = dispatcher.switch_from_current() {
-        let mut scheduler = STATE.lock();
-        scheduler.request = None;
-        scheduler
-            .current
-            .as_ref()
-            .unwrap()
-            .0
-            .data
-            .lock()
-            .dispatched_ns = Some(hardware::timer().now_ns()?);
-        return Err(error.into());
-    }
-    Ok(())
 }
 
 pub fn run_ready() -> Result<(), ThreadError> {
+    run_ready_inner(true)
+}
+
+fn run_ready_inner(restore_kernel: bool) -> Result<(), ThreadError> {
     let _interrupts = InterruptGuard::new();
     dispatcher()?;
     {
         let mut scheduler = STATE.lock();
-        if scheduler.current.is_some() {
+        if scheduler.current.is_some() || scheduler.exiting.is_some() {
             return Err(ThreadError::InvalidState);
         }
         scheduler.arm_timer()?;
     }
-    while dispatch()? {
-        STATE.lock().arm_timer()?;
-        // The Thread state has been committed and resources reclaimed; no lock is held here.
-        hardware::cpu().restore_interrupts(InterruptState::Enabled);
-        hardware::cpu().disable_interrupts();
+    let result = loop {
+        let step = dispatch_from_idle();
+        reclaim_exiting();
+        match step {
+            Ok(true) => {
+                STATE.lock().arm_timer()?;
+                // The Thread state has been committed and resources reclaimed; no lock is held here.
+                hardware::cpu().restore_interrupts(InterruptState::Enabled);
+                hardware::cpu().disable_interrupts();
+            }
+            Ok(false) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
+    if restore_kernel {
+        restore_kernel_space();
+    }
+    result
+}
+
+fn dispatch_from_idle() -> Result<bool, ThreadError> {
+    let prepared = {
+        let scheduler = STATE.lock();
+        if scheduler.current.is_some() {
+            return Err(ThreadError::InvalidState);
+        }
+        if scheduler.ready.first().is_none() {
+            return Ok(false);
+        }
+        drop(scheduler);
+        hardware::execution().validate_switch()?;
+        let now = hardware::timer().now_ns()?;
+        let mut scheduler = STATE.lock();
+        let Some(next) = scheduler.pop_next() else {
+            return Ok(false);
+        };
+        scheduler.prepare_switch(next, now)?
+    };
+    execute_switch(prepared)?;
+    Ok(true)
+}
+
+fn execute_switch(mut prepared: PreparedSwitch) -> Result<(), ThreadError> {
+    let result = prepared
+        .activate_task
+        .take()
+        .map_or(Ok(()), |task| task.activate())
+        .and_then(|()| {
+            // SAFETY: Interrupts are disabled, no locks are held, the departing context and stack remain retained, and `STATE.current` retains the target context and stack.
+            prepared.target.switch_from_current().map_err(Into::into)
+        });
+    if let Err(error) = result {
+        rollback_prepared_switch(prepared.previous, prepared.executed);
+        return Err(error);
     }
     Ok(())
+}
+
+#[cold]
+fn rollback_prepared_switch(previous: ThreadState, executed: bool) {
+    let mut scheduler = STATE.lock();
+    let thread = scheduler.current.take().expect("missing current thread");
+    let mut data = thread.0.data.lock();
+    data.resources
+        .as_mut()
+        .expect("missing thread resources")
+        .executed = executed;
+    data.state = previous;
+    data.dispatched_ns = None;
+    drop(data);
+    scheduler.ready.restore(thread);
+    scheduler.quantum_deadline = None;
+    let _ = scheduler.arm_timer();
+}
+
+#[cold]
+fn abort_to_departing(departing_id: u64, ready: bool, was_runnable: bool, now: u64) {
+    let task = {
+        let mut scheduler = STATE.lock();
+        let departing = scheduler.restore_departing(departing_id, ready, was_runnable, now);
+        let task = departing.task();
+        scheduler.current = Some(departing);
+        let _ = scheduler.arm_timer_at(now);
+        task
+    };
+    if let Some(task) = task {
+        let _ = task.activate();
+    }
+}
+
+fn reclaim_exiting() {
+    loop {
+        let exiting = STATE.lock().exiting.take();
+        let Some((thread, status)) = exiting else {
+            break;
+        };
+        let resources = thread
+            .0
+            .data
+            .lock()
+            .resources
+            .take()
+            .expect("missing exiting thread resources");
+        drop(resources);
+        crate::task::thread_exited(&thread, status);
+        with_scheduler(|scheduler| scheduler.finish_exit(&thread, status));
+        thread.wake_waiters();
+        reap_terminated();
+        crate::task::reclaim_finished();
+    }
+}
+
+fn restore_kernel_space() {
+    if let Some(manager) = crate::memory::try_manager() {
+        let kernel = manager.kernel_address_space();
+        if manager
+            .active_root()
+            .is_some_and(|active| active != kernel.root())
+        {
+            kernel
+                .activate()
+                .expect("failed to restore kernel address space");
+        }
+    }
 }
 
 pub(crate) fn timer_interrupt() -> Result<(), ThreadError> {
@@ -300,150 +454,13 @@ pub fn runnable_integral() -> Result<abi::system::RunnableIntegral, ThreadError>
 
 pub fn run() -> ! {
     loop {
-        run_ready().unwrap_or_else(|error| panic!("failed to schedule thread: {error:?}"));
+        run_ready_inner(false)
+            .unwrap_or_else(|error| panic!("failed to schedule thread: {error:?}"));
         let _interrupts = InterruptGuard::new();
         if STATE.lock().ready.first().is_none() {
             hardware::cpu().idle_until_interrupt();
         }
     }
-}
-
-fn dispatch() -> Result<bool, ThreadError> {
-    let _interrupts = InterruptGuard::new();
-    let dispatcher = dispatcher()?;
-    let (thread, mut resources, previous) = {
-        let mut scheduler = STATE.lock();
-        if scheduler.current.is_some() {
-            return Err(ThreadError::InvalidState);
-        }
-        scheduler.preemption_requested = false;
-        let Some(mut thread) = scheduler.ready.pop() else {
-            return Ok(false);
-        };
-        if scheduler.yielded.take() == Some(thread.id()) && scheduler.ready.count != 0 {
-            let other = scheduler.ready.pop().unwrap();
-            scheduler.ready.restore(thread);
-            thread = other;
-        }
-        let (resources, previous) = {
-            let mut data = thread.0.data.lock();
-            let previous = data.state;
-            assert!(matches!(
-                previous,
-                ThreadState::Ready | ThreadState::Dying(_)
-            ));
-            if previous == ThreadState::Ready {
-                data.state = ThreadState::Running;
-            }
-            data.fair.slice_start = data.cpu_ns;
-            (
-                data.resources.take().expect("missing thread resources"),
-                previous,
-            )
-        };
-        scheduler.current = Some(thread.clone());
-        if let Err(error) = scheduler.arm_timer() {
-            scheduler.current = None;
-            let mut data = thread.0.data.lock();
-            data.resources = Some(resources);
-            data.state = previous;
-            drop(data);
-            scheduler.ready.restore(thread);
-            scheduler.quantum_deadline = None;
-            return Err(error);
-        }
-        (thread, resources, previous)
-    };
-    let task = thread.task();
-    let executed = core::mem::replace(&mut resources.executed, true);
-    let result = task
-        .as_ref()
-        .map_or(Ok(()), |task| task.activate())
-        .and_then(|()| {
-            thread.0.data.lock().dispatched_ns = Some(hardware::timer().now_ns()?);
-            dispatcher.switch_to(&resources.context).map_err(Into::into)
-        });
-    if task.is_some() {
-        crate::memory::manager()
-            .kernel_address_space()
-            .activate()
-            .expect("failed to restore kernel address space");
-    }
-    if let Err(error) = result {
-        let mut scheduler = STATE.lock();
-        let mut data = thread.0.data.lock();
-        resources.executed = executed;
-        data.resources = Some(resources);
-        data.state = previous;
-        data.dispatched_ns = None;
-        drop(data);
-        scheduler.current = None;
-        scheduler.ready.restore(thread);
-        scheduler.quantum_deadline = None;
-        scheduler.arm_timer()?;
-        return Err(error);
-    }
-    complete(thread, resources);
-    Ok(true)
-}
-
-fn complete(thread: Thread, resources: ThreadResources) {
-    let mut scheduler = STATE.lock();
-    let mut reason = scheduler
-        .request
-        .take()
-        .expect("missing suspension request");
-    scheduler.current = None;
-    scheduler.preemption_requested = false;
-    scheduler.preemption_deadline = None;
-    scheduler.quantum_deadline = None;
-    let mut data = thread.0.data.lock();
-    let was_runnable = data.state == ThreadState::Running;
-    if let ThreadState::Dying(status) = data.state {
-        reason = SuspendReason::Exit(status);
-    }
-    if let SuspendReason::Exit(status) = reason {
-        data.state = ThreadState::Dying(status);
-        data.wait = None;
-        drop(data);
-        if was_runnable {
-            scheduler.change_runnable(false);
-        }
-        scheduler.remove_live(&thread);
-        drop(scheduler);
-        drop(resources);
-        crate::task::thread_exited(&thread, status);
-        with_scheduler(|scheduler| scheduler.finish_exit(&thread, status));
-        thread.wake_waiters();
-        reap_terminated();
-        crate::task::reclaim_finished();
-        return;
-    }
-    data.resources = Some(resources);
-    let ready = match reason {
-        SuspendReason::Yield | SuspendReason::Preempt => true,
-        SuspendReason::Block => data
-            .wait
-            .as_ref()
-            .is_some_and(|wait| wait.outcome.is_some()),
-        SuspendReason::Exit(_) => unreachable!(),
-    };
-    data.state = if ready {
-        ThreadState::Ready
-    } else {
-        ThreadState::Blocked
-    };
-    drop(data);
-    if !ready && was_runnable {
-        scheduler.change_runnable(false);
-    }
-    if ready {
-        if matches!(reason, SuspendReason::Yield) {
-            scheduler.yielded = Some(thread.id());
-        }
-        scheduler.enqueue(thread, Placement::Requeue);
-    }
-    scheduler.update_min_vruntime();
 }
 
 pub(super) extern "C" fn enter(_: usize) -> ! {
@@ -558,6 +575,217 @@ pub(super) fn with_scheduler<T>(action: impl FnOnce(&mut Scheduler) -> T) -> T {
 }
 
 impl Scheduler {
+    fn validate_suspend(&self, reason: SuspendReason) -> Result<(bool, bool), ThreadError> {
+        let thread = self.current.as_ref().ok_or(ThreadError::InvalidState)?;
+        let data = thread.0.data.lock();
+        if matches!(data.state, ThreadState::Dying(_)) && !matches!(reason, SuspendReason::Exit(_))
+        {
+            return Err(ThreadError::Terminated);
+        }
+        if !matches!(data.state, ThreadState::Running | ThreadState::Dying(_))
+            || self.exiting.is_some()
+        {
+            return Err(ThreadError::InvalidState);
+        }
+        hardware::execution().validate_switch()?;
+        let kernel_window = thread.task().is_none()
+            && !matches!(reason, SuspendReason::Exit(_))
+            && !matches!(data.state, ThreadState::Dying(_));
+        let arm_timer = kernel_window
+            && (self.deadlines.next_deadline().is_some()
+                || self.preemption_deadline.is_some()
+                || crate::ipc::next_timer_deadline().is_some());
+        Ok((kernel_window, arm_timer))
+    }
+
+    fn plan_suspend(&mut self, reason: SuspendReason) -> Result<SuspendAction, ThreadError> {
+        let now = hardware::timer().now_ns()?;
+        self.account_current(now);
+        let thread = self.current.take().expect("missing current thread");
+        let departing_id = thread.id();
+        let Some((ready, was_runnable)) = self.commit_suspend(thread, reason) else {
+            return Ok(SuspendAction::Exited);
+        };
+        let Some(next) = self.pop_next() else {
+            if let Err(error) = self.arm_timer_at(now) {
+                self.current = Some(self.restore_departing(departing_id, ready, was_runnable, now));
+                return Err(error);
+            }
+            return Ok(SuspendAction::Idle {
+                departing_id,
+                ready,
+                was_runnable,
+                now,
+            });
+        };
+        if next.id() == departing_id {
+            let mut data = next.0.data.lock();
+            if data.state == ThreadState::Ready {
+                data.state = ThreadState::Running;
+            }
+            data.fair.slice_start = data.cpu_ns;
+            data.dispatched_ns = Some(now);
+            drop(data);
+            self.current = Some(next);
+            self.arm_timer_at(now)?;
+            return Ok(SuspendAction::Stay);
+        }
+        let prepared = match self.prepare_switch(next, now) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.current = Some(self.restore_departing(departing_id, ready, was_runnable, now));
+                return Err(error);
+            }
+        };
+        Ok(SuspendAction::Switch {
+            departing_id,
+            ready,
+            was_runnable,
+            now,
+            prepared,
+        })
+    }
+
+    fn commit_suspend(
+        &mut self,
+        thread: Thread,
+        mut reason: SuspendReason,
+    ) -> Option<(bool, bool)> {
+        self.preemption_requested = false;
+        self.preemption_deadline = None;
+        self.quantum_deadline = None;
+        let mut data = thread.0.data.lock();
+        data.dispatched_ns = None;
+        let was_runnable = data.state == ThreadState::Running;
+        if let ThreadState::Dying(status) = data.state {
+            reason = SuspendReason::Exit(status);
+        }
+        if let SuspendReason::Exit(status) = reason {
+            data.state = ThreadState::Dying(status);
+            data.wait = None;
+            drop(data);
+            if was_runnable {
+                self.change_runnable(false);
+            }
+            self.remove_live(&thread);
+            self.exiting = Some((thread, status));
+            return None;
+        }
+        let ready = match reason {
+            SuspendReason::Yield | SuspendReason::Preempt => true,
+            SuspendReason::Block => data
+                .wait
+                .as_ref()
+                .is_some_and(|wait| wait.outcome.is_some()),
+            SuspendReason::Exit(_) => unreachable!(),
+        };
+        data.state = if ready {
+            ThreadState::Ready
+        } else {
+            ThreadState::Blocked
+        };
+        drop(data);
+        if !ready && was_runnable {
+            self.change_runnable(false);
+        }
+        if ready {
+            if matches!(reason, SuspendReason::Yield) {
+                self.yielded = Some(thread.id());
+            }
+            self.enqueue(thread, Placement::Requeue);
+        }
+        self.update_min_vruntime();
+        Some((ready, was_runnable))
+    }
+
+    #[cold]
+    fn restore_departing(
+        &mut self,
+        departing_id: u64,
+        ready: bool,
+        was_runnable: bool,
+        now: u64,
+    ) -> Thread {
+        let mut cursor = self.live.clone();
+        while let Some(thread) = cursor {
+            if thread.id() == departing_id {
+                if ready {
+                    self.ready.remove(&thread);
+                    if self.yielded == Some(departing_id) {
+                        self.yielded = None;
+                    }
+                } else if was_runnable {
+                    self.change_runnable(true);
+                }
+                let mut data = thread.0.data.lock();
+                if was_runnable {
+                    data.state = ThreadState::Running;
+                }
+                data.dispatched_ns = Some(now);
+                drop(data);
+                return thread;
+            }
+            cursor = thread.0.data.lock().live_next.clone();
+        }
+        panic!("missing departing thread");
+    }
+
+    fn pop_next(&mut self) -> Option<Thread> {
+        self.preemption_requested = false;
+        let mut thread = self.ready.pop()?;
+        if self.yielded.take() == Some(thread.id()) && self.ready.count != 0 {
+            let other = self.ready.pop().unwrap();
+            self.ready.restore(thread);
+            thread = other;
+        }
+        Some(thread)
+    }
+
+    fn prepare_switch(&mut self, thread: Thread, now: u64) -> Result<PreparedSwitch, ThreadError> {
+        let activate_task = match &thread.0.kind {
+            ThreadKind::User(task) if !task.is_active_space() => Some(task.clone()),
+            _ => None,
+        };
+        let (target, previous, executed) = {
+            let mut data = thread.0.data.lock();
+            let previous = data.state;
+            assert!(matches!(
+                previous,
+                ThreadState::Ready | ThreadState::Dying(_)
+            ));
+            if previous == ThreadState::Ready {
+                data.state = ThreadState::Running;
+            }
+            data.fair.slice_start = data.cpu_ns;
+            let resources = data.resources.as_mut().expect("missing thread resources");
+            let executed = core::mem::replace(&mut resources.executed, true);
+            let target = resources.context.target();
+            data.dispatched_ns = Some(now);
+            (target, previous, executed)
+        };
+        self.current = Some(thread);
+        if let Err(error) = self.arm_timer_at(now) {
+            let thread = self.current.take().expect("missing current thread");
+            let mut data = thread.0.data.lock();
+            data.resources
+                .as_mut()
+                .expect("missing thread resources")
+                .executed = executed;
+            data.state = previous;
+            data.dispatched_ns = None;
+            drop(data);
+            self.ready.restore(thread);
+            self.quantum_deadline = None;
+            return Err(error);
+        }
+        Ok(PreparedSwitch {
+            activate_task,
+            target,
+            previous,
+            executed,
+        })
+    }
+
     fn arm_timer(&mut self) -> Result<(), ThreadError> {
         let now = hardware::timer().now_ns()?;
         self.account_current(now);

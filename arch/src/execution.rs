@@ -5,7 +5,7 @@ use core::{alloc::Layout, convert::Infallible};
 use kernel::{
     hardware::{
         self,
-        execution::{ContextStart, ContextStorage, ExecutionError, UserEntry},
+        execution::{ContextStart, ContextStorage, ContextTarget, ExecutionError, UserEntry},
     },
     memory::VirtRange,
 };
@@ -106,11 +106,15 @@ impl EntryContext {
     }
 }
 
-pub(crate) fn pointer<T>(storage: &ContextStorage) -> Result<*mut T, ExecutionError> {
-    if storage.layout() != Layout::new::<T>() {
+fn pointer_from<T>(address: usize, layout: Layout) -> Result<*mut T, ExecutionError> {
+    if layout != Layout::new::<T>() {
         return Err(ExecutionError::InvalidLayout);
     }
-    Ok(storage.address() as *mut T)
+    Ok(address as *mut T)
+}
+
+pub(crate) fn pointer<T>(storage: &ContextStorage) -> Result<*mut T, ExecutionError> {
+    pointer_from(storage.address(), storage.layout())
 }
 
 pub(crate) fn validate_user_entry(
@@ -194,18 +198,33 @@ fn valid_address(address: usize, user: bool) -> bool {
 ///
 /// The entry state and initialized contexts must be exclusive to this processor with interrupts and extensions disabled. The switch function must use their declared layout and retain both stacks.
 pub(crate) unsafe fn switch_context<F, C>(
-    current: Option<&ContextStorage>,
+    current: &ContextStorage,
     next: &ContextStorage,
     state: *mut EntryState,
     switch: unsafe extern "C" fn(*mut C, *const SavedContext<F, C>),
 ) -> Result<(), ExecutionError> {
+    let current = pointer::<SavedContext<F, C>>(current)?;
     let next = pointer::<SavedContext<F, C>>(next)?;
     // SAFETY: The caller retains the entry state and both initialized context layouts.
     unsafe {
-        let current = match current {
-            Some(storage) => pointer::<SavedContext<F, C>>(storage)?,
-            None => (*state).context.cast(),
-        };
+        activate(current, next, &mut *state, ContextStatus::Suspended)?;
+        switch(core::ptr::addr_of_mut!((*current).continuation), next);
+    }
+    Ok(())
+}
+
+/// # Safety
+///
+/// The entry state and initialized contexts must be exclusive to this processor with interrupts and extensions disabled. The switch function must use their declared layout and retain both stacks.
+pub(crate) unsafe fn switch_current_context<F, C>(
+    next: ContextTarget,
+    state: *mut EntryState,
+    switch: unsafe extern "C" fn(*mut C, *const SavedContext<F, C>),
+) -> Result<(), ExecutionError> {
+    let next = pointer_from::<SavedContext<F, C>>(next.address(), next.layout())?;
+    // SAFETY: The caller retains the entry state and both initialized context layouts.
+    unsafe {
+        let current: *mut SavedContext<F, C> = (*state).context.cast();
         activate(current, next, &mut *state, ContextStatus::Suspended)?;
         switch(core::ptr::addr_of_mut!((*current).continuation), next);
     }

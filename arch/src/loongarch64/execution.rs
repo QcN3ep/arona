@@ -10,7 +10,8 @@ use core::{
 use kernel::hardware::{
     cpu::{Cpu, InterruptState},
     execution::{
-        ContextStart, ContextStorage, Execution, ExecutionError, RegisterWrite, UserEntry,
+        ContextStart, ContextStorage, ContextTarget, Execution, ExecutionError, RegisterWrite,
+        UserEntry,
     },
 };
 
@@ -244,6 +245,10 @@ impl Execution for LoongArchExecution {
         Ok(())
     }
 
+    fn validate_switch(&self) -> Result<(), ExecutionError> {
+        check_environment()
+    }
+
     fn switch(
         &self,
         current: &ContextStorage,
@@ -253,7 +258,7 @@ impl Execution for LoongArchExecution {
         // SAFETY: The environment check excludes concurrent entry-state access; Execution retains both contexts and stacks.
         unsafe {
             crate::execution::switch_context(
-                Some(current),
+                current,
                 next,
                 core::ptr::addr_of_mut!(trap::STATE),
                 switch,
@@ -261,12 +266,11 @@ impl Execution for LoongArchExecution {
         }
     }
 
-    fn switch_current(&self, next: &ContextStorage) -> Result<(), ExecutionError> {
+    fn switch_current(&self, next: ContextTarget) -> Result<(), ExecutionError> {
         check_environment()?;
         // SAFETY: The current entry state identifies the initialized context, and the target storage remains alive.
         unsafe {
-            crate::execution::switch_context(
-                None,
+            crate::execution::switch_current_context(
                 next,
                 core::ptr::addr_of_mut!(trap::STATE),
                 switch,
