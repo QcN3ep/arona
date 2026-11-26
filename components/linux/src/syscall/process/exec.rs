@@ -222,23 +222,25 @@ fn replace(
     {
         return Err(ENOMEM);
     }
-    let native = space
-        .native
-        .create_thread(
-            UserEntry {
-                pc: entry as u64,
-                stack_pointer: stack as u64,
-                thread_pointer: 0,
-                argument: 0,
-            },
-            Rights::WAIT
-                | Rights::START
-                | Rights::SET_STATE
-                | Rights::READ
-                | Rights::TERMINATE
-                | Rights::INTERRUPT,
-        )
-        .map_err(super::error)?;
+    let native = Rc::new(
+        space
+            .native
+            .create_thread(
+                UserEntry {
+                    pc: entry as u64,
+                    stack_pointer: stack as u64,
+                    thread_pointer: 0,
+                    argument: 0,
+                },
+                Rights::WAIT
+                    | Rights::START
+                    | Rights::SET_STATE
+                    | Rights::READ
+                    | Rights::TERMINATE
+                    | Rights::INTERRUPT,
+            )
+            .map_err(super::error)?,
+    );
     // execve keeps the scheduling policy and nice value of the replaced thread.
     let (policy, nice) = process.threads[index]
         .inherit_scheduling(&native)
@@ -262,7 +264,16 @@ fn replace(
             .saturating_add(thread.native.cpu_time_ns().unwrap_or(0));
         process.namespace.remove_thread(thread.tid);
     }
+    if let Some(record) = process
+        .namespace
+        .processes
+        .borrow_mut()
+        .get_mut(&process.pid)
+    {
+        record.usage.cpu_ns = process.cpu_ns;
+    }
     process.threads.clear();
+    process.has_exited_threads = false;
     process.signals.borrow_mut().exec();
     process.signal_return = None;
     {
@@ -272,9 +283,13 @@ fn replace(
         signals.restart = None;
         signals.restart_frames.clear();
     }
-    process
-        .namespace
-        .register_thread(process.pid, process.pid, &thread_signals);
+    process.namespace.register_thread(
+        process.pid,
+        process.pid,
+        native_id,
+        &native,
+        &thread_signals,
+    );
     process.detach_shared_memory();
     process.address_space = space;
     process.threads.push(Thread {
@@ -304,6 +319,7 @@ fn replace(
     if let Some(vfork) = process.vfork.take() {
         vfork.release();
     }
+    process.refresh_record();
     Ok(())
 }
 

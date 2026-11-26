@@ -21,7 +21,7 @@ pub(super) const RUSAGE_SIZE: usize = 144;
 pub(super) fn process_usage(process: &Process<'_>, who: i32) -> Result<Usage, Errno> {
     match who {
         RUSAGE_SELF => Ok(Usage {
-            cpu_ns: process.cpu_ns(),
+            cpu_ns: process.cpu_time_ns(),
             min_flt: 0,
             maj_flt: 0,
             max_rss: process.max_rss.max(process.resident_bytes()),

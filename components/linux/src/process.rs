@@ -13,7 +13,7 @@ use core::cell::{Cell, RefCell};
 use namespace::PidNamespace;
 use runtime::{
     Handle, Rights, Task, TrapPort,
-    ipc::{EXITED, WaitItem},
+    ipc::WaitItem,
     thread::{Lifecycle, UserEntry},
     trap::{Trap, TrapInfo},
 };
@@ -36,7 +36,7 @@ pub(crate) struct Thread<'a> {
     pub clear_tid: usize,
     /// User address of this thread's `struct robust_list_head`, or zero.
     pub robust_list: usize,
-    pub native: Handle<runtime::Thread>,
+    pub native: Rc<Handle<runtime::Thread>>,
     pub native_id: u64,
     pub policy: i32,
     pub nice: i8,
@@ -49,15 +49,19 @@ pub(crate) struct Thread<'a> {
 
 /// Completion state shared by a vfork parent and the child that owns its suspended context.
 pub(crate) struct Vfork {
+    parent: usize,
     child: usize,
     done: Cell<bool>,
+    woken: Rc<RefCell<Vec<usize>>>,
 }
 
 impl Vfork {
-    pub fn new(child: usize) -> Rc<Self> {
+    pub fn new(parent: usize, child: usize, woken: &Rc<RefCell<Vec<usize>>>) -> Rc<Self> {
         Rc::new(Self {
+            parent,
             child,
             done: Cell::new(false),
+            woken: Rc::clone(woken),
         })
     }
 
@@ -72,6 +76,9 @@ impl Vfork {
     /// Resume the parent after the child replaces its address space or exits.
     pub fn release(&self) {
         self.done.set(true);
+        if self.parent != 0 {
+            self.woken.borrow_mut().push(self.parent);
+        }
     }
 }
 
@@ -100,6 +107,9 @@ pub(crate) struct Process<'a> {
     pub supervisor: &'a Handle<Task>,
     pub address_space: AddressSpace,
     pub threads: Vec<Thread<'a>>,
+    pub deferred_resume: Option<syscall::Context>,
+    pub allow_deferred_resume: bool,
+    pub has_exited_threads: bool,
     pub files: FileTable<'a>,
     pub terminal: alloc::rc::Rc<crate::file::terminal::Terminal>,
     pub cwd: Option<alloc::rc::Rc<crate::file::OpenFileDescription<'a>>>,
@@ -172,7 +182,7 @@ impl<'a> Process<'a> {
             limits.stack(),
             Rc::clone(&shared.mappings),
         )?;
-        let native = address_space.native.create_thread(
+        let native = Rc::new(address_space.native.create_thread(
             UserEntry {
                 pc: entry as u64,
                 stack_pointer: stack as u64,
@@ -185,7 +195,7 @@ impl<'a> Process<'a> {
                 | Rights::READ
                 | Rights::TERMINATE
                 | Rights::INTERRUPT,
-        )?;
+        )?);
         native.set_user_state(&machine.initial(entry, stack))?;
         let id = native.id()?;
         let files = FileTable::new(alloc::rc::Rc::clone(&terminal));
@@ -202,13 +212,13 @@ impl<'a> Process<'a> {
             &arguments.argv,
             start_ns,
         );
-        namespace.register_thread(pid, pid, &thread_signals);
+        namespace.register_thread(pid, pid, id, &native, &thread_signals);
         if terminal.has_input() {
             namespace
                 .attach_terminal(pid, &terminal)
                 .map_err(|_| Error::InvalidRequest)?;
         }
-        Ok(Self {
+        let mut process = Self {
             namespace,
             pid,
             signals,
@@ -233,6 +243,9 @@ impl<'a> Process<'a> {
                 vfork: None,
                 interrupt_requested: false,
             }],
+            deferred_resume: None,
+            allow_deferred_resume: false,
+            has_exited_threads: false,
             files,
             terminal,
             cwd: None,
@@ -251,7 +264,9 @@ impl<'a> Process<'a> {
             limits,
             cpu_limited: false,
             mount: options.mount,
-        })
+        };
+        process.refresh_record();
+        Ok(process)
     }
 
     pub fn trap(
@@ -267,11 +282,11 @@ impl<'a> Process<'a> {
         else {
             return Ok(());
         };
-        if self.threads[index].native.state()?.0 == Lifecycle::Exited {
+        if self.has_exited_threads && self.threads[index].native.state()?.0 == Lifecycle::Exited {
             return Ok(());
         }
         self.threads[index].interrupt_requested = false;
-        match trap.info.kind {
+        let result = match trap.info.kind {
             TrapInfo::SYSCALL => syscall::dispatch(self, index, trap, files, services),
             TrapInfo::INTERRUPTED => {
                 let state = trap.general_state()?;
@@ -289,7 +304,10 @@ impl<'a> Process<'a> {
                     syscall::Context::new(self.machine, trap, state),
                 )
             }
-        }
+        };
+        result?;
+        self.refresh_record();
+        Ok(())
     }
 
     pub fn poll(
@@ -297,51 +315,59 @@ impl<'a> Process<'a> {
         files: &fs::Client<'a>,
         services: &crate::Services<'a>,
     ) -> Result<bool, Error> {
-        self.refresh_record();
         let mut progress = timer::poll(self)?;
         progress |= self.enforce_cpu_limit();
-        progress |= self.terminal.poll();
-        progress |= self.namespace.poll_terminals();
-        if self.terminal.failed() {
-            progress |= self.namespace.hangup_terminal(&self.terminal);
-        }
-        while let Some(number) = self.terminal.take_signal() {
-            if let Some((session, group)) = self.terminal.control() {
-                self.namespace.signal_group(session, group, number);
-            }
-            progress = true;
-        }
+        let mut still_exited = false;
         let mut index = 0;
         while index < self.threads.len() {
-            if self.threads[index].native.state()?.0 == Lifecycle::Exited {
-                self.cpu_ns = self
-                    .cpu_ns
-                    .saturating_add(self.threads[index].native.cpu_time_ns().unwrap_or(0));
-                self.robust_list_cleanup(index);
-                let status = self.threads[index].native.wait(0)?;
-                self.clear_tid_cleanup(index);
-                self.status = if status == usize::MAX {
-                    ExitStatus { code: 0, signal: 9 }
-                } else {
-                    ExitStatus::decode(status)
-                };
-                self.namespace.remove_thread(self.threads[index].tid);
-                self.threads.swap_remove(index);
+            if self.has_exited_threads && self.threads[index].native.state()?.0 == Lifecycle::Exited
+            {
+                self.reap_thread(index)?;
                 progress = true;
                 continue;
             }
             progress |= delivery::poll(self, index)?;
-            if !self.signals.borrow().stopped
-                && self.threads[index].native.state()?.0 != Lifecycle::Exited
+            if self.has_exited_threads && self.threads[index].native.state()?.0 == Lifecycle::Exited
             {
+                self.reap_thread(index)?;
+                progress = true;
+                continue;
+            }
+            if !self.signals.borrow().stopped {
                 progress |= syscall::poll(self, index, files, services)?;
+                if self.has_exited_threads && index < self.threads.len() {
+                    still_exited = true;
+                }
             }
             index += 1;
         }
+        self.has_exited_threads = still_exited;
         if self.threads.is_empty() {
             self.release_vfork();
+        } else {
+            self.refresh_record();
         }
         Ok(progress)
+    }
+
+    fn reap_thread(&mut self, index: usize) -> Result<(), Error> {
+        self.cpu_ns = self
+            .cpu_ns
+            .saturating_add(self.threads[index].native.cpu_time_ns().unwrap_or(0));
+        if let Some(record) = self.namespace.processes.borrow_mut().get_mut(&self.pid) {
+            record.usage.cpu_ns = self.cpu_ns;
+        }
+        self.robust_list_cleanup(index);
+        let status = self.threads[index].native.wait(0)?;
+        self.clear_tid_cleanup(index);
+        self.status = if status == usize::MAX {
+            ExitStatus { code: 0, signal: 9 }
+        } else {
+            ExitStatus::decode(status)
+        };
+        self.namespace.remove_thread(self.threads[index].tid);
+        self.threads.swap_remove(index);
+        Ok(())
     }
 
     /// Reports the CPU time limit as `SIGXCPU`, or `SIGKILL` past the hard limit.
@@ -433,6 +459,8 @@ impl<'a> Process<'a> {
         let clear = self.address_space.prepare_clear_tid(address);
         self.threads[index].native.terminate(status)?;
         self.threads[index].clear_tid = 0;
+        self.has_exited_threads = true;
+        self.namespace.wake(self.pid);
         if let Some(clear) = clear {
             clear.complete(&self.namespace.futexes);
         }
@@ -451,6 +479,8 @@ impl<'a> Process<'a> {
         for thread in &mut self.threads {
             thread.clear_tid = 0;
         }
+        self.has_exited_threads = true;
+        self.namespace.wake(self.pid);
         for clear in targets.into_iter().flatten() {
             clear.complete(&self.namespace.futexes);
         }
@@ -554,14 +584,37 @@ impl<'a> Process<'a> {
         }
     }
 
+    pub fn has_finite_cpu_limit(&self) -> bool {
+        let limit = self.limits.cpu();
+        limit.current != crate::limits::INFINITY || limit.maximum != crate::limits::INFINITY
+    }
+
+    pub fn wait_flags(&self) -> (bool, bool) {
+        let stopped = self.signals.borrow().stopped;
+        let external = self.timers.is_active()
+            || self.has_finite_cpu_limit()
+            || (!stopped
+                && self
+                    .threads
+                    .iter()
+                    .any(|thread| thread.pending.as_ref().is_some_and(Pending::has_external)));
+        let broad = !stopped
+            && self.threads.iter().any(|thread| {
+                thread
+                    .pending
+                    .as_ref()
+                    .is_some_and(Pending::needs_broad_poll)
+            });
+        (external, broad)
+    }
+
     pub fn waits<'b>(&'b self, items: &mut Vec<WaitItem<'b>>) {
         self.timers.waits(items);
-        for thread in &self.threads {
-            items.push(WaitItem::new(&thread.native, EXITED));
-            if !self.signals.borrow().stopped
-                && let Some(pending) = &thread.pending
-            {
-                pending.waits(items);
+        if !self.signals.borrow().stopped {
+            for thread in &self.threads {
+                if let Some(pending) = &thread.pending {
+                    pending.waits(items);
+                }
             }
         }
     }
@@ -573,36 +626,36 @@ impl<'a> Process<'a> {
         })
     }
 
-    fn runnable(&self) -> bool {
+    pub(crate) fn runnable(&self) -> bool {
         !self.signals.borrow().stopped
-            && self.threads.iter().any(|thread| {
-                thread.pending.is_none()
-                    && thread.held.is_none()
-                    && matches!(thread.native.state(), Ok((Lifecycle::Live, _)))
-            })
+            && self
+                .threads
+                .iter()
+                .any(|thread| thread.pending.is_none() && thread.held.is_none())
     }
 
-    /// Earliest deadline among asynchronous memory operations.
+    /// Earliest deadline among asynchronous memory operations and finite CPU limits.
     pub fn deadline(&self) -> Option<u64> {
         if self.signals.borrow().stopped {
             return None;
         }
-        self.threads
+        let memory = self
+            .threads
             .iter()
             .filter_map(|thread| thread.pending.as_ref())
             .filter_map(Pending::deadline)
-            .min()
+            .min();
+        let cpu = (self.has_finite_cpu_limit() && self.runnable())
+            .then(|| runtime::thread::now_ns().ok()?.checked_add(50_000_000))
+            .flatten();
+        match (memory, cpu) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        }
     }
 
     pub fn status(&self) -> ExitStatus {
         self.group_status.unwrap_or(self.status)
-    }
-
-    /// Total CPU time of every thread that has run or is running in this process.
-    pub fn cpu_ns(&self) -> u64 {
-        self.threads.iter().fold(self.cpu_ns, |total, thread| {
-            total.saturating_add(thread.native.cpu_time_ns().unwrap_or(0))
-        })
     }
 
     /// Bytes represented by the process's current mappings.
@@ -611,8 +664,7 @@ impl<'a> Process<'a> {
     }
 
     /// Publish the values that other processes read from `/proc/<pid>`.
-    fn refresh_record(&mut self) {
-        let cpu_ns = self.cpu_ns();
+    pub(crate) fn refresh_record(&mut self) {
         let resident = self.resident_bytes();
         self.max_rss = self.max_rss.max(resident);
         let state = if self.signals.borrow().stopped {
@@ -624,12 +676,17 @@ impl<'a> Process<'a> {
         };
         let threads = self.threads.len();
         let max_rss = self.max_rss;
-        if let Some(record) = self.namespace.processes.borrow_mut().get_mut(&self.pid) {
+        let mut records = self.namespace.processes.borrow_mut();
+        if let Some(record) = records.get_mut(&self.pid)
+            && (record.state != state
+                || record.threads != threads
+                || record.vsize != resident
+                || record.usage.max_rss != max_rss)
+        {
             record.state = state;
             record.threads = threads;
             record.vsize = resident;
             record.rss = resident;
-            record.usage.cpu_ns = cpu_ns;
             record.usage.max_rss = max_rss;
         }
     }

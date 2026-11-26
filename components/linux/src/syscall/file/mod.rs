@@ -321,6 +321,28 @@ fn outcome<'a>(operation: Result<Pending<'a>, Errno>) -> Outcome<'a> {
 }
 
 impl<'a> Pending<'a> {
+    pub fn has_external(&self) -> bool {
+        !matches!(
+            self,
+            Self::Pipe(_) | Self::Eventfd(_) | Self::Signalfd(_) | Self::TerminalWrite(_)
+        )
+    }
+
+    pub fn needs_broad_poll(&self) -> bool {
+        matches!(
+            self,
+            Self::Poll(_)
+                | Self::Eventfd(_)
+                | Self::Signalfd(_)
+                | Self::Timerfd(_)
+                | Self::Terminal(_)
+                | Self::TerminalWrite(_)
+                | Self::TerminalOutput(_)
+                | Self::TerminalChange(_)
+                | Self::Sendfile(_)
+        )
+    }
+
     pub fn interrupt(&self, process: &Process<'_>) -> Option<(bool, SyscallResult)> {
         match self {
             Self::Resolve(resolve) => resolve.interrupt(process),

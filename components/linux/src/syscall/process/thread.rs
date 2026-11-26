@@ -54,24 +54,26 @@ pub(super) fn clone(
     process
         .machine
         .thread_state(&mut state, stack, (flags & SETTLS != 0).then_some(tls));
-    let native = process
-        .address_space
-        .native
-        .create_thread(
-            UserEntry {
-                pc: state.pc as u64,
-                stack_pointer: stack as u64,
-                thread_pointer: 0,
-                argument: 0,
-            },
-            Rights::WAIT
-                | Rights::START
-                | Rights::SET_STATE
-                | Rights::READ
-                | Rights::TERMINATE
-                | Rights::INTERRUPT,
-        )
-        .map_err(super::error)?;
+    let native = alloc::rc::Rc::new(
+        process
+            .address_space
+            .native
+            .create_thread(
+                UserEntry {
+                    pc: state.pc as u64,
+                    stack_pointer: stack as u64,
+                    thread_pointer: 0,
+                    argument: 0,
+                },
+                Rights::WAIT
+                    | Rights::START
+                    | Rights::SET_STATE
+                    | Rights::READ
+                    | Rights::TERMINATE
+                    | Rights::INTERRUPT,
+            )
+            .map_err(super::error)?,
+    );
     let (policy, nice) = process.threads[index]
         .inherit_scheduling(&native)
         .map_err(super::error)?;
@@ -92,7 +94,7 @@ pub(super) fn clone(
             ));
             process
                 .namespace
-                .register_thread(process.pid, tid, &signals);
+                .register_thread(process.pid, tid, native_id, &native, &signals);
             process.threads.push(Thread {
                 native,
                 native_id,
@@ -111,6 +113,7 @@ pub(super) fn clone(
                 vfork: None,
                 interrupt_requested: false,
             });
+            process.refresh_record();
             Ok(tid)
         }
         Err(error) => {

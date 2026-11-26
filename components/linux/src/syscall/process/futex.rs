@@ -57,7 +57,7 @@ pub(super) fn start<'a>(
                 }
                 let (deadline, realtime_deadline) =
                     wait_deadline(process, services, command, timeout, realtime, restart)?;
-                let registration = process.namespace.futexes.register(key, mask);
+                let registration = process.namespace.futexes.register(process.pid, key, mask);
                 Ok(Outcome::Pending(Operation::Futex(Pending {
                     registration,
                     deadline,
@@ -130,6 +130,10 @@ fn wait_deadline(
 }
 
 impl Pending {
+    pub fn has_deadline(&self) -> bool {
+        self.deadline.deadline().is_some()
+    }
+
     pub fn restart_info(&self) -> Option<(u64, bool)> {
         self.realtime
             .map(|deadline| (deadline, true))

@@ -64,7 +64,7 @@ pub(super) fn times(process: &Process<'_>, address: usize) -> SyscallResult {
         .borrow()
         .get(&process.pid)
         .map_or(0, |record| record.children.cpu_ns);
-    let fields = [ticks(process.cpu_ns()), 0, ticks(children), 0];
+    let fields = [ticks(process.cpu_time_ns()), 0, ticks(children), 0];
     let mut bytes = [0; TMS_SIZE];
     for (chunk, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
         chunk.copy_from_slice(&(value as i64).to_le_bytes());

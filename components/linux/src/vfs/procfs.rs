@@ -196,6 +196,11 @@ fn cmdline(process: &Process<'_>, pid: usize) -> Result<Vec<u8>, Errno> {
 }
 
 fn stat(process: &Process<'_>, pid: usize) -> Result<Vec<u8>, Errno> {
+    let cpu_ns = if pid == process.pid {
+        process.cpu_time_ns()
+    } else {
+        process.namespace.live_cpu_ns(pid)
+    };
     let records = process.namespace.processes.borrow();
     let record = records.get(&pid).ok_or(ENOENT)?;
     let ticks = |nanoseconds: u64| nanoseconds / NANOS_PER_TICK;
@@ -207,7 +212,7 @@ fn stat(process: &Process<'_>, pid: usize) -> Result<Vec<u8>, Errno> {
     ]);
     // tty_nr, tpgid, flags, minflt, cminflt, majflt, cmajflt
     tail.extend_from_slice(&[0; 7]);
-    tail.push(ticks(record.usage.cpu_ns));
+    tail.push(ticks(cpu_ns));
     tail.push(0);
     tail.push(ticks(record.children.cpu_ns));
     tail.push(0);

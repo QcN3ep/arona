@@ -90,6 +90,10 @@ impl PtyRegistry {
             .filter_map(Weak::upgrade)
             .collect()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.borrow().is_empty()
+    }
 }
 
 impl PtyPair {

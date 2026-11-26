@@ -145,9 +145,20 @@ pub fn resume(process: &mut Process<'_>, index: usize, mut context: Context) -> 
         }
     } else {
         restore_mask(process, index);
+        if process.allow_deferred_resume
+            && process.deferred_resume.is_none()
+            && context.state.floating.is_none()
+        {
+            process.deferred_resume = Some(context);
+            return Ok(());
+        }
     }
+    resume_trap(process, context)
+}
+
+pub fn resume_trap(process: &mut Process<'_>, mut context: Context) -> Result<(), Error> {
     match context.trap.resume(&context.state) {
-        Ok(()) => Ok(()),
+        Ok(()) | Err(runtime::Error::Kernel(runtime::KernelError::InvalidState)) => Ok(()),
         Err(runtime::Error::Kernel(
             runtime::KernelError::InvalidArgument | runtime::KernelError::BadAddress,
         )) => terminate(process, 11),

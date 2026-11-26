@@ -2,7 +2,7 @@
 
 //! Pipe byte queues and endpoint lifetime.
 
-use alloc::{collections::VecDeque, rc::Rc};
+use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
 use core::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
@@ -28,6 +28,16 @@ struct Pipe {
     capacity: usize,
     reader: bool,
     writer: bool,
+    waiters: Vec<usize>,
+    woken: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Pipe {
+    fn notify(&mut self) {
+        if !self.waiters.is_empty() {
+            self.woken.borrow_mut().extend(self.waiters.drain(..));
+        }
+    }
 }
 
 pub(crate) struct PipeEnd {
@@ -36,7 +46,7 @@ pub(crate) struct PipeEnd {
 }
 
 impl PipeEnd {
-    pub fn pair() -> Result<(Self, Self), ()> {
+    pub fn pair(woken: &Rc<RefCell<Vec<usize>>>) -> Result<(Self, Self), ()> {
         let mut bytes = VecDeque::new();
         bytes.try_reserve_exact(DEFAULT_CAPACITY).map_err(|_| ())?;
         let mut id = NEXT_PIPE.load(Ordering::Relaxed);
@@ -53,6 +63,8 @@ impl PipeEnd {
             capacity: DEFAULT_CAPACITY,
             reader: true,
             writer: true,
+            waiters: Vec::new(),
+            woken: Rc::clone(woken),
         }));
         Ok((
             Self {
@@ -61,6 +73,13 @@ impl PipeEnd {
             },
             Self { pipe, read: false },
         ))
+    }
+
+    pub fn add_waiter(&self, pid: usize) {
+        let mut pipe = self.pipe.borrow_mut();
+        if !pipe.waiters.contains(&pid) {
+            pipe.waiters.push(pid);
+        }
     }
 
     pub fn inode(&self) -> u64 {
@@ -74,7 +93,11 @@ impl PipeEnd {
     }
 
     pub fn consume(&self, count: usize) {
-        self.pipe.borrow_mut().bytes.drain(..count);
+        let mut pipe = self.pipe.borrow_mut();
+        pipe.bytes.drain(..count);
+        if count != 0 {
+            pipe.notify();
+        }
     }
 
     pub fn available(&self) -> usize {
@@ -119,7 +142,11 @@ impl PipeEnd {
         }
     }
     pub fn write(&self, bytes: &[u8]) {
-        self.pipe.borrow_mut().bytes.extend(bytes);
+        let mut pipe = self.pipe.borrow_mut();
+        pipe.bytes.extend(bytes);
+        if !bytes.is_empty() {
+            pipe.notify();
+        }
     }
 
     pub fn readiness(&self) -> u16 {
@@ -144,5 +171,6 @@ impl Drop for PipeEnd {
         } else {
             pipe.writer = false;
         }
+        pipe.notify();
     }
 }

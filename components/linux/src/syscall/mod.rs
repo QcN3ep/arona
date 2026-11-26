@@ -67,6 +67,32 @@ enum Operation<'a> {
 }
 
 impl<'a> Operation<'a> {
+    fn has_external(&self) -> bool {
+        match self {
+            Self::WaitChild(_) => false,
+            Self::Futex(operation) => operation.has_deadline(),
+            Self::File(operation) => operation.has_external(),
+            Self::Exec(_)
+            | Self::Signal(_)
+            | Self::Socket(_)
+            | Self::Memory(_)
+            | Self::System(_)
+            | Self::Mqueue(_) => true,
+        }
+    }
+
+    fn needs_broad_poll(&self) -> bool {
+        match self {
+            Self::File(operation) => operation.needs_broad_poll(),
+            Self::Signal(_) | Self::Socket(_) | Self::Mqueue(_) => true,
+            Self::WaitChild(_)
+            | Self::Futex(_)
+            | Self::Exec(_)
+            | Self::Memory(_)
+            | Self::System(_) => false,
+        }
+    }
+
     fn waits<'b>(&'b self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'b>>) {
         match self {
             Self::Exec(operation) => {
@@ -222,6 +248,7 @@ pub(crate) fn dispatch<'a>(
         }
         Outcome::Pending(operation) => {
             process.threads[index].pending = Some(Pending { context, operation });
+            let _ = poll(process, index, files, services)?;
             Ok(())
         }
         Outcome::Vfork { wait } => {
@@ -290,6 +317,14 @@ pub(crate) fn poll<'a>(
 }
 
 impl Pending<'_> {
+    pub fn has_external(&self) -> bool {
+        self.operation.has_external()
+    }
+
+    pub fn needs_broad_poll(&self) -> bool {
+        self.operation.needs_broad_poll()
+    }
+
     pub fn waits<'b>(&'b self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'b>>) {
         self.operation.waits(items);
     }

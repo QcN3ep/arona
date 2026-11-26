@@ -71,18 +71,20 @@ fn spawn<'a>(
         // clone(2) starts the child on the caller-supplied stack top.
         process.machine.thread_state(&mut state, stack, None);
     }
-    let native = address_space
-        .native
-        .create_thread(
-            entry(process.machine, &state),
-            Rights::WAIT
-                | Rights::START
-                | Rights::SET_STATE
-                | Rights::READ
-                | Rights::TERMINATE
-                | Rights::INTERRUPT,
-        )
-        .map_err(super::error)?;
+    let native = Rc::new(
+        address_space
+            .native
+            .create_thread(
+                entry(process.machine, &state),
+                Rights::WAIT
+                    | Rights::START
+                    | Rights::SET_STATE
+                    | Rights::READ
+                    | Rights::TERMINATE
+                    | Rights::INTERRUPT,
+            )
+            .map_err(super::error)?,
+    );
     let (policy, nice) = process.threads[index]
         .inherit_scheduling(&native)
         .map_err(super::error)?;
@@ -116,9 +118,11 @@ fn spawn<'a>(
         &process.argv,
         runtime::thread::now_ns().unwrap_or(0),
     );
-    process.namespace.register_thread(pid, pid, &thread_signals);
-    let waiting = vfork.then(|| Vfork::new(pid));
-    process.children.push(Process {
+    process
+        .namespace
+        .register_thread(pid, pid, native_id, &native, &thread_signals);
+    let waiting = vfork.then(|| Vfork::new(process.pid, pid, &process.namespace.woken));
+    let mut child = Process {
         namespace: Rc::clone(&process.namespace),
         pid,
         signals,
@@ -145,6 +149,9 @@ fn spawn<'a>(
             vfork: None,
             interrupt_requested: false,
         }],
+        deferred_resume: None,
+        allow_deferred_resume: false,
+        has_exited_threads: false,
         files: process.files.fork(),
         terminal: Rc::clone(&process.terminal),
         cwd: process.cwd.clone(),
@@ -188,7 +195,9 @@ fn spawn<'a>(
         cpu_ns: 0,
         timers: crate::process::timer::Timers::default(),
         status: crate::ExitStatus { code: 0, signal: 0 },
-    });
+    };
+    child.refresh_record();
+    process.children.push(child);
     Ok((pid, waiting))
 }
 

@@ -75,6 +75,14 @@ pub(crate) struct Timers {
 }
 
 impl Timers {
+    pub fn is_active(&self) -> bool {
+        self.real.alarm.is_some() || self.virt.armed || self.prof.armed
+    }
+
+    pub fn needs_cpu(&self) -> bool {
+        self.virt.armed || self.prof.armed
+    }
+
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
         for alarm in [
             self.real.alarm.as_ref(),
@@ -233,9 +241,15 @@ fn poll_cpu(
 
 /// Account elapsed CPU time, expire CPU timers, and queue their signals.
 pub(crate) fn poll(process: &mut Process<'_>) -> Result<bool, Error> {
+    if !process.timers.is_active() {
+        return Ok(false);
+    }
     let now = runtime::thread::now_ns()?;
-    let cpu = process.cpu_time_ns();
-    let runnable = process.runnable();
+    let (cpu, runnable) = if process.timers.needs_cpu() {
+        (process.cpu_time_ns(), process.runnable())
+    } else {
+        (process.timers.cpu_seen, false)
+    };
     let expiries = process
         .timers
         .poll(now, cpu, runnable, process.supervisor)?;

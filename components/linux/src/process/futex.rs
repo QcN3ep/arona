@@ -5,6 +5,7 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
     rc::{Rc, Weak},
+    vec::Vec,
 };
 use core::cell::{Cell, RefCell};
 use runtime::{FrameAllocation, Handle};
@@ -29,12 +30,13 @@ pub(crate) const ROBUST_LIST_HEAD_SIZE: usize = 24;
 /// Walk limit for one robust list, matching Linux `ROBUST_LIST_LIMIT`.
 pub(crate) const ROBUST_LIST_LIMIT: usize = 2048;
 
-#[derive(Default)]
 pub(crate) struct Futexes {
     queues: RefCell<BTreeMap<Key, VecDeque<Weak<Waiter>>>>,
+    woken: Rc<RefCell<Vec<usize>>>,
 }
 
 struct Waiter {
+    pid: usize,
     key: Cell<Key>,
     mask: u32,
     ready: Cell<bool>,
@@ -65,8 +67,16 @@ impl ClearTid {
 }
 
 impl Futexes {
-    pub fn register(self: &Rc<Self>, key: Key, mask: u32) -> Registration {
+    pub fn new(woken: Rc<RefCell<Vec<usize>>>) -> Self {
+        Self {
+            queues: RefCell::new(BTreeMap::new()),
+            woken,
+        }
+    }
+
+    pub fn register(self: &Rc<Self>, pid: usize, key: Key, mask: u32) -> Registration {
         let waiter = Rc::new(Waiter {
+            pid,
             key: Cell::new(key),
             mask,
             ready: Cell::new(false),
@@ -88,12 +98,14 @@ impl Futexes {
             return 0;
         };
         let mut woken = 0;
+        let mut pids = self.woken.borrow_mut();
         queue.retain(|waiter| {
             let Some(waiter) = waiter.upgrade() else {
                 return false;
             };
             if woken < count && waiter.mask & mask != 0 {
                 waiter.ready.set(true);
+                pids.push(waiter.pid);
                 woken += 1;
                 false
             } else {

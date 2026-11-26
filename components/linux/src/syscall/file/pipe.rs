@@ -42,7 +42,7 @@ pub(super) fn create(process: &mut Process<'_>, address: usize, flags: usize) ->
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return Err(EINVAL);
     }
-    let (reader, writer) = PipeEnd::pair().map_err(|()| ENOMEM)?;
+    let (reader, writer) = PipeEnd::pair(&process.namespace.woken).map_err(|()| ENOMEM)?;
     let descriptor = |end: PipeEnd| Descriptor {
         node: None,
         close_on_exec: flags & O_CLOEXEC != 0,
@@ -197,6 +197,7 @@ fn try_read(
         } else if nonblocking {
             Some(Err(EAGAIN))
         } else {
+            end.add_waiter(process.pid);
             None
         };
     }
@@ -255,17 +256,15 @@ fn try_write(
         }
         let free = end.free();
         if free == 0 || atomic && free < remaining {
-            return if *written > 0 {
-                if nonblocking {
-                    Some(Ok(*written))
+            if nonblocking {
+                return Some(if *written > 0 {
+                    Ok(*written)
                 } else {
-                    None
-                }
-            } else if nonblocking {
-                Some(Err(EAGAIN))
-            } else {
-                None
-            };
+                    Err(EAGAIN)
+                });
+            }
+            end.add_waiter(process.pid);
+            return None;
         }
         let target = remaining.min(free).min(CHUNK_SIZE);
         let chunk = match buffers.gather_at(process, *written, target) {

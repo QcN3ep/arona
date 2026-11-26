@@ -14,11 +14,17 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::{Cell, RefCell};
+use runtime::{Handle, Port};
+
+pub(crate) const THREAD_KEY_BIT: u64 = 1 << 63;
 
 pub(crate) struct PidNamespace {
     next: Cell<usize>,
     pub processes: RefCell<BTreeMap<usize, ProcessRecord>>,
     pub(super) threads: RefCell<BTreeMap<usize, ThreadRecord>>,
+    native_threads: RefCell<BTreeMap<u64, usize>>,
+    event_port: Option<Rc<Handle<Port>>>,
+    pub woken: Rc<RefCell<Vec<usize>>>,
     pub futexes: Rc<super::futex::Futexes>,
     pub mqueues: Rc<super::mqueue::Queues>,
     pub ptys: PtyRegistry,
@@ -76,19 +82,59 @@ pub(crate) enum ChildChange {
 
 pub(super) struct ThreadRecord {
     pid: usize,
+    native_id: u64,
+    native: Weak<Handle<runtime::Thread>>,
     pub(super) signals: Weak<RefCell<ThreadSignals>>,
 }
 
 impl PidNamespace {
-    pub fn new() -> Self {
+    pub fn with_port(port: Rc<Handle<Port>>) -> Self {
+        let woken = Rc::new(RefCell::new(Vec::new()));
         Self {
             next: Cell::new(1),
             processes: RefCell::new(BTreeMap::new()),
             threads: RefCell::new(BTreeMap::new()),
-            futexes: Rc::default(),
+            native_threads: RefCell::new(BTreeMap::new()),
+            event_port: Some(port),
+            futexes: Rc::new(super::futex::Futexes::new(Rc::clone(&woken))),
+            woken,
             mqueues: Rc::new(super::mqueue::Queues::new()),
             ptys: PtyRegistry::default(),
         }
+    }
+
+    pub fn wake(&self, pid: usize) {
+        if pid != 0 {
+            self.woken.borrow_mut().push(pid);
+        }
+    }
+
+    pub fn take_woken(&self) -> Vec<usize> {
+        core::mem::take(&mut *self.woken.borrow_mut())
+    }
+
+    pub fn owner_of_native(&self, native_id: u64) -> Option<usize> {
+        self.native_threads.borrow().get(&native_id).copied()
+    }
+
+    pub fn live_cpu_ns(&self, pid: usize) -> u64 {
+        let base = self
+            .processes
+            .borrow()
+            .get(&pid)
+            .map_or(0, |record| record.usage.cpu_ns);
+        self.threads
+            .borrow()
+            .values()
+            .filter(|thread| thread.pid == pid)
+            .filter_map(|thread| thread.native.upgrade())
+            .fold(base, |total, native| {
+                total.saturating_add(native.cpu_time_ns().unwrap_or(0))
+            })
+    }
+
+    pub fn ptys_empty(&self) -> bool {
+        self.ptys.is_empty()
     }
     pub fn allocate(&self) -> Option<usize> {
         let id = self.next.get();
@@ -144,17 +190,41 @@ impl PidNamespace {
             },
         );
     }
-    pub fn register_thread(&self, pid: usize, tid: usize, signals: &Rc<RefCell<ThreadSignals>>) {
+    pub fn register_thread(
+        &self,
+        pid: usize,
+        tid: usize,
+        native_id: u64,
+        native: &Rc<Handle<runtime::Thread>>,
+        signals: &Rc<RefCell<ThreadSignals>>,
+    ) {
+        self.native_threads.borrow_mut().insert(native_id, pid);
+        if let Some(port) = &self.event_port {
+            let _ = port.bind(
+                native.as_ref(),
+                THREAD_KEY_BIT | native_id,
+                runtime::ipc::EXITED,
+                true,
+            );
+        }
         self.threads.borrow_mut().insert(
             tid,
             ThreadRecord {
                 pid,
+                native_id,
+                native: Rc::downgrade(native),
                 signals: Rc::downgrade(signals),
             },
         );
     }
+
     pub fn remove_thread(&self, tid: usize) {
-        self.threads.borrow_mut().remove(&tid);
+        if let Some(record) = self.threads.borrow_mut().remove(&tid) {
+            self.native_threads.borrow_mut().remove(&record.native_id);
+            if let Some(port) = &self.event_port {
+                let _ = port.unbind(THREAD_KEY_BIT | record.native_id);
+            }
+        }
     }
     /// Resolve a process or thread identifier to an existing process identifier.
     pub fn process_id(&self, id: usize) -> Option<usize> {
@@ -318,7 +388,9 @@ impl PidNamespace {
             .map(|record| Rc::clone(&record.signals))
             .ok_or(ESRCH)?;
         self.job_control(pid, info.number, &process_signals);
-        signals.borrow_mut().pending.push(info)
+        signals.borrow_mut().pending.push(info)?;
+        self.wake(pid);
+        Ok(())
     }
 
     pub fn signal_process(&self, pid: usize, info: Info) -> Result<(), Errno> {
@@ -330,7 +402,9 @@ impl PidNamespace {
         let signals = Rc::clone(&record.signals);
         drop(records);
         self.job_control(pid, info.number, &signals);
-        signals.borrow_mut().pending.push(info)
+        signals.borrow_mut().pending.push(info)?;
+        self.wake(pid);
+        Ok(())
     }
 
     fn job_control(&self, pid: usize, number: u8, state: &Rc<RefCell<Signals>>) {
@@ -397,6 +471,7 @@ impl PidNamespace {
             },
             true,
         );
+        self.wake(parent);
     }
     fn child_signal(&self, parent: usize, info: Info, changed: bool) {
         let records = self.processes.borrow();
@@ -457,6 +532,7 @@ impl PidNamespace {
             },
             false,
         );
+        self.wake(parent);
     }
 }
 
