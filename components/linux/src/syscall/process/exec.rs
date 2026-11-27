@@ -156,6 +156,7 @@ impl<'a> Pending<'a> {
             files,
             process.machine,
             services,
+            &process.executables,
             Some(process),
         ) {
             Ok(Some(loaded)) => loaded,
@@ -186,10 +187,15 @@ impl<'a> Pending<'a> {
             {
                 return Err(ENOEXEC);
             }
+            let keys = (
+                loaded.main.key,
+                loaded.interpreter.as_ref().and_then(|item| item.key),
+            );
             replace(
                 process,
                 index,
                 &ImageSet { image, interpreter },
+                keys,
                 &self.arguments,
                 loaded.main.random.as_ref(),
             )
@@ -201,6 +207,10 @@ fn replace(
     process: &mut Process<'_>,
     index: usize,
     images: &ImageSet<'_>,
+    keys: (
+        Option<crate::memory::cache::ImageKey>,
+        Option<crate::memory::cache::ImageKey>,
+    ),
     arguments: &Arguments,
     random: Option<&[u8; 16]>,
 ) -> Result<(), Errno> {
@@ -210,21 +220,18 @@ fn replace(
         &process.port,
         images,
         arguments,
-        random,
-        process.limits.stack(),
-        process.address_space.registry(),
+        crate::memory::LoadContext {
+            keys,
+            cache: &process.executables,
+            random,
+            stack: process.limits.stack(),
+            address_space_limit: process.limits.address_space(),
+            registry: process.address_space.registry(),
+        },
     )
     .map_err(error)?;
-    if process
-        .limits
-        .address_space()
-        .is_some_and(|limit| space.mapped() > limit)
-    {
-        return Err(ENOMEM);
-    }
     let native = Rc::new(
         space
-            .native
             .create_thread(
                 UserEntry {
                     pc: entry as u64,

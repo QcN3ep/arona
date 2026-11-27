@@ -39,6 +39,7 @@ pub struct File<'a> {
     task: &'a Handle<Task>,
     channel: Handle<Channel>,
     length: Arc<AtomicUsize>,
+    revision: u64,
 }
 
 pub struct Directory<'a> {
@@ -195,6 +196,11 @@ impl File<'_> {
         &self.channel
     }
 
+    /// Returns the content revision captured when this file session opened, or zero if uncacheable.
+    pub fn content_revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn metadata(&self, deadline: u64) -> Result<crate::Metadata, Error> {
         let (mut request, output) =
             request::metadata_request(self.task, Message::new(protocol::METADATA, &[])?)?;
@@ -231,6 +237,7 @@ impl File<'_> {
             task,
             channel,
             length: Arc::new(AtomicUsize::new(0)),
+            revision: 0,
         };
         file.size(deadline)?;
         Ok(file)

@@ -55,8 +55,8 @@ pub(crate) struct ProcessRecord {
 
 /// CPU time, faults, and peak resident memory in bytes.
 ///
-/// Mappings are populated eagerly, so the kernel never services a page fault
-/// for these processes and both fault counters stay zero.
+/// Demand-zero and copy-on-write page faults are resolved by the Linux compatibility
+/// service without updating `min_flt` or `maj_flt` yet, so both fault counters stay zero.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Usage {
     pub cpu_ns: u64,

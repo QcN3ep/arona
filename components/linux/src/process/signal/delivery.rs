@@ -267,13 +267,7 @@ fn fault_info(space: &crate::memory::AddressSpace, trap: &runtime::trap::TrapInf
             (SIGBUS, BUS_ADRERR, address)
         }
         TrapInfo::PAGE_FAULT => {
-            let mapped = space
-                .native
-                .task()
-                .query(address)
-                .ok()
-                .flatten()
-                .is_some_and(|info| info.permissions.is_some());
+            let mapped = space.contains(address);
             (
                 SIGSEGV,
                 if mapped { SEGV_ACCERR } else { SEGV_MAPERR },

@@ -15,11 +15,18 @@ pub(super) fn complete_open<'a>(
     (task, channel): (&'a Handle<Task>, Handle<Channel>),
     response: ReceivedMessage,
 ) -> Result<File<'a>, Error> {
-    let length = response_size(response_result(response)?)?;
+    let response = response_result(response)?;
+    let (size, revision) = match *response.words() {
+        [size] => (size, 0),
+        [size, 0, revision] => (size, revision),
+        _ => return Err(Error::InvalidData),
+    };
+    let length = usize::try_from(size).map_err(|_| Error::InvalidData)?;
     Ok(File {
         task,
         channel,
         length: Arc::new(AtomicUsize::new(length)),
+        revision,
     })
 }
 
@@ -170,6 +177,7 @@ pub(super) fn complete_directory<'a>(
             task,
             channel,
             length: Arc::new(AtomicUsize::new(0)),
+            revision: 0,
         },
         id,
         owner,

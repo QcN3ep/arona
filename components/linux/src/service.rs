@@ -99,6 +99,7 @@ pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
         namespace: Rc::new(PidNamespace::with_port(Rc::clone(&event_port))),
         shm: Rc::new(RefCell::new(crate::shm::Table::new())),
         mappings: Rc::default(),
+        executables: Rc::default(),
     };
     reply.send(&mut Message::new(0, &[])?)?;
     let ctx = LoopContext {

@@ -2,17 +2,21 @@
 
 //! Asynchronous reads of executable files, script interpreters, and startup entropy.
 
-use crate::{
-    Error, Services,
-    elf::{Image, Machine, PAGE_SIZE},
-    protocol::Arguments,
-};
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
+use core::cell::RefCell;
 use fs::ReadAt;
 use runtime::{Call, Handle};
 
+use crate::{
+    Error, Services,
+    elf::{Image, Machine, PAGE_SIZE},
+    memory::cache::{ExecutableCache, ImageKey},
+    protocol::Arguments,
+};
+
 /// The maximum number of nested script interpreters accepted during startup and `execve`.
 pub(crate) const MAX_INTERPRETERS: usize = 4;
+const READ_CHUNK: usize = 64 * PAGE_SIZE;
 
 pub(crate) struct Executable<'a> {
     stage: Stage<'a>,
@@ -27,15 +31,17 @@ enum Stage<'a> {
     },
     Read(Reading<'a>),
     Entropy {
-        bytes: Vec<u8>,
+        bytes: Rc<[u8]>,
+        key: Option<ImageKey>,
         request: devmgr::rng::PendingRead,
         random: Vec<u8>,
     },
-    Ready(Loaded),
+    Ready(Option<Loaded>),
 }
 
 pub(crate) struct Loaded {
-    pub bytes: Vec<u8>,
+    pub bytes: Rc<[u8]>,
+    pub key: Option<ImageKey>,
     pub random: Option<[u8; 16]>,
 }
 
@@ -44,17 +50,18 @@ pub(crate) struct Images {
     pub interpreter: Option<Loaded>,
 }
 
-/// Reads an executable and its PT_INTERP interpreter in sequence.
+/// Reads an executable and its `PT_INTERP` interpreter in sequence.
 pub(crate) struct Chain<'a> {
     executable: Executable<'a>,
     main: Option<Loaded>,
     interpreter: Option<Executable<'a>>,
     interpreter_path: Option<crate::vfs::Walk<'a>>,
-    interpreter_anchor: Option<alloc::rc::Rc<crate::file::OpenFileDescription<'a>>>,
+    interpreter_anchor: Option<Rc<crate::file::OpenFileDescription<'a>>>,
 }
 
 struct Reading<'a> {
     file: fs::File<'a>,
+    key: Option<ImageKey>,
     pending: fs::client::PendingRead,
     bytes: Vec<u8>,
 }
@@ -75,10 +82,11 @@ impl<'a> Chain<'a> {
         files: &fs::Client<'a>,
         machine: Machine,
         services: &Services<'_>,
+        cache: &RefCell<ExecutableCache>,
         process: Option<&super::Process<'a>>,
     ) -> Result<Option<Images>, Error> {
         if self.main.is_none() {
-            let Some(loaded) = self.executable.poll(services)? else {
+            let Some(loaded) = self.executable.poll(services, cache)? else {
                 return Ok(None);
             };
             if loaded.bytes.starts_with(b"#!") {
@@ -128,7 +136,7 @@ impl<'a> Chain<'a> {
             self.interpreter_path = None;
         }
         let interpreter = match &mut self.interpreter {
-            Some(executable) => match executable.poll(services)? {
+            Some(executable) => match executable.poll(services, cache)? {
                 Some(loaded) => Some(loaded),
                 None => return Ok(None),
             },
@@ -202,8 +210,11 @@ impl<'a> Executable<'a> {
         }
     }
 
-    pub fn poll(&mut self, services: &Services<'_>) -> Result<Option<Loaded>, Error> {
-        let random = self.random;
+    pub fn poll(
+        &mut self,
+        services: &Services<'_>,
+        cache: &RefCell<ExecutableCache>,
+    ) -> Result<Option<Loaded>, Error> {
         match &mut self.stage {
             Stage::Open(request) => {
                 if let Some(node) = completed(request.try_complete())? {
@@ -222,56 +233,49 @@ impl<'a> Executable<'a> {
                     if metadata.mode & 0o111 == 0 {
                         return Err(Error::PermissionDenied);
                     }
-                    self.stage = Stage::Read(Reading::new(file.take().unwrap())?);
+                    let file = file.take().unwrap();
+                    let revision = file.content_revision();
+                    let key =
+                        (revision != 0 && file.len() as u64 == metadata.size).then_some(ImageKey {
+                            device: metadata.device,
+                            inode: metadata.inode,
+                            size: metadata.size,
+                            revision,
+                        });
+                    if let Some(key) = key
+                        && let Some(bytes) = cache.borrow_mut().get_bytes(key)
+                    {
+                        drop(file);
+                        self.stage = finish_bytes(bytes, Some(key), self.random, services)?;
+                    } else {
+                        self.stage = Stage::Read(Reading::new(file, key)?);
+                    }
                 }
             }
             Stage::Read(read) => {
                 if read.poll()? {
-                    let bytes = core::mem::take(&mut read.bytes);
-                    self.stage = if random && let Some(source) = &services.entropy {
-                        Stage::Entropy {
-                            bytes,
-                            request: source.start_read(16)?,
-                            random: Vec::new(),
-                        }
-                    } else {
-                        let seed = if random {
-                            let mut seed = [0; 16];
-                            match services
-                                .generator
-                                .as_ref()
-                                .map(|generator| generator.random(&mut seed))
-                                .transpose()
-                            {
-                                Ok(Some(())) => Some(seed),
-                                Ok(None) => None,
-                                Err(runtime::Error::Kernel(runtime::KernelError::InvalidState)) => {
-                                    None
-                                }
-                                Err(error) => return Err(error.into()),
-                            }
-                        } else {
-                            None
-                        };
-                        Stage::Ready(Loaded {
-                            bytes,
-                            random: seed,
-                        })
-                    };
+                    let bytes: Rc<[u8]> = core::mem::take(&mut read.bytes).into();
+                    let key = read.key.filter(|key| bytes.len() as u64 == key.size);
+                    if let Some(key) = key {
+                        cache.borrow_mut().insert_bytes(key, Rc::clone(&bytes));
+                    }
+                    self.stage = finish_bytes(bytes, key, self.random, services)?;
                 }
             }
             Stage::Entropy {
                 bytes,
+                key,
                 request,
                 random,
             } => match request.try_complete() {
                 Ok(data) => {
                     random.extend_from_slice(&data);
                     if random.len() == 16 {
-                        self.stage = Stage::Ready(Loaded {
-                            bytes: core::mem::take(bytes),
+                        self.stage = Stage::Ready(Some(Loaded {
+                            bytes: Rc::clone(bytes),
+                            key: *key,
                             random: Some(random.as_slice().try_into().unwrap()),
-                        });
+                        }));
                     } else {
                         *request = services
                             .entropy
@@ -287,20 +291,47 @@ impl<'a> Executable<'a> {
             },
             Stage::Ready(_) => {}
         }
-        if matches!(self.stage, Stage::Ready(_)) {
-            let Stage::Ready(loaded) = core::mem::replace(
-                &mut self.stage,
-                Stage::Ready(Loaded {
-                    bytes: Vec::new(),
-                    random: None,
-                }),
-            ) else {
-                unreachable!()
-            };
-            return Ok(Some(loaded));
+        if let Stage::Ready(loaded) = &mut self.stage {
+            return Ok(loaded.take());
         }
         Ok(None)
     }
+}
+
+fn finish_bytes<'a>(
+    bytes: Rc<[u8]>,
+    key: Option<ImageKey>,
+    random: bool,
+    services: &Services<'_>,
+) -> Result<Stage<'a>, Error> {
+    if random && let Some(source) = &services.entropy {
+        return Ok(Stage::Entropy {
+            bytes,
+            key,
+            request: source.start_read(16)?,
+            random: Vec::new(),
+        });
+    }
+    let seed = if random {
+        let mut seed = [0; 16];
+        match services
+            .generator
+            .as_ref()
+            .map(|generator| generator.random(&mut seed))
+            .transpose()
+        {
+            Ok(Some(())) => Some(seed),
+            Ok(None) | Err(runtime::Error::Kernel(runtime::KernelError::InvalidState)) => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
+    Ok(Stage::Ready(Some(Loaded {
+        bytes,
+        key,
+        random: seed,
+    })))
 }
 
 fn completed<T>(result: Result<T, fs::Error>) -> Result<Option<T>, Error> {
@@ -325,7 +356,7 @@ pub(crate) fn parse_script(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
         line = &line[1..];
     }
     let split = line.iter().position(|byte| matches!(byte, b' ' | b'\t'));
-    if line.is_empty() || end.is_none() && bytes.len() >= 256 && split.is_none() {
+    if line.is_empty() || (end.is_none() && bytes.len() >= 256 && split.is_none()) {
         return Err(Error::InvalidExecutable);
     }
     let (interpreter, mut argument) = line.split_at(split.unwrap_or(line.len()));
@@ -348,7 +379,7 @@ pub(crate) fn parse_script(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// the optional shebang argument and the script path follow it, and the original arguments
 /// continue from index 1.
 ///
-/// `argv` must contain at least one entry.
+/// `argv` should contain at least one entry; an empty vector omits trailing caller arguments.
 pub(crate) fn script_arguments(arguments: &mut Arguments, interpreter: &[u8], argument: &[u8]) {
     let script = core::mem::replace(&mut arguments.path, interpreter.to_vec());
     let mut argv = alloc::vec![interpreter.to_vec()];
@@ -356,12 +387,14 @@ pub(crate) fn script_arguments(arguments: &mut Arguments, interpreter: &[u8], ar
         argv.push(argument.to_vec());
     }
     argv.push(script);
-    argv.extend(arguments.argv.drain(1..));
+    if !arguments.argv.is_empty() {
+        argv.extend(arguments.argv.drain(1..));
+    }
     arguments.argv = argv;
 }
 
 impl<'a> Reading<'a> {
-    fn new(file: fs::File<'a>) -> Result<Self, Error> {
+    fn new(file: fs::File<'a>, key: Option<ImageKey>) -> Result<Self, Error> {
         if file.is_empty() {
             return Err(Error::InvalidExecutable);
         }
@@ -369,9 +402,10 @@ impl<'a> Reading<'a> {
         bytes
             .try_reserve_exact(file.len())
             .map_err(|_| Error::NoMemory)?;
-        let pending = file.start_read_at(0, file.len().min(PAGE_SIZE))?;
+        let pending = file.start_read_at(0, file.len().min(READ_CHUNK))?;
         Ok(Self {
             file,
+            key,
             bytes,
             pending,
         })
@@ -390,7 +424,7 @@ impl<'a> Reading<'a> {
         }
         self.pending = self.file.start_read_at(
             self.bytes.len(),
-            (self.file.len() - self.bytes.len()).min(PAGE_SIZE),
+            (self.file.len() - self.bytes.len()).min(READ_CHUNK),
         )?;
         Ok(false)
     }

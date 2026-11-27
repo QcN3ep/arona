@@ -685,9 +685,11 @@ fn take_channel(request: &mut ReceivedMessage, rights: Rights) -> Result<Handle<
 
 fn session_response(node: &Node) -> Result<Message, Error> {
     Ok(match node {
-        Node::File(file) | Node::Path(file) => {
-            Message::new(protocol::SUCCESS, &[file.len() as u64])?
-        }
+        Node::File(file) => Message::new(
+            protocol::SUCCESS,
+            &[file.len() as u64, 0, file.content_revision()],
+        )?,
+        Node::Path(file) => Message::new(protocol::SUCCESS, &[file.len() as u64, 0, 0])?,
         Node::Directory(directory) => Message::new(protocol::SUCCESS, &[0, directory.id])?,
     })
 }

@@ -139,9 +139,9 @@ static unsigned long hex_number(const unsigned char *text, long *cursor) {
     return value;
 }
 
-// The loader caps the eagerly mapped initial stack at 1 MiB although
-// RLIMIT_STACK defaults to 8 MiB, so the mapping must stay far below the limit
-// while still covering frames larger than 96 KiB.
+// The loader caps the initial stack allowance at 1 MiB although RLIMIT_STACK
+// defaults to 8 MiB, so the mapping must stay far below the limit while still
+// covering frames larger than 96 KiB.
 static void stack_mapping(void) {
     static unsigned char maps[16384];
     long fd = misc_open("/proc/self/maps", O_RDONLY, 0);

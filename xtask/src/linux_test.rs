@@ -226,6 +226,7 @@ pub(super) fn build_guest(
     for (source, name) in [
         ("syscall/system/timer.c", "system-timer"),
         ("syscall/file/proc.c", "syscall-file-proc"),
+        ("memory/vma.c", "memory-vma"),
     ] {
         let object = directory.join(format!("{name}.o"));
         let mut compile = Command::new("clang");

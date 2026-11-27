@@ -87,10 +87,15 @@ pub(crate) struct Shared {
     pub namespace: Rc<PidNamespace>,
     pub shm: Rc<RefCell<crate::shm::Table>>,
     pub mappings: Rc<crate::memory::files::Registry>,
+    pub executables: Rc<RefCell<crate::memory::cache::ExecutableCache>>,
 }
 
 /// Options that are not part of the image or argument environment of a new process.
 pub(crate) struct StartOptions<'a> {
+    pub keys: (
+        Option<crate::memory::cache::ImageKey>,
+        Option<crate::memory::cache::ImageKey>,
+    ),
     pub random: Option<&'a [u8; 16]>,
     pub mount: bool,
 }
@@ -129,6 +134,7 @@ pub(crate) struct Process<'a> {
     /// require it together with root credentials.
     pub mount: bool,
     pub shm: Rc<RefCell<crate::shm::Table>>,
+    pub executables: Rc<RefCell<crate::memory::cache::ExecutableCache>>,
     pub attaches: BTreeMap<usize, crate::shm::Attach>,
     pub membarrier: Membarrier,
 }
@@ -178,11 +184,16 @@ impl<'a> Process<'a> {
             port,
             images,
             arguments,
-            options.random,
-            limits.stack(),
-            Rc::clone(&shared.mappings),
+            crate::memory::LoadContext {
+                keys: options.keys,
+                cache: &shared.executables,
+                random: options.random,
+                stack: limits.stack(),
+                address_space_limit: limits.address_space(),
+                registry: Rc::clone(&shared.mappings),
+            },
         )?;
-        let native = Rc::new(address_space.native.create_thread(
+        let native = Rc::new(address_space.create_thread(
             UserEntry {
                 pc: entry as u64,
                 stack_pointer: stack as u64,
@@ -257,6 +268,7 @@ impl<'a> Process<'a> {
             umask: 0o022,
             credentials: Credentials::default(),
             shm: Rc::clone(&shared.shm),
+            executables: Rc::clone(&shared.executables),
             attaches: BTreeMap::new(),
             membarrier: Membarrier::default(),
             status: ExitStatus { code: 0, signal: 0 },
@@ -295,6 +307,21 @@ impl<'a> Process<'a> {
                     index,
                     syscall::Context::new(self.machine, trap, state),
                 )
+            }
+            TrapInfo::PAGE_FAULT => {
+                let state = trap.general_state()?;
+                let context = syscall::Context::new(self.machine, trap, state);
+                match self
+                    .address_space
+                    .resolve_fault(context.trap.info.address as usize, context.trap.info.detail)
+                {
+                    Ok(true) => delivery::resume(self, index, context),
+                    Ok(false) => delivery::fault(self, index, context),
+                    Err(runtime::Error::Kernel(runtime::KernelError::NoMemory)) => {
+                        delivery::terminate(self, signal::KILL)
+                    }
+                    Err(error) => Err(error.into()),
+                }
             }
             _ => {
                 let state = trap.general_state()?;
@@ -658,14 +685,15 @@ impl<'a> Process<'a> {
         self.group_status.unwrap_or(self.status)
     }
 
-    /// Bytes represented by the process's current mappings.
+    /// Bytes backed by materialized frame spans in the process's address space.
     pub fn resident_bytes(&self) -> u64 {
-        self.address_space.mapped_bytes() as u64
+        self.address_space.resident_bytes() as u64
     }
 
     /// Publish the values that other processes read from `/proc/<pid>`.
     pub(crate) fn refresh_record(&mut self) {
         let resident = self.resident_bytes();
+        let vsize = self.address_space.mapped() as u64;
         self.max_rss = self.max_rss.max(resident);
         let state = if self.signals.borrow().stopped {
             b'T'
@@ -680,12 +708,13 @@ impl<'a> Process<'a> {
         if let Some(record) = records.get_mut(&self.pid)
             && (record.state != state
                 || record.threads != threads
-                || record.vsize != resident
+                || record.vsize != vsize
+                || record.rss != resident
                 || record.usage.max_rss != max_rss)
         {
             record.state = state;
             record.threads = threads;
-            record.vsize = resident;
+            record.vsize = vsize;
             record.rss = resident;
             record.usage.max_rss = max_rss;
         }

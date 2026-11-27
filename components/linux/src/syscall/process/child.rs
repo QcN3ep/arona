@@ -73,7 +73,6 @@ fn spawn<'a>(
     }
     let native = Rc::new(
         address_space
-            .native
             .create_thread(
                 entry(process.machine, &state),
                 Rights::WAIT
@@ -166,6 +165,7 @@ fn spawn<'a>(
         limits: process.limits,
         cpu_limited: false,
         shm: Rc::clone(&process.shm),
+        executables: Rc::clone(&process.executables),
         attaches: {
             // A plain fork gives the child its own attachment record, which Linux
             // counts in `nattch`. A vfork child shares the address space, so it
@@ -226,7 +226,7 @@ fn entry(machine: crate::elf::Machine, state: &runtime::trap::UserState) -> User
     UserEntry {
         pc: state.pc as u64,
         stack_pointer: machine.stack_pointer(state) as u64,
-        thread_pointer: 0,
+        thread_pointer: machine.thread_pointer(state) as u64,
         argument: 0,
     }
 }

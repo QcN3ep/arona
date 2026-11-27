@@ -252,6 +252,7 @@ mappings:
     li a1, 0
     memcall 226
     result 0
+    call vma_scenarios
     ld ra, 0(sp)
     addi sp, sp, 16
     ret

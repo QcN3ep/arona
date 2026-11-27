@@ -112,6 +112,11 @@ pub trait File: crate::ReadAt {
         Err(Error::Unsupported)
     }
 
+    /// Monotonic content token for immutable or cached regular files, or zero when uncacheable.
+    fn content_revision(&self) -> u64 {
+        0
+    }
+
     /// Huge page size exposed by this file, or zero for ordinary files.
     fn hugepage_size(&self) -> u64 {
         0

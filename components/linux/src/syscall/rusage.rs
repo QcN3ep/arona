@@ -3,9 +3,9 @@
 //! Shared `rusage` accounting for `wait4` and `getrusage`.
 //!
 //! Guest threads run user code and block while the Linux service performs their
-//! system calls, so the measured CPU time is reported as user time. Serviced page
-//! faults and context switches are not accounted by the kernel: every mapping is
-//! populated eagerly, and no switch counters are exposed, so those fields stay 0.
+//! system calls, so the measured CPU time is reported as user time. Page faults
+//! resolved by the Linux compatibility service and context switches are not yet
+//! counted in `Usage`, so those fields stay 0.
 
 use crate::{
     process::{Process, namespace::Usage},

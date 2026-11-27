@@ -693,6 +693,17 @@ impl File {
             Self::Mounted(file) => file.map_page(task, offset, writable),
         }
     }
+    pub(crate) fn content_revision(&self) -> u64 {
+        match self {
+            Self::Archive(file)
+                if crate::FileType::from_mode(file.metadata().mode) == crate::FileType::Regular =>
+            {
+                1
+            }
+            Self::Archive(_) => 0,
+            Self::Mounted(file) => file.content_revision(),
+        }
+    }
     pub(crate) fn hugepage_size(&self) -> u64 {
         match self {
             Self::Archive(_) => 0,

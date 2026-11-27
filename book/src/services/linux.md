@@ -323,9 +323,10 @@ Unnamed endpoints do not participate in the pathname namespace.
 
 ## Address Space
 
-The compatibility layer's AddressSpace records program mappings and their backing page frames and operates the native address space through the supervised Task.
-`brk` manages the heap range after the data segment.
+The compatibility layer's `AddressSpace` tracks virtual memory areas (VMAs) alongside materialized frame spans and operates the native address space through the supervised Task.
+`brk` manages the heap range after the data segment, while unhinted `mmap` allocations start above a reserved heap window so dynamic loader mappings do not block `brk` growth.
 `mmap` establishes anonymous and file-backed mappings and handles address hints, page alignment, `MAP_FIXED` replacement, and `MAP_FIXED_NOREPLACE`.
+Large private anonymous mappings, large `.bss` tails, `PROT_NONE` reservations, and the lower initial stack allowance materialize on demand with adaptive fault-around; `madvise` with `MADV_DONTNEED` releases materialized private anonymous spans back to zero-on-demand state.
 Advisory flags such as `MAP_DENYWRITE` and `MAP_STACK` are accepted without changing the mapping behavior.
 Anonymous shared mappings retain a shared backing relationship between the relevant processes.
 ELF segments and memory mappings may be writable and executable, including code and mutable data stored in the same page.
@@ -356,8 +357,9 @@ Invalid flags, sizes, alignments, and addresses are rejected before any mapping 
 Growing a private file mapping returns `ENOMEM` because the remap path has no synchronous file read, and `MREMAP_DONTUNMAP` returns `EOPNOTSUPP`.
 User buffer reads and writes are completed through the target Task's memory interface and converted into Linux address errors.
 
-When duplicating a process, it walks the original address space, copies or shares data according to the mappings' backing relationships, and establishes the child Task's image.
-exec reads the new image, constructs a new execution environment, and handles thread, file, and signal state according to exec semantics.
+When duplicating a process, private spans are shared copy-on-write and downgraded to read-only in both Tasks until a write fault either upgrades a uniquely owned span in place or copies the touched page, while shared mappings remain aliased.
+Hot executable files and their read-only ELF segments are cached across `execve` and invalidated when regular files are modified.
+`execve` constructs a fresh execution environment and handles thread, file, and signal state according to exec semantics.
 The `execve` path also recognizes a `#!` interpreter line.
 It passes the optional argument as one string, followed by the script path and the original arguments after `argv[0]`.
 Interpreter scripts may nest up to four levels.
@@ -400,7 +402,7 @@ Invalid control commands return `EINVAL`.
 The PID namespace records PIDs, TIDs, parent-child relationships, process groups, sessions, and exit changes.
 `clone` distinguishes process duplication from thread creation by flags and establishes the corresponding resource relationships respectively.
 A process clone with a nonzero `child_stack` starts the child on that stack top, while a zero value keeps the copied parent stack.
-A process clone with `CLONE_VM | CLONE_VFORK` shares the parent's page frames and suspends the calling parent thread until the child executes a new image or exits.
+A process clone with `CLONE_VM | CLONE_VFORK` shares the parent's virtual address space and suspends the calling parent thread until the child executes a new image or exits.
 `wait4` and `waitid` observe child process changes, and thread exits and process group exits are handled along their respective paths.
 When requested, wait calls return the child's recorded thread execution time in the user-time fields of `rusage`.
 The peak resident set size is reported in KiB.
@@ -434,7 +436,7 @@ Supplementary group lists are currently empty, and `setgroups` accepts an empty 
 
 `prlimit64` queries and updates the soft and hard limits of the calling process.
 The `RLIMIT_NOFILE` soft limit bounds descriptor allocation, `RLIMIT_FSIZE` truncates writes at the limit and reports `EFBIG` afterwards, `RLIMIT_AS` rejects mappings and heap growth beyond the limit, and `RLIMIT_STACK` bounds the initial stack allowance of an executed image.
-The loader maps up to 1 MiB for this allowance. Arguments and environment data occupy additional space.
+The loader reserves up to 1 MiB for this allowance, mapping the initial top pages eagerly and faulting lower pages on demand. Arguments and environment data occupy additional space.
 `RLIMIT_CPU` sends `SIGXCPU` at the soft limit and `SIGKILL` at the hard limit.
 Requests for another process return `ESRCH`.
 Other resource kinds are recorded without enforcement.

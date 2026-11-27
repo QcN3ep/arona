@@ -59,12 +59,11 @@ pub(super) fn clone(
     let native = alloc::rc::Rc::new(
         process
             .address_space
-            .native
             .create_thread(
                 UserEntry {
                     pc: state.pc as u64,
                     stack_pointer: stack as u64,
-                    thread_pointer: 0,
+                    thread_pointer: process.machine.thread_pointer(&state) as u64,
                     argument: 0,
                 },
                 Rights::WAIT

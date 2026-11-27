@@ -239,17 +239,25 @@ impl Machine {
         state
     }
 
+    fn thread_register(self) -> usize {
+        match self {
+            Self::Riscv64 => 4,
+            Self::LoongArch64 => 2,
+        }
+    }
+
     pub(super) fn stack_pointer(self, state: &UserState) -> usize {
         state.registers[self.stack_register()]
+    }
+
+    pub(super) fn thread_pointer(self, state: &UserState) -> usize {
+        state.registers[self.thread_register()]
     }
 
     pub(super) fn thread_state(self, state: &mut UserState, stack: usize, tls: Option<usize>) {
         state.registers[self.stack_register()] = stack;
         if let Some(tls) = tls {
-            state.registers[match self {
-                Self::Riscv64 => 4,
-                Self::LoongArch64 => 2,
-            }] = tls;
+            state.registers[self.thread_register()] = tls;
         }
     }
 

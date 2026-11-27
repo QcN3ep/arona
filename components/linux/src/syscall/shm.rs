@@ -7,7 +7,7 @@ use super::abi::{
 };
 use crate::{
     elf::PAGE_SIZE,
-    memory::PageBacking,
+    memory::VmaKind,
     process::Process,
     shm::{Attach, MAX_SEGMENTS, MAX_SIZE, Segment},
 };
@@ -160,7 +160,7 @@ pub(super) fn shmat(process: &mut Process<'_>, arguments: [usize; 6]) -> Syscall
             count,
             address,
             permissions,
-            PageBacking::SystemV(id),
+            VmaKind::SystemV { id, offset: 0 },
             None,
             0,
         )
@@ -197,8 +197,6 @@ fn attach_frames(
     let frames = Rc::new(
         process
             .address_space
-            .native
-            .task()
             .allocate(count, Rights::DUPLICATE | Rights::READ_WRITE | Rights::MAP)
             .map_err(mapping_error)?,
     );
@@ -211,18 +209,13 @@ fn attach_address(
     address: Option<usize>,
     length: usize,
 ) -> Result<usize, Errno> {
-    let Some(address) = address else {
-        let mut reservation = process
+    match address {
+        Some(address) => Ok(address),
+        None => process
             .address_space
-            .native
-            .task()
-            .reserve(length, PAGE_SIZE, None)
-            .map_err(mapping_error)?;
-        let range = reservation.range().ok_or(ENOMEM)?;
-        reservation.release().map_err(mapping_error)?;
-        return Ok(range.start);
-    };
-    Ok(address)
+            .find_free_range(length, PAGE_SIZE)
+            .map_err(mapping_error),
+    }
 }
 
 pub(super) fn dispatch(

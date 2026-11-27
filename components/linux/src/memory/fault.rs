@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
+
+//! Demand paging with adaptive fault-around and copy-on-write fault resolution.
+
+use alloc::rc::Rc;
+use core::ops::Range;
+use runtime::{
+    FrameAllocation, Handle, KernelError, Rights,
+    memory::{HUGE_PAGE_SIZE, Permissions, PermissionsExt},
+};
+
+use super::{
+    AddressSpace, HUGE_FRAMES,
+    frames::{FRAME_RIGHTS, Span, SpanFrames},
+    space::{MAX_FAULT_PAGES, VmaKind},
+};
+use crate::elf::PAGE_SIZE;
+
+const HUGE_RIGHTS: Rights = FRAME_RIGHTS
+    .union(Rights::DUPLICATE)
+    .union(Rights::TRANSFER);
+
+enum FaultPlan {
+    Demand {
+        window: Range<usize>,
+        page: usize,
+        permissions: Permissions,
+    },
+    Upgrade {
+        range: Range<usize>,
+        from: Permissions,
+        to: Permissions,
+    },
+    CopyPage {
+        page: usize,
+        frames: Rc<Handle<FrameAllocation>>,
+        frame_index: u64,
+        mapped_permissions: Permissions,
+        permissions: Permissions,
+    },
+    CopyHuge {
+        block: usize,
+        frames: Rc<Handle<FrameAllocation>>,
+        source_offset: u64,
+        mapped_permissions: Permissions,
+        permissions: Permissions,
+    },
+}
+
+impl AddressSpace {
+    /// Resolves a demand-zero or copy-on-write fault when permitted by the VMA.
+    pub fn resolve_fault(&self, address: usize, access: u64) -> Result<bool, runtime::Error> {
+        if access > 2 || address < self.bounds.start || address >= self.bounds.end {
+            return Ok(false);
+        }
+        let page = address & !(PAGE_SIZE - 1);
+        let Some(plan) = self.plan_fault(address, page, access) else {
+            return Ok(false);
+        };
+        match plan {
+            FaultPlan::Demand {
+                window,
+                page,
+                permissions,
+            } => self.materialize_demand(window, page, permissions),
+            FaultPlan::Upgrade { range, from, to } => self.upgrade_cow(range, from, to),
+            FaultPlan::CopyPage {
+                page,
+                frames,
+                frame_index,
+                mapped_permissions,
+                permissions,
+            } => self.copy_cow_page(page, &frames, frame_index, mapped_permissions, permissions),
+            FaultPlan::CopyHuge {
+                block,
+                frames,
+                source_offset,
+                mapped_permissions,
+                permissions,
+            } => self.copy_cow_huge(
+                block,
+                &frames,
+                source_offset,
+                mapped_permissions,
+                permissions,
+            ),
+        }
+    }
+
+    fn plan_fault(&self, address: usize, page: usize, access: u64) -> Option<FaultPlan> {
+        let mut state = self.state.borrow_mut();
+        let vma = state.find_vma(address)?;
+        if vma.kind == VmaKind::BeyondEof || (vma.permissions as u64 & (1 << access)) == 0 {
+            return None;
+        }
+        let vma_range = vma.start..vma.end;
+        let permissions = vma.permissions;
+        let kind = vma.kind;
+        let huge = vma.huge;
+        let fault_pages = vma.fault_pages;
+        if let Some(span) = state.find_span(page) {
+            if access != 1 || !span.cow {
+                return None;
+            }
+            if span.huge {
+                let block = address & !(HUGE_PAGE_SIZE - 1);
+                let rel = (block - span.start) / PAGE_SIZE;
+                if (0..HUGE_FRAMES as usize).all(|idx| span.frames.is_unique(rel + idx)) {
+                    return Some(FaultPlan::Upgrade {
+                        range: block..block + HUGE_PAGE_SIZE,
+                        from: span.mapped_permissions,
+                        to: permissions,
+                    });
+                }
+                return Some(FaultPlan::CopyHuge {
+                    block,
+                    frames: Rc::clone(span.frames.handle()),
+                    source_offset: span.frames.offset() + rel as u64,
+                    mapped_permissions: span.mapped_permissions,
+                    permissions,
+                });
+            }
+            let rel = (page - span.start) / PAGE_SIZE;
+            if span.frames.is_unique(rel) {
+                return Some(FaultPlan::Upgrade {
+                    range: unique_run(span, vma_range, page),
+                    from: span.mapped_permissions,
+                    to: permissions,
+                });
+            }
+            return Some(FaultPlan::CopyPage {
+                page,
+                frames: Rc::clone(span.frames.handle()),
+                frame_index: span.frames.offset() + rel as u64,
+                mapped_permissions: span.mapped_permissions,
+                permissions,
+            });
+        }
+        if kind != VmaKind::Anonymous || huge {
+            return None;
+        }
+        let window = fault_window(&state, vma_range, page, fault_pages);
+        if let Some(vma) = state.find_vma_mut(address) {
+            vma.fault_pages = (fault_pages * 2).min(MAX_FAULT_PAGES);
+        }
+        Some(FaultPlan::Demand {
+            window,
+            page,
+            permissions,
+        })
+    }
+
+    fn materialize_demand(
+        &self,
+        window: Range<usize>,
+        page: usize,
+        permissions: Permissions,
+    ) -> Result<bool, runtime::Error> {
+        match self.map_demand_range(window.clone(), permissions) {
+            Ok(()) => Ok(true),
+            Err(runtime::Error::Kernel(KernelError::NoMemory)) if window.len() > PAGE_SIZE => {
+                self.map_demand_range(page..page + PAGE_SIZE, permissions)?;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn map_demand_range(
+        &self,
+        range: Range<usize>,
+        permissions: Permissions,
+    ) -> Result<(), runtime::Error> {
+        let count = (range.len() / PAGE_SIZE) as u64;
+        let frames = self.native.task().allocate(count, FRAME_RIGHTS)?;
+        self.tasks
+            .map(&frames, 0, count, range.start, permissions)?;
+        self.state.borrow_mut().insert_span(Span {
+            start: range.start,
+            end: range.end,
+            frames: SpanFrames::new(Rc::new(frames), 0, count),
+            mapped_permissions: permissions,
+            cow: false,
+            huge: false,
+        });
+        Ok(())
+    }
+
+    fn upgrade_cow(
+        &self,
+        range: Range<usize>,
+        from: Permissions,
+        to: Permissions,
+    ) -> Result<bool, runtime::Error> {
+        self.tasks.protect(range.clone(), from, to)?;
+        let mut state = self.state.borrow_mut();
+        state.split_span(range.start);
+        state.split_span(range.end);
+        if let Some(updated) = state.spans.get_mut(&range.start) {
+            updated.mapped_permissions = to;
+            updated.cow = false;
+        }
+        Ok(true)
+    }
+
+    fn copy_cow_page(
+        &self,
+        page: usize,
+        source: &Handle<FrameAllocation>,
+        frame_index: u64,
+        mapped_permissions: Permissions,
+        permissions: Permissions,
+    ) -> Result<bool, runtime::Error> {
+        let mut bytes = [0; PAGE_SIZE];
+        source.read(frame_index as usize * PAGE_SIZE, &mut bytes)?;
+        let mut replacement = self.native.task().allocate(1, FRAME_RIGHTS)?;
+        replacement.write(0, &bytes)?;
+        let replacement = Rc::new(replacement);
+        self.tasks
+            .unmap_range(&self.state, page..page + PAGE_SIZE)?;
+        if let Err(error) = self.tasks.map(&replacement, 0, 1, page, permissions) {
+            let _ = self
+                .tasks
+                .map(source, frame_index, 1, page, mapped_permissions);
+            return Err(error);
+        }
+        let mut state = self.state.borrow_mut();
+        state.remove_spans(page..page + PAGE_SIZE);
+        state.insert_span(Span {
+            start: page,
+            end: page + PAGE_SIZE,
+            frames: SpanFrames::new(replacement, 0, 1),
+            mapped_permissions: permissions,
+            cow: false,
+            huge: false,
+        });
+        Ok(true)
+    }
+
+    fn copy_cow_huge(
+        &self,
+        block: usize,
+        source: &Handle<FrameAllocation>,
+        source_offset: u64,
+        mapped_permissions: Permissions,
+        permissions: Permissions,
+    ) -> Result<bool, runtime::Error> {
+        let range = block..block + HUGE_PAGE_SIZE;
+        let replacement = copy_huge_frames(self.native.task(), source, source_offset)?;
+        self.tasks.unmap_range(&self.state, range.clone())?;
+        if let Err(error) = self
+            .tasks
+            .map_huge(&replacement, 0, HUGE_FRAMES, block, permissions)
+        {
+            let _ = self.tasks.map_huge(
+                source,
+                source_offset,
+                HUGE_FRAMES,
+                block,
+                mapped_permissions,
+            );
+            return Err(error);
+        }
+        let mut state = self.state.borrow_mut();
+        state.remove_spans(range.clone());
+        state.insert_span(Span {
+            start: range.start,
+            end: range.end,
+            frames: SpanFrames::new(replacement, 0, HUGE_FRAMES),
+            mapped_permissions: permissions,
+            cow: false,
+            huge: true,
+        });
+        Ok(true)
+    }
+
+    /// Materializes lazy pages and breaks CoW across `[address .. address + length)`.
+    pub(super) fn ensure_range(
+        &self,
+        address: usize,
+        length: usize,
+        write: bool,
+    ) -> Result<(), runtime::Error> {
+        if length == 0 {
+            return Ok(());
+        }
+        let end = address
+            .checked_add(length)
+            .ok_or(runtime::Error::Kernel(KernelError::BadAddress))?;
+        if address < self.bounds.start || end > self.bounds.end {
+            return Err(runtime::Error::Kernel(KernelError::BadAddress));
+        }
+        let access = u64::from(write);
+        let mut cursor = address & !(PAGE_SIZE - 1);
+        while cursor < end {
+            let ready_end = {
+                let state = self.state.borrow();
+                state.find_span(cursor).and_then(|span| {
+                    let ok = if write {
+                        span.mapped_permissions.writable()
+                    } else {
+                        !matches!(
+                            span.mapped_permissions,
+                            Permissions::NoAccess | Permissions::ExecuteOnly
+                        )
+                    };
+                    ok.then_some(span.end)
+                })
+            };
+            if let Some(next) = ready_end {
+                cursor = next;
+                continue;
+            }
+            if !self.resolve_fault(cursor, access)? {
+                return Err(runtime::Error::Kernel(KernelError::BadAddress));
+            }
+            let next = self
+                .state
+                .borrow()
+                .find_span(cursor)
+                .map_or(cursor + PAGE_SIZE, |span| span.end);
+            cursor = next;
+        }
+        Ok(())
+    }
+}
+
+fn fault_window(
+    state: &super::space::SpaceState,
+    vma: Range<usize>,
+    page: usize,
+    fault_pages: usize,
+) -> Range<usize> {
+    let chunk = fault_pages * PAGE_SIZE;
+    let aligned = page & !(chunk - 1);
+    let mut start = aligned.max(vma.start);
+    let mut end = aligned.saturating_add(chunk).min(vma.end);
+    if let Some((_, prev)) = state.spans.range(..=page).next_back()
+        && prev.end > start
+    {
+        start = prev.end;
+    }
+    if let Some((&next_start, _)) = state.spans.range((page + PAGE_SIZE)..end).next() {
+        end = next_start;
+    }
+    start..end
+}
+
+fn unique_run(span: &Span, vma: Range<usize>, page: usize) -> Range<usize> {
+    let low = span.start.max(vma.start);
+    let high = span.end.min(vma.end);
+    let mut start = page;
+    while start > low
+        && span
+            .frames
+            .is_unique((start - PAGE_SIZE - span.start) / PAGE_SIZE)
+    {
+        start -= PAGE_SIZE;
+    }
+    let mut end = page + PAGE_SIZE;
+    while end < high && span.frames.is_unique((end - span.start) / PAGE_SIZE) {
+        end += PAGE_SIZE;
+    }
+    start..end
+}
+
+pub(super) fn copy_huge_frames(
+    task: &Handle<runtime::Task>,
+    source: &Handle<FrameAllocation>,
+    source_offset: u64,
+) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
+    let mut frames = task.allocate_contiguous(HUGE_FRAMES, HUGE_PAGE_SIZE, HUGE_RIGHTS)?;
+    let mut bytes = [0; PAGE_SIZE];
+    for index in 0..HUGE_FRAMES {
+        source.read((source_offset + index) as usize * PAGE_SIZE, &mut bytes)?;
+        frames.write(index as usize * PAGE_SIZE, &bytes)?;
+    }
+    Ok(Rc::new(frames))
+}

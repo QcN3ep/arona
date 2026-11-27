@@ -100,7 +100,10 @@ impl<'a> Loading<'a> {
         services: &Services<'_>,
         shared: &Shared,
     ) -> Result<Option<Process<'a>>, Error> {
-        if let Some(loaded) = self.executable.poll(files, machine, services, None)? {
+        if let Some(loaded) =
+            self.executable
+                .poll(files, machine, services, &shared.executables, None)?
+        {
             if loaded.main.bytes.starts_with(b"#!") {
                 if self.interpreters >= MAX_INTERPRETERS {
                     return Err(Error::InvalidExecutable);
@@ -124,6 +127,10 @@ impl<'a> Loading<'a> {
             {
                 return Err(Error::InvalidExecutable);
             }
+            let keys = (
+                loaded.main.key,
+                loaded.interpreter.as_ref().and_then(|item| item.key),
+            );
             return Process::start(
                 task,
                 port,
@@ -131,6 +138,7 @@ impl<'a> Loading<'a> {
                 &self.arguments,
                 Rc::clone(&self.terminal),
                 crate::process::StartOptions {
+                    keys,
                     random: loaded.main.random.as_ref(),
                     mount: self.mount,
                 },

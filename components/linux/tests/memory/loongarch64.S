@@ -250,6 +250,7 @@ mappings:
     li.d $a1, 0
     memcall 226
     result 0
+    bl vma_scenarios
     ld.d $ra, $sp, 0
     addi.d $sp, $sp, 16
     jr $ra

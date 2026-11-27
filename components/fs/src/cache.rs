@@ -4,7 +4,7 @@
 
 use crate::{Attributes, DirEntry, Error, Metadata, ReadAt, Statistics, backend};
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use runtime::{FrameAllocation, Handle, Rights, Task};
 
 const PAGE_SIZE: usize = 4096;
@@ -17,11 +17,13 @@ const FRAME_RIGHTS: Rights = Rights::READ_WRITE
 #[derive(Default)]
 pub(crate) struct Cache {
     files: RefCell<BTreeMap<(u64, u64), Rc<Cached>>>,
+    next_revision: Rc<Cell<u64>>,
 }
 
 pub(crate) struct Cached {
     file: Box<dyn backend::File>,
     state: RefCell<State>,
+    next_revision: Rc<Cell<u64>>,
 }
 
 #[derive(Default)]
@@ -29,6 +31,8 @@ struct State {
     pages: BTreeMap<usize, Page>,
     status: Option<(runtime::memory::AtomicPageWriter, Handle<FrameAllocation>)>,
     generation: u64,
+    revision: u64,
+    writable_mapped: bool,
     task: Option<&'static Handle<Task>>,
 }
 
@@ -44,6 +48,12 @@ fn write_status(writer: &runtime::memory::AtomicPageWriter, length: u64, generat
     writer.store_u64(1, length);
     writer.store_u64(2, generation);
     writer.store_u64(0, sequence.wrapping_add(2));
+}
+
+fn next_revision(counter: &Cell<u64>) -> u64 {
+    let next = counter.get().max(1).saturating_add(1);
+    counter.set(next);
+    next
 }
 
 impl Cache {
@@ -62,7 +72,11 @@ impl Cache {
             .or_insert_with(|| {
                 Rc::new(Cached {
                     file,
-                    state: RefCell::new(State::default()),
+                    state: RefCell::new(State {
+                        revision: next_revision(&self.next_revision),
+                        ..State::default()
+                    }),
+                    next_revision: Rc::clone(&self.next_revision),
                 })
             });
         Ok(Box::new(Rc::clone(entry)))
@@ -94,6 +108,7 @@ impl Cache {
 impl Cached {
     fn publish(&self, truncated: bool) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
+        state.revision = next_revision(&self.next_revision);
         if truncated {
             state.generation = state.generation.checked_add(1).ok_or(Error::Unavailable)?;
         }
@@ -256,6 +271,14 @@ impl backend::File for Rc<Cached> {
         drop(state);
         self.publish(true)
     }
+    fn content_revision(&self) -> u64 {
+        let state = self.state.borrow();
+        if state.writable_mapped {
+            0
+        } else {
+            state.revision
+        }
+    }
     fn hugepage_size(&self) -> u64 {
         self.file.hugepage_size()
     }
@@ -288,6 +311,10 @@ impl backend::File for Rc<Cached> {
         }
         let mut state = self.state.borrow_mut();
         state.task = Some(task);
+        if writable {
+            state.writable_mapped = true;
+            state.revision = next_revision(&self.next_revision);
+        }
         if let alloc::collections::btree_map::Entry::Vacant(entry) = state.pages.entry(offset) {
             let mut bytes = [0; PAGE_SIZE];
             self.file.read_at(offset, &mut bytes)?;
