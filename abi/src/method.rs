@@ -3,12 +3,12 @@
 //! Object call numbers, parameter counts, and handle rights.
 //!
 //! Methods execute synchronously. Only Channel SEND/RECEIVE/CALL, TrapPort
-//! RECEIVE/RESUME_WAIT, Port WAIT, and WAIT_MANY may block. A deadline is
+//! RECEIVE/RESUME_WAIT/REPLY_WAIT, Port WAIT, and WAIT_MANY may block. A deadline is
 //! absolute monotonic nanoseconds: zero polls and u64::MAX waits indefinitely. Waiting thread
 //! termination abandons the call. Unknown methods return Unsupported. Invalid
 //! inputs return InvalidArgument, missing rights return Denied, and invalid
 //! lifecycle states return InvalidState. Errors carry zero values except
-//! BufferTooSmall and CALL/RESUME_WAIT submission flags.
+//! BufferTooSmall and CALL/RESUME_WAIT/REPLY_WAIT submission flags.
 
 use crate::{ObjectType, Rights};
 
@@ -143,6 +143,12 @@ methods!(trap_port {
     RESUME_WAIT = 18 => READ_SET_STATE (token, general_address, output_address, deadline);
     /// Cancels an unresumed delivered trap identified by token and terminates its thread.
     DROP = 19 => READ (token);
+    /// Sets only a delivered syscall's return register and PC to its recorded successor,
+    /// then resumes its thread. Other registers are preserved. Failure preserves token.
+    REPLY = 20 => SET_STATE (token, value);
+    /// Replies to a delivered syscall and waits for the next TrapFrame, returning
+    /// `[320, 1]`. Errors report whether token was consumed in the second return value.
+    REPLY_WAIT = 21 => READ_SET_STATE (token, value, output_address, deadline);
 });
 
 methods!(channel {

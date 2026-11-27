@@ -267,14 +267,16 @@ fn try_write(
             return None;
         }
         let target = remaining.min(free).min(CHUNK_SIZE);
-        let chunk = match buffers.gather_at(process, *written, target) {
-            Ok(chunk) => chunk,
+        let copied = match buffers.with_gathered(process, *written, target, |chunk| {
+            end.write(chunk);
+            Ok(chunk.len())
+        }) {
+            Ok(copied) => copied,
             Err(_) if *written > 0 => return Some(Ok(*written)),
             Err(error) => return Some(Err(error)),
         };
-        end.write(&chunk);
-        *written += chunk.len();
-        if chunk.len() < target {
+        *written += copied;
+        if copied < target {
             return Some(Ok(*written));
         }
     }

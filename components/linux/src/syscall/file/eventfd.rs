@@ -73,8 +73,9 @@ pub(in crate::syscall) fn write<'a>(
         if buffers.total_length() < 8 {
             return Err(EINVAL);
         }
-        let bytes = buffers.gather(process, 8)?;
-        let value = u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| EFAULT)?);
+        let value = buffers.with_gathered(process, 0, 8, |bytes| {
+            Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?))
+        })?;
         if value == u64::MAX {
             return Err(EINVAL);
         }

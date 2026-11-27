@@ -30,6 +30,7 @@ pub(crate) struct Context {
     machine: Machine,
     pub(crate) trap: Trap,
     pub(crate) state: UserState,
+    pub(crate) dirty_full_regs: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -150,11 +151,9 @@ pub(crate) fn dispatch<'a>(
     files: &fs::Client<'a>,
     services: &crate::Services<'a>,
 ) -> Result<(), Error> {
-    let mut context = Context {
-        machine: process.machine,
-        state: trap.general_state()?,
-        trap,
-    };
+    let state = trap.general_state()?;
+    let mut context = Context::new(process.machine, trap, state);
+    context.dirty_full_regs = false;
     let (number, arguments) = context.machine.syscall(&context.state);
     if !matches!(number, abi::FUTEX | abi::RT_SIGRETURN) {
         process.threads[index].signals.borrow_mut().restart = None;
@@ -340,6 +339,41 @@ impl Context {
             machine,
             trap,
             state,
+            dirty_full_regs: true,
+        }
+    }
+
+    fn syscall_reply(&self) -> Option<u64> {
+        if self.dirty_full_regs
+            || self.state.floating.is_some()
+            || self.trap.info.kind != runtime::trap::TrapInfo::SYSCALL
+            || self.state.pc != self.trap.info.successor as usize
+        {
+            return None;
+        }
+        let register = match self.machine {
+            Machine::Riscv64 => 10,
+            Machine::LoongArch64 => 4,
+        };
+        Some(self.state.registers[register] as u64)
+    }
+
+    pub(crate) fn resume(&mut self) -> Result<(), runtime::Error> {
+        if let Some(value) = self.syscall_reply() {
+            self.trap.reply(value)
+        } else {
+            self.trap.resume(&self.state)
+        }
+    }
+
+    pub(crate) fn resume_and_wait(
+        &mut self,
+        mode: runtime::ipc::WaitMode,
+    ) -> Result<Trap, runtime::Error> {
+        if let Some(value) = self.syscall_reply() {
+            self.trap.reply_and_wait(value, mode)
+        } else {
+            self.trap.resume_and_wait(&self.state, mode)
         }
     }
 

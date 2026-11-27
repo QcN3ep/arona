@@ -157,7 +157,7 @@ pub fn resume(process: &mut Process<'_>, index: usize, mut context: Context) -> 
 }
 
 pub fn resume_trap(process: &mut Process<'_>, mut context: Context) -> Result<(), Error> {
-    match context.trap.resume(&context.state) {
+    match context.resume() {
         Ok(()) | Err(runtime::Error::Kernel(runtime::KernelError::InvalidState)) => Ok(()),
         Err(runtime::Error::Kernel(
             runtime::KernelError::InvalidArgument | runtime::KernelError::BadAddress,
@@ -180,6 +180,7 @@ fn install(
     info: Info,
     action: Action,
 ) -> Result<(), runtime::Error> {
+    context.dirty_full_regs = true;
     context.trap.load_floating(&mut context.state)?;
     let trampoline = if let Some(address) = process.signal_return {
         address

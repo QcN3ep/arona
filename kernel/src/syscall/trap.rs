@@ -78,6 +78,15 @@ pub(super) fn invoke(
             Ok(Return::success([0; 2]))
         }
         method::trap_port::RESUME_WAIT => resume_wait(caller, port, args),
+        method::trap_port::REPLY => {
+            port.reply(args[0], args[1])?;
+            Ok(Return::success([0; 2]))
+        }
+        method::trap_port::REPLY_WAIT => {
+            caller.check_user_memory(args[2] as usize, TrapFrame::SIZE, true)?;
+            port.reply(args[0], args[1])?;
+            receive_after_resume(caller, port, args[2], args[3])
+        }
         method::trap_port::DROP => {
             port.cancel(args[0])?;
             Ok(Return::success([0; 2]))
@@ -97,9 +106,18 @@ fn resume_wait(
     } else {
         port.resume_registers(args[0], &[])?;
     }
-    match port.receive(super::ipc::mode(args[3])) {
+    receive_after_resume(caller, port, args[2], args[3])
+}
+
+fn receive_after_resume(
+    caller: &Task,
+    port: &TrapPortReference,
+    address: u64,
+    deadline: u64,
+) -> Result<Return, CallError> {
+    match port.receive(super::ipc::mode(deadline)) {
         Ok(delivery) => {
-            if let Err(error) = caller.write_user(args[2] as usize, &delivery.frame().encode()) {
+            if let Err(error) = caller.write_user(address as usize, &delivery.frame().encode()) {
                 let failure = CallError::from(error);
                 return Ok(Return::failure(failure.code, [0, 1]));
             }

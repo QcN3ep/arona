@@ -171,6 +171,18 @@ files_vector:
     li a2, 0
     invoke 226
     expect 0
+    .irp count, 256, 257
+    mv a0, s0
+    mv a1, s2
+    li a2, \count
+    invoke 65
+    expect 0
+    mv a0, s0
+    mv a1, s2
+    li a2, \count
+    invoke 66
+    expect 0
+    .endr
     mv a0, s0
     mv a1, s2
     li a2, 1024

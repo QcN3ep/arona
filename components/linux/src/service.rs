@@ -395,10 +395,7 @@ fn handle_trap<'a>(
         return Ok(None);
     }
     if can_resume_wait && guests.loading.is_empty() && guests.external_pids.is_empty() {
-        return match context
-            .trap
-            .resume_and_wait(&context.state, WaitMode::Until(slice_deadline))
-        {
+        return match context.resume_and_wait(WaitMode::Until(slice_deadline)) {
             Ok(next) => Ok(Some(next)),
             Err(runtime::Error::Kernel(
                 runtime::KernelError::TimedOut

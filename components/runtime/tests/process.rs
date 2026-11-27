@@ -60,6 +60,7 @@ pub fn run(mut startup: ReceivedMessage) {
     remote_memory();
     rollback();
     supervised();
+    syscall_replies();
     let mut child = ChildTask::new(process::task(), process::REQUIRED_RIGHTS).unwrap();
     let count = u16::from_le_bytes(header[56..58].try_into().unwrap());
     for index in 0..count {
@@ -176,6 +177,12 @@ fn check_trap_resumption(
     id: u64,
 ) {
     let state = trap.state().unwrap();
+    assert_eq!(trap.reply(0), Err(Error::Kernel(abi::Error::InvalidState)));
+    assert!(matches!(
+        trap.reply_and_wait(0, WaitMode::Poll),
+        Err(Error::Kernel(abi::Error::InvalidState))
+    ));
+    assert!(trap.is_pending());
     assert_eq!(state.pc, entry);
     #[cfg(target_arch = "riscv64")]
     {
@@ -226,6 +233,118 @@ fn check_trap_resumption(
         .unwrap();
     assert!(!next.is_pending());
     assert_eq!(final_trap.info.thread, id);
+}
+
+fn syscall_replies() {
+    for rights in [Rights::READ, ObjectType::TrapPort.supported_rights()] {
+        let port = process::task().trap_port(rights).unwrap();
+        let child = process::SupervisedTask::new(process::task(), &port).unwrap();
+        let mut code = process::task()
+            .allocate(1, Rights::READ_WRITE | Rights::MAP | Rights::EXECUTE)
+            .unwrap();
+        #[cfg(target_arch = "riscv64")]
+        let instruction = 0x0000_0073u32;
+        #[cfg(target_arch = "loongarch64")]
+        let instruction = 0x002b_0000u32;
+        for offset in [0, 4, 8, 12] {
+            code.write(offset, &instruction.to_le_bytes()).unwrap();
+        }
+        let stack = process::task()
+            .allocate(2, Rights::READ_WRITE | Rights::MAP)
+            .unwrap();
+        let entry = child
+            .map(&code, 0, 1, None, Permissions::ReadExecute)
+            .unwrap()
+            .start;
+        let stack = child
+            .map(&stack, 0, 2, None, Permissions::ReadWrite)
+            .unwrap();
+        let worker = child
+            .create_thread(
+                thread::UserEntry {
+                    pc: entry as u64,
+                    stack_pointer: stack.end as u64,
+                    thread_pointer: 0,
+                    argument: 0,
+                },
+                ObjectType::Thread.supported_rights(),
+            )
+            .unwrap();
+        worker.start().unwrap();
+        if rights.contains(Rights::SET_STATE) {
+            check_syscall_replies(&port, entry);
+        } else {
+            check_reply_rights(&port);
+        }
+        assert_eq!(
+            worker
+                .wait(thread::now_ns().unwrap() + 2_000_000_000)
+                .unwrap(),
+            usize::MAX
+        );
+    }
+}
+
+fn check_reply_rights(port: &Handle<runtime::TrapPort>) {
+    let mut trap = port.receive(WaitMode::Forever).unwrap();
+    let before = trap.state().unwrap();
+    assert_eq!(trap.reply(37), Err(Error::Kernel(abi::Error::Denied)));
+    assert!(matches!(
+        trap.reply_and_wait(37, WaitMode::Poll),
+        Err(Error::Kernel(abi::Error::Denied))
+    ));
+    assert!(trap.is_pending());
+    assert_eq!(trap.state().unwrap(), before);
+}
+
+fn check_syscall_replies(port: &Handle<runtime::TrapPort>, entry: usize) {
+    let mut trap = port.receive(WaitMode::Forever).unwrap();
+    #[cfg(target_arch = "riscv64")]
+    let register = 10;
+    #[cfg(target_arch = "loongarch64")]
+    let register = 4;
+    let mut expected = trap.state().unwrap();
+    assert_eq!(trap.info.kind, runtime::trap::TrapInfo::SYSCALL);
+    assert_eq!(expected.pc, entry);
+    trap.reply(37).unwrap();
+    assert!(!trap.is_pending());
+    let mut trap = port.receive(WaitMode::Forever).unwrap();
+    expected.pc += 4;
+    expected.registers[register] = 37;
+    assert_eq!(trap.state().unwrap(), expected);
+    assert!(matches!(
+        trap.reply_and_wait(0, WaitMode::Until(0)),
+        Err(Error::Kernel(abi::Error::InvalidArgument))
+    ));
+    assert!(trap.is_pending());
+    let mut next = trap
+        .reply_and_wait(
+            (-22i64) as u64,
+            WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000),
+        )
+        .unwrap();
+    assert!(!trap.is_pending());
+    expected.pc += 4;
+    expected.registers[register] = (-22isize) as usize;
+    assert_eq!(next.state().unwrap(), expected);
+    assert!(matches!(
+        next.reply_and_wait(73, WaitMode::Poll),
+        Err(Error::Kernel(abi::Error::WouldBlock))
+    ));
+    assert!(!next.is_pending());
+    let mut next = port.receive(WaitMode::Forever).unwrap();
+    expected.pc += 4;
+    expected.registers[register] = 73;
+    assert_eq!(next.state().unwrap(), expected);
+    next.reply(91).unwrap();
+    assert_eq!(next.reply(0), Err(Error::Kernel(abi::Error::InvalidState)));
+    let mut last = port.receive(WaitMode::Forever).unwrap();
+    expected.pc += 4;
+    expected.registers[register] = 91;
+    assert_eq!(last.state().unwrap(), expected);
+    assert_eq!(last.info.kind, runtime::trap::TrapInfo::ILLEGAL_INSTRUCTION);
+    assert_eq!(last.reply(0), Err(Error::Kernel(abi::Error::InvalidState)));
+    assert!(last.is_pending());
 }
 
 fn remote_memory() {

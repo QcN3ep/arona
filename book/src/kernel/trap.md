@@ -79,17 +79,26 @@ The processor entry, interrupt controller, and device driver are connected in se
 A supervisor creates a TrapPort and binds a target Task to that port.
 After binding, system calls, page faults, illegal instructions, and other exceptions form a `TrapInfo`, and the original thread is suspended.
 The service receives a `TrapFrame` carrying a port-unique token, `TrapInfo`, and the suspended thread's `GENERAL` register snapshot directly from the port.
+When a receiver is already waiting, publication hands the trap directly to that waiter's reserved slot, bypassing the intermediate queue.
+The receiver still commits delivery only after copying the frame to user memory; a failed copy or abandoned wait returns a pending trap to the queue.
+`READABLE` describes queued events, excluding traps reserved for a receiver.
 
 Each delivered token corresponds to one suspension of a specific thread and carries its trap generation.
 Additional register groups such as `FLOAT` are read on demand through `INFO` on the TrapPort using `{token, group_id}`, and updates are submitted via `RESUME` or combined with the next receive via `RESUME_WAIT`.
 GENERAL and FLOAT use the layouts of the running ISA.
 The kernel validates the complete update before changing any registers. A failed update preserves the delivered trap so it remains available for retry or cancellation.
 The kernel verifies the address and execution conditions of the target state and wakes the corresponding thread.
+For a syscall whose only changes are its result and successor PC, `REPLY(token, value)` updates RISC-V `x10` or LoongArch `$r4` and sets the PC to the successor recorded in `TrapInfo`.
+It preserves every other general register and floating-point state, without copying or decoding a `GENERAL` record.
+`REPLY_WAIT(token, value, output_address, deadline)` combines this reply with the next receive.
+Both reply methods require a delivered syscall token; exceptions and interrupt notifications use `RESUME` or `RESUME_WAIT`.
+Like `RESUME_WAIT`, `REPLY_WAIT` checks the output range before resuming and returns whether the old token was consumed in the second result word, including on receive failure.
 When a delivered trap is dropped through `DROP` or its port closes, the kernel cancels the corresponding suspension and terminates the faulting thread.
 
 One Linux system call can span multiple rounds of the service event loop.
 After the compatibility service receives a trap, if it is waiting for a file or device result, it saves the trap together with the pending operation; when the I/O completes, it writes the return value and then resumes the thread.
 While the program is suspended, the service continues to handle events from other threads.
+The service tracks full register changes so ordinary syscall completion can use `REPLY` or `REPLY_WAIT`, while signal delivery, signal return, and syscall restart retain the appropriate register restoration path.
 
 A thread's `INTERRUPT` operation also uses this mechanism.
 A ready thread can be suspended and a notification published; the currently running user thread handles registered interrupt requests in the return path.

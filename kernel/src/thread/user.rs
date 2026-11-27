@@ -296,6 +296,25 @@ impl Thread {
         }
     }
 
+    pub(crate) fn reply_trap(
+        &self,
+        generation: u64,
+        successor: usize,
+        value: u64,
+    ) -> Result<(), ForwardError> {
+        let mut data = self.0.data.lock();
+        if data.trapped != Some(generation) || data.state != ThreadState::Blocked {
+            return Err(ForwardError::InvalidState);
+        }
+        data.resources
+            .as_ref()
+            .ok_or(ForwardError::InvalidState)?
+            .context
+            .set_syscall_return(successor, value)?;
+        data.trapped = None;
+        Ok(())
+    }
+
     fn forward(&self, port: &TrapPortReference, info: TrapInfo) -> Result<(), ForwardError> {
         let wait = prepare_wait()?;
         let generation = wait.generation();

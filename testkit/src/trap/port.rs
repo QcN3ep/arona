@@ -60,6 +60,7 @@ fn scenario(_: usize) -> usize {
     assert_eq!(interrupted.info().kind, abi::trap::TrapInfo::INTERRUPTED);
     assert_eq!(interrupted.frame().general.pc, pc as u64);
     let token = interrupted.commit();
+    assert_eq!(port.reply(token, 0), Err(ForwardError::InvalidState));
     let mut initial = crate::register::read_trap(&port, token).unwrap();
     assert_eq!(initial.pc, pc);
     let floating = initial.floating.as_ref().unwrap();
@@ -81,6 +82,7 @@ fn scenario(_: usize) -> usize {
     assert_eq!(fault.info().kind, abi::trap::TrapInfo::PAGE_FAULT);
     assert_eq!(fault.info().address, (stack - 8) as u64);
     let fault_token = fault.commit();
+    assert_eq!(port.reply(fault_token, 0), Err(ForwardError::InvalidState));
     port.cancel(fault_token).unwrap();
     assert_eq!(port.cancel(fault_token), Err(ForwardError::InvalidState));
     assert_eq!(user.wait().unwrap(), usize::MAX);

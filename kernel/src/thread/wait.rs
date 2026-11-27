@@ -341,17 +341,17 @@ impl Scheduler {
     }
 }
 
-enum WaiterStorage {
-    Inline(ArrayVec<(u64, Waker), 2>),
-    Heap(Vec<(u64, Waker)>),
+enum WaiterStorage<T> {
+    Inline(ArrayVec<(u64, Waker, T), 2>),
+    Heap(Vec<(u64, Waker, T)>),
 }
 
-pub(crate) struct WaiterQueue {
+pub(crate) struct WaiterQueue<T = ()> {
     next_id: u64,
-    storage: WaiterStorage,
+    storage: WaiterStorage<T>,
 }
 
-impl WaiterQueue {
+impl<T> WaiterQueue<T> {
     pub(crate) const fn new() -> Self {
         Self {
             next_id: 0,
@@ -359,11 +359,14 @@ impl WaiterQueue {
         }
     }
 
-    pub(crate) fn insert(&mut self, waker: Waker) -> Result<u64, MemoryError> {
+    pub(crate) fn insert(&mut self, waker: Waker) -> Result<u64, MemoryError>
+    where
+        T: Default,
+    {
         let id = self.next_id.checked_add(1).ok_or(MemoryError::NoMemory)?;
         match &mut self.storage {
             WaiterStorage::Inline(inline) => {
-                if let Err(overflow) = inline.try_push((id, waker)) {
+                if let Err(overflow) = inline.try_push((id, waker, T::default())) {
                     let mut heap = Vec::new();
                     heap.try_reserve(inline.len() + 1)
                         .map_err(|_| MemoryError::NoMemory)?;
@@ -374,17 +377,29 @@ impl WaiterQueue {
             }
             WaiterStorage::Heap(heap) => {
                 heap.try_reserve(1).map_err(|_| MemoryError::NoMemory)?;
-                heap.push((id, waker));
+                heap.push((id, waker, T::default()));
             }
         }
         self.next_id = id;
         Ok(id)
     }
 
-    pub(crate) fn remove(&mut self, id: u64) {
+    pub(crate) fn remove(&mut self, id: u64) -> Option<T> {
+        let index = self
+            .entries()
+            .iter()
+            .position(|(current, _, _)| *current == id)?;
+        let (_, _, value) = match &mut self.storage {
+            WaiterStorage::Inline(inline) => inline.remove(index),
+            WaiterStorage::Heap(heap) => heap.remove(index),
+        };
+        Some(value)
+    }
+
+    fn entries(&mut self) -> &mut [(u64, Waker, T)] {
         match &mut self.storage {
-            WaiterStorage::Inline(inline) => inline.retain(|(current, _)| *current != id),
-            WaiterStorage::Heap(heap) => heap.retain(|(current, _)| *current != id),
+            WaiterStorage::Inline(inline) => inline.as_mut_slice(),
+            WaiterStorage::Heap(heap) => heap.as_mut_slice(),
         }
     }
 
@@ -409,6 +424,34 @@ impl WaiterQueue {
     pub(crate) fn wake_all(&mut self) {
         while let Some(waker) = self.pop_any() {
             waker.wake();
+        }
+    }
+}
+
+impl<T> WaiterQueue<Option<T>> {
+    /// Reserves one live waiter's slot before it can retry the receive path.
+    pub(crate) fn handoff(&mut self, value: T) -> Result<(), T> {
+        for (_, waker, slot) in self.entries() {
+            if slot.is_none() && waker.wake() {
+                *slot = Some(value);
+                return Ok(());
+            }
+        }
+        Err(value)
+    }
+
+    pub(crate) fn pending_deliveries(&mut self) -> usize {
+        self.entries()
+            .iter()
+            .filter(|(_, _, slot)| slot.is_some())
+            .count()
+    }
+
+    pub(crate) fn wake_one(&mut self) {
+        for (_, waker, slot) in self.entries() {
+            if slot.is_none() && waker.wake() {
+                break;
+            }
         }
     }
 }

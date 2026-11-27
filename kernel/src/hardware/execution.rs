@@ -178,6 +178,11 @@ impl Context {
         execution().set_registers(&self.storage, groups, validate)
     }
 
+    pub fn set_syscall_return(&self, successor: usize, value: u64) -> Result<(), ExecutionError> {
+        check_interrupts()?;
+        execution().set_syscall_return(&self.storage, successor, value)
+    }
+
     /// # Safety
     ///
     /// The context must always be used on the same processor.
@@ -262,6 +267,14 @@ pub trait Execution: Sync {
         storage: &ContextStorage,
         groups: &[RegisterWrite<'_>],
         validate: &mut dyn FnMut(UserEntry) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError>;
+    /// Validates the saved user entry with the supplied successor, then updates
+    /// only the PC and syscall return register. Failure preserves the context.
+    fn set_syscall_return(
+        &self,
+        storage: &ContextStorage,
+        successor: usize,
+        value: u64,
     ) -> Result<(), ExecutionError>;
     fn initialize(
         &self,

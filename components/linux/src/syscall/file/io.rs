@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::{
     Buffer, Pending,
-    buffer::{CHUNK_SIZE, IoVectors},
+    buffer::{CHUNK_SIZE, IoVectors, with_buffer},
     completion, fd, filesystem_error, outcome,
 };
 use crate::{
@@ -185,28 +185,30 @@ fn block_read<'a>(
             None => position.get() as u64,
         };
         let total = buffers.total_length();
-        let mut data = alloc::vec![0; total.min(CHUNK_SIZE)];
-        let mut done = 0usize;
-        while done < total {
-            let step = (total - done).min(CHUNK_SIZE);
-            let count = match device.read(start + done as u64, &mut data[..step]) {
-                Ok(count) => count,
-                Err(_) if done > 0 => break,
-                Err(error) => return Err(error),
-            };
-            if count == 0 {
-                break;
+        let done = with_buffer(total.min(CHUNK_SIZE), |data| {
+            let mut done = 0usize;
+            while done < total {
+                let step = (total - done).min(CHUNK_SIZE);
+                let count = match device.read(start + done as u64, &mut data[..step]) {
+                    Ok(count) => count,
+                    Err(_) if done > 0 => break,
+                    Err(error) => return Err(error),
+                };
+                if count == 0 {
+                    break;
+                }
+                let copied = match buffers.scatter_at(process, done, &data[..count]) {
+                    Ok(copied) => copied,
+                    Err(_) if done > 0 => break,
+                    Err(error) => return Err(error),
+                };
+                done += copied;
+                if copied < count || count < step {
+                    break;
+                }
             }
-            let copied = match buffers.scatter_at(process, done, &data[..count]) {
-                Ok(copied) => copied,
-                Err(_) if done > 0 => break,
-                Err(error) => return Err(error),
-            };
-            done += copied;
-            if copied < count || count < step {
-                break;
-            }
-        }
+            Ok(done)
+        })?;
         if offset.is_none() {
             position.set(
                 usize::try_from(start)
@@ -256,18 +258,17 @@ fn block_write<'a>(
         let mut done = 0usize;
         while done < total {
             let step = (total - done).min(CHUNK_SIZE);
-            let input = match buffers.gather_at(process, done, step) {
-                Ok(input) => input,
-                Err(_) if done > 0 => break,
-                Err(error) => return Err(error),
-            };
-            let count = match device.write(start + done as u64, &input) {
-                Ok(count) => count,
+            let (count, length) = match buffers.with_gathered(process, done, step, |input| {
+                device
+                    .write(start + done as u64, input)
+                    .map(|count| (count, input.len()))
+            }) {
+                Ok(result) => result,
                 Err(_) if done > 0 => break,
                 Err(error) => return Err(error),
             };
             done += count;
-            if input.len() < step || count < input.len() {
+            if length < step || count < length {
                 break;
             }
         }
@@ -319,25 +320,26 @@ fn stream_virtual(
     total: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<(), super::super::abi::Errno>,
 ) -> SyscallResult {
-    let mut chunk = alloc::vec![0; total.min(CHUNK_SIZE)];
-    let mut done = 0;
-    while done < total {
-        let step = (total - done).min(CHUNK_SIZE);
-        if let Err(error) = fill(&mut chunk[..step]) {
-            return if done > 0 { Ok(done) } else { Err(error) };
-        }
-        match buffers.scatter_at(process, done, &chunk[..step]) {
-            Ok(copied) => {
-                done += copied;
-                if copied < step {
-                    break;
-                }
+    with_buffer(total.min(CHUNK_SIZE), |chunk| {
+        let mut done = 0;
+        while done < total {
+            let step = (total - done).min(CHUNK_SIZE);
+            if let Err(error) = fill(&mut chunk[..step]) {
+                return if done > 0 { Ok(done) } else { Err(error) };
             }
-            Err(_) if done > 0 => break,
-            Err(error) => return Err(error),
+            match buffers.scatter_at(process, done, &chunk[..step]) {
+                Ok(copied) => {
+                    done += copied;
+                    if copied < step {
+                        break;
+                    }
+                }
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
+            }
         }
-    }
-    Ok(done)
+        Ok(done)
+    })
 }
 
 fn fill_random(

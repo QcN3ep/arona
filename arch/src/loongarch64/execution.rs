@@ -179,6 +179,30 @@ impl Execution for LoongArchExecution {
         Ok(())
     }
 
+    fn set_syscall_return(
+        &self,
+        storage: &ContextStorage,
+        successor: usize,
+        value: u64,
+    ) -> Result<(), ExecutionError> {
+        check_environment()?;
+        let context = user_context(storage)?;
+        // SAFETY: The context is exclusively held on this processor with interrupts disabled.
+        let frame = unsafe { &mut (*context).frame };
+        validate_user_entry(
+            UserEntry {
+                pc: successor,
+                stack_pointer: frame.registers[3],
+                thread_pointer: frame.registers[2],
+                argument: value as usize,
+            },
+            4,
+        )?;
+        frame.pc = successor;
+        frame.registers[4] = value as usize;
+        Ok(())
+    }
+
     fn initialize(
         &self,
         storage: &ContextStorage,

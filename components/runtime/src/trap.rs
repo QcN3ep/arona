@@ -158,6 +158,42 @@ impl Trap {
         Ok(())
     }
 
+    /// Completes a syscall by updating only its return register and saved successor PC.
+    pub fn reply(&mut self, value: u64) -> Result<(), Error> {
+        if self.token == 0 {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
+        // SAFETY: REPLY takes only a scalar token and return value.
+        unsafe {
+            call::invoke(
+                self.port,
+                method::trap_port::REPLY,
+                [self.token, value, 0, 0, 0],
+            )
+        }?;
+        self.token = 0;
+        Ok(())
+    }
+
+    /// Replies to a syscall and receives the next trap in one call.
+    /// A receive failure after a successful reply still consumes this trap.
+    pub fn reply_and_wait(&mut self, value: u64, mode: WaitMode) -> Result<Self, Error> {
+        if self.token == 0 {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
+        let deadline = mode.raw()?;
+        let mut output = [0; TrapFrame::SIZE];
+        // SAFETY: The output remains exclusively borrowed until REPLY_WAIT returns.
+        let result = unsafe {
+            call::invoke_return(
+                self.port,
+                method::trap_port::REPLY_WAIT,
+                [self.token, value, output.as_mut_ptr() as u64, deadline, 0],
+            )
+        };
+        self.finish_wait(result, &output)
+    }
+
     pub fn resume_and_wait(&mut self, state: &UserState, mode: WaitMode) -> Result<Self, Error> {
         if self.token == 0 {
             return Err(Error::Kernel(abi::Error::InvalidState));
@@ -184,10 +220,18 @@ impl Trap {
                 ],
             )
         };
+        self.finish_wait(result, &output)
+    }
+
+    fn finish_wait(
+        &mut self,
+        result: abi::Return,
+        output: &[u8; TrapFrame::SIZE],
+    ) -> Result<Self, Error> {
         match call::check(result) {
             Ok([length, _]) => {
                 self.token = 0;
-                decode_trap(self.port, length, &output)
+                decode_trap(self.port, length, output)
             }
             Err(error) => {
                 if result.values[1] != 0 {

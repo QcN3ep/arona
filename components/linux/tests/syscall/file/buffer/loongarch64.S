@@ -170,6 +170,18 @@ files_vector:
     li.d $a2, 0
     invoke 226
     expect 0
+    .irp count, 256, 257
+    move $a0, $s0
+    move $a1, $s2
+    li.d $a2, \count
+    invoke 65
+    expect 0
+    move $a0, $s0
+    move $a1, $s2
+    li.d $a2, \count
+    invoke 66
+    expect 0
+    .endr
     move $a0, $s0
     move $a1, $s2
     li.d $a2, 1024

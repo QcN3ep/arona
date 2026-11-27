@@ -15,7 +15,7 @@ use crate::{
     ipc::wait::{Observer, Observers, READABLE, WaitMode, notify_observers},
     memory::{self, HeapArc, MemoryError},
     task::Task,
-    thread::{Thread, ThreadError, WaitOutcome, WaiterQueue, Waker, prepare_wait, wake_one_waiter},
+    thread::{Thread, ThreadError, WaitOutcome, WaiterQueue, Waker, prepare_wait},
 };
 use abi::trap::{TrapFrame, TrapInfo};
 
@@ -58,7 +58,7 @@ struct PortState {
     closed: bool,
     next_token: u64,
     observers: Observers,
-    waiters: WaiterQueue,
+    waiters: WaiterQueue<Option<TrapEntry>>,
     owner: Task,
     bindings: Vec<Task>,
     queue: VecDeque<TrapEntry>,
@@ -190,7 +190,7 @@ impl TrapPortReference {
     }
 
     fn wake_one(&self) {
-        wake_one_waiter(|| self.0.lock().waiters.pop_any());
+        self.0.lock().waiters.wake_one();
     }
 
     pub(crate) fn unbind(&self, task: &Task) {
@@ -224,7 +224,7 @@ impl TrapPortReference {
         completion: Completion,
     ) -> Result<(), ForwardError> {
         let _interrupts = InterruptGuard::new();
-        {
+        let queued = {
             let mut state = self.0.lock();
             if state.closed {
                 return Err(ForwardError::Closed);
@@ -252,16 +252,33 @@ impl TrapPortReference {
                 .try_reserve(delivered_needed)
                 .map_err(|_| MemoryError::NoMemory)?;
             state.next_token = token;
-            state.queue.push_back(TrapEntry {
+            let entry = TrapEntry {
                 thread: Some(thread),
                 generation,
                 token,
                 info,
                 completion: Some(completion),
-            });
+            };
+            let handoff = if state.queue.is_empty() {
+                state.waiters.handoff(entry)
+            } else {
+                Err(entry)
+            };
+            match handoff {
+                Ok(()) => {
+                    state.delivering += 1;
+                    false
+                }
+                Err(entry) => {
+                    state.queue.push_back(entry);
+                    true
+                }
+            }
+        };
+        if queued {
+            self.wake_one();
+            self.notify_observers();
         }
-        self.wake_one();
-        self.notify_observers();
         Ok(())
     }
 
@@ -330,6 +347,18 @@ impl TrapPortReference {
                 WaitOutcome::Notified => guard.notified = true,
                 WaitOutcome::TimedOut => return Err(ForwardError::TimedOut),
             }
+            let _interrupts = InterruptGuard::new();
+            let entry = self.0.lock().waiters.remove(id).flatten();
+            if let Some(entry) = entry {
+                if let Some(frame) = entry.read_frame() {
+                    return Ok(TrapDelivery {
+                        port: self.clone(),
+                        entry: Some(entry),
+                        frame,
+                    });
+                }
+                self.0.lock().delivering -= 1;
+            }
         }
     }
 
@@ -355,6 +384,33 @@ impl TrapPortReference {
         token: u64,
         groups: &[RegisterWrite<'_>],
     ) -> Result<(), ForwardError> {
+        self.complete(token, |entry| {
+            entry
+                .thread
+                .as_ref()
+                .ok_or(ForwardError::InvalidState)?
+                .resume_trap(entry.generation, groups)
+        })
+    }
+
+    pub fn reply(&self, token: u64, value: u64) -> Result<(), ForwardError> {
+        self.complete(token, |entry| {
+            if entry.info.kind != TrapInfo::SYSCALL {
+                return Err(ForwardError::InvalidState);
+            }
+            entry
+                .thread
+                .as_ref()
+                .ok_or(ForwardError::InvalidState)?
+                .reply_trap(entry.generation, entry.info.successor as usize, value)
+        })
+    }
+
+    fn complete(
+        &self,
+        token: u64,
+        apply: impl FnOnce(&TrapEntry) -> Result<(), ForwardError>,
+    ) -> Result<(), ForwardError> {
         let _interrupts = InterruptGuard::new();
         let (thread, completion) = {
             let mut state = self.0.lock();
@@ -366,12 +422,7 @@ impl TrapPortReference {
                 .iter()
                 .rposition(|entry| entry.token == token)
                 .ok_or(ForwardError::InvalidState)?;
-            let generation = state.delivered[index].generation;
-            state.delivered[index]
-                .thread
-                .as_ref()
-                .ok_or(ForwardError::InvalidState)?
-                .resume_trap(generation, groups)?;
+            apply(&state.delivered[index])?;
             let mut entry = state.delivered.swap_remove(index);
             let thread = entry.thread.take().unwrap();
             let completion = entry.completion.take().unwrap();
@@ -432,6 +483,7 @@ impl TrapPortReference {
                 return;
             }
             state.closed = true;
+            state.delivering -= state.waiters.pending_deliveries();
             (
                 state.owner.clone(),
                 core::mem::take(&mut state.bindings),
@@ -468,13 +520,23 @@ impl PortState {
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         let _interrupts = InterruptGuard::new();
+        let mut state = self.port.0.lock();
+        let mut entry = state.waiters.remove(self.id).flatten();
+        if entry.is_some() {
+            state.delivering -= 1;
+        }
         let wake_next = {
-            let mut state = self.port.0.lock();
-            state.waiters.remove(self.id);
-            !self.notified && !state.closed && !state.queue.is_empty()
+            let requeued = !state.closed && entry.as_ref().is_some_and(TrapEntry::is_pending);
+            if requeued {
+                state.queue.push_front(entry.take().unwrap());
+            }
+            (!self.notified || requeued) && !state.closed && !state.queue.is_empty()
         };
+        drop(state);
+        drop(entry);
         if wake_next {
             self.port.wake_one();
+            self.port.notify_observers();
         }
     }
 }

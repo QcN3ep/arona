@@ -51,7 +51,7 @@ Object-specific methods start at 16 and reuse numbers by type.
 | DeviceSet | Enumerate, describe, read fields, grant device groups |
 | Device | Map, unmap, bind interrupt, unbind, acknowledge, revoke, create DMA object |
 | DmaDomain | Status, map, unmap, enable, quiesce, and revoke |
-| TrapPort | Receive event and general registers, query register groups, resume, atomic resume-and-wait, and drop unresumed traps |
+| TrapPort | Receive event and general registers, query register groups, resume or reply to a syscall, combine either with the next receive, and drop unresumed traps |
 | KernelLog | Read records by cursor, query capacity |
 | Clock, SystemInfo | Query monotonic time or global resource measurements |
 | Entropy | Generate random bytes |
@@ -81,3 +81,13 @@ Reading or writing memory across Tasks also checks the memory permissions corres
 Internal errors are converted to `abi::Error` at the syscall boundary.
 User memory access uses a separate error wrapper that converts invalid user addresses into `BadAddress`.
 Operations with commit semantics such as CALL also return phase information; see [IPC and Waiting](ipc.md).
+
+TrapPort `REPLY` takes a delivered syscall token and a scalar return value, with `SET_STATE` rights.
+`REPLY_WAIT` also takes a `TrapFrame` output address and deadline, with `READ | SET_STATE` rights.
+It returns `[TrapFrame::SIZE, 1]` on success; on failure, the second result word is zero before the reply commits and one afterwards.
+A receive timeout or failed output copy after commitment leaves the previous syscall resumed.
+See [Trap Forwarding and Resumption](trap.md#trap-forwarding-and-resumption) for direct waiter delivery and register preservation.
+
+The Linux compatibility service's `IoVectors` keeps single-buffer descriptors inline and uses a 4 KiB stack buffer for small vector imports and synchronous gathered I/O.
+Larger snapshots and data retained by asynchronous operations use heap storage.
+Scattered copying retains partial-transfer and invalid-address behavior across both paths.

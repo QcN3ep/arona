@@ -352,6 +352,7 @@ fn restore<'a>(process: &mut Process<'a>, index: usize, context: &mut Context) -
             signals.mask = restored.mask & !signal::UNBLOCKABLE;
             signals.altstack = restored.altstack;
             context.state = restored.state;
+            context.dirty_full_regs = true;
             Outcome::Restored
         }
         Err(_) => {
