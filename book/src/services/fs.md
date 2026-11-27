@@ -83,14 +83,16 @@ Unmounting fails with `Busy` while any file or directory session still reference
 Closing the mount-control channel also removes its user mounts, without waiting for their sessions.
 
 Mounted regular files expose pages shared by file I/O and memory mappings.
-The file service keeps the open file identity alive while mappings exist and writes cached contents back on synchronization or final release.
+The file service caches regular file contents in 64 KiB blocks. Ordinary I/O and mmap use the same content. Each block contains independently owned 4 KiB pages, which are promoted to shared page frames when first mapped. Tmpfs owns this content directly.
+Ordinary writes reserve backing space before accepting cached data. The service writes dirty disk-backed blocks at synchronization, cache eviction, and final release. Writable mapped blocks are included in every synchronization because user stores do not report dirty pages. Failed writeback retains the dirty content and is reported by explicit synchronization.
+Mappings keep their file session alive. Truncation removes discarded cache blocks, zeroes the retained tail, and publishes a new mapping generation. Extension zeroes newly exposed bytes. Retained mappings continue to share the retained file content.
 Startup mounts provide tmpfs at `/dev/shm` and hugetlbfs at `/dev/hugepages`.
 
 ## Block Device Access
 
 `Disk` wraps devmgr's block device Session and stores the capacity, read-only state, flush capability, and occupied volume ranges.
-Disk transfers follow the device’s block alignment and use buffers of up to 4096 bytes.
-Each disk read or write submits a request using a page frame buffer, waits for completion and ACKs, then verifies the status and actual byte count.
+Disk transfers follow the device’s block alignment and use buffers of up to 64 KiB.
+Adjacent writes are combined and submitted in batches, with completion status and byte counts checked before reusing their buffers.
 
 Disk requests carry an increasing identity.
 When a request cannot be confirmed as complete, Disk stores the failure state and subsequent operations return an error.
@@ -136,12 +138,12 @@ Mounting merges the new root into the parent directory entry list, and the unmou
 ## Transactions, Sync, and Recovery
 
 Creating a file changes the directory entry, inode, and allocation bitmap at the same time.
-fs stages such modified blocks in the same transaction, then writes them to the journal, and after completion updates their locations in the volume.
-If operation validation fails, the staged entries are cleared; before committing, the journal capacity and device flush capability are checked.
+fs stages modified blocks and combines updates until synchronization or the journal capacity requires a commit.
+If operation validation fails, its edits are rolled back while earlier staged updates remain. Before committing, the journal capacity and device flush capability are checked.
 JBD2 commit writes descriptor, data, and commit records and computes CRC32C checksums.
 After committing, it syncs the device, then writes the modifications to the target blocks and syncs, and finally updates the journal state.
 
-The volume updates the on-disk dirty and recovery state on its first modification.
+The volume updates the on-disk dirty and recovery state before its first commit.
 `fsync` enters the volume sync path from the File session and then performs a flush through the block device.
 File synchronization is carried through to the device by this service call chain.
 

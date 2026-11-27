@@ -3,10 +3,12 @@
 //! In-memory filesystem with byte-addressed file contents.
 
 use crate::backend::{Backend, File as BackendFile};
+use crate::content::Content;
 use crate::memory::{Context, FileData, MemoryFile, MemoryVolume};
 use crate::{Attributes, DirEntry, Error, Metadata, ReadAt, Statistics};
 use alloc::boxed::Box;
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
+use core::cell::RefCell;
 
 const BLOCK_SIZE: usize = 4096;
 const DEFAULT_CAPACITY: usize = 64 * 1024 * 1024;
@@ -19,7 +21,7 @@ pub struct File {
     inner: MemoryFile<Bytes>,
 }
 
-struct Bytes(Vec<u8>);
+struct Bytes(Rc<RefCell<Content>>);
 
 impl FileData for Bytes {
     const MAGIC: u64 = 0x0102_1994;
@@ -37,13 +39,13 @@ impl FileData for Bytes {
     }
 
     fn new((): ()) -> Self {
-        Self(Vec::new())
+        Self(Rc::new(RefCell::new(Content::default())))
     }
     fn size(&self) -> u64 {
-        self.0.len() as u64
+        self.0.borrow().len() as u64
     }
     fn data_size(&self) -> usize {
-        self.0.len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE
+        self.0.borrow().len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE
     }
     fn blocks(&self) -> u64 {
         self.data_size() as u64 / 512
@@ -62,10 +64,13 @@ impl FileData for Bytes {
             .checked_add(input.len() as u64)
             .filter(|end| *end <= crate::memory::MAX_FILE_SIZE)
             .ok_or(Error::FileTooLarge)? as usize;
-        if end > self.0.len() {
-            self.truncate(context, end as u64)?;
+        let before = self.data_size();
+        let after = end.max(self.0.borrow().len()).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+        context.reserve(after - before)?;
+        if let Err(error) = self.0.borrow_mut().write(offset as usize, input) {
+            context.release(after - before);
+            return Err(error);
         }
-        self.0[offset as usize..end].copy_from_slice(input);
         Ok(input.len())
     }
 
@@ -79,23 +84,45 @@ impl FileData for Bytes {
         if after > before {
             context.reserve(after - before)?;
         }
-        if size > self.0.len() && self.0.try_reserve(size - self.0.len()).is_err() {
-            context.release(after.saturating_sub(before));
-            return Err(Error::NoSpace);
-        }
-        self.0.resize(size, 0);
+        let discarded = match self.0.borrow_mut().resize(size) {
+            Ok(discarded) => discarded,
+            Err(error) => {
+                context.release(after.saturating_sub(before));
+                return Err(error);
+            }
+        };
+        let retained = retire(context, discarded);
         if after < before {
-            context.release(before - after);
+            context.release((before - after).saturating_sub(retained));
         }
         Ok(())
     }
 
     fn read(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
-        let start = (offset as usize).min(self.0.len());
-        let count = output.len().min(self.0.len() - start);
-        output[..count].copy_from_slice(&self.0[start..start + count]);
-        Ok(count)
+        self.0.borrow().read(offset as usize, output)
     }
+
+    fn release(&mut self, context: &mut Context<'_>) {
+        let charged = self.data_size();
+        let discarded = self.0.borrow_mut().resize(0).expect("empty truncation");
+        let retained = retire(context, discarded);
+        context.release(charged.saturating_sub(retained));
+    }
+
+    fn shared_content(&self) -> Option<Rc<RefCell<Content>>> {
+        Some(Rc::clone(&self.0))
+    }
+}
+
+fn retire(context: &mut Context<'_>, discarded: Vec<crate::content::Page>) -> usize {
+    let mut retained = 0;
+    for page in discarded {
+        if let Some(frames) = page.into_retained() {
+            context.retire(frames, BLOCK_SIZE);
+            retained += BLOCK_SIZE;
+        }
+    }
+    retained
 }
 
 impl Tmpfs {
@@ -281,6 +308,9 @@ impl crate::backend::Backend for Tmpfs {
 }
 
 impl crate::backend::File for File {
+    fn shared_content(&self) -> Option<Rc<RefCell<Content>>> {
+        self.inner.shared_content()
+    }
     fn statistics(&self) -> Result<crate::Statistics, Error> {
         File::statistics(self)
     }

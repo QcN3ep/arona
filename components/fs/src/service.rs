@@ -305,6 +305,15 @@ fn drain_client(
         match received {
             Ok(mut request) => {
                 if let Some(reply) = request.take_reply() {
+                    if request.tag == protocol::STATFS
+                        || (request.tag == protocol::RELATIVE
+                            && request
+                                .words()
+                                .first()
+                                .is_some_and(|word| word & 0xff == protocol::STATFS))
+                    {
+                        state.reclaim_closed(namespace)?;
+                    }
                     let response = client_request(task, namespace, state, key, request);
                     protocol::respond(reply, response)?;
                 }

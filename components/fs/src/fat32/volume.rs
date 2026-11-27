@@ -36,7 +36,7 @@ pub(super) struct Volume {
     pub next_inode: u64,
     pub closed: bool,
     pub failed: bool,
-    pub pending: BTreeMap<u64, Vec<u8>>,
+    pub pending: BTreeMap<u64, Rc<Vec<u8>>>,
     pub(super) cache: RefCell<Cache>,
     pub next_free: u32,
     pub info: Vec<u32>,

@@ -7,7 +7,8 @@
 //! operations it cannot provide default to [`Error::Unsupported`].
 
 use crate::{Attributes, DirEntry, Error, Metadata, Statistics};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
+use core::cell::RefCell;
 use runtime::{FrameAllocation, Handle};
 
 pub(crate) trait Backend {
@@ -94,7 +95,21 @@ pub trait File: crate::ReadAt {
 
     fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error>;
 
+    /// Persists bytes already accepted under a writable file or mapping grant.
+    fn writeback_at(&self, offset: usize, input: &[u8]) -> Result<usize, Error> {
+        self.write_at(offset, input)
+    }
+
     fn truncate(&self, size: usize) -> Result<(), Error>;
+
+    /// Reserves backing storage and publishes the length before cached bytes are accepted.
+    fn prepare_write(&self, _offset: usize, _length: usize) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn shared_content(&self) -> Option<Rc<RefCell<crate::content::Content>>> {
+        None
+    }
 
     fn mapping_state(
         &self,

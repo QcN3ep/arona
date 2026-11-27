@@ -21,9 +21,10 @@ impl Client<'_> {
         rights: Rights,
     ) -> Result<(Message, Handle<Channel>, ScratchHold), Error> {
         crate::path::components(path)?;
-        let (channel, server) = self
-            .task
-            .channel(rights, Rights::READ | Rights::WAIT | Rights::TRANSFER)?;
+        let (channel, server) = self.task.channel(
+            rights | Rights::DUPLICATE,
+            Rights::READ | Rights::WAIT | Rights::TRANSFER,
+        )?;
         let (mut request, hold) =
             encode_path_request(&self.scratch, self.task, method, &[path.len() as u64], path)?;
         transfer(&mut request, server, Rights::READ | Rights::WAIT)?;

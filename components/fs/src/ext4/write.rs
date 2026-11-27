@@ -7,6 +7,57 @@ use crate::{Error, block::MAX_BLOCK_SIZE};
 use alloc::{rc::Rc, vec::Vec};
 
 impl Volume {
+    pub fn prepare_write(
+        &mut self,
+        number: u32,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
+            .ok_or(Error::FileTooLarge)?;
+        let mut inode = self.inode(number)?;
+        if inode.directory() {
+            return Err(Error::IsDirectory);
+        }
+        if inode.symlink() {
+            return Err(Error::InvalidRequest);
+        }
+        let mut extents = self.extents(&inode)?;
+        let first = (offset / self.block_size) as u32;
+        let last = end.div_ceil(self.block_size) as u32;
+        let covered = |logical| {
+            extents
+                .iter()
+                .any(|extent| (extent.logical..extent.logical + extent.length).contains(&logical))
+        };
+        if end as u64 <= inode.size && (first..last).all(covered) {
+            return Ok(());
+        }
+        self.check_space(&extents, offset, end)?;
+        self.transaction(|volume| {
+            if end as u64 > inode.size {
+                volume.zero_tail(&inode, end)?;
+            }
+            for logical in first..last {
+                if !extents.iter().any(|extent| {
+                    (extent.logical..extent.logical + extent.length).contains(&logical)
+                }) {
+                    extents.push(Extent {
+                        logical,
+                        physical: volume.allocate_block()?,
+                        length: 1,
+                        unwritten: true,
+                    });
+                }
+            }
+            inode.size = inode.size.max(end as u64);
+            volume.replace_extents(&mut inode, extents)?;
+            volume.store_inode(&inode)
+        })
+    }
+
     pub fn write(&mut self, number: u32, offset: usize, input: &[u8]) -> Result<usize, Error> {
         let end = offset
             .checked_add(input.len())

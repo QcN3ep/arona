@@ -12,6 +12,7 @@ mod backend;
 pub mod block;
 mod cache;
 pub mod client;
+mod content;
 mod control;
 mod directory_entry;
 pub mod ext4;

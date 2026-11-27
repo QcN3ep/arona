@@ -336,6 +336,9 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     assert_eq!(&bytes[..3], b"raw");
     service_metadata(&client);
     service_writes(&client);
+    cache_coherence(&client, b"/var/cache-file");
+    cache_eviction(&client);
+    mapped_capacity(&control, &client);
     memory_volumes(&control, &client);
     drop(raw);
     drop(file);
@@ -358,6 +361,11 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
 }
 
 fn memory_volumes(control: &fs::Control<'_>, client: &fs::Client<'_>) {
+    control
+        .mount_tmpfs(b"/var/cache-memory", 128 * 1024, deadline())
+        .unwrap();
+    cache_coherence(client, b"/var/cache-memory/file");
+    control.unmount(b"/var/cache-memory", deadline()).unwrap();
     client.mkdir("/var/memory", deadline()).unwrap();
     for huge in [false, true] {
         if huge {
@@ -839,7 +847,10 @@ fn failure(disk: &Rc<Disk>) {
         let mut input =
             alloc::vec![0x45; if disk.capacity() == 2 * SLICE { 1024 * 1024 + 4096 } else { 7 }];
         input[..7].copy_from_slice(b"\xc0\x3b\x39\x98log");
-        assert_eq!(file.write_at(0, &input), Err(Error::Io));
+        match file.write_at(0, &input) {
+            Ok(count) => assert_eq!(count, input.len()),
+            Err(error) => assert_eq!(error, Error::Io),
+        }
         assert_eq!(file.fsync(), Err(Error::Io));
         drop(file);
         assert_eq!(filesystem.unmount(), Err(Error::Io));
@@ -1108,4 +1119,135 @@ fn service_writes(client: &fs::Client<'_>) {
             .wait(WaitMode::Until(deadline())),
         Err(Error::ReadOnly)
     ));
+}
+
+fn cache_coherence(client: &fs::Client<'_>, path: &[u8]) {
+    let file = client.create_bytes(path, deadline()).unwrap();
+    let bytes: alloc::vec::Vec<_> = (0..73728).map(|index| (index % 251) as u8).collect();
+    assert_eq!(file.write_at(0, &bytes, deadline()).unwrap(), bytes.len());
+    let alias = client.open_bytes(path, deadline()).unwrap();
+    let mut read = alloc::vec![0; bytes.len()];
+    assert_eq!(alias.read_at(0, &mut read, deadline()).unwrap(), read.len());
+    assert_eq!(read, bytes);
+    let source = file
+        .start_mapping_source()
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
+    let mut page = source.map(4096, true).unwrap();
+    page.write(7, b"mapped").unwrap();
+    let mut text = [0; 6];
+    assert_eq!(alias.read_at(4103, &mut text, deadline()).unwrap(), 6);
+    assert_eq!(&text, b"mapped");
+    file.write_at(4160, b"stored", deadline()).unwrap();
+    page.read(64, &mut text).unwrap();
+    assert_eq!(&text, b"stored");
+    file.fsync(deadline()).unwrap();
+    let generation = source.state().unwrap().1;
+    file.truncate(4196, deadline()).unwrap();
+    assert!(source.state().unwrap().1 > generation);
+    page.write(7, b"retain").unwrap();
+    alias.read_at(4103, &mut text, deadline()).unwrap();
+    assert_eq!(&text, b"retain");
+    let discarded = source.map(65536, true);
+    assert!(matches!(discarded, Err(Error::InvalidRequest)));
+    let mut current = source.map(4096, true).unwrap();
+    current.write(200, b"tail").unwrap();
+    file.truncate(73728, deadline()).unwrap();
+    let mut zeros = alloc::vec![1; 73728 - 4196];
+    assert_eq!(
+        alias.read_at(4196, &mut zeros, deadline()).unwrap(),
+        zeros.len()
+    );
+    assert!(zeros.iter().all(|byte| *byte == 0));
+    drop(current);
+    drop(page);
+    drop(source);
+    drop(alias);
+    file.fsync(deadline()).unwrap();
+    drop(file);
+    client.unlink_bytes(path, deadline()).unwrap();
+}
+
+fn cache_eviction(client: &fs::Client<'_>) {
+    let file = client.create("/var/cache-large", deadline()).unwrap();
+    let mut bytes = alloc::vec![0; 65536];
+    for index in 0..20 {
+        bytes.fill(index as u8 + 1);
+        assert_eq!(
+            file.write_at(index * bytes.len(), &bytes, deadline())
+                .unwrap(),
+            bytes.len()
+        );
+    }
+    file.fsync(deadline()).unwrap();
+    for index in 0..20 {
+        assert_eq!(
+            file.read_at(index * bytes.len(), &mut bytes, deadline())
+                .unwrap(),
+            bytes.len()
+        );
+        assert!(bytes.iter().all(|byte| *byte == index as u8 + 1));
+    }
+    drop(file);
+    client.unlink("/var/cache-large", deadline()).unwrap();
+}
+
+fn mapped_capacity(control: &fs::Control<'_>, client: &fs::Client<'_>) {
+    use runtime::memory::{MappedPages, Permissions};
+    control
+        .mount_tmpfs(b"/var/cache-quota", 8192, deadline())
+        .unwrap();
+    let file = client.create("/var/cache-quota/file", deadline()).unwrap();
+    assert_eq!(file.write_at(0, &[0x5a; 8192], deadline()).unwrap(), 8192);
+    let source = file
+        .start_mapping_source()
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
+    let page = source.map(0, true).unwrap();
+    let mapped = MappedPages::map(&page, 0, 1, Permissions::ReadWrite).unwrap();
+    drop(page);
+    file.truncate(0, deadline()).unwrap();
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        1
+    );
+    assert_eq!(
+        file.write_at(0, &[0; 8192], deadline()),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(file.size(deadline()).unwrap(), 0);
+    drop(mapped);
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        2
+    );
+    assert_eq!(file.write_at(0, &[0x79; 8192], deadline()).unwrap(), 8192);
+    let retained = source.map(0, false).unwrap();
+    drop(source);
+    drop(file);
+    client.unlink("/var/cache-quota/file", deadline()).unwrap();
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        1
+    );
+    drop(retained);
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        2
+    );
+    control.unmount(b"/var/cache-quota", deadline()).unwrap();
 }

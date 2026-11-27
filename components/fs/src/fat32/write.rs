@@ -26,6 +26,10 @@ impl Volume {
         operation: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.check_writable()?;
+        if self.pending.len() * self.sector_size >= 1024 * 1024 {
+            self.sync()?;
+        }
+        let before = self.pending.clone();
         let next_free = self.next_free;
         let result = operation(self).and_then(|result| {
             if self.pending.keys().any(|offset| {
@@ -38,17 +42,10 @@ impl Volume {
                     self.stage_bytes(offset + 492, &self.next_free.to_le_bytes())?;
                 }
             }
-            for (&offset, bytes) in &self.pending {
-                self.cache.borrow_mut().remove(offset);
-                if let Err(error) = self.disk.write(self.start + offset, bytes) {
-                    self.failed = true;
-                    return Err(error);
-                }
-            }
             Ok(result)
         });
-        self.pending.clear();
         if result.is_err() {
+            self.pending = before;
             self.next_free = next_free;
             if matches!(
                 result,
@@ -78,34 +75,10 @@ impl Volume {
             if !self.pending.contains_key(&base) {
                 let mut sector = vec![0; self.sector_size];
                 self.read_bytes(base, &mut sector)?;
-                self.pending.insert(base, sector);
+                self.pending.insert(base, Rc::new(sector));
             }
-            self.pending.get_mut(&base).unwrap()[within..within + count]
+            Rc::make_mut(self.pending.get_mut(&base).unwrap())[within..within + count]
                 .copy_from_slice(&input[..count]);
-            input = &input[count..];
-            offset += count as u64;
-        }
-        Ok(())
-    }
-
-    fn data_bytes(&mut self, mut offset: u64, mut input: &[u8]) -> Result<(), Error> {
-        while !input.is_empty() {
-            let within = offset as usize % self.sector_size;
-            let base = offset - within as u64;
-            let count = input.len().min(self.sector_size - within);
-            let mut sector = [0; MAX_BLOCK_SIZE];
-            if within != 0 || count != self.sector_size {
-                self.read_bytes(base, &mut sector[..self.sector_size])?;
-            }
-            sector[within..within + count].copy_from_slice(&input[..count]);
-            self.cache.borrow_mut().remove(base);
-            if let Err(error) = self
-                .disk
-                .write(self.start + base, &sector[..self.sector_size])
-            {
-                self.failed = true;
-                return Err(error);
-            }
             input = &input[count..];
             offset += count as u64;
         }
@@ -159,7 +132,7 @@ impl Volume {
             self.set_fat(cluster, found.get(index + 1).copied().unwrap_or(END))?;
             let base = self.cluster_offset(cluster)?;
             for sector in 0..self.sectors_per_cluster {
-                self.data_bytes(
+                self.stage_bytes(
                     base + u64::from(sector) * self.sector_size as u64,
                     &[0; MAX_BLOCK_SIZE][..self.sector_size],
                 )?;
@@ -212,7 +185,7 @@ impl Volume {
         let size = self.cluster_size();
         while first < end {
             let count = (end - first).min(size - first % size).min(MAX_BLOCK_SIZE);
-            self.data_bytes(
+            self.stage_bytes(
                 self.cluster_offset(chain[first / size])? + (first % size) as u64,
                 &[0; MAX_BLOCK_SIZE][..count],
             )?;
@@ -228,6 +201,19 @@ impl Volume {
         input: &[u8],
     ) -> Result<usize, Error> {
         self.check_file_writable(&node.borrow())?;
+        self.writeback(node, offset, input)
+    }
+
+    pub fn writeback(
+        &mut self,
+        node: &Rc<RefCell<super::Node>>,
+        offset: usize,
+        input: &[u8],
+    ) -> Result<usize, Error> {
+        self.check_writable()?;
+        if node.borrow().entry.directory() {
+            return Err(Error::IsDirectory);
+        }
         if input.is_empty() {
             return Ok(0);
         }
@@ -246,7 +232,7 @@ impl Volume {
             while done < input.len() {
                 let position = offset + done;
                 let count = (input.len() - done).min(size - position % size);
-                volume.data_bytes(
+                volume.stage_bytes(
                     volume.cluster_offset(chain[position / size])? + (position % size) as u64,
                     &input[done..done + count],
                 )?;
@@ -303,10 +289,23 @@ impl Volume {
         if !self.disk.supports_flush() {
             return Err(Error::Unsupported);
         }
-        if let Err(error) = self.disk.flush() {
+        let writes: Vec<_> = self
+            .pending
+            .iter()
+            .map(|(&offset, bytes)| (self.start + offset, bytes.as_slice()))
+            .collect();
+        if let Err(error) = self
+            .disk
+            .write_many(&writes)
+            .and_then(|()| self.disk.flush())
+        {
             self.failed = true;
             return Err(error);
         }
+        for &offset in self.pending.keys() {
+            self.cache.borrow_mut().remove(offset);
+        }
+        self.pending.clear();
         Ok(())
     }
 }

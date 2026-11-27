@@ -17,6 +17,14 @@ pub struct Driver {
 
 impl Driver {
     pub fn start() -> (Rc<Disk>, Self) {
+        let (session, driver) = Self::session();
+        (
+            Rc::new(Disk::new(process::task(), session).unwrap()),
+            driver,
+        )
+    }
+
+    pub fn session() -> (Session, Self) {
         let devices = testkit::user::devices();
         let mut cursor = 0;
         let (id, configuration, grant) = loop {
@@ -52,9 +60,8 @@ impl Driver {
         })
         .unwrap();
         let session = Session::open(process::task(), &control, id).unwrap();
-        let disk = Rc::new(Disk::new(process::task(), session).unwrap());
         (
-            disk,
+            session,
             Self {
                 control: Some(control),
                 worker: Some(worker),

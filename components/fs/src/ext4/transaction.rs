@@ -17,6 +17,9 @@ impl Volume {
         if self.disk.read_only() || self.journal.is_none() {
             return Err(Error::ReadOnly);
         }
+        if !self.disk.supports_flush() {
+            return Err(Error::Unsupported);
+        }
         Ok(())
     }
 
@@ -25,26 +28,45 @@ impl Volume {
         operation: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.check_writable()?;
+        let before = self.pending.clone();
         let value = match operation(self) {
             Ok(value) => value,
             Err(error) => {
-                self.pending.clear();
+                self.pending = before;
                 return Err(error);
             }
         };
-        if let Err(error) = self
+        if self
             .journal
             .as_ref()
             .unwrap()
             .check_capacity(self.pending.len())
+            .is_err()
         {
-            self.pending.clear();
-            return Err(error);
+            let changed = self
+                .pending
+                .iter()
+                .filter(|(number, bytes)| {
+                    before.get(number).is_none_or(|old| !Rc::ptr_eq(old, bytes))
+                })
+                .map(|(&number, bytes)| (number, Rc::clone(bytes)))
+                .collect::<alloc::collections::BTreeMap<_, _>>();
+            self.pending = before;
+            self.journal
+                .as_ref()
+                .unwrap()
+                .check_capacity(changed.len())?;
+            self.commit_pending()?;
+            self.pending = changed;
         }
-        if let Err(error) = self.begin_update() {
-            self.pending.clear();
-            return Err(error);
+        Ok(value)
+    }
+
+    fn commit_pending(&mut self) -> Result<(), Error> {
+        if self.pending.is_empty() {
+            return Ok(());
         }
+        self.begin_update()?;
         let pending = core::mem::take(&mut self.pending);
         if let Err(error) = self
             .journal
@@ -59,7 +81,7 @@ impl Volume {
         for (number, bytes) in pending {
             self.cache_block(number, bytes);
         }
-        Ok(value)
+        Ok(())
     }
 
     fn begin_update(&mut self) -> Result<(), Error> {
@@ -104,6 +126,7 @@ impl Volume {
         if self.closed {
             return Err(Error::Unavailable);
         }
+        self.commit_pending()?;
         if self.dirty
             && let Err(error) = self.disk.flush()
         {

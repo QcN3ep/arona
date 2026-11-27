@@ -125,6 +125,10 @@ pub(crate) trait FileData: Sized {
         Err(Error::Unsupported)
     }
 
+    fn shared_content(&self) -> Option<Rc<RefCell<crate::content::Content>>> {
+        None
+    }
+
     /// Huge page size exposed to the file client, or zero for byte-addressed files.
     fn hugepage_size() -> u64 {
         0
@@ -932,6 +936,13 @@ impl<F: FileData + 'static> crate::backend::Backend for MemoryVolume<F> {
 }
 
 impl<F: FileData + 'static> crate::backend::File for MemoryFile<F> {
+    fn shared_content(&self) -> Option<Rc<RefCell<crate::content::Content>>> {
+        match &self.inode.borrow().content {
+            Content::File(file) => file.shared_content(),
+            _ => None,
+        }
+    }
+
     fn statistics(&self) -> Result<Statistics, Error> {
         let mut volume = self.volume.borrow_mut();
         volume.reclaim_retired();

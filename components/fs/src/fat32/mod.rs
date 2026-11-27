@@ -333,6 +333,20 @@ impl crate::backend::Backend for Fat32 {
 }
 
 impl crate::backend::File for File {
+    fn writeback_at(&self, offset: usize, input: &[u8]) -> Result<usize, Error> {
+        self.volume
+            .borrow_mut()
+            .writeback(&self.node, offset, input)
+    }
+
+    fn prepare_write(&self, offset: usize, length: usize) -> Result<(), Error> {
+        let end = offset.checked_add(length).ok_or(Error::FileTooLarge)?;
+        if end > self.len() {
+            self.truncate(end)?;
+        }
+        Ok(())
+    }
+
     fn statistics(&self) -> Result<crate::Statistics, Error> {
         File::statistics(self)
     }

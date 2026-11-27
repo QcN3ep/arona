@@ -397,7 +397,9 @@ fn failure(disk: &Rc<Disk>) {
     let filesystem = Fat32::mount(Rc::clone(disk), 0, SIZE).unwrap();
     let free = filesystem.statistics().unwrap().free_blocks;
     if disk.capacity() == SIZE {
-        assert_eq!(filesystem.create(b"/failed").err(), Some(Error::Io));
+        let file = filesystem.create(b"/failed").unwrap();
+        assert_eq!(file.fsync(), Err(Error::Io));
+        drop(file);
     } else {
         let file = filesystem.create(b"/flush").unwrap();
         file.write_at(0, b"before flush").unwrap();
@@ -478,6 +480,28 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
         client.metadata(b"/var/link", deadline()),
         Err(Error::NotFound)
     );
+    let cached = client.create("/var/cached-attributes", deadline()).unwrap();
+    cached.write_at(0, b"accepted", deadline()).unwrap();
+    let source = cached
+        .start_mapping_source()
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
+    let mut page = source.map(0, true).unwrap();
+    let mut attributes = cached.metadata(deadline()).unwrap().attributes();
+    attributes.permissions = 0o444;
+    cached.set_attributes(attributes, deadline()).unwrap();
+    page.write(0, b"modified").unwrap();
+    cached.fsync(deadline()).unwrap();
+    let mut stored = [0; 8];
+    cached.read_at(0, &mut stored, deadline()).unwrap();
+    assert_eq!(&stored, b"modified");
+    attributes.permissions = 0o644;
+    cached.set_attributes(attributes, deadline()).unwrap();
+    drop(page);
+    drop(source);
+    drop(cached);
+    client.unlink("/var/cached-attributes", deadline()).unwrap();
     let short = client.open("/var/data/Short.bin", deadline()).unwrap();
     let mut attributes = short.metadata(deadline()).unwrap().attributes();
     assert_eq!(attributes.modified, fs::Timestamp::default());

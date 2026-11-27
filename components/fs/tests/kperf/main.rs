@@ -10,6 +10,8 @@ extern crate alloc;
 #[macro_use]
 mod cases;
 mod disk;
+#[macro_use]
+mod service;
 
 use testkit::perf::Perf;
 
@@ -19,6 +21,7 @@ mod tmpfs {
         (fs::tmpfs::Tmpfs::new().unwrap(), None)
     }
     cases!(fs::tmpfs::Tmpfs);
+    service_cases!("tmpfs");
 }
 
 mod ext4 {
@@ -32,6 +35,7 @@ mod ext4 {
         )
     }
     cases!(fs::ext4::Ext4);
+    service_cases!("ext4");
 }
 
 mod fat32 {
@@ -45,6 +49,7 @@ mod fat32 {
         )
     }
     cases!(fs::fat32::Fat32);
+    service_cases!("fat32");
 }
 
 fn run(cases: &[&testkit::Case]) {
