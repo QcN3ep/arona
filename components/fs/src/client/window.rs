@@ -16,7 +16,7 @@ use runtime::{
 
 const PAGE_SIZE: usize = 4096;
 const MAX_WINDOWS: usize = 64;
-pub(super) const MAX_TRANSFER: usize = 64 * 1024;
+pub(super) const MAX_TRANSFER: usize = protocol::MAX_WINDOW_PAGES * PAGE_SIZE;
 
 pub(super) struct DataCache {
     length: Arc<AtomicUsize>,
@@ -194,7 +194,7 @@ impl DataCache {
             usize::try_from(base).map_err(|_| Error::InvalidData)?,
             usize::try_from(pages).map_err(|_| Error::InvalidData)?,
         );
-        if pages > protocol::WINDOW_PAGES
+        if pages > protocol::MAX_WINDOW_PAGES
             || base != (requested & !(PAGE_SIZE - 1))
             || base.checked_add(pages * PAGE_SIZE).is_none()
             || ((pages == 0) != (requested >= size))
@@ -203,7 +203,7 @@ impl DataCache {
         }
         let shared = kind == protocol::WINDOW_SHARED || kind == protocol::WINDOW_CONTIGUOUS;
         let handles = match kind {
-            protocol::WINDOW_SHARED => pages + 1,
+            protocol::WINDOW_SHARED if pages < runtime::ipc::MESSAGE_HANDLES => pages + 1,
             protocol::WINDOW_IMMUTABLE => usize::from(pages != 0),
             protocol::WINDOW_CONTIGUOUS => 1 + usize::from(pages != 0),
             _ => return Err(Error::InvalidData),
@@ -219,7 +219,11 @@ impl DataCache {
         } else {
             Permissions::ReadOnly
         };
-        let mut mappings = Vec::with_capacity(pages);
+        let mut mappings = Vec::with_capacity(if kind == protocol::WINDOW_SHARED {
+            pages
+        } else {
+            1
+        });
         if pages != 0 {
             let segments = if kind == protocol::WINDOW_SHARED {
                 pages

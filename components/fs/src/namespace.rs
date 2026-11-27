@@ -293,6 +293,9 @@ impl Namespace {
             .collect();
         for path in paths {
             if let Some(entry) = self.mounts.borrow_mut().remove(&path) {
+                if let Ok(metadata) = entry.filesystem.metadata(b"/") {
+                    self.cache.forget_device(metadata.device);
+                }
                 self.memory_mount_bytes.set(
                     self.memory_mount_bytes
                         .get()
@@ -323,6 +326,8 @@ impl Namespace {
             {
                 return Err(Error::Busy);
             }
+            self.cache
+                .release_device(entry.filesystem.metadata(b"/")?.device)?;
             entry.filesystem.unmount()?;
         }
         if let Some(entry) = self.mounts.borrow_mut().remove(&path) {
@@ -408,7 +413,12 @@ impl Namespace {
         if normalized.is_empty() || self.mounts.borrow().contains_key(&normalized) {
             return Err(Error::Busy);
         }
-        self.mounted(path, |filesystem, path| filesystem.unlink(path))
+        self.mounted(path, |filesystem, path| {
+            let metadata = filesystem.metadata(path)?;
+            filesystem.unlink(path)?;
+            self.cache.unlink(metadata);
+            Ok(())
+        })
     }
     pub fn read_dir(&self, path: &[u8]) -> Result<Vec<crate::DirEntry>, Error> {
         let path = crate::path::normalize(path)?;
@@ -472,7 +482,17 @@ impl Namespace {
         {
             return Err(Error::Busy);
         }
-        filesystem.rename(relative(&source, prefix), relative(&target, prefix))
+        let source = relative(&source, prefix);
+        let target = relative(&target, prefix);
+        let replaced = filesystem.metadata(target).ok();
+        let original = filesystem.metadata(source)?;
+        filesystem.rename(source, target)?;
+        if let Some(replaced) = replaced
+            && replaced.inode != original.inode
+        {
+            self.cache.unlink(replaced);
+        }
+        Ok(())
     }
 
     pub fn metadata(&self, path: &[u8]) -> Result<crate::Metadata, Error> {
@@ -545,6 +565,8 @@ impl Namespace {
         self.cache.sync()?;
         let mut mounts = self.mounts.borrow_mut();
         while let Some(entry) = mounts.first_entry() {
+            self.cache
+                .release_device(entry.get().filesystem.metadata(b"/")?.device)?;
             entry.get().filesystem.unmount()?;
             entry.remove();
         }
@@ -712,6 +734,19 @@ impl File {
     ) -> Result<Handle<runtime::FrameAllocation>, Error> {
         match self {
             Self::Archive(file) | Self::Mounted(file) => file.mapping_state(task),
+        }
+    }
+    pub(crate) fn map_block(
+        &self,
+        task: &'static Handle<runtime::Task>,
+        offset: usize,
+        pages: usize,
+        writable: bool,
+    ) -> Result<Option<Handle<runtime::FrameAllocation>>, Error> {
+        match self {
+            Self::Archive(file) | Self::Mounted(file) => {
+                file.map_block(task, offset, pages, writable)
+            }
         }
     }
     pub(crate) fn map_page(

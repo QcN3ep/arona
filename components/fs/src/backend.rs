@@ -122,6 +122,17 @@ pub trait File: crate::ReadAt {
         Err(Error::Unsupported)
     }
 
+    /// Grants a contiguous cache block, or requests individual page grants with `None`.
+    fn map_block(
+        &self,
+        _task: &'static runtime::Handle<runtime::Task>,
+        _offset: usize,
+        _pages: usize,
+        _writable: bool,
+    ) -> Result<Option<Handle<FrameAllocation>>, Error> {
+        Ok(None)
+    }
+
     fn map_page(
         &self,
         _task: &'static runtime::Handle<runtime::Task>,

@@ -28,8 +28,13 @@ pub(crate) struct Context<'a> {
 
 /// A block that a client may still reference after its file stopped accounting for it.
 struct Retired {
-    frames: Handle<FrameAllocation>,
+    frames: RetiredFrames,
     bytes: usize,
+}
+
+enum RetiredFrames {
+    Exclusive(Handle<FrameAllocation>),
+    Shared(crate::content::Retained),
 }
 
 impl Context<'_> {
@@ -52,15 +57,30 @@ impl Context<'_> {
 
     /// Keeps a block charged after its file dropped it while a client may still map it.
     pub(crate) fn retire(&mut self, frames: Handle<FrameAllocation>, bytes: usize) {
-        self.retired.push(Retired { frames, bytes });
+        self.retired.push(Retired {
+            frames: RetiredFrames::Exclusive(frames),
+            bytes,
+        });
+    }
+
+    pub(crate) fn retire_page(&mut self, frames: crate::content::Retained, bytes: usize) {
+        self.retired.push(Retired {
+            frames: RetiredFrames::Shared(frames),
+            bytes,
+        });
     }
 
     /// Releases retired blocks after the last client reference and mapping are gone.
     fn reclaim(&mut self) {
         let mut index = 0;
         while index < self.retired.len() {
-            let state = self.retired[index].frames.state();
-            if state.is_ok_and(|state| state.handle_owners == 1 && state.mappings == 0) {
+            let unused = match &self.retired[index].frames {
+                RetiredFrames::Exclusive(frames) => frames
+                    .state()
+                    .is_ok_and(|state| state.handle_owners == 1 && state.mappings == 0),
+                RetiredFrames::Shared(frames) => frames.in_use().is_ok_and(|in_use| !in_use),
+            };
+            if unused {
                 let retired = self.retired.swap_remove(index);
                 self.release(retired.bytes);
             } else {

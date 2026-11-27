@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! File contents grouped in 64 KiB cache blocks with independently shared 4 KiB pages.
+//! File contents in 64 KiB cache blocks, with contiguous I/O windows and individual mmap pages.
 
 use crate::Error;
-use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
+use core::cell::Cell;
 use runtime::{
     FrameAllocation, Handle, Rights, Task,
     memory::{MappedPages, Permissions},
 };
 
-pub(crate) const BLOCK_SIZE: usize = 64 * 1024;
+pub(crate) const BLOCK_SIZE: usize = PAGE_SIZE * crate::protocol::MAX_WINDOW_PAGES;
 pub(crate) const PAGE_SIZE: usize = 4096;
 const PAGES: usize = BLOCK_SIZE / PAGE_SIZE;
 const FRAME_RIGHTS: Rights = Rights::READ_WRITE
@@ -28,18 +29,45 @@ pub(crate) struct Block {
     pages: [Option<Page>; PAGES],
     pub dirty: u16,
     pub writable: u16,
+    pub used: Cell<u64>,
 }
 
 pub(crate) struct Page {
     storage: Storage,
+    // Superseded byte I/O windows stay charged until clients release their grants.
+    retired: Vec<Rc<Backing>>,
 }
 
 enum Storage {
     Bytes(Box<[u8]>),
-    Frames {
-        frames: Handle<FrameAllocation>,
-        mapping: MappedPages,
-    },
+    Frames { backing: Rc<Backing>, index: usize },
+}
+
+struct Backing {
+    frames: Handle<FrameAllocation>,
+    mapping: MappedPages,
+}
+
+/// Keeps a page charged while clients hold its allocation or mappings.
+pub(crate) struct Retained(Vec<Rc<Backing>>);
+
+impl Backing {
+    fn in_use(&self) -> Result<bool, Error> {
+        let state = self.frames.state()?;
+        // The service holds one handle and one mapping reference per base page.
+        Ok(state.handle_owners > 1 || state.mappings > (self.mapping.len() / PAGE_SIZE) as u64)
+    }
+}
+
+impl Retained {
+    pub(crate) fn in_use(&self) -> Result<bool, Error> {
+        for backing in &self.0 {
+            if backing.in_use()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl Page {
@@ -51,13 +79,16 @@ impl Page {
         bytes.resize(PAGE_SIZE, 0);
         Ok(Self {
             storage: Storage::Bytes(bytes.into_boxed_slice()),
+            retired: Vec::new(),
         })
     }
 
     fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), Error> {
         match &self.storage {
             Storage::Bytes(bytes) => output.copy_from_slice(&bytes[offset..offset + output.len()]),
-            Storage::Frames { mapping, .. } => mapping.read(offset, output)?,
+            Storage::Frames { backing, index } => {
+                backing.mapping.read(index * PAGE_SIZE + offset, output)?;
+            }
         }
         Ok(())
     }
@@ -65,9 +96,9 @@ impl Page {
     fn guard(&self) -> Result<Option<MappedPages>, Error> {
         match &self.storage {
             Storage::Bytes(_) => Ok(None),
-            Storage::Frames { frames, .. } => Ok(Some(MappedPages::map(
-                frames,
-                0,
+            Storage::Frames { backing, index } => Ok(Some(MappedPages::map(
+                &backing.frames,
+                *index as u64,
                 1,
                 Permissions::ReadWrite,
             )?)),
@@ -77,24 +108,28 @@ impl Page {
     fn evictable(&self) -> Result<bool, Error> {
         match &self.storage {
             Storage::Bytes(_) => Ok(true),
-            Storage::Frames { frames, .. } => {
-                let state = frames.state()?;
-                Ok(state.handle_owners == 1 && state.mappings == 1)
-            }
+            Storage::Frames { backing, .. } => Ok(!backing.in_use()?),
         }
     }
 
-    pub fn into_retained(self) -> Option<Handle<FrameAllocation>> {
-        if let Storage::Frames { frames, mapping } = self.storage {
-            let _mapping = mapping;
-            if frames
-                .state()
-                .map_or(true, |state| state.handle_owners > 1 || state.mappings > 1)
-            {
-                return Some(frames);
-            }
+    fn retained(&self) -> Vec<Rc<Backing>> {
+        let mut backings: Vec<_> = self
+            .retired
+            .iter()
+            .filter(|backing| backing.in_use().unwrap_or(true))
+            .cloned()
+            .collect();
+        if let Storage::Frames { backing, .. } = &self.storage
+            && backing.in_use().unwrap_or(true)
+        {
+            backings.push(Rc::clone(backing));
         }
-        None
+        backings
+    }
+
+    pub fn into_retained(self) -> Option<Retained> {
+        let backings = self.retained();
+        (!backings.is_empty()).then_some(Retained(backings))
     }
 
     fn map(&mut self, task: &Handle<Task>) -> Result<Handle<FrameAllocation>, Error> {
@@ -102,12 +137,15 @@ impl Page {
             let mut frames = task.allocate(1, FRAME_RIGHTS)?;
             frames.write(0, bytes)?;
             let mapping = MappedPages::map(&frames, 0, 1, Permissions::ReadOnly)?;
-            self.storage = Storage::Frames { frames, mapping };
+            self.storage = Storage::Frames {
+                backing: Rc::new(Backing { frames, mapping }),
+                index: 0,
+            };
         }
-        let Storage::Frames { frames, .. } = &self.storage else {
+        let Storage::Frames { backing, .. } = &self.storage else {
             unreachable!()
         };
-        Ok(frames.try_clone(FRAME_RIGHTS)?)
+        Ok(backing.frames.try_clone(FRAME_RIGHTS)?)
     }
 }
 
@@ -117,6 +155,7 @@ impl Default for Block {
             pages: [const { None }; PAGES],
             dirty: 0,
             writable: 0,
+            used: Cell::new(0),
         }
     }
 }
@@ -157,12 +196,110 @@ impl Block {
     }
 
     pub fn evictable(&self) -> Result<bool, Error> {
+        let mut previous = None;
         for page in self.pages.iter().flatten() {
+            if let Storage::Frames { backing, .. } = &page.storage {
+                if previous.is_some_and(|previous| Rc::ptr_eq(previous, backing)) {
+                    continue;
+                }
+                previous = Some(backing);
+            }
             if !page.evictable()? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    pub fn reclaim(&mut self) {
+        for page in self.pages.iter_mut().flatten() {
+            page.retired
+                .retain(|backing| backing.in_use().unwrap_or(true));
+        }
+    }
+
+    pub fn contiguous(&self) -> bool {
+        self.pages.iter().flatten().any(|page| {
+            matches!(&page.storage, Storage::Frames { backing, .. }
+                if backing.mapping.len() == BLOCK_SIZE)
+        })
+    }
+
+    fn complete_contiguous(&self) -> bool {
+        self.pages.iter().enumerate().all(|(index, page)| {
+            page.as_ref().is_some_and(|page| {
+                matches!(&page.storage, Storage::Frames { backing, index: at }
+                    if backing.mapping.len() == BLOCK_SIZE && *at == index)
+            })
+        })
+    }
+
+    pub fn can_map_contiguous(&self) -> Result<bool, Error> {
+        Ok(self.complete_contiguous() || self.evictable()?)
+    }
+
+    pub fn split(&mut self) -> Result<(), Error> {
+        let mut pages = [const { None }; PAGES];
+        for (index, page) in self.pages.iter().enumerate() {
+            if let Some(page) = page {
+                let mut copy = Page::zeroed()?;
+                let Storage::Bytes(bytes) = &mut copy.storage else {
+                    unreachable!()
+                };
+                page.read(0, bytes)?;
+                copy.retired = page.retained();
+                pages[index] = Some(copy);
+            }
+        }
+        self.pages = pages;
+        Ok(())
+    }
+
+    pub fn map_contiguous(
+        &mut self,
+        task: &Handle<Task>,
+        first: usize,
+        count: usize,
+        writable: bool,
+    ) -> Result<Option<Handle<FrameAllocation>>, Error> {
+        if !self.complete_contiguous() {
+            if !self.evictable()? {
+                return Ok(None);
+            }
+            let mut bytes = alloc::vec![0; BLOCK_SIZE];
+            self.read(0, &mut bytes)?;
+            let mut frames = task.allocate(PAGES as u64, FRAME_RIGHTS)?;
+            frames.write(0, &bytes)?;
+            let mapping = MappedPages::map(&frames, 0, PAGES as u64, Permissions::ReadOnly)?;
+            let backing = Rc::new(Backing { frames, mapping });
+            for (index, page) in self.pages.iter_mut().enumerate() {
+                let retired = page.as_ref().map_or_else(Vec::new, Page::retained);
+                *page = Some(Page {
+                    retired,
+                    storage: Storage::Frames {
+                        backing: Rc::clone(&backing),
+                        index,
+                    },
+                });
+            }
+        }
+        let Some(Page {
+            storage: Storage::Frames { backing, .. },
+            ..
+        }) = &self.pages[first]
+        else {
+            unreachable!()
+        };
+        if writable {
+            let _guard = MappedPages::map(
+                &backing.frames,
+                first as u64,
+                count as u64,
+                Permissions::ReadWrite,
+            )?;
+            self.writable |= (((1u32 << count) - 1) << first) as u16;
+        }
+        Ok(Some(backing.frames.try_clone(FRAME_RIGHTS)?))
     }
 
     pub fn map(
@@ -278,8 +415,9 @@ impl Content {
             offset,
             added,
             guards,
-            resize,
+            mut resize,
         } = prepared;
+        resize.size = self.length.max(offset + input.len());
         for (base, index, page) in added {
             self.blocks.entry(base).or_default().pages[index] = Some(page);
         }
@@ -352,7 +490,9 @@ impl Content {
             for (&base, block) in self.blocks.range_mut((first & !(BLOCK_SIZE - 1))..) {
                 for (index, page) in block.pages.iter_mut().enumerate() {
                     if base + index * PAGE_SIZE >= first {
-                        if let Some(page) = page.take() {
+                        if let Some(page) = page.take()
+                            && base + index * PAGE_SIZE < self.length
+                        {
                             discarded.push(page);
                         }
                         block.dirty &= !(1 << index);

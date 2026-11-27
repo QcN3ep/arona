@@ -118,7 +118,7 @@ fn retire(context: &mut Context<'_>, discarded: Vec<crate::content::Page>) -> us
     let mut retained = 0;
     for page in discarded {
         if let Some(frames) = page.into_retained() {
-            context.retire(frames, BLOCK_SIZE);
+            context.retire_page(frames, BLOCK_SIZE);
             retained += BLOCK_SIZE;
         }
     }

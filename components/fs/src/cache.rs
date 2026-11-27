@@ -4,17 +4,26 @@
 
 use crate::{
     Attributes, DirEntry, Error, Metadata, ReadAt, Statistics, backend,
-    content::{BLOCK_SIZE, Content},
+    content::{BLOCK_SIZE, Content, PAGE_SIZE},
 };
-use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+    vec::Vec,
+};
 use core::cell::{Cell, RefCell};
 use runtime::{FrameAllocation, Handle, Rights, Task};
 
+/// Budget for reconstructible blocks; active client grants may pin additional blocks.
 const MAX_BLOCKS: usize = 16;
+const MAX_FILES: usize = 64;
+type Files = RefCell<BTreeMap<(u64, u64), Rc<Cached>>>;
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    files: RefCell<BTreeMap<(u64, u64), Rc<Cached>>>,
+    files: Rc<Files>,
+    clock: Rc<Cell<u64>>,
     next_revision: Rc<Cell<u64>>,
 }
 
@@ -24,6 +33,9 @@ pub(crate) struct Cached {
     shared: bool,
     state: RefCell<State>,
     next_revision: Rc<Cell<u64>>,
+    files: Weak<Files>,
+    clock: Rc<Cell<u64>>,
+    used: Cell<u64>,
 }
 
 #[derive(Default)]
@@ -69,6 +81,7 @@ impl Cache {
         }
         let key = (metadata.device, metadata.inode);
         if let Some(entry) = self.files.borrow().get(&key) {
+            entry.touch();
             return Ok(Box::new(Rc::clone(entry)));
         }
         let shared = file.shared_content();
@@ -89,24 +102,108 @@ impl Cache {
                 ..State::default()
             }),
             next_revision: Rc::clone(&self.next_revision),
+            files: Rc::downgrade(&self.files),
+            clock: Rc::clone(&self.clock),
+            used: Cell::new(0),
         });
+        entry.touch();
         self.files.borrow_mut().insert(key, Rc::clone(&entry));
         Ok(Box::new(entry))
     }
 
     pub(crate) fn reclaim(&self) -> Result<(), Error> {
+        for file in self.files.borrow().values() {
+            for block in file.content.borrow_mut().blocks.values_mut() {
+                block.reclaim();
+            }
+        }
+        Self::reclaim_blocks(&self.files, MAX_BLOCKS)?;
+        let mut files = self.files.borrow_mut();
+        files.retain(|_, file| !file.shared || Rc::strong_count(file) != 1);
+        let mut idle: Vec<_> = files
+            .iter()
+            .filter(|(_, file)| Rc::strong_count(file) == 1)
+            .map(|(key, file)| (file.used.get(), *key))
+            .collect();
+        idle.sort_unstable();
+        for (_, key) in idle {
+            if files.len() <= MAX_FILES {
+                break;
+            }
+            let file = &files[&key];
+            let evictable = file
+                .content
+                .borrow()
+                .blocks
+                .values()
+                .try_fold(true, |evictable, block| {
+                    Ok::<_, Error>(evictable && block.evictable()?)
+                })?;
+            if evictable && file.writeback().is_ok() {
+                files.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn reclaim_blocks(files: &Files, limit: usize) -> Result<(), Error> {
+        let files = files.borrow();
+        let mut blocks = 0;
+        let mut candidates = Vec::new();
+        for (key, file) in files.iter().filter(|(_, file)| !file.shared) {
+            let content = file.content.borrow();
+            blocks += content.blocks.len();
+            candidates.extend(
+                content
+                    .blocks
+                    .iter()
+                    .map(|(base, block)| (block.used.get(), *key, *base)),
+            );
+        }
+        if blocks <= limit {
+            return Ok(());
+        }
+        candidates.sort_unstable();
+        for (_, key, base) in candidates {
+            let file = &files[&key];
+            if !file.content.borrow().blocks[&base].evictable()? {
+                continue;
+            }
+            // Keep failed writebacks cached so an explicit sync can report the error.
+            if file.writeback_block(base).is_err() {
+                continue;
+            }
+            file.content.borrow_mut().blocks.remove(&base);
+            blocks -= 1;
+            if blocks <= limit {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unlink(&self, metadata: Metadata) {
+        if metadata.links <= 1 {
+            self.files
+                .borrow_mut()
+                .remove(&(metadata.device, metadata.inode));
+        }
+    }
+
+    pub(crate) fn forget_device(&self, device: u64) {
+        self.files.borrow_mut().retain(|key, _| key.0 != device);
+    }
+
+    pub(crate) fn release_device(&self, device: u64) -> Result<(), Error> {
         let mut files = self.files.borrow_mut();
         let keys: Vec<_> = files
             .iter()
-            .filter(|(_, file)| Rc::strong_count(file) == 1)
+            .filter(|(key, file)| key.0 == device && Rc::strong_count(file) == 1)
             .map(|(key, _)| *key)
             .collect();
         for key in keys {
-            // Retain dirty files after a failed close-time writeback. Explicit sync
-            // reports the error without preventing access to unrelated files.
-            if files[&key].flush().is_ok() {
-                files.remove(&key);
-            }
+            files[&key].writeback()?;
+            files.remove(&key);
         }
         Ok(())
     }
@@ -120,6 +217,12 @@ impl Cache {
 }
 
 impl Cached {
+    fn touch(&self) -> u64 {
+        let clock = next_revision(&self.clock);
+        self.used.set(clock);
+        clock
+    }
+
     fn publish(&self, truncated: bool) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
         state.revision = next_revision(&self.next_revision);
@@ -155,64 +258,93 @@ impl Cached {
     }
 
     fn ensure(&self, base: usize) -> Result<(), Error> {
-        if self.content.borrow().blocks.contains_key(&base) {
+        let used = self.touch();
+        if let Some(block) = self.content.borrow().blocks.get(&base) {
+            block.used.set(used);
             return Ok(());
         }
-        if !self.shared && self.content.borrow().blocks.len() >= MAX_BLOCKS {
-            let mut victim = None;
-            for (&offset, block) in &self.content.borrow().blocks {
-                if block.evictable()? {
-                    victim = Some(offset);
-                    break;
-                }
-            }
-            if let Some(victim) = victim {
-                self.flush()?;
-                self.content.borrow_mut().blocks.remove(&victim);
-            }
+        if let Some(files) = self.files.upgrade() {
+            Cache::reclaim_blocks(&files, MAX_BLOCKS - 1)?;
         }
         if self.shared {
-            self.content.borrow_mut().blocks.entry(base).or_default();
+            self.content
+                .borrow_mut()
+                .blocks
+                .entry(base)
+                .or_default()
+                .used
+                .set(used);
             return Ok(());
         }
         self.content.borrow_mut().ensure(base, |bytes| {
-            if !self.shared {
-                let count = bytes.len().min(self.file.len().saturating_sub(base));
-                self.file.read_exact_at(base, &mut bytes[..count])?;
-            }
-            Ok(())
-        })
+            let count = bytes.len().min(self.file.len().saturating_sub(base));
+            self.file.read_exact_at(base, &mut bytes[..count])
+        })?;
+        self.content.borrow().blocks[&base].used.set(used);
+        Ok(())
     }
 
-    fn flush(&self) -> Result<(), Error> {
+    fn writeback_block(&self, offset: usize) -> Result<(), Error> {
         if !self.shared {
             let content = self.content.borrow();
-            for (&offset, block) in &content.blocks {
-                for range in block.writeback_ranges() {
-                    if offset + range.start >= self.file.len() {
-                        continue;
+            let block = &content.blocks[&offset];
+            for range in block.writeback_ranges() {
+                if offset + range.start >= self.file.len() {
+                    continue;
+                }
+                let count = range.len().min(self.file.len() - offset - range.start);
+                let mut bytes = alloc::vec![0; count];
+                block.read(range.start, &mut bytes)?;
+                let mut done = 0;
+                while done < count {
+                    let written = self
+                        .file
+                        .writeback_at(offset + range.start + done, &bytes[done..])?;
+                    if written == 0 || written > count - done {
+                        return Err(Error::Io);
                     }
-                    let count = range.len().min(self.file.len() - offset - range.start);
-                    let mut bytes = alloc::vec![0; count];
-                    block.read(range.start, &mut bytes)?;
-                    let mut done = 0;
-                    while done < count {
-                        let written = self
-                            .file
-                            .writeback_at(offset + range.start + done, &bytes[done..])?;
-                        if written == 0 || written > count - done {
-                            return Err(Error::Io);
-                        }
-                        done += written;
-                    }
+                    done += written;
                 }
             }
         }
-        self.file.fsync()?;
-        for block in self.content.borrow_mut().blocks.values_mut() {
-            block.dirty = 0;
+        self.content
+            .borrow_mut()
+            .blocks
+            .get_mut(&offset)
+            .unwrap()
+            .dirty = 0;
+        Ok(())
+    }
+
+    fn writeback(&self) -> Result<(), Error> {
+        let offsets: Vec<_> = self.content.borrow().blocks.keys().copied().collect();
+        for offset in offsets {
+            self.writeback_block(offset)?;
         }
         Ok(())
+    }
+
+    fn flush(&self) -> Result<(), Error> {
+        self.writeback()?;
+        self.file.fsync()
+    }
+
+    fn extend(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {
+        let base = offset & !(BLOCK_SIZE - 1);
+        self.ensure(base)?;
+        let prepared = self.content.borrow().prepare_write(offset, bytes.len())?;
+        let dirty = self.content.borrow().blocks[&base].dirty;
+        let count = self.file.write_at(offset, bytes)?;
+        if count > bytes.len() {
+            return Err(Error::Io);
+        }
+        if count != 0 {
+            let mut content = self.content.borrow_mut();
+            content.apply_write(prepared, &bytes[..count]);
+            content.blocks.get_mut(&base).unwrap().dirty = dirty;
+        }
+        self.publish(false)?;
+        Ok(count)
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {
@@ -228,6 +360,9 @@ impl Cached {
             let count = self.file.write_at(offset, bytes)?;
             self.publish(false)?;
             return Ok(count);
+        }
+        if offset == self.file.len() && bytes.len() <= BLOCK_SIZE - offset % BLOCK_SIZE {
+            return self.extend(offset, bytes);
         }
         let mut done = 0;
         while done < bytes.len() {
@@ -308,7 +443,7 @@ impl backend::File for Rc<Cached> {
     }
     fn set_attributes(&self, attributes: Attributes) -> Result<(), Error> {
         self.invalidate_windows()?;
-        self.flush()?;
+        self.writeback()?;
         self.file.set_attributes(attributes)
     }
     fn append(&self, bytes: &[u8]) -> Result<(usize, usize), Error> {
@@ -333,7 +468,7 @@ impl backend::File for Rc<Cached> {
     }
     fn truncate(&self, size: usize) -> Result<(), Error> {
         self.invalidate_windows()?;
-        self.flush()?;
+        self.writeback()?;
         let resize = self.content.borrow().prepare_resize(size)?;
         self.file.truncate(size)?;
         self.content.borrow_mut().apply_resize(resize);
@@ -378,6 +513,47 @@ impl backend::File for Rc<Cached> {
             .1
             .try_clone(Rights::READ | Rights::MAP | Rights::TRANSFER)?)
     }
+    fn map_block(
+        &self,
+        task: &'static Handle<Task>,
+        offset: usize,
+        pages: usize,
+        writable: bool,
+    ) -> Result<Option<Handle<FrameAllocation>>, Error> {
+        let base = offset & !(BLOCK_SIZE - 1);
+        let first = (offset - base) / PAGE_SIZE;
+        if pages == 0
+            || !offset.is_multiple_of(PAGE_SIZE)
+            || offset >= self.file.len()
+            || pages > BLOCK_SIZE / PAGE_SIZE - first
+            || pages > (self.file.len() - offset).div_ceil(PAGE_SIZE)
+        {
+            return Err(Error::InvalidRequest);
+        }
+        self.ensure(base)?;
+        if !self.content.borrow().blocks[&base].can_map_contiguous()? {
+            return Ok(None);
+        }
+        if writable {
+            self.file.check_writable()?;
+            if !self.shared {
+                self.file
+                    .prepare_write(offset, (pages * PAGE_SIZE).min(self.file.len() - offset))?;
+            }
+        }
+        let frames = self
+            .content
+            .borrow_mut()
+            .blocks
+            .get_mut(&base)
+            .unwrap()
+            .map_contiguous(task, first, pages, writable)?;
+        if writable && frames.is_some() {
+            self.state.borrow_mut().writable_mapped = true;
+            self.publish(false)?;
+        }
+        Ok(frames)
+    }
     fn map_page(
         &self,
         task: &'static Handle<Task>,
@@ -396,6 +572,16 @@ impl backend::File for Rc<Cached> {
         }
         let base = offset & !(BLOCK_SIZE - 1);
         self.ensure(base)?;
+        if self.content.borrow().blocks[&base].contiguous() {
+            // Byte I/O windows observe the epoch; mmap grants retain individual pages.
+            self.invalidate_windows()?;
+            self.content
+                .borrow_mut()
+                .blocks
+                .get_mut(&base)
+                .unwrap()
+                .split()?;
+        }
         let frames = self
             .content
             .borrow_mut()

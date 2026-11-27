@@ -20,6 +20,8 @@ use runtime::{
 
 const SLICE: u64 = 16 * 1024 * 1024;
 const MODERN: u64 = 256 * 1024 * 1024;
+const WINDOW: u64 = 2;
+const WINDOW_CONTIGUOUS: u64 = 2;
 
 fn main() {
     let bootstrap = process::bootstrap().unwrap();
@@ -1172,27 +1174,41 @@ fn cache_coherence(client: &fs::Client<'_>, path: &[u8]) {
 }
 
 fn cache_eviction(client: &fs::Client<'_>) {
-    let file = client.create("/var/cache-large", deadline()).unwrap();
+    let paths = ["/var/cache-large-a", "/var/cache-large-b"];
+    let files = paths.map(|path| client.create(path, deadline()).unwrap());
     let mut bytes = alloc::vec![0; 65536];
     for index in 0..20 {
         bytes.fill(index as u8 + 1);
+        let file = &files[index % 2];
+        let offset = index / 2 * bytes.len();
         assert_eq!(
-            file.write_at(index * bytes.len(), &bytes, deadline())
-                .unwrap(),
+            file.write_at(offset, &bytes, deadline()).unwrap(),
             bytes.len()
         );
+        assert_eq!(file.write_at(offset + 7, b"cached", deadline()).unwrap(), 6);
     }
-    file.fsync(deadline()).unwrap();
+    drop(files);
+    let files = paths.map(|path| client.open(path, deadline()).unwrap());
     for index in 0..20 {
+        let file = &files[index % 2];
         assert_eq!(
-            file.read_at(index * bytes.len(), &mut bytes, deadline())
+            file.read_at(index / 2 * bytes.len(), &mut bytes, deadline())
                 .unwrap(),
             bytes.len()
         );
-        assert!(bytes.iter().all(|byte| *byte == index as u8 + 1));
+        assert!(
+            bytes[..7]
+                .iter()
+                .chain(bytes[13..].iter())
+                .all(|byte| *byte == index as u8 + 1)
+        );
+        assert_eq!(&bytes[7..13], b"cached");
     }
-    drop(file);
-    client.unlink("/var/cache-large", deadline()).unwrap();
+    client.sync(deadline()).unwrap();
+    drop(files);
+    for path in paths {
+        client.unlink(path, deadline()).unwrap();
+    }
 }
 
 fn mapped_capacity(control: &fs::Control<'_>, client: &fs::Client<'_>) {
@@ -1251,13 +1267,70 @@ fn mapped_capacity(control: &fs::Control<'_>, client: &fs::Client<'_>) {
             .free_blocks,
         2
     );
+    contiguous_capacity(client);
     control.unmount(b"/var/cache-quota", deadline()).unwrap();
+}
+
+fn contiguous_capacity(client: &fs::Client<'_>) {
+    let file = client
+        .create("/var/cache-quota/window", deadline())
+        .unwrap();
+    file.write_at(0, &[0x5a; 8192], deadline()).unwrap();
+    let mut request = Message::new(WINDOW, &[0, 8192, 0]).unwrap();
+    let window = file.channel().call(&mut request, Some(deadline())).unwrap();
+    assert_eq!(window.handles().len(), 2);
+    let source = file
+        .start_mapping_source()
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
+    let page = source.map(4096, false).unwrap();
+    drop(source);
+    file.truncate(0, deadline()).unwrap();
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        0
+    );
+    assert_eq!(file.write_at(0, b"x", deadline()), Err(Error::NoSpace));
+    assert_eq!(file.size(deadline()).unwrap(), 0);
+    drop(window);
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        1
+    );
+    drop(page);
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        2
+    );
+    file.write_at(0, &[0x79; 8192], deadline()).unwrap();
+    drop(file);
+    client
+        .unlink("/var/cache-quota/window", deadline())
+        .unwrap();
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-quota", deadline())
+            .unwrap()
+            .free_blocks,
+        2
+    );
 }
 
 fn shared_windows(client: &fs::Client<'_>) {
     let file = client.create("/var/window-file", deadline()).unwrap();
     let bytes: alloc::vec::Vec<_> = (0..512 * 1024).map(|index| (index % 251) as u8).collect();
     assert_eq!(file.write_at(0, &bytes, deadline()).unwrap(), bytes.len());
+    window_grants(&file);
     let mut read = file.start_read_at(0, bytes.len()).unwrap();
     assert_eq!(read.wait(WaitMode::Until(deadline())).unwrap(), bytes);
     assert_eq!(
@@ -1311,6 +1384,29 @@ fn shared_windows(client: &fs::Client<'_>) {
     );
     drop(file);
     client.unlink("/var/window-file", deadline()).unwrap();
+}
+
+fn window_grants(file: &fs::File<'_>) {
+    for offset in [0, 4096, 65536 - 4096, 65536] {
+        let mut request = Message::new(WINDOW, &[offset, 65536, 0]).unwrap();
+        let mut response = file.channel().call(&mut request, Some(deadline())).unwrap();
+        let first = offset % 65536 / 4096;
+        let pages = 16 - first;
+        assert_eq!(response.tag, 0);
+        assert_eq!(response.words()[1], offset);
+        assert_eq!(response.words()[3..], [WINDOW_CONTIGUOUS, pages, first]);
+        assert_eq!(response.handles().len(), 2);
+        let frames = response
+            .take_handle(0)
+            .unwrap()
+            .downcast::<runtime::FrameAllocation>()
+            .unwrap();
+        let mut bytes = [0; 4096];
+        frames.read(first as usize * 4096, &mut bytes).unwrap();
+        for (index, byte) in bytes.iter().enumerate() {
+            assert_eq!(*byte, ((offset as usize + index) % 251) as u8);
+        }
+    }
 }
 
 fn sparse_windows(client: &fs::Client<'_>) {

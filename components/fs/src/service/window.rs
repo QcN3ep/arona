@@ -2,10 +2,10 @@
 
 //! File cache window grants for ordinary byte I/O.
 
-use crate::{Error, ReadAt, namespace::File, protocol};
+use crate::{Error, ReadAt, content::BLOCK_SIZE, namespace::File, protocol};
 use alloc::vec::Vec;
 use runtime::{
-    Handle, Rights, Task,
+    FrameAllocation, Handle, Rights, Task,
     ipc::{Message, ReceivedMessage},
 };
 
@@ -36,7 +36,8 @@ pub(super) fn acquire(
     } else {
         (offset - base + length.min(size - offset))
             .div_ceil(PAGE_SIZE)
-            .min(protocol::WINDOW_PAGES)
+            .min(protocol::MAX_WINDOW_PAGES)
+            .min((BLOCK_SIZE - base % BLOCK_SIZE) / PAGE_SIZE)
     };
     let rights = (if writable {
         Rights::READ_WRITE
@@ -47,14 +48,7 @@ pub(super) fn acquire(
     let huge = file.hugepage_size() as usize;
     let (kind, first) = if matches!(file, File::Archive(_)) {
         if pages != 0 {
-            let mut buffer = alloc::vec![0; pages * PAGE_SIZE];
-            file.read_exact_at(base, &mut buffer[..(size - base).min(pages * PAGE_SIZE)])?;
-            let mut allocation = task.allocate(
-                pages as u64,
-                Rights::READ_WRITE | Rights::MAP | Rights::TRANSFER,
-            )?;
-            allocation.write(0, &buffer)?;
-            frames.push(allocation);
+            frames.push(immutable(task, file, base, pages)?);
         }
         (protocol::WINDOW_IMMUTABLE, 0)
     } else if huge != 0 {
@@ -64,7 +58,16 @@ pub(super) fn acquire(
             frames.push(file.map_huge(base - base % huge)?);
         }
         (protocol::WINDOW_CONTIGUOUS, first as u64)
+    } else if pages == 0 {
+        (protocol::WINDOW_CONTIGUOUS, 0)
+    } else if let Some(block) = file.map_block(task, base, pages, writable)? {
+        frames.push(block);
+        (
+            protocol::WINDOW_CONTIGUOUS,
+            (base % BLOCK_SIZE / PAGE_SIZE) as u64,
+        )
     } else {
+        pages = pages.min(runtime::ipc::MESSAGE_HANDLES - 1);
         for page in 0..pages {
             frames.push(file.map_page(task, base + page * PAGE_SIZE, writable)?);
         }
@@ -92,4 +95,23 @@ pub(super) fn acquire(
         )?;
     }
     Ok(response)
+}
+
+fn immutable(
+    task: &Handle<Task>,
+    file: &File,
+    base: usize,
+    pages: usize,
+) -> Result<Handle<FrameAllocation>, Error> {
+    let mut buffer = alloc::vec![0; pages * PAGE_SIZE];
+    file.read_exact_at(
+        base,
+        &mut buffer[..(file.len() - base).min(pages * PAGE_SIZE)],
+    )?;
+    let mut allocation = task.allocate(
+        pages as u64,
+        Rights::READ_WRITE | Rights::MAP | Rights::TRANSFER,
+    )?;
+    allocation.write(0, &buffer)?;
+    Ok(allocation)
 }
