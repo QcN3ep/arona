@@ -724,6 +724,39 @@ impl Task {
         space.pin_user_memory(address, length, write)
     }
 
+    pub(crate) fn user_address_space(
+        &self,
+    ) -> Result<HeapArc<AddressSpace>, crate::memory::UserMemoryError> {
+        self.address_space()
+            .map_err(|_| crate::memory::UserMemoryError(MemoryError::NotMapped))
+    }
+
+    pub(crate) fn read_user(
+        &self,
+        address: usize,
+        bytes: &mut [u8],
+    ) -> Result<(), crate::memory::UserMemoryError> {
+        self.user_address_space()?.read_user(address, bytes)
+    }
+
+    pub(crate) fn write_user(
+        &self,
+        address: usize,
+        bytes: &[u8],
+    ) -> Result<(), crate::memory::UserMemoryError> {
+        self.user_address_space()?.write_user(address, bytes)
+    }
+
+    pub(crate) fn check_user_memory(
+        &self,
+        address: usize,
+        length: usize,
+        write: bool,
+    ) -> Result<(), crate::memory::UserMemoryError> {
+        self.user_address_space()?
+            .with_user_memory(address, length, write, |_| Ok(()))
+    }
+
     pub fn map_at(
         &self,
         address: usize,

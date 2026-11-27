@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+use super::address_space::UserMemory;
 use super::{FrameAccess, FrameAccessReference, FrameAllocation, MemoryError, ReferenceKind};
 use crate::hardware::mmu::PAGE_SIZE;
 use alloc::vec::Vec;
@@ -28,6 +29,17 @@ pub(crate) struct MemoryBuffer {
 }
 
 pub(crate) struct UserMemoryError(pub(crate) MemoryError);
+
+impl UserMemoryError {
+    pub(crate) fn into_memory_error(self) -> MemoryError {
+        match self.0 {
+            error @ (MemoryError::NoMemory
+            | MemoryError::ReferenceOverflow
+            | MemoryError::Mmu(_)) => error,
+            _ => MemoryError::NotMapped,
+        }
+    }
+}
 
 impl MemoryBuffer {
     pub(super) fn new(offset: usize, length: usize) -> Result<Self, MemoryError> {
@@ -108,53 +120,6 @@ impl MemoryBuffer {
         Ok(())
     }
 
-    pub(crate) fn copy_to(&self, output: &Self) -> Result<(), MemoryError> {
-        if self.length != output.length {
-            return Err(MemoryError::InvalidRequest);
-        }
-        let source = self.frames.as_slice();
-        let destination = output.frames.as_slice();
-        if source
-            .iter()
-            .any(|src| destination.iter().any(|dst| src.frame() == dst.frame()))
-        {
-            return self.copy_overlapping(output);
-        }
-        let mut done = 0;
-        while done < self.length {
-            let src_pos = self.offset + done;
-            let dst_pos = output.offset + done;
-            let src_inside = src_pos % PAGE_SIZE;
-            let dst_inside = dst_pos % PAGE_SIZE;
-            let count = (self.length - done)
-                .min(PAGE_SIZE - src_inside)
-                .min(PAGE_SIZE - dst_inside);
-            source[src_pos / PAGE_SIZE].copy_bytes(
-                src_inside,
-                &destination[dst_pos / PAGE_SIZE],
-                dst_inside,
-                count,
-            )?;
-            done += count;
-        }
-        Ok(())
-    }
-
-    fn copy_overlapping(&self, output: &Self) -> Result<(), MemoryError> {
-        if self.length <= 256 {
-            let mut scratch = [0; 256];
-            self.read(0, &mut scratch[..self.length])?;
-            return output.write(0, &scratch[..self.length]);
-        }
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(self.length)
-            .map_err(|_| MemoryError::NoMemory)?;
-        scratch.resize(self.length, 0);
-        self.read(0, &mut scratch)?;
-        output.write(0, &scratch)
-    }
-
     pub(crate) fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
         self.check(offset, bytes.len())?;
         let frames = self.frames.as_slice();
@@ -169,29 +134,41 @@ impl MemoryBuffer {
         Ok(())
     }
 
-    /// Atomically compares and exchanges one aligned 32-bit word in the buffer.
-    pub(crate) fn compare_exchange_u32(
+    /// Transfers a prevalidated user range of the same length while its mapping lock is held.
+    pub(crate) fn copy_user(
         &self,
-        offset: usize,
-        expected: u32,
-        new: u32,
-    ) -> Result<Option<u32>, MemoryError> {
-        self.check(offset, 4)?;
-        let position = self
-            .offset
-            .checked_add(offset)
-            .ok_or(MemoryError::InvalidRequest)?;
-        let index = position / PAGE_SIZE;
-        let within = position % PAGE_SIZE;
-        if within + 4 > PAGE_SIZE {
-            return Err(MemoryError::InvalidRequest);
+        user: &UserMemory<'_>,
+        to_buffer: bool,
+    ) -> Result<(), MemoryError> {
+        let transfer = |offset, scratch: &mut [u8]| {
+            if to_buffer {
+                user.read(offset, scratch)?;
+                self.write(offset, scratch)
+            } else {
+                self.read(offset, scratch)?;
+                user.write(offset, scratch)
+            }
+        };
+        if self.length > 256 {
+            for frame in self.frames.as_slice() {
+                if user.contains_frame(frame.frame())? {
+                    let mut scratch = Vec::new();
+                    scratch
+                        .try_reserve_exact(self.length)
+                        .map_err(|_| MemoryError::NoMemory)?;
+                    scratch.resize(self.length, 0);
+                    return transfer(0, &mut scratch);
+                }
+            }
         }
-        let frame = self
-            .frames
-            .as_slice()
-            .get(index)
-            .ok_or(MemoryError::InvalidRequest)?;
-        frame.compare_exchange_u32(within, expected, new)
+        let mut scratch = [0; 256];
+        let mut done = 0;
+        while done < self.length {
+            let count = (self.length - done).min(scratch.len());
+            transfer(done, &mut scratch[..count])?;
+            done += count;
+        }
+        Ok(())
     }
 
     fn check(&self, offset: usize, length: usize) -> Result<(), MemoryError> {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+use alloc::vec::Vec;
 use core::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
@@ -8,7 +9,7 @@ use spin::Mutex;
 
 use super::{
     Frame, FrameAccess, FrameAllocation, FrameAllocationReference, HUGE_PAGE_FRAMES,
-    HUGE_PAGE_SIZE, MemoryError, PhysRange, ReferenceKind, VirtRange,
+    HUGE_PAGE_SIZE, MemoryError, PhysRange, ReferenceKind, UserMemoryError, VirtRange,
     direct_map::{DirectMap, DirectMapLayout},
     frame_allocator::FrameAllocator,
     manager,
@@ -20,6 +21,7 @@ use super::{
 };
 use crate::hardware::{
     self,
+    cpu::InterruptGuard,
     execution::{ExecutionError, UserEntry},
     mmu::{
         MemoryType, MmuError, PAGE_SIZE, PageAttributes, PageMapping, PagePermissions,
@@ -50,6 +52,14 @@ pub fn allocated_address_spaces() -> usize {
 struct AddressSpaceState {
     mappings: MappingIndex,
     generation: u64,
+}
+
+/// A validated user range borrowed while its address-space lock is held.
+pub(crate) struct UserMemory<'a> {
+    space: &'a AddressSpace,
+    state: &'a AddressSpaceState,
+    range: VirtRange,
+    write: bool,
 }
 
 impl AddressSpace {
@@ -977,6 +987,67 @@ impl AddressSpace {
         Ok(Some(info))
     }
 
+    pub(crate) fn read_user(
+        &self,
+        address: usize,
+        bytes: &mut [u8],
+    ) -> Result<(), UserMemoryError> {
+        self.with_user_memory(address, bytes.len(), false, |memory| memory.read(0, bytes))
+    }
+
+    pub(crate) fn write_user(&self, address: usize, bytes: &[u8]) -> Result<(), UserMemoryError> {
+        self.with_user_memory(address, bytes.len(), true, |memory| memory.write(0, bytes))
+    }
+
+    /// Validates the entire range before invoking a nonblocking operation under its mapping lock.
+    /// The operation must not acquire another user address-space lock or switch contexts.
+    pub(crate) fn with_user_memory<R>(
+        &self,
+        address: usize,
+        length: usize,
+        write: bool,
+        operation: impl FnOnce(&UserMemory<'_>) -> Result<R, MemoryError>,
+    ) -> Result<R, UserMemoryError> {
+        let _interrupts = InterruptGuard::new();
+        let state = self.state.lock();
+        let memory =
+            UserMemory::new(self, &state, address, length, write).map_err(UserMemoryError)?;
+        memory.validate().map_err(UserMemoryError)?;
+        operation(&memory).map_err(UserMemoryError)
+    }
+
+    /// Copies a complete user range, preserving the source when physical frames overlap.
+    pub(crate) fn copy_user(
+        &self,
+        address: usize,
+        output: &Self,
+        output_address: usize,
+        length: usize,
+    ) -> Result<(), UserMemoryError> {
+        let _interrupts = InterruptGuard::new();
+        let copy = |source_state: &AddressSpaceState, output_state: &AddressSpaceState| {
+            let source = UserMemory::new(self, source_state, address, length, false)?;
+            let destination = UserMemory::new(output, output_state, output_address, length, true)?;
+            let source_physical = source.validate()?;
+            let destination_physical = destination.validate()?;
+            source.copy_to(&destination, source_physical.overlaps(destination_physical))
+        };
+        // The same space needs one guard; distinct spaces always use address order.
+        let result = if core::ptr::eq(self, output) {
+            let state = self.state.lock();
+            copy(&state, &state)
+        } else if core::ptr::from_ref(self).addr() < core::ptr::from_ref(output).addr() {
+            let source_state = self.state.lock();
+            let output_state = output.state.lock();
+            copy(&source_state, &output_state)
+        } else {
+            let output_state = output.state.lock();
+            let source_state = self.state.lock();
+            copy(&source_state, &output_state)
+        };
+        result.map_err(UserMemoryError)
+    }
+
     pub(crate) fn pin_user_memory(
         &self,
         address: usize,
@@ -1227,6 +1298,223 @@ impl AddressSpace {
         }
         super::paging::validate_address(range.start, true)?;
         super::paging::validate_address(range.end - 1, false)
+    }
+}
+
+impl<'a> UserMemory<'a> {
+    fn new(
+        space: &'a AddressSpace,
+        state: &'a AddressSpaceState,
+        address: usize,
+        length: usize,
+        write: bool,
+    ) -> Result<Self, MemoryError> {
+        let range = if length == 0 {
+            VirtRange { start: 0, end: 0 }
+        } else {
+            let end = address
+                .checked_add(length)
+                .ok_or(MemoryError::InvalidRequest)?;
+            if !space.table.is_user() || address < space.bounds.start || end > space.bounds.end {
+                return Err(MemoryError::InvalidRequest);
+            }
+            VirtRange {
+                start: address,
+                end,
+            }
+        };
+        Ok(Self {
+            space,
+            state,
+            range,
+            write,
+        })
+    }
+
+    fn validate(&self) -> Result<PhysRange, MemoryError> {
+        let mut physical = PhysRange {
+            start: u64::MAX,
+            end: 0,
+        };
+        for page in (self.range.start & !(PAGE_SIZE - 1)..self.range.end).step_by(PAGE_SIZE) {
+            let (frame, _) = self.page(page)?;
+            physical.start = physical.start.min(frame.address());
+            physical.end = physical.end.max(frame.address() + PAGE_SIZE as u64);
+        }
+        Ok(physical)
+    }
+
+    fn page(&self, address: usize) -> Result<(Frame, usize), MemoryError> {
+        let page = address & !(PAGE_SIZE - 1);
+        let record = self
+            .state
+            .mappings
+            .get(page)
+            .ok_or(MemoryError::NotMapped)?;
+        if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
+            return Err(MemoryError::InvalidRequest);
+        }
+        let mapping = self
+            .space
+            .table
+            .query(page)?
+            .ok_or(MemoryError::NotMapped)?;
+        let permissions = mapping.attributes.permissions;
+        if !mapping.attributes.user_accessible
+            || mapping.attributes.memory_type != MemoryType::Normal
+            || self.write && !permissions.writable()
+            || !self.write
+                && matches!(
+                    permissions,
+                    PagePermissions::NoAccess | PagePermissions::ExecuteOnly
+                )
+        {
+            return Err(MemoryError::AccessConflict);
+        }
+        let frame = Frame::new(mapping.physical_address + (page - record.range.start) as u64)
+            .ok_or(MemoryError::InvalidFrame)?;
+        let mapped = manager()
+            .direct_map
+            .active_address(frame)
+            .ok_or(MemoryError::NotInitialized)?;
+        Ok((frame, mapped))
+    }
+
+    fn check(&self, offset: usize, length: usize) -> Result<(), MemoryError> {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > self.range.end - self.range.start)
+        {
+            return Err(MemoryError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(&self, offset: usize, bytes: &mut [u8]) -> Result<(), MemoryError> {
+        self.check(offset, bytes.len())?;
+        let mut done = 0;
+        while done < bytes.len() {
+            let position = self.range.start + offset + done;
+            let (_, mapped) = self.page(position)?;
+            let inside = position % PAGE_SIZE;
+            let count = (bytes.len() - done).min(PAGE_SIZE - inside);
+            // SAFETY: The address-space lock retains the validated normal-memory mapping and its readable frame reference; the kernel output is disjoint.
+            hardware::mmu().read_mapped_bytes(mapped, inside, &mut bytes[done..done + count])?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.check(offset, bytes.len())?;
+        if !self.write {
+            return Err(MemoryError::AccessConflict);
+        }
+        let mut done = 0;
+        while done < bytes.len() {
+            let position = self.range.start + offset + done;
+            let (frame, mapped) = self.page(position)?;
+            let inside = position % PAGE_SIZE;
+            let count = (bytes.len() - done).min(PAGE_SIZE - inside);
+            // SAFETY: The lock retains the validated writable mapping, keeping the direct-map page writable; the kernel input is disjoint.
+            hardware::mmu().write_mapped_bytes(mapped, inside, &bytes[done..done + count])?;
+            Self::synchronize(frame)?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    fn synchronize(frame: Frame) -> Result<(), MemoryError> {
+        if manager().allocator().lock().has_executors(frame) {
+            hardware::mmu().synchronize_frame(frame)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compare_exchange_u32(
+        &self,
+        expected: u32,
+        new: u32,
+    ) -> Result<Option<u32>, MemoryError> {
+        self.check(0, 4)?;
+        if !self.write || !self.range.start.is_multiple_of(4) {
+            return Err(MemoryError::InvalidRequest);
+        }
+        let (frame, mapped) = self.page(self.range.start)?;
+        // SAFETY: The lock retains writable normal memory, the word is aligned and lies within one page, and the architecture serializes memory accesses.
+        let previous = hardware::mmu().compare_exchange_u32(
+            mapped,
+            self.range.start % PAGE_SIZE,
+            expected,
+            new,
+        )?;
+        if previous.is_some() {
+            Self::synchronize(frame)?;
+        }
+        Ok(previous)
+    }
+
+    fn overlaps(&self, output: &Self) -> Result<bool, MemoryError> {
+        for source in (self.range.start & !(PAGE_SIZE - 1)..self.range.end).step_by(PAGE_SIZE) {
+            let (frame, _) = self.page(source)?;
+            for destination in
+                (output.range.start & !(PAGE_SIZE - 1)..output.range.end).step_by(PAGE_SIZE)
+            {
+                if frame == output.page(destination)?.0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn contains_frame(&self, frame: Frame) -> Result<bool, MemoryError> {
+        for page in (self.range.start & !(PAGE_SIZE - 1)..self.range.end).step_by(PAGE_SIZE) {
+            if self.page(page)?.0 == frame {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn copy_to(&self, output: &Self, may_overlap: bool) -> Result<(), MemoryError> {
+        let length = self.range.end - self.range.start;
+        if length <= 256 {
+            let mut scratch = [0; 256];
+            self.read(0, &mut scratch[..length])?;
+            return output.write(0, &scratch[..length]);
+        }
+        if may_overlap && self.overlaps(output)? {
+            // Virtual ranges, including ranges in different tasks, can alias frames in any order.
+            let mut scratch = Vec::new();
+            scratch
+                .try_reserve_exact(length)
+                .map_err(|_| MemoryError::NoMemory)?;
+            scratch.resize(length, 0);
+            self.read(0, &mut scratch)?;
+            return output.write(0, &scratch);
+        }
+        let mut done = 0;
+        while done < length {
+            let source = self.range.start + done;
+            let destination = output.range.start + done;
+            let (_, source_mapped) = self.page(source)?;
+            let (frame, destination_mapped) = output.page(destination)?;
+            let count = (length - done)
+                .min(PAGE_SIZE - source % PAGE_SIZE)
+                .min(PAGE_SIZE - destination % PAGE_SIZE);
+            // SAFETY: Both locks retain the validated mappings and access permissions; distinct direct-map pages cannot alias physical frames.
+            hardware::mmu().copy_mapped_bytes(
+                source_mapped,
+                source % PAGE_SIZE,
+                destination_mapped,
+                destination % PAGE_SIZE,
+                count,
+            )?;
+            Self::synchronize(frame)?;
+            done += count;
+        }
+        Ok(())
     }
 }
 

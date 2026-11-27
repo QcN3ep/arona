@@ -97,14 +97,13 @@ fn copy_task_memory(
         return Err(Error::Denied.into());
     }
     let length = usize::try_from(args[2]).map_err(|_| Error::InvalidArgument)?;
-    let remote = target.pin_user_memory(args[0] as usize, length, write)?;
-    let local = caller.pin_user_memory(args[1] as usize, length, !write)?;
-    let result = if write {
-        local.copy_to(&remote)
+    let remote = target.user_address_space()?;
+    let local = caller.user_address_space()?;
+    if write {
+        local.copy_user(args[1] as usize, &remote, args[0] as usize, length)?;
     } else {
-        remote.copy_to(&local)
-    };
-    result.map_err(mm::UserMemoryError)?;
+        remote.copy_user(args[0] as usize, &local, args[1] as usize, length)?;
+    }
     Ok([args[2], 0])
 }
 
@@ -118,10 +117,12 @@ fn atomic_compare_exchange(
     }
     let expected = u32::try_from(args[1]).map_err(|_| Error::InvalidArgument)?;
     let desired = u32::try_from(args[2]).map_err(|_| Error::InvalidArgument)?;
-    let remote = target.pin_user_memory(args[0] as usize, 4, true)?;
-    let old = remote
-        .compare_exchange_u32(0, expected, desired)
-        .map_err(mm::UserMemoryError)?;
+    let old =
+        target
+            .user_address_space()?
+            .with_user_memory(args[0] as usize, 4, true, |memory| {
+                memory.compare_exchange_u32(expected, desired)
+            })?;
     Ok([
         u64::from(old.unwrap_or(expected)),
         u64::from(old.is_some() as u8),
@@ -209,12 +210,12 @@ pub(super) fn frames(
     args: [u64; 5],
 ) -> Result<[u64; 2], CallError> {
     let write = method == memory::WRITE;
-    let user = caller.pin_user_memory(args[1] as usize, args[2] as usize, !write)?;
+    let space = caller.user_address_space()?;
+    let length = args[2] as usize;
+    caller.check_user_memory(args[1] as usize, length, !write)?;
     let data = MemoryBuffer::allocation(allocation, args[0] as usize, args[2] as usize, write)?;
-    if write {
-        user.copy_to(&data)?;
-    } else {
-        data.copy_to(&user)?;
-    }
+    space.with_user_memory(args[1] as usize, length, !write, |user| {
+        data.copy_user(user, write)
+    })?;
     Ok([args[2], 0])
 }

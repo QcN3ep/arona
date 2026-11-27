@@ -54,9 +54,9 @@ pub(super) fn invoke(
 ) -> Result<Return, CallError> {
     match method {
         method::trap_port::RECEIVE => {
-            let output = caller.pin_user_memory(args[0] as usize, TrapFrame::SIZE, true)?;
+            caller.check_user_memory(args[0] as usize, TrapFrame::SIZE, true)?;
             let delivery = port.receive(super::ipc::mode(args[1]))?;
-            output.write(0, &delivery.frame().encode())?;
+            caller.write_user(args[0] as usize, &delivery.frame().encode())?;
             delivery.commit();
             Ok(Return::success([TrapFrame::SIZE as u64, 0]))
         }
@@ -91,7 +91,7 @@ fn resume_wait(
     port: &TrapPortReference,
     args: [u64; 5],
 ) -> Result<Return, CallError> {
-    let output = caller.pin_user_memory(args[2] as usize, TrapFrame::SIZE, true)?;
+    caller.check_user_memory(args[2] as usize, TrapFrame::SIZE, true)?;
     if args[1] != 0 {
         resume_general(caller, port, args[0], args[1])?;
     } else {
@@ -99,8 +99,8 @@ fn resume_wait(
     }
     match port.receive(super::ipc::mode(args[3])) {
         Ok(delivery) => {
-            if let Err(error) = output.write(0, &delivery.frame().encode()) {
-                let failure = CallError::from(crate::memory::UserMemoryError(error));
+            if let Err(error) = caller.write_user(args[2] as usize, &delivery.frame().encode()) {
+                let failure = CallError::from(error);
                 return Ok(Return::failure(failure.code, [0, 1]));
             }
             delivery.commit();
@@ -120,9 +120,7 @@ fn resume_general(
     address: u64,
 ) -> Result<(), CallError> {
     let mut bytes = [0; General::SIZE];
-    caller
-        .pin_user_memory(address as usize, General::SIZE, false)?
-        .read(0, &mut bytes)?;
+    caller.read_user(address as usize, &mut bytes)?;
     port.resume_registers(
         token,
         &[Write {

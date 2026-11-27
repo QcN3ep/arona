@@ -6,7 +6,7 @@ use crate::{
         Channel, Event, MESSAGE_HANDLES, Message, Port, PortReference, ReceivedMessage, Timer,
         WaitItem, WaitMode,
     },
-    memory::MemoryBuffer,
+    memory::AddressSpace,
     task::{Object, ObjectReference, Task, TaskError, TaskState, TransferRequest},
 };
 use abi::{Error, Handle, ObjectType, Return, Rights, method};
@@ -95,10 +95,10 @@ pub(super) fn invoke(
         },
         ObjectReference::Call(pending) => match method {
             method::call::RECEIVE => {
-                let output =
-                    caller.pin_user_memory(args[0] as usize, abi::ipc::Message::SIZE, true)?;
+                caller.check_user_memory(args[0] as usize, abi::ipc::Message::SIZE, true)?;
+                let output = caller.user_address_space()?;
                 caller.receive_call_deliver(&pending, |response, entries| {
-                    write_message(&output, response, |index| {
+                    write_message(&output, args[0] as usize, response, |index| {
                         Ok((entries[index].object.kind(), entries[index].rights))
                     })
                 })?;
@@ -134,9 +134,8 @@ fn read_message(
     caller: &Task,
     address: u64,
 ) -> Result<(Message, ArrayVec<TransferRequest, MESSAGE_HANDLES>), CallError> {
-    let input = caller.pin_user_memory(address as usize, abi::ipc::Message::SIZE, false)?;
     let mut bytes = [0; abi::ipc::Message::SIZE];
-    input.read(0, &mut bytes)?;
+    caller.read_user(address as usize, &mut bytes)?;
     let wire = abi::ipc::Message::decode(&bytes)?;
     if wire.has_reply {
         return Err(Error::InvalidArgument.into());
@@ -161,13 +160,14 @@ fn receive(caller: &Task, handle: Handle, args: [u64; 5]) -> Result<Return, Call
     if args[1] > MESSAGE_HANDLES as u64 {
         return Err(Error::InvalidArgument.into());
     }
-    let output = caller.pin_user_memory(args[0] as usize, abi::ipc::Message::SIZE, true)?;
+    caller.check_user_memory(args[0] as usize, abi::ipc::Message::SIZE, true)?;
+    let output = caller.user_address_space()?;
     caller.receive_deliver(
         handle,
         args[1] as usize,
         mode(args[2]),
         |response, entries| {
-            write_message(&output, response, |index| {
+            write_message(&output, args[0] as usize, response, |index| {
                 Ok((entries[index].object.kind(), entries[index].rights))
             })
         },
@@ -176,7 +176,8 @@ fn receive(caller: &Task, handle: Handle, args: [u64; 5]) -> Result<Return, Call
 }
 fn request(caller: &Task, handle: Handle, args: [u64; 5]) -> Result<Return, CallError> {
     let (message, transfers) = read_message(caller, args[0])?;
-    let output = caller.pin_user_memory(args[1] as usize, abi::ipc::Message::SIZE, true)?;
+    caller.check_user_memory(args[1] as usize, abi::ipc::Message::SIZE, true)?;
+    let output = caller.user_address_space()?;
     let mut committed = false;
     let result = caller.call_deliver(
         handle,
@@ -185,7 +186,7 @@ fn request(caller: &Task, handle: Handle, args: [u64; 5]) -> Result<Return, Call
         (args[2] != u64::MAX).then_some(args[2]),
         &mut committed,
         |response, entries| {
-            write_message(&output, response, |index| {
+            write_message(&output, args[1] as usize, response, |index| {
                 Ok((entries[index].object.kind(), entries[index].rights))
             })
         },
@@ -199,7 +200,8 @@ fn request(caller: &Task, handle: Handle, args: [u64; 5]) -> Result<Return, Call
     })
 }
 fn write_message(
-    output: &MemoryBuffer,
+    output: &AddressSpace,
+    address: usize,
     response: &ReceivedMessage,
     mut descriptor: impl FnMut(usize) -> Result<(ObjectType, Rights), TaskError>,
 ) -> Result<(), TaskError> {
@@ -224,7 +226,9 @@ fn write_message(
     let bytes = wire
         .encode()
         .map_err(|_| crate::ipc::ChannelError::InvalidMessage)?;
-    Ok(output.write(0, &bytes)?)
+    Ok(output
+        .write_user(address, &bytes)
+        .map_err(crate::memory::UserMemoryError::into_memory_error)?)
 }
 pub(super) fn mode(deadline: u64) -> WaitMode {
     match deadline {
@@ -239,33 +243,27 @@ fn port_wait(caller: &Task, port: &PortReference, args: [u64; 5]) -> Result<Retu
     if capacity == 0 || capacity > crate::ipc::MAX_PORT_PACKETS {
         return Err(Error::InvalidArgument.into());
     }
-    let output = caller.pin_user_memory(
+    caller.check_user_memory(
         args[0] as usize,
         capacity * abi::ipc::PortPacket::SIZE,
         true,
     )?;
-    let mut batch = [abi::ipc::PortPacket::default(); 32];
-    let first = batch.len().min(capacity);
-    let mut written = port.wait_with(&mut batch[..first], mode(args[2]))?;
-    for (index, packet) in batch[..written].iter().enumerate() {
-        output.write(index * abi::ipc::PortPacket::SIZE, &packet.encode())?;
-    }
-    while written < capacity {
-        let next = batch.len().min(capacity - written);
-        let Ok(count) = port.wait_with(&mut batch[..next], WaitMode::NonBlocking) else {
-            break;
-        };
-        for (index, packet) in batch[..count].iter().enumerate() {
-            output.write(
-                (written + index) * abi::ipc::PortPacket::SIZE,
-                &packet.encode(),
-            )?;
-        }
-        written += count;
-        if count < next {
-            break;
-        }
-    }
+    let space = caller.user_address_space()?;
+    let written = port.wait_deliver(capacity, mode(args[2]), |first, second| {
+        space
+            .with_user_memory(
+                args[0] as usize,
+                capacity * abi::ipc::PortPacket::SIZE,
+                true,
+                |output| {
+                    for (index, packet) in first.iter().chain(second).enumerate() {
+                        output.write(index * abi::ipc::PortPacket::SIZE, &packet.encode())?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|error| crate::ipc::PortError::Memory(error.into_memory_error()))
+    })?;
     Ok(Return::success([written as u64, 0]))
 }
 
@@ -296,10 +294,12 @@ pub(super) fn wait_many(caller: &Task, args: [u64; 5]) -> Result<[u64; 2], CallE
     let length = count
         .checked_mul(abi::ipc::WaitItem::SIZE)
         .ok_or(Error::InvalidArgument)?;
-    let input = caller.pin_user_memory(args[0] as usize, length, false)?;
+    caller.check_user_memory(args[0] as usize, length, false)?;
     let read = move |index| {
         let mut bytes = [0; abi::ipc::WaitItem::SIZE];
-        input.read(index * bytes.len(), &mut bytes)?;
+        caller
+            .read_user(args[0] as usize + index * bytes.len(), &mut bytes)
+            .map_err(crate::memory::UserMemoryError::into_memory_error)?;
         let wire = abi::ipc::WaitItem::decode(&bytes);
         Ok(WaitItem {
             handle: wire.handle,

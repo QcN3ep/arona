@@ -319,12 +319,25 @@ impl PortReference {
         output: &mut [PortPacket],
         mode: WaitMode,
     ) -> Result<usize, PortError> {
-        if output.is_empty() {
+        self.wait_deliver(output.len(), mode, |first, second| {
+            output[..first.len()].copy_from_slice(first);
+            output[first.len()..first.len() + second.len()].copy_from_slice(second);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn wait_deliver(
+        &self,
+        capacity: usize,
+        mode: WaitMode,
+        mut deliver: impl FnMut(&[PortPacket], &[PortPacket]) -> Result<(), PortError>,
+    ) -> Result<usize, PortError> {
+        if capacity == 0 {
             return Err(PortError::InvalidArgument);
         }
         self.drain_detached();
         loop {
-            if let Some(count) = self.try_dequeue(output)? {
+            if let Some(count) = self.try_dequeue(capacity, &mut deliver)? {
                 self.drain_detached();
                 return Ok(count);
             }
@@ -361,7 +374,11 @@ impl PortReference {
         }
     }
 
-    fn try_dequeue(&self, output: &mut [PortPacket]) -> Result<Option<usize>, PortError> {
+    fn try_dequeue(
+        &self,
+        capacity: usize,
+        deliver: &mut impl FnMut(&[PortPacket], &[PortPacket]) -> Result<(), PortError>,
+    ) -> Result<Option<usize>, PortError> {
         let _interrupts = InterruptGuard::new();
         let (count, more) = {
             let mut state = self.0.lock();
@@ -371,13 +388,15 @@ impl PortReference {
                 }
                 return Ok(None);
             }
-            let count = output.len().min(state.queue.len());
-            for slot in &mut output[..count] {
+            let count = capacity.min(state.queue.len());
+            let (first, second) = state.queue.as_slices();
+            let first = &first[..first.len().min(count)];
+            deliver(first, &second[..count - first.len()])?;
+            for _ in 0..count {
                 let packet = state.queue.pop_front().unwrap();
                 if !state.has_binding(packet.key) {
                     state.reserved_keys -= 1;
                 }
-                *slot = packet;
             }
             (count, !state.queue.is_empty())
         };

@@ -305,51 +305,6 @@ impl FrameAccessReference {
         self.synchronize_written_code()
     }
 
-    pub(crate) fn copy_bytes(
-        &self,
-        offset: usize,
-        output: &Self,
-        output_offset: usize,
-        length: usize,
-    ) -> Result<(), MemoryError> {
-        if !output.access.writable() {
-            return Err(MemoryError::AccessConflict);
-        }
-        if let (Some(source), Some(destination)) =
-            (self.virtual_address(), output.virtual_address())
-        {
-            // SAFETY: `DirectMap::active_address` assigns a unique normal-memory page per physical frame, and `output.access.writable()` retains write permission.
-            hardware::mmu().copy_mapped_bytes(
-                source,
-                offset,
-                destination,
-                output_offset,
-                length,
-            )?;
-            return output.synchronize_written_code();
-        }
-        let mut chunk = [0; 256];
-        if self.frame == output.frame && output_offset > offset {
-            let mut remaining = length;
-            while remaining > 0 {
-                let count = remaining.min(chunk.len());
-                let pos = remaining - count;
-                self.read_bytes(offset + pos, &mut chunk[..count])?;
-                output.write_bytes(output_offset + pos, &chunk[..count])?;
-                remaining = pos;
-            }
-            return Ok(());
-        }
-        let mut done = 0;
-        while done < length {
-            let count = (length - done).min(chunk.len());
-            self.read_bytes(offset + done, &mut chunk[..count])?;
-            output.write_bytes(output_offset + done, &chunk[..count])?;
-            done += count;
-        }
-        Ok(())
-    }
-
     /// Atomically compares and exchanges one aligned 32-bit word in this frame.
     ///
     /// The operation needs the direct map, so it reports `InvalidRequest` when
