@@ -111,6 +111,10 @@ pub trait File: crate::ReadAt {
         None
     }
 
+    fn window_epoch(&self) -> u64 {
+        0
+    }
+
     fn mapping_state(
         &self,
         _task: &'static runtime::Handle<runtime::Task>,

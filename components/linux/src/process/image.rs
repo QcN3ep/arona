@@ -204,7 +204,7 @@ impl<'a> Executable<'a> {
         match &self.stage {
             Stage::Open(request) => Some(request.call()),
             Stage::Check { pending, .. } => Some(pending.call()),
-            Stage::Read(read) => Some(read.pending.call()),
+            Stage::Read(read) => read.pending.call(),
             Stage::Entropy { request, .. } => Some(request.call()),
             Stage::Ready(_) => None,
         }
@@ -215,86 +215,92 @@ impl<'a> Executable<'a> {
         services: &Services<'_>,
         cache: &RefCell<ExecutableCache>,
     ) -> Result<Option<Loaded>, Error> {
-        match &mut self.stage {
-            Stage::Open(request) => {
-                if let Some(node) = completed(request.try_complete())? {
-                    let fs::client::OpenedNode::File(file) = node else {
-                        return Err(Error::PermissionDenied);
-                    };
-                    let pending = file.start_metadata()?;
-                    self.stage = Stage::Check {
-                        file: Some(file),
-                        pending,
-                    };
+        loop {
+            match &mut self.stage {
+                Stage::Open(request) => {
+                    if let Some(node) = completed(request.try_complete())? {
+                        let fs::client::OpenedNode::File(file) = node else {
+                            return Err(Error::PermissionDenied);
+                        };
+                        let pending = file.start_metadata()?;
+                        self.stage = Stage::Check {
+                            file: Some(file),
+                            pending,
+                        };
+                    }
                 }
+                Stage::Check { file, pending } => {
+                    if let Some(metadata) = completed(pending.try_complete())? {
+                        if metadata.mode & 0o111 == 0 {
+                            return Err(Error::PermissionDenied);
+                        }
+                        let file = file.take().unwrap();
+                        let revision = file.content_revision();
+                        let key = (revision != 0 && file.len() as u64 == metadata.size).then_some(
+                            ImageKey {
+                                device: metadata.device,
+                                inode: metadata.inode,
+                                size: metadata.size,
+                                revision,
+                            },
+                        );
+                        if let Some(key) = key
+                            && let Some(bytes) = cache.borrow_mut().get_bytes(key)
+                        {
+                            drop(file);
+                            self.stage = finish_bytes(bytes, Some(key), self.random, services)?;
+                        } else {
+                            self.stage = Stage::Read(Reading::new(file, key)?);
+                        }
+                    }
+                }
+                Stage::Read(read) => {
+                    if read.poll()? {
+                        let bytes: Rc<[u8]> = core::mem::take(&mut read.bytes).into();
+                        let key = read.key.filter(|key| bytes.len() as u64 == key.size);
+                        if let Some(key) = key {
+                            cache.borrow_mut().insert_bytes(key, Rc::clone(&bytes));
+                        }
+                        self.stage = finish_bytes(bytes, key, self.random, services)?;
+                    }
+                }
+                Stage::Entropy {
+                    bytes,
+                    key,
+                    request,
+                    random,
+                } => match request.try_complete() {
+                    Ok(data) => {
+                        random.extend_from_slice(&data);
+                        if random.len() == 16 {
+                            self.stage = Stage::Ready(Some(Loaded {
+                                bytes: Rc::clone(bytes),
+                                key: *key,
+                                random: Some(random.as_slice().try_into().unwrap()),
+                            }));
+                        } else {
+                            *request = services
+                                .entropy
+                                .as_ref()
+                                .unwrap()
+                                .start_read(16 - random.len())?;
+                        }
+                    }
+                    Err(devmgr::Error::Runtime(runtime::Error::Kernel(
+                        runtime::KernelError::WouldBlock,
+                    ))) => {}
+                    Err(error) => return Err(error.into()),
+                },
+                Stage::Ready(_) => {}
             }
-            Stage::Check { file, pending } => {
-                if let Some(metadata) = completed(pending.try_complete())? {
-                    if metadata.mode & 0o111 == 0 {
-                        return Err(Error::PermissionDenied);
-                    }
-                    let file = file.take().unwrap();
-                    let revision = file.content_revision();
-                    let key =
-                        (revision != 0 && file.len() as u64 == metadata.size).then_some(ImageKey {
-                            device: metadata.device,
-                            inode: metadata.inode,
-                            size: metadata.size,
-                            revision,
-                        });
-                    if let Some(key) = key
-                        && let Some(bytes) = cache.borrow_mut().get_bytes(key)
-                    {
-                        drop(file);
-                        self.stage = finish_bytes(bytes, Some(key), self.random, services)?;
-                    } else {
-                        self.stage = Stage::Read(Reading::new(file, key)?);
-                    }
-                }
+            if let Stage::Ready(loaded) = &mut self.stage {
+                return Ok(loaded.take());
             }
-            Stage::Read(read) => {
-                if read.poll()? {
-                    let bytes: Rc<[u8]> = core::mem::take(&mut read.bytes).into();
-                    let key = read.key.filter(|key| bytes.len() as u64 == key.size);
-                    if let Some(key) = key {
-                        cache.borrow_mut().insert_bytes(key, Rc::clone(&bytes));
-                    }
-                    self.stage = finish_bytes(bytes, key, self.random, services)?;
-                }
+            if matches!(&self.stage, Stage::Read(read) if read.pending.call().is_none()) {
+                continue;
             }
-            Stage::Entropy {
-                bytes,
-                key,
-                request,
-                random,
-            } => match request.try_complete() {
-                Ok(data) => {
-                    random.extend_from_slice(&data);
-                    if random.len() == 16 {
-                        self.stage = Stage::Ready(Some(Loaded {
-                            bytes: Rc::clone(bytes),
-                            key: *key,
-                            random: Some(random.as_slice().try_into().unwrap()),
-                        }));
-                    } else {
-                        *request = services
-                            .entropy
-                            .as_ref()
-                            .unwrap()
-                            .start_read(16 - random.len())?;
-                    }
-                }
-                Err(devmgr::Error::Runtime(runtime::Error::Kernel(
-                    runtime::KernelError::WouldBlock,
-                ))) => {}
-                Err(error) => return Err(error.into()),
-            },
-            Stage::Ready(_) => {}
+            return Ok(None);
         }
-        if let Stage::Ready(loaded) = &mut self.stage {
-            return Ok(loaded.take());
-        }
-        Ok(None)
     }
 }
 
@@ -419,6 +425,9 @@ impl<'a> Reading<'a> {
             return Err(Error::InvalidExecutable);
         }
         self.bytes.extend_from_slice(&chunk);
+        if self.bytes.len() > self.file.len() {
+            return Err(Error::InvalidExecutable);
+        }
         if self.bytes.len() == self.file.len() {
             return Ok(true);
         }

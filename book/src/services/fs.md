@@ -14,7 +14,7 @@ Both paths return a File session, and clients read and write through the same IP
 | Interface | Operations |
 |---|---|
 | Client | open file or directory, create, query metadata, make directory, delete, rename, hard link and symbolic link |
-| File | read/write by offset, append, truncate, size, metadata, attribute modification, fsync, page size, page mapping and mapping state |
+| File | shared data windows, write by offset, append, truncate, size, metadata, attribute modification, fsync, page size, page mapping and mapping state |
 | Directory | metadata, attributes, directory entry reading, and directory anchor for relative path operations |
 | Control | connect client, mount ext4, FAT32, tmpfs, or hugetlbfs, unmount |
 | MountControl | mount and unmount client-owned tmpfs and hugetlbfs volumes |
@@ -87,6 +87,16 @@ The file service caches regular file contents in 64 KiB blocks. Ordinary I/O and
 Ordinary writes reserve backing space before accepting cached data. The service writes dirty disk-backed blocks at synchronization, cache eviction, and final release. Writable mapped blocks are included in every synchronization because user stores do not report dirty pages. Failed writeback retains the dirty content and is reported by explicit synchronization.
 Mappings keep their file session alive. Truncation removes discarded cache blocks, zeroes the retained tail, and publishes a new mapping generation. Extension zeroes newly exposed bytes. Retained mappings continue to share the retained file content.
 Startup mounts provide tmpfs at `/dev/shm` and hugetlbfs at `/dev/hugepages`.
+
+## Shared Data Windows
+
+File clients keep a bounded cache of mapped file pages. A window request grants up to seven data pages and the file's read-only status page. Huge page files grant a range within one allocation; immutable archive files grant a read-only snapshot. The status page publishes length and window invalidation state.
+
+Reads and overwrites inside retained windows copy memory locally. Missing windows require a file-service request. File growth and append use service requests to reserve storage and serialize length changes. Blocks that grant write access participate in every synchronization because individual stores do not report dirty pages. Writable grants reserve disk backing for their pages before they are delivered.
+
+Truncation and attribute changes invalidate client windows. Clients release invalidated mappings when checking file state and acquire fresh grants for subsequent access. Native mapping capabilities already granted remain valid for their original frames; removed pages stay allocated and, on tmpfs, charged until those references are released.
+
+Asynchronous reads and writes expose an optional Call handle. An operation that completes from a retained window has no handle to wait on and is retrieved directly. A pending window request retains its file channel until completion or cancellation. Large reads acquire and copy bounded windows in sequence.
 
 ## Block Device Access
 

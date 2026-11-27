@@ -3,6 +3,7 @@
 //! Mount management, file sessions, and request dispatch.
 
 mod path;
+mod window;
 
 use crate::{
     Error, Metadata, ReadAt,
@@ -665,7 +666,7 @@ fn file_request(
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
     match (request.tag, request.words()) {
-        (protocol::READ, _) => read(file, request),
+        (protocol::WINDOW, _) => window::acquire(task, file, request),
         (protocol::WRITE | protocol::APPEND, [offset, length]) if request.handles().len() == 1 => {
             let offset = usize::try_from(*offset).map_err(|_| Error::InvalidRequest)?;
             let length = usize::try_from(*length).map_err(|_| Error::InvalidRequest)?;
@@ -791,38 +792,6 @@ pub(super) fn decode_path(
     let mut path = vec![0; length];
     frames.read(0, &mut path)?;
     Ok(path)
-}
-
-fn read(file: &impl ReadAt, mut request: ReceivedMessage) -> Result<Message, Error> {
-    if request.tag != protocol::READ || request.handles().len() != 1 {
-        return Err(Error::InvalidRequest);
-    }
-    let [offset, length] = *request.words() else {
-        return Err(Error::InvalidRequest);
-    };
-    let mut offset = usize::try_from(offset).map_err(|_| Error::InvalidRequest)?;
-    let length = usize::try_from(length)
-        .map_err(|_| Error::InvalidRequest)?
-        .min(file.len().saturating_sub(offset));
-    let mut output = take_frames(&mut request, Rights::WRITE)?;
-    if length as u64 > output.frames()?.saturating_mul(PAGE_SIZE as u64) {
-        return Err(Error::InvalidRequest);
-    }
-    let mut buffer = [0; PAGE_SIZE];
-    let mut done = 0;
-    while done < length {
-        let count = file.read_at(offset, &mut buffer[..(length - done).min(PAGE_SIZE)])?;
-        if count == 0 {
-            break;
-        }
-        if count > (length - done).min(PAGE_SIZE) {
-            return Err(Error::InvalidData);
-        }
-        output.write(done, &buffer[..count])?;
-        done += count;
-        offset += count;
-    }
-    Ok(Message::new(protocol::SUCCESS, &[done as u64])?)
 }
 
 fn take_frames(

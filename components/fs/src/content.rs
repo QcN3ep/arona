@@ -26,8 +26,8 @@ pub struct Content {
 
 pub(crate) struct Block {
     pages: [Option<Page>; PAGES],
-    pub dirty: bool,
-    pub writable: bool,
+    pub dirty: u16,
+    pub writable: u16,
 }
 
 pub(crate) struct Page {
@@ -115,8 +115,8 @@ impl Default for Block {
     fn default() -> Self {
         Self {
             pages: [const { None }; PAGES],
-            dirty: false,
-            writable: false,
+            dirty: 0,
+            writable: 0,
         }
     }
 }
@@ -135,6 +135,25 @@ impl Block {
             done += count;
         }
         Ok(())
+    }
+
+    pub fn writeback_ranges(&self) -> Vec<core::ops::Range<usize>> {
+        let pending = self.dirty | self.writable;
+        let mut ranges: Vec<core::ops::Range<usize>> = Vec::new();
+        for index in 0..PAGES {
+            if pending & (1 << index) == 0 || self.pages[index].is_none() {
+                continue;
+            }
+            let start = index * PAGE_SIZE;
+            if let Some(range) = ranges.last_mut()
+                && range.end == start
+            {
+                range.end += PAGE_SIZE;
+            } else {
+                ranges.push(start..start + PAGE_SIZE);
+            }
+        }
+        ranges
     }
 
     pub fn evictable(&self) -> Result<bool, Error> {
@@ -158,7 +177,7 @@ impl Block {
         let page = self.pages[index].as_mut().unwrap();
         if writable {
             let _guard = page.guard()?;
-            self.writable = true;
+            self.writable |= 1 << index;
         }
         page.map(task)
     }
@@ -281,7 +300,7 @@ impl Content {
                     .write(position % PAGE_SIZE, &input[done..done + count])
                     .expect("validated file page"),
             }
-            block.dirty = true;
+            block.dirty |= 1 << (position % BLOCK_SIZE / PAGE_SIZE);
             done += count;
         }
     }
@@ -327,16 +346,17 @@ impl Content {
             } else if let Storage::Bytes(bytes) = &mut page.storage {
                 bytes[offset..offset + length].fill(0);
             }
-            block.dirty = true;
         }
         if resize.size < self.length {
             let first = resize.size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             for (&base, block) in self.blocks.range_mut((first & !(BLOCK_SIZE - 1))..) {
                 for (index, page) in block.pages.iter_mut().enumerate() {
-                    if base + index * PAGE_SIZE >= first
-                        && let Some(page) = page.take()
-                    {
-                        discarded.push(page);
+                    if base + index * PAGE_SIZE >= first {
+                        if let Some(page) = page.take() {
+                            discarded.push(page);
+                        }
+                        block.dirty &= !(1 << index);
+                        block.writable &= !(1 << index);
                     }
                 }
             }

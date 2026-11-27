@@ -29,12 +29,12 @@ enum Request<'a> {
     Mutation(fs::client::PendingOp),
     ChangeDirectory(fs::client::PendingNode<'a>),
     ReadLink {
-        request: fs::client::PendingRead,
+        request: fs::client::PendingBytes,
         address: usize,
         length: usize,
     },
     GetCwd {
-        request: fs::client::PendingRead,
+        request: fs::client::PendingBytes,
         address: usize,
         length: usize,
     },

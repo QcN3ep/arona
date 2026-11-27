@@ -121,7 +121,7 @@ impl<'a> Control<'a> {
             transfer(
                 &mut startup,
                 file.into_channel(),
-                Rights::READ_WRITE | Rights::WAIT,
+                Rights::READ_WRITE | Rights::WAIT | Rights::DUPLICATE,
             )?;
         }
         let deadline = thread::now_ns()?

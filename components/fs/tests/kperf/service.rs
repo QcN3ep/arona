@@ -107,6 +107,8 @@ pub fn write(perf: &mut Perf, kind: &str, sync: bool) {
     let fixture = Fixture::new(kind);
     let file = fixture.sample();
     let bytes = alloc::vec![0xa7; if sync { 65536 } else { 1024 }];
+    assert_eq!(file.write_at(0, &bytes, deadline()).unwrap(), bytes.len());
+    file.fsync(deadline()).unwrap();
     perf.iter(|| {
         assert_eq!(
             file.write_at(0, core::hint::black_box(&bytes), deadline())
@@ -144,6 +146,46 @@ macro_rules! service_cases {
         #[testkit::kperf]
         fn service_overwrite_sync_64kib(perf: &mut Perf) {
             service::write(perf, $kind, true);
+        }
+        #[testkit::kperf]
+        fn service_cold_read_4kib(perf: &mut Perf) {
+            let fixture = service::Fixture::new($kind);
+            let sample = fixture.sample();
+            let mut output = [0; 4096];
+            perf.iter(|| {
+                let file = fixture
+                    .client()
+                    .open("/data/sample", service::deadline())
+                    .unwrap();
+                assert_eq!(
+                    file.read_at(0, &mut output, service::deadline()).unwrap(),
+                    output.len()
+                );
+            });
+            for (index, byte) in output.iter().enumerate() {
+                assert_eq!(*byte, (index % 251) as u8);
+            }
+            drop(sample);
+        }
+        #[testkit::kperf]
+        fn service_grow_1kib(perf: &mut Perf) {
+            let fixture = service::Fixture::new($kind);
+            let file = fixture
+                .client()
+                .create("/data/growing", service::deadline())
+                .unwrap();
+            let bytes = [0x79; 1024];
+            let mut length = 0;
+            perf.iter(|| {
+                assert_eq!(
+                    file.write_at(length, &bytes, service::deadline()).unwrap(),
+                    bytes.len()
+                );
+                length += bytes.len();
+            });
+            file.fsync(service::deadline()).unwrap();
+            assert_eq!(file.size(service::deadline()).unwrap(), length);
+            drop(file);
         }
         #[testkit::kperf]
         fn service_metadata(perf: &mut Perf) {

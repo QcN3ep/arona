@@ -126,6 +126,7 @@ cargo xtask perf run loongarch64 --release --filter calibration::straight --iter
 The default case type is `kperf` and the default mode is `count`.
 The runner discovers `#[testkit::kperf]` functions from the `kperf` architecture target and its modules.
 Use `--case runtime` or `--case fs` to select the corresponding user program's registered cases.
+The FS cases cover direct backend operations and actual file-service calls. Cases named `service_read_*` and `service_overwrite_*` warm their data windows before measurement; `service_cold_read_4kib` includes opening a new session and its first read, and `service_grow_1kib` includes extending the file. Suffixes containing `sync` include durability in every iteration.
 `--filter NAME` selects names containing `NAME`, and `--list` lists matching cases without collecting instructions.
 Each selected case runs in a fresh QEMU instance.
 

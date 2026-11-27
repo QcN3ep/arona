@@ -15,7 +15,6 @@ use crate::{
 use alloc::{rc::Rc, vec::Vec};
 use runtime::{Call, Handle};
 
-// Transfers are staged one page at a time, matching the file service's per-page I/O.
 const CHUNK: usize = 4096;
 
 /// A file-to-file, file-to-pipe, or file-to-socket transfer.
@@ -36,7 +35,7 @@ pub(in crate::syscall) struct Sendfile<'a> {
 }
 
 enum Write<'a> {
-    File(fs::client::PendingWrite),
+    File(fs::client::PendingWrite<'a>),
     Append(fs::client::PendingAppend),
     Socket(socket::Stream<'a>),
 }
@@ -147,10 +146,10 @@ fn descriptor<'a>(process: &Process<'a>, raw: usize) -> Result<Rc<OpenFileDescri
 impl<'a> Sendfile<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         if let Some(read) = &self.read {
-            return Some(read.call());
+            return read.call();
         }
         match &self.write {
-            Some(Write::File(request)) => Some(request.call()),
+            Some(Write::File(request)) => request.call(),
             Some(Write::Append(request)) => Some(request.call()),
             Some(Write::Socket(stream)) => stream.call(),
             None => None,

@@ -30,17 +30,24 @@ pub(crate) struct Cached {
 struct State {
     status: Option<(runtime::memory::AtomicPageWriter, Handle<FrameAllocation>)>,
     generation: u64,
+    window_epoch: u64,
     revision: u64,
     writable_mapped: bool,
 }
 
 // REFERENCE: https://docs.kernel.org/locking/seqlock.html
-fn write_status(writer: &runtime::memory::AtomicPageWriter, length: u64, generation: u64) {
+fn write_status(
+    writer: &runtime::memory::AtomicPageWriter,
+    length: u64,
+    generation: u64,
+    window_epoch: u64,
+) {
     let sequence = writer.load_u64(0).unwrap_or(0);
     writer.store_u64(0, sequence.wrapping_add(1));
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     writer.store_u64(1, length);
     writer.store_u64(2, generation);
+    writer.store_u64(3, window_epoch);
     writer.store_u64(0, sequence.wrapping_add(2));
 }
 
@@ -120,7 +127,29 @@ impl Cached {
             state.generation = state.generation.checked_add(1).ok_or(Error::Unavailable)?;
         }
         if let Some((writer, _)) = &state.status {
-            write_status(writer, self.file.len() as u64, state.generation);
+            write_status(
+                writer,
+                self.file.len() as u64,
+                state.generation,
+                state.window_epoch,
+            );
+        }
+        Ok(())
+    }
+
+    fn invalidate_windows(&self) -> Result<(), Error> {
+        let mut state = self.state.borrow_mut();
+        state.window_epoch = state
+            .window_epoch
+            .checked_add(1)
+            .ok_or(Error::Unavailable)?;
+        if let Some((writer, _)) = &state.status {
+            write_status(
+                writer,
+                self.file.len() as u64,
+                state.generation,
+                state.window_epoch,
+            );
         }
         Ok(())
     }
@@ -159,25 +188,29 @@ impl Cached {
         if !self.shared {
             let content = self.content.borrow();
             for (&offset, block) in &content.blocks {
-                if !(block.dirty || block.writable) || offset >= self.file.len() {
-                    continue;
-                }
-                let count = BLOCK_SIZE.min(self.file.len() - offset);
-                let mut bytes = alloc::vec![0; count];
-                block.read(0, &mut bytes)?;
-                let mut done = 0;
-                while done < count {
-                    let written = self.file.writeback_at(offset + done, &bytes[done..])?;
-                    if written == 0 || written > count - done {
-                        return Err(Error::Io);
+                for range in block.writeback_ranges() {
+                    if offset + range.start >= self.file.len() {
+                        continue;
                     }
-                    done += written;
+                    let count = range.len().min(self.file.len() - offset - range.start);
+                    let mut bytes = alloc::vec![0; count];
+                    block.read(range.start, &mut bytes)?;
+                    let mut done = 0;
+                    while done < count {
+                        let written = self
+                            .file
+                            .writeback_at(offset + range.start + done, &bytes[done..])?;
+                        if written == 0 || written > count - done {
+                            return Err(Error::Io);
+                        }
+                        done += written;
+                    }
                 }
             }
         }
         self.file.fsync()?;
         for block in self.content.borrow_mut().blocks.values_mut() {
-            block.dirty = false;
+            block.dirty = 0;
         }
         Ok(())
     }
@@ -203,7 +236,12 @@ impl Cached {
             let count = (BLOCK_SIZE - position % BLOCK_SIZE).min(bytes.len() - done);
             let result = self.ensure(base).and_then(|()| {
                 let prepared = self.content.borrow().prepare_write(position, count)?;
-                self.file.prepare_write(position, count)?;
+                let reserve_start = position & !4095;
+                let reserve_end = (position + count)
+                    .next_multiple_of(4096)
+                    .min(self.file.len().max(position + count));
+                self.file
+                    .prepare_write(reserve_start, reserve_end - reserve_start)?;
                 self.content
                     .borrow_mut()
                     .apply_write(prepared, &bytes[done..done + count]);
@@ -269,6 +307,7 @@ impl backend::File for Rc<Cached> {
         self.file.parent_metadata()
     }
     fn set_attributes(&self, attributes: Attributes) -> Result<(), Error> {
+        self.invalidate_windows()?;
         self.flush()?;
         self.file.set_attributes(attributes)
     }
@@ -293,6 +332,7 @@ impl backend::File for Rc<Cached> {
         self.write(offset, bytes)
     }
     fn truncate(&self, size: usize) -> Result<(), Error> {
+        self.invalidate_windows()?;
         self.flush()?;
         let resize = self.content.borrow().prepare_resize(size)?;
         self.file.truncate(size)?;
@@ -313,6 +353,9 @@ impl backend::File for Rc<Cached> {
     fn map_huge(&self, offset: usize) -> Result<Handle<FrameAllocation>, Error> {
         self.file.map_huge(offset)
     }
+    fn window_epoch(&self) -> u64 {
+        self.state.borrow().window_epoch
+    }
     fn mapping_state(
         &self,
         _task: &'static Handle<Task>,
@@ -320,7 +363,12 @@ impl backend::File for Rc<Cached> {
         let mut state = self.state.borrow_mut();
         if state.status.is_none() {
             let (writer, status) = runtime::memory::AtomicPageWriter::new()?;
-            write_status(&writer, self.file.len() as u64, state.generation);
+            write_status(
+                &writer,
+                self.file.len() as u64,
+                state.generation,
+                state.window_epoch,
+            );
             state.status = Some((writer, status));
         }
         Ok(state
@@ -341,6 +389,10 @@ impl backend::File for Rc<Cached> {
         }
         if writable {
             self.file.check_writable()?;
+            if !self.shared {
+                self.file
+                    .prepare_write(offset, 4096.min(self.file.len() - offset))?;
+            }
         }
         let base = offset & !(BLOCK_SIZE - 1);
         self.ensure(base)?;

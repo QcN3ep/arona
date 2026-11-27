@@ -7,8 +7,7 @@ use runtime::{Channel, FrameAllocation, Handle, Rights, Task, ipc::Message};
 use super::request::{attributes_request, output_request};
 use super::response::{
     complete_append, complete_directory, complete_empty, complete_metadata_held, complete_op,
-    complete_open, complete_read, complete_read_held, complete_size, complete_truncate,
-    complete_write, directory_entries,
+    complete_open, complete_read_held, complete_size, complete_truncate, directory_entries,
 };
 use super::scratch::{ScratchBuffer, ScratchHold, ScratchPool};
 use super::{Client, Directory, File, PAGE_SIZE};
@@ -38,16 +37,21 @@ pub type PendingDirectory<'a> = Pending<
         ScratchHold,
     ),
 >;
-pub type PendingRead = Pending<Vec<u8>, (ScratchBuffer, usize, ScratchHold)>;
+use super::{PendingRead, PendingWrite};
+pub type PendingBytes = Pending<Vec<u8>, (ScratchBuffer, usize, ScratchHold)>;
 pub type PendingMetadata = Pending<Metadata, ScratchHold>;
 pub type PendingStatistics = Pending<crate::Statistics, (ScratchBuffer, ScratchHold)>;
 pub type PendingHugepageInfo = Pending<usize>;
 pub type PendingPageMap = Pending<Handle<FrameAllocation>>;
 pub type PendingMapping = Pending<super::MappingSource, Handle<Channel>>;
-pub type PendingWrite = Pending<usize, (Arc<AtomicUsize>, usize, ScratchBuffer)>;
 pub type PendingAppend = Pending<(usize, usize), (Arc<AtomicUsize>, usize, ScratchBuffer)>;
 pub type PendingSize = Pending<usize, Arc<AtomicUsize>>;
-pub type PendingTruncate = Pending<(), (Arc<AtomicUsize>, usize)>;
+pub struct TruncateState {
+    length: Arc<AtomicUsize>,
+    size: usize,
+    data: Option<Rc<super::window::DataCache>>,
+}
+pub type PendingTruncate = Pending<(), TruncateState>;
 pub type PendingVolume = Pending<Option<crate::Volume>, ScratchBuffer>;
 pub type PendingDirectoryPage = Pending<Vec<crate::DirEntry>, ScratchBuffer>;
 
@@ -145,7 +149,7 @@ impl<'a> Client<'a> {
         op_call(&self.channel, request, hold)
     }
 
-    pub fn start_read_link(&self, path: &[u8]) -> Result<PendingRead, Error> {
+    pub fn start_read_link(&self, path: &[u8]) -> Result<PendingBytes, Error> {
         let (request, hold) = self.path_message(protocol::READ_LINK, path)?;
         let (mut request, buffer) = output_request(&self.scratch, self.task, request, PAGE_SIZE)?;
         Ok(Pending::new(
@@ -179,8 +183,8 @@ impl<'a> Client<'a> {
     }
 }
 
-impl File<'_> {
-    pub fn start_read_link(&self) -> Result<PendingRead, Error> {
+impl<'a> File<'a> {
+    pub fn start_read_link(&self) -> Result<PendingBytes, Error> {
         let (mut request, buffer) = output_request(
             &self.scratch,
             self.task,
@@ -220,27 +224,11 @@ impl File<'_> {
     }
 
     pub fn start_read_at(&self, offset: usize, length: usize) -> Result<PendingRead, Error> {
-        let (mut request, buffer) = self.read_message(offset, length)?;
-        Ok(Pending::new(
-            self.channel.start_call(&mut request)?,
-            (buffer, length, ScratchHold::default()),
-            |(buffer, length, hold), response| {
-                hold.recycle();
-                complete_read((buffer, length), response)
-            },
-        ))
+        PendingRead::file(self, offset, length)
     }
 
-    pub fn start_write_at(&self, offset: usize, input: &[u8]) -> Result<PendingWrite, Error> {
-        let (mut request, buffer) = self.write_message(protocol::WRITE, offset, input)?;
-        Ok(Pending::new(
-            self.channel.start_call(&mut request)?,
-            (Arc::clone(&self.length), input.len(), buffer),
-            |(length, limit, buffer), response| {
-                buffer.recycle();
-                complete_write((&length, limit), response)
-            },
-        ))
+    pub fn start_write_at(&self, offset: usize, input: &[u8]) -> Result<PendingWrite<'a>, Error> {
+        PendingWrite::file(self, offset, input)
     }
 
     pub fn start_append(&self, input: &[u8]) -> Result<PendingAppend, Error> {
@@ -259,8 +247,18 @@ impl File<'_> {
         Ok(Pending::new(
             self.channel
                 .start_call(&mut Message::new(protocol::TRUNCATE, &[size as u64])?)?,
-            (Arc::clone(&self.length), size),
-            |(length, size), response| complete_truncate((&length, size), response),
+            TruncateState {
+                length: Arc::clone(&self.length),
+                size,
+                data: self.data.borrow().clone(),
+            },
+            |state, response| {
+                complete_truncate((&state.length, state.size), response)?;
+                if let Some(cache) = state.data {
+                    cache.size()?;
+                }
+                Ok(())
+            },
         ))
     }
 

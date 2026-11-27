@@ -36,6 +36,7 @@ pub(super) fn complete_open<'a>(
         channel,
         length: Arc::new(AtomicUsize::new(length)),
         revision,
+        data: core::cell::RefCell::new(None),
         scratch,
     })
 }
@@ -229,6 +230,7 @@ pub(super) fn complete_directory<'a>(
             channel,
             length: Arc::new(AtomicUsize::new(0)),
             revision: 0,
+            data: core::cell::RefCell::new(None),
             scratch,
         },
         id,

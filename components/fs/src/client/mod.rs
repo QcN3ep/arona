@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+mod data;
 mod path;
+mod window;
+pub use data::{PendingRead, PendingWrite};
 mod pending;
 mod request;
 mod response;
@@ -8,14 +11,17 @@ mod scratch;
 
 pub use path::{OpenedNode, PendingNode, PendingResolve, ResolveState};
 pub use pending::{
-    Pending, PendingAppend, PendingDirectory, PendingDirectoryPage, PendingHugepageInfo,
-    PendingMapping, PendingMetadata, PendingOp, PendingOpen, PendingPageMap, PendingRead,
-    PendingSize, PendingStatistics, PendingTruncate, PendingVolume, PendingWrite,
+    Pending, PendingAppend, PendingBytes, PendingDirectory, PendingDirectoryPage,
+    PendingHugepageInfo, PendingMapping, PendingMetadata, PendingOp, PendingOpen, PendingPageMap,
+    PendingSize, PendingStatistics, PendingTruncate, PendingVolume,
 };
 pub use scratch::{ScratchBuffer, ScratchHold, ScratchPool};
 
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    cell::RefCell,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use runtime::{
     Channel, FrameAllocation, Handle, Rights, Task,
     ipc::{Message, WaitMode},
@@ -41,6 +47,7 @@ pub struct File<'a> {
     channel: Handle<Channel>,
     length: Arc<AtomicUsize>,
     revision: u64,
+    data: RefCell<Option<Rc<window::DataCache>>>,
     scratch: Rc<ScratchPool>,
 }
 
@@ -215,6 +222,14 @@ impl<'a> Client<'a> {
 }
 
 impl File<'_> {
+    fn data(&self) -> Rc<window::DataCache> {
+        Rc::clone(
+            self.data
+                .borrow_mut()
+                .get_or_insert_with(|| Rc::new(window::DataCache::new(Arc::clone(&self.length)))),
+        )
+    }
+
     pub fn channel(&self) -> &Handle<Channel> {
         &self.channel
     }
@@ -248,12 +263,17 @@ impl File<'_> {
         response::complete_append((&self.length, input.len()), response)
     }
 
+    /// Reopens a file session whose channel permits duplication for retained asynchronous operations.
     pub fn from_channel(
         task: &Handle<Task>,
         channel: Handle<Channel>,
         deadline: u64,
     ) -> Result<File<'_>, Error> {
-        if !channel.info()?.rights.contains(CHANNEL_RIGHTS) {
+        if !channel
+            .info()?
+            .rights
+            .contains(CHANNEL_RIGHTS | Rights::DUPLICATE)
+        {
             return Err(Error::InvalidRequest);
         }
         let file = File {
@@ -261,6 +281,7 @@ impl File<'_> {
             channel,
             length: Arc::new(AtomicUsize::new(0)),
             revision: 0,
+            data: RefCell::new(None),
             scratch: ScratchPool::new(),
         };
         file.size(deadline)?;
@@ -285,6 +306,34 @@ impl File<'_> {
         if length == 0 {
             return Ok(0);
         }
+        if length <= window::MAX_TRANSFER
+            && let Some(cache) = self.data.borrow().as_ref()
+            && let Some(count) = cache.write(offset, input)?
+        {
+            return Ok(count);
+        }
+        if length <= window::MAX_TRANSFER
+            && offset
+                .checked_add(length)
+                .is_some_and(|end| end <= self.length.load(Ordering::Relaxed))
+        {
+            let cache = self.data();
+            loop {
+                if let Some(count) = cache.write(offset, input)? {
+                    return Ok(count);
+                }
+                if cache.size()?.is_some_and(|size| offset + length > size) {
+                    break;
+                }
+                let missing = cache.next_missing(offset, length, true)?;
+                let mut request = window::request(missing, length - (missing - offset), true)?;
+                cache.receive(
+                    call_with_reply(&self.channel, &mut request, deadline)?,
+                    missing,
+                    true,
+                )?;
+            }
+        }
         let (mut request, buffer) = self.write_message(protocol::WRITE, offset, input)?;
         let response = call(&self.channel, &mut request, deadline)?;
         buffer.recycle();
@@ -296,7 +345,11 @@ impl File<'_> {
             &mut Message::new(protocol::TRUNCATE, &[length as u64])?,
             deadline,
         )?;
-        response::complete_truncate((&self.length, length), response)
+        response::complete_truncate((&self.length, length), response)?;
+        if let Some(cache) = self.data.borrow().as_ref() {
+            cache.size()?;
+        }
+        Ok(())
     }
     pub fn size(&self, deadline: u64) -> Result<usize, Error> {
         let response = call(
@@ -308,15 +361,41 @@ impl File<'_> {
     }
 
     pub fn read_at(&self, offset: usize, output: &mut [u8], deadline: u64) -> Result<usize, Error> {
-        let length = output.len();
-        if length == 0 {
+        if output.len() > window::MAX_TRANSFER {
+            let mut done = 0;
+            while done < output.len() {
+                let length = (output.len() - done).min(window::MAX_TRANSFER);
+                let count = self.read_at(
+                    offset.checked_add(done).ok_or(Error::FileTooLarge)?,
+                    &mut output[done..done + length],
+                    deadline,
+                )?;
+                done += count;
+                if count < length {
+                    break;
+                }
+            }
+            return Ok(done);
+        }
+        offset
+            .checked_add(output.len())
+            .ok_or(Error::FileTooLarge)?;
+        if output.is_empty() {
             return Ok(0);
         }
-        let (mut request, buffer) = self.read_message(offset, length)?;
-        let count = response::read_count(call(&self.channel, &mut request, deadline)?, length)?;
-        buffer.read(0, &mut output[..count])?;
-        buffer.recycle();
-        Ok(count)
+        let cache = self.data();
+        loop {
+            if let Some(count) = cache.read(offset, output)? {
+                return Ok(count);
+            }
+            let missing = cache.next_missing(offset, output.len(), false)?;
+            let mut request = window::request(missing, output.len() - (missing - offset), false)?;
+            cache.receive(
+                call_with_reply(&self.channel, &mut request, deadline)?,
+                missing,
+                false,
+            )?;
+        }
     }
 }
 

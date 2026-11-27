@@ -68,7 +68,7 @@ pub(in crate::syscall) struct Mount<'a> {
 
 enum Stage<'a> {
     Open(fs::client::PendingNode<'a>),
-    Path(fs::client::PendingRead),
+    Path(fs::client::PendingBytes),
     Request(fs::client::Pending<()>),
 }
 

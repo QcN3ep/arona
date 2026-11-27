@@ -6,7 +6,9 @@ use super::pending::{metadata_call, op_call, statistics_call};
 use super::request::{encode_path_request, output_request};
 use super::response::{complete_directory, complete_open, complete_read_held};
 use super::scratch::{ScratchBuffer, ScratchHold, ScratchPool};
-use super::{Client, Directory, File, PAGE_SIZE, Pending, PendingMetadata, PendingOp, PendingRead};
+use super::{
+    Client, Directory, File, PAGE_SIZE, Pending, PendingBytes, PendingMetadata, PendingOp,
+};
 use crate::{
     Error, Metadata, OpenOptions, ResolveOptions, ResolveOutcome,
     protocol::{self, CHANNEL_RIGHTS, transfer},
@@ -277,7 +279,7 @@ impl<'a> Client<'a> {
         &self,
         directory: Option<&Directory<'_>>,
         path: &[u8],
-    ) -> Result<PendingRead, Error> {
+    ) -> Result<PendingBytes, Error> {
         let (request, hold) = self.relative_path(protocol::READ_LINK, directory, 0, path, &[])?;
         let (mut request, output) = output_request(&self.scratch, self.task, request, PAGE_SIZE)?;
         Ok(Pending::new(
@@ -315,7 +317,7 @@ impl<'a> Client<'a> {
 }
 
 impl Directory<'_> {
-    pub fn start_path(&self) -> Result<PendingRead, Error> {
+    pub fn start_path(&self) -> Result<PendingBytes, Error> {
         let (mut request, output) = output_request(
             &self.file.scratch,
             self.file.task,

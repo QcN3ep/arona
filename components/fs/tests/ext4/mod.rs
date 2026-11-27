@@ -305,6 +305,8 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
             .is_none()
     );
     service_reads(&file);
+    shared_windows(&client);
+    sparse_windows(&client);
     let statistics = client.statfs(b"/var/data/message", deadline()).unwrap();
     assert_eq!(statistics.kind, 0xef53);
     assert_eq!(statistics.block_size, 4096);
@@ -1053,14 +1055,14 @@ fn archive_metadata() {
 fn service_reads(file: &fs::File<'_>) {
     let mut first = file.start_read_at(4091, 32).unwrap();
     let mut second = file.start_read_at(0, 13).unwrap();
-    runtime::ipc::wait_many(
-        &[
-            runtime::ipc::WaitItem::new(first.call(), runtime::ipc::READABLE),
-            runtime::ipc::WaitItem::new(second.call(), runtime::ipc::READABLE),
-        ],
-        WaitMode::Until(deadline()),
-    )
-    .unwrap();
+    let items: alloc::vec::Vec<_> = [first.call(), second.call()]
+        .into_iter()
+        .flatten()
+        .map(|call| runtime::ipc::WaitItem::new(call, runtime::ipc::READABLE))
+        .collect();
+    if !items.is_empty() {
+        runtime::ipc::wait_many(&items, WaitMode::Until(deadline())).unwrap();
+    }
     let head = second.wait(WaitMode::Until(deadline())).unwrap();
     assert_eq!(head, (0..13).collect::<alloc::vec::Vec<u8>>());
     let first = first.wait(WaitMode::Until(deadline())).unwrap();
@@ -1250,4 +1252,96 @@ fn mapped_capacity(control: &fs::Control<'_>, client: &fs::Client<'_>) {
         2
     );
     control.unmount(b"/var/cache-quota", deadline()).unwrap();
+}
+
+fn shared_windows(client: &fs::Client<'_>) {
+    let file = client.create("/var/window-file", deadline()).unwrap();
+    let bytes: alloc::vec::Vec<_> = (0..512 * 1024).map(|index| (index % 251) as u8).collect();
+    assert_eq!(file.write_at(0, &bytes, deadline()).unwrap(), bytes.len());
+    let mut read = file.start_read_at(0, bytes.len()).unwrap();
+    assert_eq!(read.wait(WaitMode::Until(deadline())).unwrap(), bytes);
+    assert_eq!(
+        read.try_complete(),
+        Err(Error::Runtime(runtime::Error::Kernel(
+            runtime::KernelError::InvalidState
+        )))
+    );
+    let mut output = [0; 16];
+    assert_eq!(
+        file.read_at(0, &mut output, deadline()).unwrap(),
+        output.len()
+    );
+    let mut ready = file.start_read_at(0, output.len()).unwrap();
+    assert!(ready.call().is_none());
+    assert_eq!(ready.try_complete().unwrap(), output);
+    let pending = file.start_write_at(0, b"shared").unwrap();
+    let mut pending = pending;
+    assert_eq!(pending.wait(WaitMode::Until(deadline())).unwrap(), 6);
+    let mut ready = file.start_write_at(0, b"stored").unwrap();
+    assert!(ready.call().is_none());
+    assert_eq!(ready.try_complete().unwrap(), 6);
+    assert_eq!(
+        ready.try_complete(),
+        Err(Error::Runtime(runtime::Error::Kernel(
+            runtime::KernelError::InvalidState
+        )))
+    );
+    let alias = client.open("/var/window-file", deadline()).unwrap();
+    let mut cold = alias.start_read_at(0, 16).unwrap();
+    drop(alias);
+    assert_eq!(
+        &cold.wait(WaitMode::Until(deadline())).unwrap()[..6],
+        b"stored"
+    );
+    file.truncate(4096, deadline()).unwrap();
+    assert!(
+        file.start_read_at(8192, 1)
+            .unwrap()
+            .wait(WaitMode::Until(deadline()))
+            .unwrap()
+            .is_empty()
+    );
+    file.truncate(12288, deadline()).unwrap();
+    assert_eq!(
+        file.start_read_at(8192, 4096)
+            .unwrap()
+            .wait(WaitMode::Until(deadline()))
+            .unwrap(),
+        alloc::vec![0; 4096]
+    );
+    drop(file);
+    client.unlink("/var/window-file", deadline()).unwrap();
+}
+
+fn sparse_windows(client: &fs::Client<'_>) {
+    let file = client.create("/var/window-sparse", deadline()).unwrap();
+    file.truncate(65536, deadline()).unwrap();
+    let before = file.metadata(deadline()).unwrap().blocks;
+    let mut zeros = [1; 4096];
+    assert_eq!(
+        file.read_at(32768, &mut zeros, deadline()).unwrap(),
+        zeros.len()
+    );
+    assert_eq!(zeros, [0; 4096]);
+    let source = file
+        .start_mapping_source()
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
+    let mut page = source.map(0, true).unwrap();
+    page.write(0, b"mapped").unwrap();
+    file.fsync(deadline()).unwrap();
+    assert_eq!(file.metadata(deadline()).unwrap().blocks, before + 8);
+    file.write_at(8192, b"stored", deadline()).unwrap();
+    file.fsync(deadline()).unwrap();
+    assert_eq!(file.metadata(deadline()).unwrap().blocks, before + 16);
+    assert_eq!(
+        file.read_at(32768, &mut zeros, deadline()).unwrap(),
+        zeros.len()
+    );
+    assert_eq!(zeros, [0; 4096]);
+    drop(page);
+    drop(source);
+    drop(file);
+    client.unlink("/var/window-sparse", deadline()).unwrap();
 }

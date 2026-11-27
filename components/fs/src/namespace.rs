@@ -696,6 +696,13 @@ impl File {
             Self::Mounted(file) => file.truncate(size),
         }
     }
+    pub(crate) fn window_epoch(&self) -> u64 {
+        match self {
+            Self::Archive(_) => 0,
+            Self::Mounted(file) => file.window_epoch(),
+        }
+    }
+
     pub(crate) fn mapping_state(
         &self,
         task: &'static Handle<runtime::Task>,

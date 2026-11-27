@@ -9,7 +9,11 @@ use crate::Error;
 
 pub const START: u64 = 0;
 pub const OPEN: u64 = 1;
-pub const READ: u64 = 2;
+pub const WINDOW: u64 = 2;
+pub const WINDOW_SHARED: u64 = 0;
+pub const WINDOW_IMMUTABLE: u64 = 1;
+pub const WINDOW_CONTIGUOUS: u64 = 2;
+pub const WINDOW_PAGES: usize = runtime::ipc::MESSAGE_HANDLES - 1;
 pub const CONNECT: u64 = 3;
 pub const MOUNT: u64 = 4;
 pub const UNMOUNT: u64 = 5;

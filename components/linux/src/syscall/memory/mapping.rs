@@ -41,7 +41,7 @@ impl<'a> Pending<'a> {
             Stage::MapPage(request) => Some(request.call()),
             Stage::Metadata(request) => Some(request.call()),
             Stage::MapHuge(request) => Some(request.call()),
-            Stage::Read(request) => Some(request.call()),
+            Stage::Read(request) => request.call(),
             Stage::Prepare => None,
         }
     }
@@ -118,14 +118,22 @@ impl<'a> FileMapping<'a> {
     }
 
     fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        match &mut self.request {
-            Stage::Info(_) => self.poll_info(process),
-            Stage::Source(_) => self.poll_source(process),
-            Stage::Metadata(_) => self.poll_metadata(process),
-            Stage::MapPage(_) => self.poll_map_page(process),
-            Stage::MapHuge(_) => self.poll_map_huge(process),
-            Stage::Read(_) => self.poll_read(process),
-            Stage::Prepare => self.advance(process),
+        loop {
+            let result = match &mut self.request {
+                Stage::Info(_) => self.poll_info(process),
+                Stage::Source(_) => self.poll_source(process),
+                Stage::Metadata(_) => self.poll_metadata(process),
+                Stage::MapPage(_) => self.poll_map_page(process),
+                Stage::MapHuge(_) => self.poll_map_huge(process),
+                Stage::Read(_) => self.poll_read(process),
+                Stage::Prepare => self.advance(process),
+            };
+            if result.is_none()
+                && matches!(&self.request, Stage::Read(request) if request.call().is_none())
+            {
+                continue;
+            }
+            return result;
         }
     }
 

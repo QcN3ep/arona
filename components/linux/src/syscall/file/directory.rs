@@ -23,7 +23,7 @@ pub(in crate::syscall) struct ReadDirectory<'a> {
     address: usize,
     length: usize,
     path: Option<Vec<u8>>,
-    path_request: Option<fs::client::PendingRead>,
+    path_request: Option<fs::client::PendingBytes>,
     overlay_request: Option<fs::client::PendingMetadata>,
     overlays: VecDeque<(Vec<u8>, Vec<u8>)>,
     gathered: Vec<crate::vfs::Entry>,
@@ -80,7 +80,7 @@ impl ReadDirectory<'_> {
             .or_else(|| {
                 self.path_request
                     .as_ref()
-                    .map(fs::client::PendingRead::call)
+                    .map(fs::client::PendingBytes::call)
             })
             .or_else(|| self.volume.as_ref().map(fs::client::PendingVolume::call))
             .or_else(|| {

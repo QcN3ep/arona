@@ -46,11 +46,11 @@ pub(in crate::syscall) struct Write<'a> {
     offset: Option<usize>,
     limit: Option<usize>,
     position: Option<FilePosition<'a>>,
-    request: Option<WriteRequest>,
+    request: Option<WriteRequest<'a>>,
 }
 
-enum WriteRequest {
-    At(fs::client::PendingWrite),
+enum WriteRequest<'a> {
+    At(fs::client::PendingWrite<'a>),
     Append(fs::client::PendingAppend),
     Flush(fs::client::Pending<()>),
 }
@@ -681,7 +681,9 @@ pub(in crate::syscall) fn seek<'a>(
 
 impl Read<'_> {
     pub fn call(&self) -> Option<&Handle<Call>> {
-        self.request.as_ref().map(fs::client::PendingRead::call)
+        self.request
+            .as_ref()
+            .and_then(fs::client::PendingRead::call)
     }
 
     pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
@@ -748,10 +750,10 @@ impl Read<'_> {
     }
 }
 
-impl Write<'_> {
+impl<'a> Write<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.request {
-            Some(WriteRequest::At(request)) => Some(request.call()),
+            Some(WriteRequest::At(request)) => request.call(),
             Some(WriteRequest::Append(request)) => Some(request.call()),
             Some(WriteRequest::Flush(request)) => Some(request.call()),
             None => None,
@@ -823,7 +825,7 @@ impl Write<'_> {
     fn start_next(
         &mut self,
         process: &Process<'_>,
-        file: &fs::File<'_>,
+        file: &fs::File<'a>,
     ) -> Result<bool, super::super::abi::Errno> {
         if self.offset.is_none() && self.position.is_none() {
             self.position = Some(self.description.position().ok_or(EIO)?);

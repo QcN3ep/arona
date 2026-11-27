@@ -82,19 +82,6 @@ impl Client<'_> {
 }
 
 impl File<'_> {
-    pub(super) fn read_message(
-        &self,
-        offset: usize,
-        length: usize,
-    ) -> Result<(Message, ScratchBuffer), Error> {
-        output_request(
-            &self.scratch,
-            self.task,
-            Message::new(protocol::READ, &[offset as u64, length as u64])?,
-            length,
-        )
-    }
-
     pub(super) fn write_message(
         &self,
         method: u64,
