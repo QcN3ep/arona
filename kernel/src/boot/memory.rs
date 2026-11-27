@@ -22,6 +22,7 @@ pub(super) fn initialize(info: &BootInfo<'_>) -> Result<(), MemoryError> {
                     permissions: PagePermissions::ReadWrite,
                     memory_type: console.memory_type,
                     user_accessible: false,
+                    global: true,
                 },
             },
         )?;
@@ -46,6 +47,7 @@ fn map_segment(
                     permissions,
                     memory_type: MemoryType::Normal,
                     user_accessible: false,
+                    global: true,
                 },
             },
         )?;

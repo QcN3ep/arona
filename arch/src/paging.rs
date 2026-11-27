@@ -8,6 +8,7 @@ use kernel::{
     hardware::mmu::{
         MAX_PAGE_TABLE_LEVELS, MemoryType, Mmu, MmuError, PAGE_SIZE, PAGE_WORDS, PageAttributes,
         PageMapping, PagePermissions, PageTableEntry, PageTableLayout, PageWalk, TableWindow,
+        TlbTag,
     },
     memory::Frame,
 };
@@ -34,8 +35,9 @@ pub(crate) trait Format: Sync + Sized {
     fn decode_mapping(&self, entry: u64, level: usize) -> Result<PageMapping, MmuError>;
     /// Reports whether a nonzero entry above the base level is a leaf mapping rather than a table.
     fn is_mapping(entry: u64, level: usize) -> bool;
-    fn switch_root(&self, root: Frame) -> Result<(), MmuError>;
-    fn invalidate_address(&self, address: usize);
+    fn switch_root(&self, root: Frame, tag: Option<&TlbTag>) -> Result<(), MmuError>;
+    fn invalidate_address(&self, address: usize, tag: Option<&TlbTag>);
+    fn invalidate_address_space(&self, tag: Option<&TlbTag>);
     fn invalidate_all(&self);
     fn synchronize_code(&self, range: Range<usize>) -> Result<(), MmuError>;
     fn synchronize_frame(&self, frame: Frame) -> Result<(), MmuError>;
@@ -65,6 +67,7 @@ pub(crate) trait Format: Sync + Sized {
                     permissions,
                     memory_type: MemoryType::Normal,
                     user_accessible: false,
+                    global: false,
                 },
             },
             0,
@@ -77,11 +80,11 @@ pub(crate) trait Format: Sync + Sized {
             }
             (*table).write(WINDOW_INDEX, entry);
         }
-        self.invalidate_address(PAGE_TABLE_WINDOW);
+        self.invalidate_address(PAGE_TABLE_WINDOW, None);
         let result = operation(PAGE_TABLE_WINDOW);
         // SAFETY: The physical access window lock must be held.
         unsafe { (*table).write(WINDOW_INDEX, 0) };
-        self.invalidate_address(PAGE_TABLE_WINDOW);
+        self.invalidate_address(PAGE_TABLE_WINDOW, None);
         Ok(result)
     }
 }
@@ -96,6 +99,61 @@ pub(crate) struct PageTable {
 pub(crate) static mut PAGE_TABLE_WINDOW_TABLE: PageTable = PageTable::new();
 
 static MEMORY_ACCESS_LOCK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct AsidState {
+    pub initialized: bool,
+    pub max_asid: u16,
+    generation: u64,
+    next_asid: u16,
+}
+
+pub(crate) enum TlbFlush {
+    None,
+    AddressSpace,
+    NonGlobal,
+    All,
+}
+
+impl AsidState {
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            max_asid: 0,
+            generation: 1,
+            next_asid: 1,
+        }
+    }
+
+    pub fn current(&self, tag: &TlbTag) -> Option<u16> {
+        let raw = tag.load();
+        let asid = raw as u16;
+        (raw >> 16 == self.generation && asid != 0 && asid <= self.max_asid).then_some(asid)
+    }
+
+    pub fn assign(&mut self, tag: Option<&TlbTag>) -> (u16, TlbFlush) {
+        if self.max_asid == 0 {
+            return (0, TlbFlush::All);
+        }
+        let Some(tag) = tag else {
+            return (0, TlbFlush::AddressSpace);
+        };
+        if let Some(asid) = self.current(tag) {
+            return (asid, TlbFlush::None);
+        }
+        let (asid, flush) = if self.next_asid != 0 && self.next_asid <= self.max_asid {
+            let asid = self.next_asid;
+            // Zero represents exhaustion when every 16-bit ASID is implemented.
+            self.next_asid = asid.checked_add(1).unwrap_or(0);
+            (asid, TlbFlush::AddressSpace)
+        } else {
+            self.generation += 1;
+            self.next_asid = 2;
+            (1, TlbFlush::NonGlobal)
+        };
+        tag.store((self.generation << 16) | u64::from(asid));
+        (asid, flush)
+    }
+}
 
 pub(crate) struct MemoryAccessGuard;
 
@@ -798,15 +856,18 @@ impl<F: Format> Mmu for MmuBackend<F> {
     fn physical_address_bits(&self) -> u32 {
         F::PHYSICAL_BITS
     }
-    fn switch_root(&self, root: Frame) -> Result<(), MmuError> {
-        self.0.switch_root(root)
+    fn switch_root(&self, root: Frame, tag: Option<&TlbTag>) -> Result<(), MmuError> {
+        self.0.switch_root(root, tag)
     }
-    fn invalidate_page(&self, address: usize) -> Result<(), MmuError> {
+    fn invalidate_page(&self, address: usize, tag: Option<&TlbTag>) -> Result<(), MmuError> {
         if !self.is_valid_virtual_address(address) {
             return Err(MmuError::InvalidAddress);
         }
-        self.0.invalidate_address(address);
+        self.0.invalidate_address(address, tag);
         Ok(())
+    }
+    fn invalidate_address_space(&self, tag: Option<&TlbTag>) {
+        self.0.invalidate_address_space(tag);
     }
     fn invalidate_all(&self) {
         self.0.invalidate_all();

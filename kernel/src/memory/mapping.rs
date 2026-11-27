@@ -740,6 +740,7 @@ impl MappingRecord {
                     MemoryType::Normal
                 },
                 user_accessible: words[7] & 8 != 0,
+                global: words[7] & 32 != 0,
             },
         });
         Self {
@@ -776,7 +777,8 @@ impl MappingRecord {
                     PagePermissions::ReadExecute => 2,
                     PagePermissions::ExecuteOnly => 3,
                 } | u64::from(attributes.memory_type == MemoryType::Device) << 2
-                    | u64::from(attributes.user_accessible) << 3,
+                    | u64::from(attributes.user_accessible) << 3
+                    | u64::from(attributes.global) << 5,
             )
         });
         let kind = record.kind.encode(&mut physical);

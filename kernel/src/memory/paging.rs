@@ -9,8 +9,8 @@ use super::{Frame, FrameAllocation, FrameOwner, FramePurpose, MemoryError, VirtR
 use crate::hardware::{
     self,
     mmu::{
-        MAX_PAGE_TABLE_LEVELS, MmuError, PAGE_SIZE, PageMapping, PageTableEntry, PageTableLayout,
-        PageWalk,
+        MAX_PAGE_TABLE_LEVELS, MmuError, PAGE_SIZE, PageMapping, PagePermissions, PageTableEntry,
+        PageTableLayout, PageWalk, TlbTag,
     },
 };
 
@@ -22,6 +22,8 @@ const INVALIDATE_PAGE_LIMIT: usize = 32;
 /// Operations and drop must satisfy the execution environment requirements of [`Mmu`](crate::hardware::mmu::Mmu).
 /// Before modification, other processors must stop using the page table and clear their TLB entries; all processors must switch away from the page table before drop.
 pub(super) struct PageTable {
+    tlb_tag: TlbTag,
+    is_user: bool,
     state: Mutex<PageTableState>,
 }
 
@@ -79,12 +81,18 @@ impl PageTable {
             state.install_window(layout)?;
         }
         Ok(Self {
+            tlb_tag: TlbTag::new(),
+            is_user: shared_kernel.is_some(),
             state: Mutex::new(state),
         })
     }
 
     pub(super) fn is_user(&self) -> bool {
-        self.state.lock().shared_kernel.is_some()
+        self.is_user
+    }
+
+    pub(super) fn tlb_tag(&self) -> Option<&TlbTag> {
+        self.is_user.then_some(&self.tlb_tag)
     }
 
     pub(super) fn root(&self) -> Frame {
@@ -95,10 +103,23 @@ impl PageTable {
         operation(&mut self.state.lock())
     }
 
+    pub(super) fn invalidate_page(&self, address: usize) {
+        let mmu = hardware::mmu();
+        let tag = self.tlb_tag();
+        if mmu.invalidate_page(address, tag).is_err() {
+            mmu.invalidate_address_space(tag);
+        }
+    }
+
     pub(super) fn invalidate_range(&self, range: VirtRange, leaf_level: usize, detached: bool) {
-        self.state
-            .lock()
-            .invalidate_range(range, leaf_level, detached);
+        let pages = (range.end - range.start) / PAGE_SIZE;
+        if detached || leaf_level > 0 || pages > INVALIDATE_PAGE_LIMIT {
+            hardware::mmu().invalidate_address_space(self.tlb_tag());
+            return;
+        }
+        for address in (range.start..range.end).step_by(PAGE_SIZE) {
+            self.invalidate_page(address);
+        }
     }
 
     #[inline(always)]
@@ -117,50 +138,20 @@ impl PageTable {
     pub(super) fn map_permanent(
         &self,
         virtual_address: usize,
-        mapping: PageMapping,
+        mut mapping: PageMapping,
     ) -> Result<(), MemoryError> {
-        if mapping.attributes.user_accessible || manager().is_managed(mapping.physical_address) {
+        if self.is_user()
+            || mapping.attributes.user_accessible
+            || manager().is_managed(mapping.physical_address)
+        {
             return Err(MmuError::InvalidAttributes.into());
         }
+        mapping.attributes.global = mapping.attributes.permissions != PagePermissions::NoAccess;
         self.state.lock().map(virtual_address, mapping)
     }
 }
 
 impl PageTableState {
-    pub(super) fn is_tlb_resident(&self) -> bool {
-        self.shared_kernel.is_none()
-            || super::MEMORY_MANAGER
-                .active_root()
-                .is_none_or(|active| active == self.root)
-    }
-
-    pub(super) fn invalidate_page(&self, address: usize) {
-        if !self.is_tlb_resident() {
-            return;
-        }
-        if hardware::mmu().invalidate_page(address).is_err() {
-            hardware::mmu().invalidate_all();
-        }
-    }
-
-    pub(super) fn invalidate_range(&self, range: VirtRange, leaf_level: usize, detached: bool) {
-        if !self.is_tlb_resident() {
-            return;
-        }
-        let pages = (range.end - range.start) / PAGE_SIZE;
-        if detached || leaf_level > 0 || pages > INVALIDATE_PAGE_LIMIT {
-            hardware::mmu().invalidate_all();
-            return;
-        }
-        let mmu = hardware::mmu();
-        for address in (range.start..range.end).step_by(PAGE_SIZE) {
-            if mmu.invalidate_page(address).is_err() {
-                mmu.invalidate_all();
-                return;
-            }
-        }
-    }
-
     fn install_window(&mut self, layout: PageTableLayout) -> Result<(), MemoryError> {
         let mut table = self.root;
         for level in ((layout.window.level + 1)..layout.levels).rev() {
@@ -224,16 +215,12 @@ impl PageTableState {
     fn map(&mut self, address: usize, mapping: PageMapping) -> Result<(), MemoryError> {
         let (walk, branched) = self.prepare(address)?;
         if let Err(error) = Self::write_leaf(address, walk.tables[0].unwrap(), Some(mapping)) {
-            self.prune_empty(address)
+            self.prune_empty(address, None)
                 .expect("failed to discard empty page tables");
             return Err(error);
         }
-        if branched {
-            if self.is_tlb_resident() {
-                hardware::mmu().invalidate_all();
-            }
-        } else {
-            self.invalidate_page(address);
+        if branched || hardware::mmu().invalidate_page(address, None).is_err() {
+            hardware::mmu().invalidate_all();
         }
         Ok(())
     }
@@ -398,15 +385,19 @@ impl PageTableState {
         }
     }
 
-    pub(super) fn prune_empty(&mut self, address: usize) -> Result<(), MemoryError> {
+    pub(super) fn prune_empty(
+        &mut self,
+        address: usize,
+        tag: Option<&TlbTag>,
+    ) -> Result<(), MemoryError> {
         let walk = self.walk(address)?;
         let mut detached = 0;
         let result = self.detach_empty(address, &walk.tables, |level| detached |= 1 << level);
         if result.is_err() {
             Self::restore_tables(address, &walk.tables, detached);
         }
-        if detached != 0 && self.is_tlb_resident() {
-            hardware::mmu().invalidate_all();
+        if detached != 0 {
+            hardware::mmu().invalidate_address_space(tag);
         }
         if result.is_ok() {
             self.release_tables(&walk.tables, detached);
@@ -546,10 +537,13 @@ pub(super) fn validate_address(address: usize, aligned: bool) -> Result<(), Memo
 impl Drop for PageTableState {
     fn drop(&mut self) {
         let mmu = hardware::mmu();
-        if self.is_tlb_resident() {
-            mmu.invalidate_all();
-        }
         self.release_mappings(self.root, mmu.layout().levels - 1)
             .expect("failed to release page table mappings");
+    }
+}
+
+impl Drop for PageTable {
+    fn drop(&mut self) {
+        hardware::mmu().invalidate_address_space(self.tlb_tag());
     }
 }

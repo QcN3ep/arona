@@ -425,6 +425,7 @@ fn shared_kernel() {
         let mapping = lookup(space, mapped.start).unwrap();
         assert_eq!(mapping.physical_address, frame.address());
         assert!(!mapping.attributes.user_accessible);
+        assert!(mapping.attributes.global);
         assert_eq!(space.query(mapped.start), Err(MemoryError::InvalidRequest));
         assert_eq!(
             physical_address(space, mapped.start),
@@ -438,6 +439,16 @@ fn shared_kernel() {
             lookup(space, mapped.start).unwrap().attributes.permissions,
             PagePermissions::ReadOnly
         );
+    }
+    kernel.protect(mapped, PagePermissions::NoAccess).unwrap();
+    for space in [&first, &second] {
+        let attributes = lookup(space, mapped.start).unwrap().attributes;
+        assert_eq!(attributes.permissions, PagePermissions::NoAccess);
+        assert!(!attributes.global);
+    }
+    kernel.protect(mapped, PagePermissions::ReadOnly).unwrap();
+    for space in [&first, &second] {
+        assert!(lookup(space, mapped.start).unwrap().attributes.global);
     }
     first
         .map_at(ADDRESS, &allocation, 1..2, mutable_code())
@@ -464,6 +475,7 @@ fn kernel_permissions() {
         Err(MemoryError::AccessConflict)
     );
     assert_eq!(space.query(first.start).unwrap(), before);
+    assert!(lookup(space, first.start).unwrap().attributes.global);
     space.protect(second, PagePermissions::ReadOnly).unwrap();
     space.protect(first, PagePermissions::ReadExecute).unwrap();
     assert!(matches!(

@@ -179,6 +179,7 @@ impl DirectMap {
                                 },
                                 memory_type: MemoryType::Normal,
                                 user_accessible: false,
+                                global: true,
                             },
                         }),
                     )?;
@@ -218,14 +219,14 @@ impl DirectMap {
                 address >> (PAGE_SIZE.trailing_zeros() + hardware::mmu().layout().index_bits);
             if previous != Some(block) {
                 table
-                    .prune_empty(address)
+                    .prune_empty(address, None)
                     .expect("failed to discard direct map tables");
                 previous = Some(block);
             }
         }
         if let Some(address) = prepared {
             table
-                .prune_empty(address)
+                .prune_empty(address, None)
                 .expect("failed to discard prepared direct map table");
         }
     }
@@ -253,7 +254,7 @@ impl DirectMap {
                 PagePermissions::ReadOnly
             };
             PageTableState::write_leaf(address, walk.tables[0].unwrap(), Some(mapping))?;
-            if let Err(error) = hardware::mmu().invalidate_page(address) {
+            if let Err(error) = hardware::mmu().invalidate_page(address, None) {
                 PageTableState::write_leaf(address, walk.tables[0].unwrap(), Some(original))
                     .expect("failed to restore direct map entry");
                 hardware::mmu().invalidate_all();

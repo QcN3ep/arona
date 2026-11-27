@@ -17,7 +17,7 @@ use arch::device::uart::Uart;
 use kernel::{
     hardware::mmu::{
         MemoryType, Mmu, MmuError, PAGE_SIZE, PageAttributes, PageMapping, PagePermissions,
-        PageTableEntry,
+        PageTableEntry, TlbTag,
     },
     memory::Frame,
 };
@@ -98,6 +98,7 @@ fn mapping(physical_address: u64, permissions: PagePermissions) -> PageTableEntr
             permissions,
             memory_type: MemoryType::Normal,
             user_accessible: false,
+            global: false,
         },
     })
 }
@@ -134,9 +135,18 @@ fn mappings() {
     let second = Tables::new(mmu, base + (MAX_LEVELS * PAGE_SIZE) as u64);
     let data = physical(core::ptr::addr_of!(DATA) as usize);
     run_entries(mmu, &first, data);
+    run_global_entries(mmu, &first, data);
     run_empty_tables(mmu, &first, data);
     run_mapped_tables(mmu, &first, data);
     run_frame_access(mmu, data);
+    run_tagged_roots(mmu, &first, &second, data);
+    uart.write(format_args!("MMU tests passed\n")).unwrap();
+}
+
+fn run_tagged_roots(mmu: &dyn Mmu, first: &Tables, second: &Tables, data: u64) {
+    let first_tag = TlbTag::new();
+    let second_tag = TlbTag::new();
+    let unused_tag = TlbTag::new();
     first
         .set(mmu, TEST_ADDRESS, mapping(data, PagePermissions::ReadWrite))
         .unwrap();
@@ -149,7 +159,7 @@ fn mappings() {
         .unwrap();
     mmu.write_frame(data, 0, &[41]).unwrap();
     mmu.write_frame(data + PAGE_SIZE as u64, 0, &[73]).unwrap();
-    mmu.switch_root(first.root).unwrap();
+    mmu.switch_root(first.root, Some(&first_tag)).unwrap();
     assert_eq!(read_test(), 41);
     let mut word = [0];
     mmu.read_mapped_frame(TEST_ADDRESS, 0, &mut word).unwrap();
@@ -164,9 +174,20 @@ fn mappings() {
         mmu.read_mapped_frame(TEST_ADDRESS + 1, 0, &mut word),
         Err(MmuError::InvalidAlignment)
     );
-    mmu.switch_root(second.root).unwrap();
-    assert_eq!(read_test(), 73);
-    mmu.switch_root(first.root).unwrap();
+    mmu.invalidate_page(TEST_ADDRESS, Some(&unused_tag))
+        .unwrap();
+    mmu.invalidate_address_space(Some(&unused_tag));
+    assert_eq!(
+        mmu.invalidate_page(1usize << 55, Some(&unused_tag)),
+        Err(MmuError::InvalidAddress)
+    );
+    for _ in 0..3 {
+        mmu.switch_root(second.root, Some(&second_tag)).unwrap();
+        assert_eq!(read_test(), 73);
+        mmu.switch_root(first.root, Some(&first_tag)).unwrap();
+        assert_eq!(read_test(), 42);
+    }
+    mmu.switch_root(second.root, Some(&second_tag)).unwrap();
     first
         .set(
             mmu,
@@ -174,15 +195,128 @@ fn mappings() {
             mapping(data + PAGE_SIZE as u64, PagePermissions::ReadOnly),
         )
         .unwrap();
-    mmu.invalidate_page(TEST_ADDRESS).unwrap();
+    // The first root's cached translation must be revoked while the second root is active.
+    mmu.invalidate_page(TEST_ADDRESS, Some(&first_tag)).unwrap();
+    assert_eq!(read_test(), 73);
+    mmu.switch_root(first.root, Some(&first_tag)).unwrap();
     assert_eq!(read_test(), 73);
     mmu.read_mapped_frame(TEST_ADDRESS, 0, &mut word).unwrap();
     assert_eq!(word, [73]);
+    mmu.switch_root(second.root, Some(&second_tag)).unwrap();
+    first
+        .set(mmu, TEST_ADDRESS, mapping(data, PagePermissions::ReadOnly))
+        .unwrap();
+    mmu.invalidate_address_space(Some(&first_tag));
+    assert_eq!(read_test(), 73);
+    mmu.switch_root(first.root, Some(&first_tag)).unwrap();
+    assert_eq!(read_test(), 42);
+    run_asid_rollover(mmu, first, second, &first_tag, &second_tag);
     first.set(mmu, TEST_ADDRESS, PageTableEntry::Empty).unwrap();
-    mmu.invalidate_all();
+    mmu.invalidate_address_space(Some(&first_tag));
     assert_eq!(first.get(mmu, TEST_ADDRESS).unwrap(), PageTableEntry::Empty);
-    publish_code(mmu, &first);
-    uart.write(format_args!("MMU tests passed\n")).unwrap();
+    // Continue the untagged code-publication scenario under ASID zero.
+    mmu.switch_root(first.root, None).unwrap();
+    publish_code(mmu, first);
+}
+
+fn run_asid_rollover(
+    mmu: &dyn Mmu,
+    first: &Tables,
+    second: &Tables,
+    first_tag: &TlbTag,
+    second_tag: &TlbTag,
+) {
+    let generation = first_tag.load() >> 16;
+    if generation == 0 {
+        return;
+    }
+    let mut rolled_over = false;
+    for _ in 0..u16::MAX {
+        let fresh = TlbTag::new();
+        mmu.switch_root(second.root, Some(&fresh)).unwrap();
+        assert_ne!(fresh.load() as u16, 0);
+        assert_eq!(read_test(), 73);
+        if fresh.load() >> 16 != generation {
+            rolled_over = true;
+            break;
+        }
+    }
+    assert!(rolled_over);
+    mmu.invalidate_page(TEST_ADDRESS, Some(first_tag)).unwrap();
+    mmu.invalidate_address_space(Some(second_tag));
+    assert_eq!(
+        mmu.invalidate_page(1usize << 55, Some(first_tag)),
+        Err(MmuError::InvalidAddress)
+    );
+    mmu.switch_root(first.root, Some(first_tag)).unwrap();
+    assert_eq!(read_test(), 42);
+    mmu.switch_root(second.root, Some(second_tag)).unwrap();
+    assert_eq!(read_test(), 73);
+    mmu.switch_root(first.root, Some(first_tag)).unwrap();
+    assert_eq!(read_test(), 42);
+}
+
+fn run_global_entries(mmu: &dyn Mmu, tables: &Tables, data: u64) {
+    let slot = TEST_ADDRESS / PAGE_SIZE;
+    for level in 0..=1 {
+        let size = (PAGE_SIZE as u64) << (9 * level);
+        let mut mapping = PageMapping {
+            physical_address: data & !(size - 1),
+            attributes: PageAttributes {
+                permissions: PagePermissions::ReadWrite,
+                memory_type: MemoryType::Normal,
+                user_accessible: false,
+                global: true,
+            },
+        };
+        for permissions in [
+            PagePermissions::ReadOnly,
+            PagePermissions::ReadWrite,
+            PagePermissions::ReadExecute,
+            PagePermissions::ExecuteOnly,
+        ] {
+            mapping.attributes.permissions = permissions;
+            let entry = PageTableEntry::Mapping(mapping);
+            mmu.write_entry(tables.leaf, slot, level, entry).unwrap();
+            assert_eq!(mmu.read_entry(tables.leaf, slot, level).unwrap(), entry);
+        }
+        let original = mmu.read_entry(tables.leaf, slot, level).unwrap();
+        for (user, permissions) in [
+            (true, PagePermissions::ReadOnly),
+            (false, PagePermissions::NoAccess),
+        ] {
+            mapping.attributes.user_accessible = user;
+            mapping.attributes.permissions = permissions;
+            assert_eq!(
+                mmu.write_entry(tables.leaf, slot, level, PageTableEntry::Mapping(mapping)),
+                Err(MmuError::InvalidAttributes)
+            );
+            assert_eq!(mmu.read_entry(tables.leaf, slot, level).unwrap(), original);
+            mapping.attributes.global = false;
+            mmu.write_entry(tables.leaf, slot, level, PageTableEntry::Mapping(mapping))
+                .unwrap();
+            let mut raw = [0];
+            mmu.read_frame(tables.leaf.address(), slot, &mut raw)
+                .unwrap();
+            #[cfg(target_arch = "riscv64")]
+            {
+                raw[0] |= 1 << 5;
+            }
+            #[cfg(target_arch = "loongarch64")]
+            {
+                raw[0] |= if level == 0 { 1 << 6 } else { 1 << 12 };
+            }
+            mmu.write_frame(tables.leaf.address(), slot, &raw).unwrap();
+            assert_eq!(
+                mmu.read_entry(tables.leaf, slot, level),
+                Err(MmuError::InvalidAttributes)
+            );
+            mmu.write_entry(tables.leaf, slot, level, original).unwrap();
+            mapping.attributes.global = true;
+        }
+        mmu.write_entry(tables.leaf, slot, level, PageTableEntry::Empty)
+            .unwrap();
+    }
 }
 
 fn run_entries(mmu: &dyn Mmu, tables: &Tables, data: u64) {
@@ -243,7 +377,7 @@ fn run_entries(mmu: &dyn Mmu, tables: &Tables, data: u64) {
         Err(MmuError::InvalidRange)
     );
     assert_eq!(
-        mmu.invalidate_page(1usize << 55),
+        mmu.invalidate_page(1usize << 55, None),
         Err(MmuError::InvalidAddress)
     );
     assert_eq!(
@@ -389,6 +523,7 @@ fn run_device_entries(mmu: &dyn Mmu, tables: &Tables, data: u64) {
             permissions: PagePermissions::ReadOnly,
             memory_type: MemoryType::Device,
             user_accessible: false,
+            global: false,
         },
     };
     #[cfg(target_arch = "riscv64")]
@@ -517,14 +652,14 @@ fn publish_code(mmu: &dyn Mmu, tables: &Tables) {
                 mapping(physical(address), PagePermissions::ReadExecute),
             )
             .unwrap();
-        mmu.invalidate_page(CODE_ADDRESS).unwrap();
+        mmu.invalidate_page(CODE_ADDRESS, None).unwrap();
         // SAFETY: CODE_ADDRESS must contain a synchronized parameterless C ABI test function.
         let execute: extern "C" fn() -> usize = unsafe { core::mem::transmute(CODE_ADDRESS) };
         assert_eq!(execute(), expected);
         tables
             .set(mmu, CODE_ADDRESS, PageTableEntry::Empty)
             .unwrap();
-        mmu.invalidate_page(CODE_ADDRESS).unwrap();
+        mmu.invalidate_page(CODE_ADDRESS, None).unwrap();
     }
 }
 

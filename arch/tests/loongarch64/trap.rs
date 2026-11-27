@@ -263,7 +263,7 @@ pub fn handle_refill(trap: Trap) -> TrapOutcome {
     let root = Frame::new(arch::boot::kernel_image().boot_tables.start).unwrap();
     match trap.event {
         TrapEvent::Syscall { handle: 20, .. } => {
-            mmu.switch_root(root).unwrap();
+            mmu.switch_root(root, None).unwrap();
             user_root(Frame::new(0).unwrap());
             mmu.invalidate_all();
             return TrapOutcome::Return {
@@ -316,7 +316,7 @@ pub fn handle_refill(trap: Trap) -> TrapOutcome {
                 }
                 _ => panic!("unexpected refill fault: {trap:?}"),
             }
-            mmu.invalidate_page(address).unwrap();
+            mmu.invalidate_page(address, None).unwrap();
             super::PAGE_FAULTS.fetch_add(1, Ordering::Relaxed);
         }
         _ => panic!("unexpected refill trap: {trap:?}"),

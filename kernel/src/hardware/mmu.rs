@@ -3,7 +3,7 @@
 //! Hardware capability for page table entry access, address translation switching, and cache synchronization.
 
 use core::ops::Range;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{BindError, Slot};
 use crate::memory::Frame;
@@ -11,6 +11,29 @@ use crate::memory::Frame;
 pub const PAGE_SIZE: usize = 4096;
 pub const MAX_PAGE_TABLE_LEVELS: usize = 4;
 pub const PAGE_WORDS: usize = PAGE_SIZE / size_of::<u64>();
+
+/// Local hardware ASID and allocation generation, assigned by the architecture MMU.
+pub struct TlbTag(AtomicU64);
+
+impl TlbTag {
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn store(&self, value: u64) {
+        self.0.store(value, Ordering::Release);
+    }
+}
+
+impl Default for TlbTag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 static SLOT: Slot<&'static dyn Mmu> = Slot::new();
 
@@ -66,6 +89,8 @@ pub struct PageAttributes {
     pub permissions: PagePermissions,
     pub memory_type: MemoryType,
     pub user_accessible: bool,
+    /// Shared supervisor translation; incompatible with user access or no-access permissions.
+    pub global: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +134,8 @@ pub struct PageTableLayout {
 ///
 /// The current processor must permit paging and cache maintenance instructions, local interrupts must be disabled, and the current page table must retain the physical access window.
 /// Enabled page tables and their backing page frames must stay alive, memory accesses must not conflict with active Rust references, and modifications must not break mappings that the current execution depends on.
+/// Each tag must identify one root throughout its lifetime on this processor; global mappings must agree across roots.
+/// Page table edits must invalidate the target tag before the changed mappings or their backing frames are reused.
 pub trait Mmu: Sync {
     fn layout(&self) -> PageTableLayout;
     fn is_valid_virtual_address(&self, address: usize) -> bool;
@@ -194,8 +221,8 @@ pub trait Mmu: Sync {
     fn copy_mapped_kernel_entries(&self, source: usize, destination: usize)
     -> Result<(), MmuError>;
 
-    /// Switches the root page table and synchronizes the local TLB; the original root is kept on failure.
-    fn switch_root(&self, root: Frame) -> Result<(), MmuError>;
+    /// Switches the root and retains translations for a current tag; the original root is kept on failure.
+    fn switch_root(&self, root: Frame, tag: Option<&TlbTag>) -> Result<(), MmuError>;
 
     fn read_frame(
         &self,
@@ -310,8 +337,10 @@ pub trait Mmu: Sync {
         new: u32,
     ) -> Result<Option<u32>, MmuError>;
 
-    /// Invalidates the local TLB entry for the page, including global entries.
-    fn invalidate_page(&self, address: usize) -> Result<(), MmuError>;
+    /// Invalidates a tagged page even when its root is inactive; `None` includes global entries.
+    fn invalidate_page(&self, address: usize, tag: Option<&TlbTag>) -> Result<(), MmuError>;
+    /// Clears the tagged local address space; `None` includes global entries.
+    fn invalidate_address_space(&self, tag: Option<&TlbTag>);
     /// Clears all local TLB entries, including global entries.
     fn invalidate_all(&self);
     /// # Safety

@@ -260,7 +260,7 @@ fn handle(trap: Trap) -> TrapOutcome {
                 PageTableEntry::Mapping(mapping),
             )
             .unwrap();
-            mmu.invalidate_page(address).unwrap();
+            mmu.invalidate_page(address, None).unwrap();
             PAGE_FAULTS.fetch_add(1, Ordering::Relaxed);
             TrapOutcome::Resume
         }
@@ -334,6 +334,7 @@ fn enter_user() -> ! {
                     permissions,
                     memory_type: MemoryType::Normal,
                     user_accessible,
+                    global: false,
                 },
             }),
         )

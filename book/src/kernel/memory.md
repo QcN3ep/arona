@@ -81,6 +81,20 @@ For example, when unmapping only the pages in the middle of a range, the remaini
 The kernel reserves the records needed for splitting before modification and releases the reservation on failure.
 Page table edits are performed through the `PageTable` internal to the memory module; the public mapping entry points are maintained uniformly by `AddressSpace`.
 
+### Address Space Tags and TLB Invalidation
+
+Each user page table owns a `TlbTag` containing a hardware ASID and allocation generation.
+The architecture probes ASID support on its first root switch and allocates nonzero ASIDs locally; ASID zero is reserved for untagged kernel roots.
+Switching back to a tag in the current generation retains its cached translations without a TLB flush.
+Exhausting ASIDs advances the generation and flushes old translations before reusing identifiers; hardware without ASIDs falls back to flushing on each root switch.
+
+Page table edits invalidate the target tag even while another root is active.
+Small base-page edits invalidate individual pages; large ranges, huge leaves, and detached branches invalidate the target address space.
+Unused tags and tags from older generations require no hardware invalidation when ASIDs are supported.
+Permanent, owned, device, and direct-map kernel leaves with accessible permissions are global, while user leaves, no-access leaves, and the temporary physical access window are not global.
+Shared kernel mapping changes include global translations in their invalidation.
+These operations are local to the boot processor; cross-processor invalidation remains unsupported.
+
 ### Large Page Mappings
 
 `map_huge` and `map_huge_at` establish large leaf mappings in addition to the base-page entry points.

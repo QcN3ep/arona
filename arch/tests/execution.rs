@@ -581,6 +581,7 @@ fn map_user(manager: &MemoryManager) {
                     permissions,
                     memory_type: MemoryType::Normal,
                     user_accessible: true,
+                    global: false,
                 },
             }),
         )
