@@ -38,3 +38,61 @@ pub enum Lifecycle {
     Live = 0,
     Exited = 1,
 }
+
+/// Combined creation and start request. Register groups use register::WriteRequest.
+/// Weight must fit in a nonzero u32; handle rights must be supported by Thread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpawnThread {
+    pub entry: UserEntry,
+    pub rights: crate::Rights,
+    pub weight: u32,
+    pub groups_address: u64,
+    pub groups_count: u64,
+}
+
+impl SpawnThread {
+    pub const SIZE: usize = 64;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..UserEntry::SIZE].copy_from_slice(&self.entry.encode());
+        for (chunk, word) in bytes[UserEntry::SIZE..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([
+                self.rights.bits(),
+                u64::from(self.weight),
+                self.groups_address,
+                self.groups_count,
+            ])
+        {
+            *chunk = word.to_le_bytes();
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Result<Self, crate::Error> {
+        let words: [u64; 4] = core::array::from_fn(|i| {
+            u64::from_le_bytes(bytes[UserEntry::SIZE..].as_chunks::<8>().0[i])
+        });
+        let rights = crate::Rights::from_bits(words[0])
+            .filter(|rights| {
+                crate::ObjectType::Thread
+                    .supported_rights()
+                    .contains(*rights)
+            })
+            .ok_or(crate::Error::InvalidArgument)?;
+        let weight = u32::try_from(words[1])
+            .ok()
+            .filter(|weight| *weight != 0)
+            .ok_or(crate::Error::InvalidArgument)?;
+        Ok(Self {
+            entry: UserEntry::decode(bytes[..UserEntry::SIZE].try_into().unwrap()),
+            rights,
+            weight,
+            groups_address: words[2],
+            groups_count: words[3],
+        })
+    }
+}

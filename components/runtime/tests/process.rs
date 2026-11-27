@@ -8,6 +8,9 @@ use runtime::{
     thread,
 };
 
+#[path = "../../../kernel/tests/syscall/mod.rs"]
+mod syscall;
+
 const PAGE_SIZE: usize = 4096;
 const STACK_SIZE: usize = 64 * 1024;
 
@@ -56,6 +59,7 @@ pub fn run(mut startup: ReceivedMessage) {
     let mut header = [0; 64];
     image.read(0, &mut header).unwrap();
     let entry = word(&header, 24) as usize;
+    syscall::run();
     frame_io();
     remote_memory();
     rollback();

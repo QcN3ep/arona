@@ -56,72 +56,51 @@ pub(super) fn clone(
     process
         .machine
         .thread_state(&mut state, stack, (flags & SETTLS != 0).then_some(tls));
-    let native = alloc::rc::Rc::new(
-        process
-            .address_space
-            .create_thread(
-                UserEntry {
-                    pc: state.pc as u64,
-                    stack_pointer: stack as u64,
-                    thread_pointer: process.machine.thread_pointer(&state) as u64,
-                    argument: 0,
-                },
-                Rights::WAIT
-                    | Rights::START
-                    | Rights::SET_STATE
-                    | Rights::READ
-                    | Rights::TERMINATE
-                    | Rights::INTERRUPT,
-            )
-            .map_err(super::error)?,
-    );
-    let (policy, nice) = process.threads[index]
-        .inherit_scheduling(&native)
-        .map_err(super::error)?;
-    let setup = start(
+    let entry = UserEntry {
+        pc: state.pc as u64,
+        stack_pointer: stack as u64,
+        thread_pointer: process.machine.thread_pointer(&state) as u64,
+        argument: 0,
+    };
+    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+    let (native, native_id) = start(
         process,
-        &native,
+        index,
         &state,
+        entry,
         flags,
         [tid, parent_tid, child_tid],
-    );
-    match setup {
-        Ok(native_id) => {
-            let signals = alloc::rc::Rc::new(core::cell::RefCell::new(
-                crate::process::signal::ThreadSignals {
-                    mask: process.threads[index].signals.borrow().mask,
-                    ..Default::default()
-                },
-            ));
-            process
-                .namespace
-                .register_thread(process.pid, tid, native_id, &native, &signals);
-            process.threads.push(Thread {
-                native,
-                native_id,
-                tid,
-                policy,
-                nice,
-                clear_tid: if flags & CHILD_CLEARTID != 0 {
-                    child_tid
-                } else {
-                    0
-                },
-                robust_list: 0,
-                pending: None,
-                signals,
-                held: None,
-                vfork: None,
-                interrupt_requested: false,
-            });
-            process.refresh_record();
-            Ok(tid)
-        }
-        Err(error) => {
-            let _ = native.terminate(0);
-            Err(error)
-        }
-    }
+    )?;
+    let native = alloc::rc::Rc::new(native);
+    let signals = alloc::rc::Rc::new(core::cell::RefCell::new(
+        crate::process::signal::ThreadSignals {
+            mask: process.threads[index].signals.borrow().mask,
+            ..Default::default()
+        },
+    ));
+    process
+        .namespace
+        .register_thread(process.pid, tid, native_id, &native, &signals);
+    process.threads.push(Thread {
+        native,
+        native_id,
+        tid,
+        policy,
+        nice,
+        clear_tid: if flags & CHILD_CLEARTID != 0 {
+            child_tid
+        } else {
+            0
+        },
+        robust_list: 0,
+        pending: None,
+        signals,
+        held: None,
+        vfork: None,
+        interrupt_requested: false,
+    });
+    process.refresh_record();
+    Ok(tid)
 }
 
 fn tid_writes(
@@ -160,14 +139,13 @@ pub(super) fn arguments(machine: crate::elf::Machine, args: [usize; 6]) -> [usiz
 
 fn start(
     process: &Process<'_>,
-    native: &runtime::Handle<runtime::Thread>,
+    index: usize,
     state: &runtime::trap::UserState,
+    entry: UserEntry,
     flags: usize,
     ids: [usize; 3],
-) -> Result<u64, crate::syscall::abi::Errno> {
+) -> Result<(runtime::Handle<runtime::Thread>, u64), crate::syscall::abi::Errno> {
     let [tid, parent_tid, child_tid] = ids;
-    native.set_user_state(state).map_err(super::error)?;
-    let native_id = native.id().map_err(super::error)?;
     let writes = tid_writes(process, flags, parent_tid, child_tid)?;
     for (index, (address, _)) in writes.iter().enumerate() {
         if process
@@ -181,11 +159,18 @@ fn start(
             return Err(EFAULT);
         }
     }
-    if let Err(error) = native.start() {
-        for (address, previous) in writes {
-            let _ = process.address_space.write(address, &previous);
+    match process.address_space.spawn_thread(
+        entry,
+        state,
+        process.threads[index].scheduling_weight(),
+        Rights::WAIT | Rights::READ | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
+    ) {
+        Ok(thread) => Ok(thread),
+        Err(error) => {
+            for (address, previous) in writes {
+                let _ = process.address_space.write(address, &previous);
+            }
+            Err(super::error(error))
         }
-        return Err(super::error(error));
     }
-    Ok(native_id)
 }

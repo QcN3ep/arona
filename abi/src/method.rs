@@ -8,7 +8,7 @@
 //! termination abandons the call. Unknown methods return Unsupported. Invalid
 //! inputs return InvalidArgument, missing rights return Denied, and invalid
 //! lifecycle states return InvalidState. Errors carry zero values except
-//! BufferTooSmall and CALL/RESUME_WAIT/REPLY_WAIT submission flags.
+//! BufferTooSmall, batch completion counts, and CALL/RESUME_WAIT/REPLY_WAIT submission flags.
 
 use crate::{ObjectType, Rights};
 
@@ -93,6 +93,18 @@ methods!(task {
     /// Compares and exchanges one aligned writable u32, returning [previous, exchanged].
     /// The calling Task is Denied. Expected and desired must fit in u32. A mismatch is successful with exchanged=0.
     ATOMIC_COMPARE_EXCHANGE = 40 => WRITE_MEMORY (address, expected, desired);
+    /// Applies up to memory::MAX_BATCH fixed-address MapRequest records in order.
+    /// Returns [completed, 0], including on error; earlier entries remain committed.
+    /// The entire input is copied before any mapping changes.
+    MAP_BATCH = 41 => MAP_MEMORY (requests_address, request_count);
+    /// Applies up to memory::MAX_BATCH ProtectRequest records in order.
+    /// Returns [completed, 0], including on error; earlier entries remain committed.
+    /// The entire input is copied before any permission changes.
+    PROTECT_BATCH = 42 => MAP_MEMORY (requests_address, request_count);
+    /// Creates, initializes registers and scheduling, and starts a thread from
+    /// one thread::SpawnThread record. Returns [handle, thread_id]. Failure
+    /// publishes no handle and leaves no runnable or registered thread.
+    SPAWN_THREAD = 43 => CREATE_THREAD (request_address);
 });
 methods!(memory {
     /// Copies bytes from the allocation to caller memory without changing ownership.

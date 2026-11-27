@@ -24,6 +24,7 @@ extern long test_syscall(long number, const long arguments[6]);
 #define PROT_READ_WRITE 3
 #define MAP_PRIVATE 2
 #define MAP_ANONYMOUS 0x20
+#define MAP_NORESERVE 0x4000
 #define MADV_DONTNEED 4
 #define SIGCHLD 17
 
@@ -45,7 +46,81 @@ static void vma_fail(unsigned line) {
         } \
     } while (0)
 
+static unsigned long resident_pages(void) {
+    char text[1024];
+    long fd = SC(56, -100, P("/proc/self/stat"), 0, 0);
+    CHECK(fd >= 0);
+    long length = SC(SYS_READ, fd, P(text), sizeof(text));
+    CHECK(length > 0 && length < (long)sizeof(text));
+    CHECK(SC(SYS_CLOSE, fd) == 0);
+    long cursor = 0;
+    while (cursor < length && text[cursor] != ')') cursor++;
+    CHECK(cursor < length);
+    cursor++;
+    for (unsigned field = 3; field < 24; field++) {
+        while (cursor < length && text[cursor] == ' ') cursor++;
+        while (cursor < length && text[cursor] != ' ') cursor++;
+    }
+    while (cursor < length && text[cursor] == ' ') cursor++;
+    CHECK(cursor < length && text[cursor] >= '0' && text[cursor] <= '9');
+    unsigned long resident = 0;
+    while (cursor < length && text[cursor] >= '0' && text[cursor] <= '9') {
+        resident = resident * 10 + (unsigned long)(text[cursor++] - '0');
+    }
+    return resident;
+}
+
+static void noreserve_scenarios(void) {
+    unsigned long before = resident_pages();
+    long base = SC(SYS_MMAP, 0, 16384, PROT_READ_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(base > 0);
+    CHECK(resident_pages() == before);
+    volatile unsigned char *bytes = (volatile unsigned char *)base;
+    CHECK(bytes[0] == 0 && bytes[16383] == 0);
+    bytes[0] = 0x5a;
+    CHECK(resident_pages() > before);
+    CHECK(SC(SYS_MADVISE, base, 16384, MADV_DONTNEED) == 0);
+    CHECK(resident_pages() == before);
+    CHECK(bytes[0] == 0);
+    CHECK(SC(SYS_MUNMAP, base, 16384) == 0);
+    CHECK(resident_pages() == before);
+    CHECK(SC(SYS_MMAP, 0, 4096, PROT_READ_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | 0x800000, -1, 0) == -22);
+    CHECK(resident_pages() == before);
+}
+
+static void batch_fork_scenarios(void) {
+    // Distinct allocations force fork to map and protect more than one batch.
+    volatile unsigned char *pages[130];
+    for (unsigned index = 0; index < 130; index++) {
+        long address = SC(SYS_MMAP, 0, 4096, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(address > 0);
+        pages[index] = (volatile unsigned char *)address;
+        pages[index][0] = (unsigned char)index;
+    }
+    long child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        for (unsigned index = 0; index < 130; index++) {
+            CHECK(pages[index][0] == (unsigned char)index);
+            pages[index][0] = (unsigned char)(index + 1);
+        }
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    int status = -1;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && status == 0);
+    for (unsigned index = 0; index < 130; index++) {
+        CHECK(pages[index][0] == (unsigned char)index);
+        pages[index][0] = 0x5a;
+        CHECK(SC(SYS_MUNMAP, P(pages[index]), 4096) == 0);
+    }
+}
+
 void vma_scenarios(void) {
+    noreserve_scenarios();
+    batch_fork_scenarios();
     // Reserve 512 MiB of PROT_NONE space (> 131072 base pages, exceeding MAX_USER_MAPPING_RECORDS),
     // promote sparse slices, fault pages on demand, and discard materialized ranges.
     const unsigned long arena_size = 512UL * 1024 * 1024;

@@ -25,6 +25,7 @@ use runtime::{
     thread::UserEntry,
 };
 
+pub(crate) use ops::AnonymousOptions;
 pub(crate) use space::VmaKind;
 
 use crate::{
@@ -164,6 +165,55 @@ impl SharedTasks {
         }
         Ok(())
     }
+    pub(super) fn protect_batch(
+        &self,
+        changes: &[(Range<usize>, Permissions, Permissions)],
+    ) -> Result<(), runtime::Error> {
+        let live = self.live();
+        for (index, task) in live.iter().enumerate() {
+            if let Err(error) = protect_changes(task, changes, false) {
+                let mut rollback_failed =
+                    protect_changes(task, &changes[..error.completed], true).is_err();
+                for previous in &live[..index] {
+                    rollback_failed |= protect_changes(previous, changes, true).is_err();
+                }
+                return Err(if rollback_failed {
+                    runtime::Error::Kernel(KernelError::InvalidState)
+                } else {
+                    error.error
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn protect_changes(
+    task: &SupervisedTask,
+    changes: &[(Range<usize>, Permissions, Permissions)],
+    restore: bool,
+) -> Result<(), runtime::memory::BatchError> {
+    use runtime::memory::{MAX_BATCH, ProtectRequest};
+    let mut requests = [ProtectRequest {
+        address: 0,
+        length: 0,
+        permissions: Permissions::NoAccess,
+    }; MAX_BATCH];
+    for (batch, chunk) in changes.chunks(MAX_BATCH).enumerate() {
+        for (output, (range, previous, next)) in requests.iter_mut().zip(chunk) {
+            *output = ProtectRequest {
+                address: range.start as u64,
+                length: range.len() as u64,
+                permissions: if restore { *previous } else { *next },
+            };
+        }
+        task.protect_batch(&requests[..chunk.len()])
+            .map_err(|mut error| {
+                error.completed += batch * MAX_BATCH;
+                error
+            })?;
+    }
+    Ok(())
 }
 
 struct SavedSpan {
@@ -627,6 +677,22 @@ impl AddressSpace {
         entry: UserEntry,
         rights: Rights,
     ) -> Result<Handle<runtime::Thread>, runtime::Error> {
+        self.prepare_entry(entry)?;
+        self.native.create_thread(entry, rights)
+    }
+
+    pub fn spawn_thread(
+        &self,
+        entry: UserEntry,
+        state: &runtime::trap::UserState,
+        weight: u32,
+        rights: Rights,
+    ) -> Result<(Handle<runtime::Thread>, u64), runtime::Error> {
+        self.prepare_entry(entry)?;
+        self.native.spawn_thread(entry, state, weight, rights)
+    }
+
+    fn prepare_entry(&self, entry: UserEntry) -> Result<(), runtime::Error> {
         let _ = self.resolve_fault(entry.pc as usize, 2)?;
         if let Some(sp) = (entry.stack_pointer as usize).checked_sub(1) {
             let _ = self.resolve_fault(sp, 1)?;
@@ -634,7 +700,7 @@ impl AddressSpace {
         if entry.thread_pointer != 0 {
             let _ = self.resolve_fault(entry.thread_pointer as usize, 0)?;
         }
-        self.native.create_thread(entry, rights)
+        Ok(())
     }
 
     pub fn read(&self, address: usize, output: &mut [u8]) -> Result<(), runtime::Error> {

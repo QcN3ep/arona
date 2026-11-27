@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use crate::{BorrowedHandle, Error, FrameAllocation, Handle, Rights, Task};
-pub use abi::memory::{HUGE_PAGE_SIZE, Permissions};
+pub use abi::memory::{
+    HUGE_PAGE_SIZE, MAX_BATCH, MapMode, MapRequest, Permissions, ProtectRequest,
+};
 use abi::method::{memory, task};
 use core::ops::Range;
 
@@ -875,4 +877,72 @@ impl AtomicPageReader {
             match self.inner {}
         }
     }
+}
+
+/// A batch stops at its first error; the preceding operations remain committed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchError {
+    pub error: Error,
+    pub completed: usize,
+}
+
+impl crate::process::SupervisedTask {
+    /// Maps fixed-address ranges. Successful mappings live until explicitly unmapped.
+    pub fn map_batch(&self, requests: &[MapRequest]) -> Result<(), BatchError> {
+        invoke_batch(
+            self.task(),
+            task::MAP_BATCH,
+            requests.iter().map(|request| request.encode()),
+        )
+    }
+
+    pub fn protect_batch(&self, requests: &[ProtectRequest]) -> Result<(), BatchError> {
+        invoke_batch(
+            self.task(),
+            task::PROTECT_BATCH,
+            requests.iter().map(|request| request.encode()),
+        )
+    }
+}
+
+fn invoke_batch<const SIZE: usize>(
+    target: &Handle<Task>,
+    method: u64,
+    requests: impl ExactSizeIterator<Item = [u8; SIZE]>,
+) -> Result<(), BatchError> {
+    let count = requests.len();
+    if count > MAX_BATCH {
+        return Err(BatchError {
+            error: Error::Kernel(abi::Error::InvalidArgument),
+            completed: 0,
+        });
+    }
+    let mut bytes = [[0; SIZE]; MAX_BATCH];
+    for (output, request) in bytes.iter_mut().zip(requests) {
+        *output = request;
+    }
+    // SAFETY: The encoded input stays borrowed throughout the synchronous batch call.
+    let result = unsafe {
+        crate::call::invoke_return(
+            target.borrow().raw(),
+            method,
+            [
+                if count == 0 { 0 } else { bytes.as_ptr() as u64 },
+                count as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    let completed = usize::try_from(result.values[0]).unwrap_or(usize::MAX);
+    if completed > count || result.values[1] != 0 || result.status == 0 && completed != count {
+        return Err(BatchError {
+            error: Error::Protocol,
+            completed: 0,
+        });
+    }
+    crate::call::check(result)
+        .map(|_| ())
+        .map_err(|error| BatchError { error, completed })
 }

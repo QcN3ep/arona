@@ -121,6 +121,43 @@ impl Handle<Task> {
         // SAFETY: A successful CREATE_THREAD delivers an exclusive Thread handle.
         Ok(unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) })
     }
+    /// Creates, initializes, and starts a thread in one call, returning its identity.
+    ///
+    /// # Safety
+    ///
+    /// When the target shares the caller's address space, the entry and register
+    /// state must reference live code and storage and an exclusive valid stack.
+    pub unsafe fn spawn_thread(
+        &self,
+        entry: UserEntry,
+        state: &crate::register::UserState,
+        weight: u32,
+        rights: Rights,
+    ) -> Result<(Handle<Thread>, u64), Error> {
+        state.with_groups(crate::register::float_size()?, |groups| {
+            let records = crate::register::requests(groups)?;
+            let bytes = abi::thread::SpawnThread {
+                entry,
+                rights,
+                weight,
+                groups_address: if records.is_empty() {
+                    0
+                } else {
+                    records.as_ptr() as u64
+                },
+                groups_count: records.len() as u64,
+            }
+            .encode();
+            // SAFETY: The request, register records, and group contents remain borrowed until return.
+            let [raw, id] = unsafe {
+                self.borrow()
+                    .invoke(task::SPAWN_THREAD, [bytes.as_ptr() as u64, 0, 0, 0, 0])
+            }?;
+            // SAFETY: A successful SPAWN_THREAD delivers exclusive ownership of a Thread handle.
+            Ok((unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) }, id))
+        })?
+    }
+
     pub fn install<T: crate::Object>(
         &self,
         handle: Handle<T>,

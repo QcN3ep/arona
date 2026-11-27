@@ -55,6 +55,7 @@ pub(super) fn task(
         task::READ_MEMORY | task::WRITE_MEMORY => copy_task_memory(caller, target, method, args),
         task::ATOMIC_COMPARE_EXCHANGE => atomic_compare_exchange(caller, target, args),
         task::MAP => map(caller, target, args),
+        task::MAP_BATCH | task::PROTECT_BATCH => batch(caller, target, method, args),
 
         task::UNMAP => {
             target.unmap(range(args[0], args[1])?)?;
@@ -218,4 +219,55 @@ pub(super) fn frames(
         data.copy_user(user, write)
     })?;
     Ok([args[2], 0])
+}
+
+fn batch(caller: &Task, target: &Task, method: u64, args: [u64; 5]) -> Result<[u64; 2], CallError> {
+    use abi::memory::{MAX_BATCH, MapRequest, ProtectRequest};
+    let count = usize::try_from(args[1]).map_err(|_| Error::InvalidArgument)?;
+    if count > MAX_BATCH || count == 0 && args[0] != 0 {
+        return Err(Error::InvalidArgument.into());
+    }
+    if count == 0 {
+        return Ok([0; 2]);
+    }
+    let size = if method == task::MAP_BATCH {
+        MapRequest::SIZE
+    } else {
+        ProtectRequest::SIZE
+    };
+    let mut snapshot = [0; MAX_BATCH * MapRequest::SIZE];
+    // Snapshot before changing mappings, including when the input is in the target Task.
+    caller
+        .pin_user_memory(args[0] as usize, count * size, false)?
+        .read(0, &mut snapshot[..count * size])?;
+    for (completed, bytes) in snapshot[..count * size].chunks_exact(size).enumerate() {
+        let operation = || -> Result<(), CallError> {
+            if method == task::MAP_BATCH {
+                let request = MapRequest::decode(bytes.try_into().unwrap())?;
+                map(
+                    caller,
+                    target,
+                    [
+                        request.allocation.raw(),
+                        request.frame_offset,
+                        request.frame_count,
+                        request.address,
+                        request.mode.encode(),
+                    ],
+                )?;
+            } else {
+                let request = ProtectRequest::decode(bytes.try_into().unwrap())?;
+                target.protect(
+                    range(request.address, request.length)?,
+                    permissions(request.permissions as u64)?,
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(mut error) = operation() {
+            error.values = [completed as u64, 0];
+            return Err(error);
+        }
+    }
+    Ok([count as u64, 0])
 }

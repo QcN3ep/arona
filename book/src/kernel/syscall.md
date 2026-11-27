@@ -42,7 +42,7 @@ Object-specific methods start at 16 and reuse numbers by type.
 
 | Type | Operations and queries |
 |---|---|
-| Task | Allocate page frames, map, reserve, and query addresses, read or write target memory, create Task, Thread, Channel, Event, Port, Timer, install handles, set Traps, terminate, and query lifecycle |
+| Task | Allocate page frames, map, protect (including batches), reserve, and query addresses, read or write target memory, create Task, create or spawn Thread, Channel, Event, Port, Timer, install handles, set Traps, terminate, and query lifecycle |
 | Thread | Start, terminate, yield, multi-object wait, lifecycle and execution queries, user state setup, interrupt, scheduling parameters |
 | FrameAllocation | Size, read, and write |
 | Channel | Send, receive, synchronous call, start asynchronous call |
@@ -91,3 +91,39 @@ See [Trap Forwarding and Resumption](trap.md#trap-forwarding-and-resumption) for
 The Linux compatibility service's `IoVectors` keeps single-buffer descriptors inline and uses a 4 KiB stack buffer for small vector imports and synchronous gathered I/O.
 Larger snapshots and data retained by asynchronous operations use heap storage.
 Scattered copying retains partial-transfer and invalid-address behavior across both paths.
+
+## Memory Batches and Thread Spawning
+
+These Task methods use the normal register convention:
+
+| Method | Number | Rights | Arguments | Result |
+|---|---|---|---|---|
+| `MAP_BATCH` | 41 | `MAP_MEMORY` | Records address, record count | Completed count, zero |
+| `PROTECT_BATCH` | 42 | `MAP_MEMORY` | Records address, record count | Completed count, zero |
+| `SPAWN_THREAD` | 43 | `CREATE_THREAD` | Request address | Thread handle, thread identity |
+
+A batch accepts zero through 64 entries (`abi::memory::MAX_BATCH`).
+An empty batch requires a zero records address.
+The kernel copies the entire record array before changing the target address space.
+Entries execute in order and stop at the first error, returning its status and the number of preceding entries committed in the first result word.
+Those entries remain installed; the failing entry and following entries leave memory unchanged.
+Input-copy and count-validation failures report zero completed entries.
+Each entry enforces the same handle, allocation, range, permission, and leaf-level checks as the corresponding scalar call.
+
+`abi::memory::MapRequest` is 40 bytes: five little-endian u64 words containing the allocation handle, frame offset, frame count, fixed nonzero virtual address, and encoded `MapMode`.
+`abi::memory::ProtectRequest` is 24 bytes: three little-endian u64 words containing the start address, byte length, and `Permissions`.
+The Linux runtime uses mapping batches for fork and vfork and protection batches for CoW preparation and mprotect.
+It restores committed protection changes on failure before updating its mapping records.
+
+`abi::thread::SpawnThread` is 64 bytes: a 32-byte `UserEntry`, followed by four little-endian u64 words containing the returned handle's rights, scheduling weight, register-group records address, and register-group count.
+Weight must be in `1..=u32::MAX`.
+Register groups use the same `abi::register::WriteRequest` encoding and validation as `SET_REGISTERS`; zero groups require a zero address.
+The kernel validates the entry, initializes the registers and weight, and starts the thread before returning its handle and identity.
+Failure publishes no handle and leaves no runnable or registered thread.
+The Linux clone path writes requested TID outputs before spawning and restores them if spawning fails.
+
+Linux `mmap` accepts `MAP_NORESERVE` (`0x4000`).
+Private ordinary anonymous mappings carrying this flag retain only their virtual memory area until first access, including mappings below the normal eager-allocation threshold.
+Fault handling supplies zero-filled pages, and fork retains CoW isolation.
+Address-space limits and fixed-address checks still apply.
+Shared and huge mappings retain their existing allocation policy; file mappings accept the flag without changing their backing storage policy.

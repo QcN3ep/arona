@@ -25,6 +25,10 @@ fn weight(policy: i32, nice: i8) -> u32 {
 }
 
 impl Thread<'_> {
+    pub(crate) fn scheduling_weight(&self) -> u32 {
+        weight(self.policy, self.nice)
+    }
+
     pub(crate) fn inherit_scheduling(
         &self,
         native: &Handle<runtime::Thread>,

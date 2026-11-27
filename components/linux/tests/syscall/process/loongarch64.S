@@ -25,7 +25,7 @@ threads:
     li.d $a0, 0
     li.d $a1, 8192
     li.d $a2, 3
-    li.d $a3, 0x20022
+    li.d $a3, 0x24022
     li.d $a4, -1
     li.d $a5, 0
     invoke 222
@@ -35,6 +35,19 @@ threads:
     add.d $s1, $s1, $t0
     la.pcrel $s2, thread_data
     st.d $s0, $s2, 16
+    # A failed TID output must leave the other TID word unchanged.
+    li.d $t0, 123
+    st.w $t0, $s2, 4
+    li.d $a0, 0x17d0f00
+    move $a1, $s1
+    li.d $a2, 0
+    addi.d $a3, $s2, 4
+    addi.d $a4, $s2, 32
+    invoke 220
+    expect -14
+    ld.w $t0, $s2, 4
+    li.d $t1, 123
+    bne $t0, $t1, thread_failure
     li.d $a0, 0x17d0f00
     move $a1, $s1
     move $a2, $s2

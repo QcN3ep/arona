@@ -18,6 +18,13 @@ use super::{
 };
 use crate::elf::PAGE_SIZE;
 
+pub(crate) struct AnonymousOptions {
+    pub exact: bool,
+    pub replace: bool,
+    pub shared: bool,
+    pub noreserve: bool,
+}
+
 pub(super) struct Detached {
     vmas: Vec<Vma>,
     spans: Vec<Span>,
@@ -161,13 +168,24 @@ impl AddressSpace {
         address: Option<usize>,
         length: usize,
         permissions: Permissions,
-        exact: bool,
-        replace: bool,
-        shared: bool,
+        options: AnonymousOptions,
     ) -> Result<usize, runtime::Error> {
-        self.with_target(address, length, PAGE_SIZE, exact, replace, |start| {
-            self.install_anonymous(start..start + length, permissions, shared, None)
-        })
+        self.with_target(
+            address,
+            length,
+            PAGE_SIZE,
+            options.exact,
+            options.replace,
+            |start| {
+                self.install_anonymous_policy(
+                    start..start + length,
+                    permissions,
+                    options.shared,
+                    None,
+                    !options.noreserve,
+                )
+            },
+        )
     }
 
     pub(super) fn install_anonymous(
@@ -177,8 +195,21 @@ impl AddressSpace {
         shared: bool,
         origin: Option<Rc<Origin>>,
     ) -> Result<(), runtime::Error> {
+        self.install_anonymous_policy(range, permissions, shared, origin, true)
+    }
+
+    fn install_anonymous_policy(
+        &self,
+        range: Range<usize>,
+        permissions: Permissions,
+        shared: bool,
+        origin: Option<Rc<Origin>>,
+        eager: bool,
+    ) -> Result<(), runtime::Error> {
         let count = (range.len() / PAGE_SIZE) as u64;
-        if shared || (permissions != Permissions::NoAccess && range.len() <= EAGER_ANON_BYTES) {
+        if shared
+            || (eager && permissions != Permissions::NoAccess && range.len() <= EAGER_ANON_BYTES)
+        {
             let frames = Rc::new(self.native.task().allocate(count, FRAME_RIGHTS)?);
             self.tasks
                 .map(&frames, 0, count, range.start, permissions)?;
@@ -417,14 +448,7 @@ impl AddressSpace {
             return Err(runtime::Error::Kernel(KernelError::BadAddress));
         }
         let changes = self.plan_protect(&range, permissions)?;
-        for (index, (sub, prev, next)) in changes.iter().enumerate() {
-            if let Err(error) = self.tasks.protect(sub.clone(), *prev, *next) {
-                for (sub, prev, next) in changes[..index].iter().rev() {
-                    self.tasks.protect(sub.clone(), *next, *prev)?;
-                }
-                return Err(error);
-            }
-        }
+        self.tasks.protect_batch(&changes)?;
         let mut state = self.state.borrow_mut();
         for (sub, _, next) in changes {
             state.split_span(sub.start);
@@ -777,9 +801,7 @@ impl AddressSpace {
     ) -> Result<Self, runtime::Error> {
         let child_native = Rc::new(SupervisedTask::new(parent, port)?);
         if share {
-            for span in self.state.borrow().spans.values() {
-                map_span_into(&child_native, span)?;
-            }
+            map_spans_into(&child_native, self.state.borrow().spans.values())?;
             self.tasks.add_peer(&child_native);
             return Ok(Self {
                 id: self.id,
@@ -806,10 +828,8 @@ impl AddressSpace {
             for (&start, vma) in &parent_state.vmas {
                 dst.vmas.insert(start, vma.clone());
             }
-            for (&start, span) in &parent_state.spans {
-                map_span_into(&child_native, span)?;
-                dst.spans.insert(start, span.clone());
-            }
+            map_spans_into(&child_native, parent_state.spans.values())?;
+            dst.spans = parent_state.spans.clone();
         }
         self.registry.register(&child_tasks, &child_state);
         Ok(Self {
@@ -859,8 +879,8 @@ impl AddressSpace {
                 }
             }
         }
-        for (range, prev, ro) in to_protect {
-            self.tasks.protect(range.clone(), prev, ro)?;
+        self.tasks.protect_batch(&to_protect)?;
+        for (range, _, ro) in to_protect {
             if let Some(span) = self.state.borrow_mut().spans.get_mut(&range.start) {
                 span.mapped_permissions = ro;
                 span.cow = true;
@@ -870,23 +890,33 @@ impl AddressSpace {
     }
 }
 
-fn map_span_into(task: &SupervisedTask, span: &Span) -> Result<(), runtime::Error> {
-    if span.huge {
-        task.map_huge(
-            span.frames.handle(),
-            span.frames.offset(),
-            span.frames.count(),
-            Some(span.start),
-            span.mapped_permissions,
-        )?;
-    } else {
-        task.map(
-            span.frames.handle(),
-            span.frames.offset(),
-            span.frames.count(),
-            Some(span.start),
-            span.mapped_permissions,
-        )?;
+fn map_spans_into<'a>(
+    task: &SupervisedTask,
+    spans: impl Iterator<Item = &'a Span>,
+) -> Result<(), runtime::Error> {
+    use runtime::memory::{MAX_BATCH, MapMode, MapRequest};
+    let mut requests = Vec::new();
+    requests
+        .try_reserve_exact(MAX_BATCH)
+        .map_err(|_| runtime::Error::Kernel(KernelError::NoMemory))?;
+    for span in spans {
+        requests.push(MapRequest {
+            allocation: span.frames.handle().borrow().raw(),
+            frame_offset: span.frames.offset(),
+            frame_count: span.frames.count(),
+            address: span.start as u64,
+            mode: MapMode {
+                permissions: span.mapped_permissions,
+                leaf_level: u8::from(span.huge),
+            },
+        });
+        if requests.len() == MAX_BATCH {
+            task.map_batch(&requests).map_err(|error| error.error)?;
+            requests.clear();
+        }
+    }
+    if !requests.is_empty() {
+        task.map_batch(&requests).map_err(|error| error.error)?;
     }
     Ok(())
 }

@@ -18,7 +18,7 @@ use super::{
 use crate::{
     elf::PAGE_SIZE,
     file::OpenFileDescription,
-    memory::{AddressSpace, HugeBlock, Origin, Reservation, VmaKind},
+    memory::{AddressSpace, AnonymousOptions, HugeBlock, Origin, Reservation, VmaKind},
     process::Process,
 };
 
@@ -36,6 +36,7 @@ const MAP_ANONYMOUS: usize = 0x20;
 // Linux accepts MAP_DENYWRITE and MAP_STACK without changing the mapping behavior.
 const MAP_DENYWRITE: usize = 0x800;
 const MAP_STACK: usize = 0x20000;
+const MAP_NORESERVE: usize = 0x4000;
 const MAP_FIXED_NOREPLACE: usize = 0x100000;
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/mman-common.h?h=v6.12
 const MAP_HUGETLB: usize = 0x40000;
@@ -86,9 +87,12 @@ pub(super) fn mmap<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Outcome<
                 (address != 0).then_some(address & !(PAGE_SIZE - 1)),
                 rounded,
                 parsed.permissions,
-                parsed.exact,
-                parsed.replace,
-                flags & 3 == MAP_SHARED,
+                AnonymousOptions {
+                    exact: parsed.exact,
+                    replace: parsed.replace,
+                    shared: flags & 3 == MAP_SHARED,
+                    noreserve: flags & MAP_NORESERVE != 0,
+                },
             )
             .map_err(|error| mmap_error(error, parsed.exact, parsed.replace));
         return Outcome::Complete(result);
@@ -120,6 +124,7 @@ fn parse_mmap_flags(
     let valid_mask = 3
         | MAP_ANONYMOUS
         | MAP_DENYWRITE
+        | MAP_NORESERVE
         | MAP_FIXED
         | MAP_STACK
         | MAP_FIXED_NOREPLACE

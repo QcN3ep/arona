@@ -25,7 +25,7 @@ threads:
     li a0, 0
     li a1, 8192
     li a2, 3
-    li a3, 0x20022
+    li a3, 0x24022
     li a4, -1
     li a5, 0
     invoke 222
@@ -35,6 +35,19 @@ threads:
     add s1, s1, t0
     la s2, thread_data
     sd s0, 16(s2)
+    # A failed TID output must leave the other TID word unchanged.
+    li t0, 123
+    sw t0, 4(s2)
+    li a0, 0x17d0f00
+    mv a1, s1
+    li a2, 0
+    addi a3, s2, 32
+    addi a4, s2, 4
+    invoke 220
+    expect -14
+    lw t0, 4(s2)
+    li t1, 123
+    bne t0, t1, thread_failure
     li a0, 0x17d0f00
     mv a1, s1
     mv a2, s2

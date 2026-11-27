@@ -160,3 +160,86 @@ impl MapMode {
         })
     }
 }
+
+/// Maximum number of operations in one mapping or protection batch.
+pub const MAX_BATCH: usize = 64;
+
+/// One fixed-address mapping, encoded as five little-endian u64 words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MapRequest {
+    pub allocation: crate::Handle,
+    pub frame_offset: u64,
+    pub frame_count: u64,
+    pub address: u64,
+    pub mode: MapMode,
+}
+
+impl MapRequest {
+    pub const SIZE: usize = 40;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
+            self.allocation.raw(),
+            self.frame_offset,
+            self.frame_count,
+            self.address,
+            self.mode.encode(),
+        ]) {
+            *chunk = word.to_le_bytes();
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Result<Self, crate::Error> {
+        let words: [u64; 5] =
+            core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]));
+        let mode = MapMode::decode(words[4])
+            .filter(|mode| mode.leaf_level <= 1)
+            .ok_or(crate::Error::InvalidArgument)?;
+        if words[3] == 0 {
+            return Err(crate::Error::InvalidArgument);
+        }
+        Ok(Self {
+            allocation: crate::Handle::from_raw(words[0]),
+            frame_offset: words[1],
+            frame_count: words[2],
+            address: words[3],
+            mode,
+        })
+    }
+}
+
+/// One permission change, encoded as three little-endian u64 words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtectRequest {
+    pub address: u64,
+    pub length: u64,
+    pub permissions: Permissions,
+}
+
+impl ProtectRequest {
+    pub const SIZE: usize = 24;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
+            self.address,
+            self.length,
+            self.permissions as u64,
+        ]) {
+            *chunk = word.to_le_bytes();
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Result<Self, crate::Error> {
+        let [address, length, permissions] =
+            core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]));
+        Ok(Self {
+            address,
+            length,
+            permissions: Permissions::from_raw(permissions).ok_or(crate::Error::InvalidArgument)?,
+        })
+    }
+}

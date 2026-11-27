@@ -113,6 +113,16 @@ impl SupervisedTask {
         // SAFETY: The target must be a Task newly created by this builder and isolated from the caller.
         unsafe { self.task.create_thread(entry, rights) }
     }
+    pub fn spawn_thread(
+        &self,
+        entry: UserEntry,
+        state: &crate::register::UserState,
+        weight: u32,
+        rights: Rights,
+    ) -> Result<(Handle<crate::Thread>, u64), Error> {
+        // SAFETY: The supervised Task has an address space isolated from the caller.
+        unsafe { self.task.spawn_thread(entry, state, weight, rights) }
+    }
 }
 
 impl Drop for SupervisedTask {
