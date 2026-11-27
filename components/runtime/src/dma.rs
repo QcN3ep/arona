@@ -2,6 +2,7 @@
 
 //! DMA domains, bus address mapping, and buffer access.
 
+use crate::memory::{MappedPages, Permissions};
 use crate::{BorrowedHandle, Device, DmaDomain, Error, FrameAllocation, Handle, Rights, Task};
 pub use abi::dma::{DmaDirection, DmaState};
 use abi::method::{device, dma, memory};
@@ -13,7 +14,7 @@ pub struct DmaMapping<'a> {
 
 pub struct DmaBuffer<'a> {
     range: DmaRange<'a>,
-    frames: Handle<FrameAllocation>,
+    memory: MappedPages,
 }
 
 struct DmaRange<'a> {
@@ -60,11 +61,8 @@ impl Handle<DmaDomain> {
         count: u64,
         direction: DmaDirection,
     ) -> Result<DmaBuffer<'a>, Error> {
-        let frames = task.allocate(count, Rights::READ_WRITE.union(Rights::DMA_MAP))?;
-        Ok(DmaBuffer {
-            range: self.map_range(&frames, 0, count, direction)?,
-            frames,
-        })
+        let frames = task.allocate(count, Rights::READ_WRITE | Rights::DMA_MAP | Rights::MAP)?;
+        self.buffer(frames, count, direction)
     }
 
     /// Allocate a physically contiguous DMA buffer aligned to a page boundary.
@@ -75,11 +73,24 @@ impl Handle<DmaDomain> {
         count: u64,
         direction: DmaDirection,
     ) -> Result<DmaBuffer<'a>, Error> {
-        let frames =
-            task.allocate_contiguous(count, 4096, Rights::READ_WRITE.union(Rights::DMA_MAP))?;
+        let frames = task.allocate_contiguous(
+            count,
+            4096,
+            Rights::READ_WRITE | Rights::DMA_MAP | Rights::MAP,
+        )?;
+        self.buffer(frames, count, direction)
+    }
+
+    fn buffer(
+        &self,
+        frames: Handle<FrameAllocation>,
+        count: u64,
+        direction: DmaDirection,
+    ) -> Result<DmaBuffer<'_>, Error> {
+        let memory = MappedPages::map(&frames, 0, count, Permissions::ReadWrite)?;
         Ok(DmaBuffer {
             range: self.map_range(&frames, 0, count, direction)?,
-            frames,
+            memory,
         })
     }
 
@@ -226,7 +237,41 @@ macro_rules! buffer_access {
     };
 }
 buffer_access!(DmaMapping,);
-buffer_access!(DmaBuffer, .borrow());
+
+impl DmaBuffer<'_> {
+    pub fn bus_address(&self) -> Option<u64> {
+        self.range.bus_address()
+    }
+    pub fn len(&self) -> u64 {
+        self.range.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
+    pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<(), Error> {
+        let offset = usize::try_from(self.range.check(offset, output.len())?)
+            .map_err(|_| Error::Kernel(abi::Error::InvalidArgument))?;
+        synchronize();
+        self.memory.read(offset, output)?;
+        synchronize();
+        Ok(())
+    }
+
+    pub fn write(&mut self, offset: u64, input: &[u8]) -> Result<(), Error> {
+        let offset = usize::try_from(self.range.check(offset, input.len())?)
+            .map_err(|_| Error::Kernel(abi::Error::InvalidArgument))?;
+        synchronize();
+        self.memory.write(offset, input)?;
+        synchronize();
+        Ok(())
+    }
+
+    pub fn unmap(&mut self) -> Result<(), Error> {
+        self.range.unmap()?;
+        self.memory.unmap()
+    }
+}
 
 pub fn synchronize() {
     #[cfg(target_arch = "riscv64")]

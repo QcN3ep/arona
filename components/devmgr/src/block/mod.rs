@@ -28,7 +28,8 @@ use crate::{
 
 // REFERENCE: https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html
 pub const MAX_REQUESTS: usize = 16;
-pub const MAX_TRANSFER: usize = 4096;
+pub const MAX_TRANSFER: usize = 64 * 1024;
+pub const MAX_ACKNOWLEDGEMENTS: usize = runtime::ipc::MESSAGE_WORDS / 2;
 const READ_ONLY: u64 = 1 << 5;
 const BLOCK_SIZE: u64 = 1 << 6;
 const FLUSH: u64 = 1 << 9;
@@ -152,7 +153,11 @@ impl<'a> Block<'a> {
         let headers = domain.allocate(task, 1, DmaDirection::Bidirectional)?;
         let mut buffers = Vec::with_capacity(count);
         for _ in 0..count {
-            buffers.push(domain.allocate(task, 1, DmaDirection::Bidirectional)?);
+            buffers.push(domain.allocate_contiguous(
+                task,
+                (MAX_TRANSFER / 4096) as u64,
+                DmaDirection::Bidirectional,
+            )?);
         }
         let interrupt = virtio::bind_interrupt(grant, configuration.id, event)?;
         let mut block = Self {
@@ -258,9 +263,9 @@ impl<'a> Block<'a> {
     ) -> Result<(), Error> {
         self.validate(offset, input, buffer_offset, length, true)?;
         let index = self.free(id)?;
-        let mut bytes = [0; MAX_TRANSFER];
-        input.read(buffer_offset, &mut bytes[..length])?;
-        self.buffers[index].write(0, &bytes[..length])?;
+        let mut bytes = alloc::vec![0; length];
+        input.read(buffer_offset, &mut bytes)?;
+        self.buffers[index].write(0, &bytes)?;
         self.insert(id, offset, length, Kind::Write)
     }
 
@@ -380,12 +385,14 @@ impl<'a> Block<'a> {
             } else if completion.status == Status::Success {
                 if let Kind::Read { output, offset } = &mut request.kind {
                     let bytes = (length - 1) as usize;
-                    if !bytes.is_multiple_of(self.info.block_size as usize) {
+                    if bytes > request.length
+                        || !bytes.is_multiple_of(self.info.block_size as usize)
+                    {
                         return Err(Error::DeviceFault);
                     }
-                    let mut data = [0; MAX_TRANSFER];
-                    self.buffers[index].read(0, &mut data[..bytes])?;
-                    if output.write(*offset, &data[..bytes]).is_err() {
+                    let mut data = alloc::vec![0; bytes];
+                    self.buffers[index].read(0, &mut data)?;
+                    if output.write(*offset, &data).is_err() {
                         completion.status = Status::Io;
                     } else {
                         completion.bytes = bytes;
@@ -625,7 +632,7 @@ fn configuration_info(
             let capacity = sectors
                 .checked_mul(512)
                 .ok_or(Error::InvalidConfiguration)?;
-            if !(512..=MAX_TRANSFER as u32).contains(&block_size)
+            if !(512..=4096).contains(&block_size)
                 || !block_size.is_power_of_two()
                 || capacity == 0
                 || !capacity.is_multiple_of(block_size.into())

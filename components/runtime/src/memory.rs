@@ -540,6 +540,21 @@ impl MappedPages {
             }
             let mut addr = range.start + offset;
             let mut rest = output;
+            if rest.len() == 2 && addr.is_multiple_of(2) {
+                // SAFETY: The checked range contains one aligned u16. A single load
+                // preserves the access width of shared device queue indices.
+                let word = unsafe { core::ptr::read_volatile(addr as *const u16) };
+                rest.copy_from_slice(&word.to_ne_bytes());
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                return Ok(());
+            }
+            if rest.len() == 4 && addr.is_multiple_of(4) {
+                // SAFETY: The checked range contains one aligned u32.
+                let word = unsafe { core::ptr::read_volatile(addr as *const u32) };
+                rest.copy_from_slice(&word.to_ne_bytes());
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                return Ok(());
+            }
             while !rest.is_empty() && addr & 7 != 0 {
                 // SAFETY: `mapping` keeps `base..base + len` readable in the current Task,
                 // and `end <= len` bounds every byte load within that mapped range.
@@ -589,8 +604,21 @@ impl MappedPages {
             if input.is_empty() {
                 return Ok(());
             }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             let mut addr = range.start + offset;
             let mut rest = input;
+            if rest.len() == 2 && addr.is_multiple_of(2) {
+                let word = u16::from_ne_bytes(rest.try_into().unwrap());
+                // SAFETY: The checked writable range contains one aligned u16.
+                unsafe { core::ptr::write_volatile(addr as *mut u16, word) };
+                return Ok(());
+            }
+            if rest.len() == 4 && addr.is_multiple_of(4) {
+                let word = u32::from_ne_bytes(rest.try_into().unwrap());
+                // SAFETY: The checked writable range contains one aligned u32.
+                unsafe { core::ptr::write_volatile(addr as *mut u32, word) };
+                return Ok(());
+            }
             while !rest.is_empty() && addr & 7 != 0 {
                 // SAFETY: `mapping` keeps `base..base + len` mapped ReadWrite in the current Task,
                 // and `end <= len` bounds every byte store within that mapped range.

@@ -205,6 +205,40 @@ impl Session {
         self.acknowledge_mode(id, false, None)
     }
 
+    /// Acknowledges up to four completed requests in submission-independent order.
+    /// No request is consumed unless the complete reply is delivered.
+    pub fn acknowledge_many(
+        &self,
+        ids: &[u64],
+        deadline: Option<u64>,
+    ) -> Result<alloc::vec::Vec<Completion>, Error> {
+        if ids.is_empty()
+            || ids.len() > super::MAX_ACKNOWLEDGEMENTS
+            || ids
+                .iter()
+                .enumerate()
+                .any(|(index, id)| *id > u64::from(u32::MAX) || ids[..index].contains(id))
+        {
+            return Err(Error::InvalidRequest);
+        }
+        let mut words = [0; super::MAX_ACKNOWLEDGEMENTS + 1];
+        words[..ids.len()].copy_from_slice(ids);
+        words[ids.len()] = 1;
+        let reply = response(
+            &self.channel,
+            &mut Message::new(ACK, &words[..ids.len() + 1])?,
+            deadline,
+        )?;
+        if reply.words().len() != ids.len() * 2 {
+            return Err(runtime::Error::Protocol.into());
+        }
+        reply
+            .words()
+            .chunks_exact(2)
+            .map(|words| decode_completion(words[0], words[1]))
+            .collect()
+    }
+
     fn acknowledge_mode(
         &self,
         id: u64,
@@ -283,6 +317,10 @@ fn completion(response: ReceivedMessage) -> Result<Completion, Error> {
     let [status, bytes] = *response.words() else {
         return Err(runtime::Error::Protocol.into());
     };
+    decode_completion(status, bytes)
+}
+
+fn decode_completion(status: u64, bytes: u64) -> Result<Completion, Error> {
     let status = match status {
         0 => Status::Success,
         1 => Status::Io,

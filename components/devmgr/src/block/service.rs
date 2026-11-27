@@ -18,14 +18,19 @@ struct Connection {
     slot: u32,
     origin: u64,
     length: u64,
-    acknowledgements: Vec<(u32, Handle<Reply>)>,
+    acknowledgements: Vec<Acknowledgement>,
     active: Vec<u32>,
+}
+
+struct Acknowledgement {
+    ids: Vec<u32>,
+    reply: Handle<Reply>,
 }
 
 enum Response {
     Reply(Vec<u64>),
-    Pending(u64),
-    Delivered(bool),
+    Pending(Vec<u32>),
+    Delivered,
 }
 
 pub fn run(
@@ -182,21 +187,16 @@ fn handle(
             }
             deliver(&reply, &mut Message::new(SUCCESS, &words)?)?;
         }
-        Ok(Response::Pending(id)) => {
+        Ok(Response::Pending(ids)) => {
             if connection.acknowledgements.len() >= block.info().max_requests {
                 reject(&reply, Error::Busy)?;
             } else {
-                connection.acknowledgements.push((id as u32, reply));
+                connection
+                    .acknowledgements
+                    .push(Acknowledgement { ids, reply });
             }
         }
-        Ok(Response::Delivered(delivered)) => {
-            if delivered
-                && tag == session::ACK
-                && let Some(id) = id
-            {
-                connection.active.retain(|active| *active != id);
-            }
-        }
+        Ok(Response::Delivered) => {}
         Err(error) => reject(&reply, error)?,
     }
     Ok(())
@@ -204,7 +204,7 @@ fn handle(
 
 fn dispatch(
     block: &mut Block<'_>,
-    connection: &Connection,
+    connection: &mut Connection,
     request: &mut ReceivedMessage,
     reply: &Handle<Reply>,
 ) -> Result<Response, Error> {
@@ -266,51 +266,74 @@ fn dispatch(
             CancelResult::Submitted => 1,
             CancelResult::Completed => 2,
         }])),
-        (session::ACK, [id, wait @ 0..=1]) => {
-            let id = *id as u32;
-            if connection
-                .acknowledgements
-                .iter()
-                .any(|(previous, _)| *previous == id)
-            {
-                return Err(Error::Busy);
+        (session::ACK, [ids @ .., wait @ 0..=1]) => {
+            if ids.is_empty() || ids.len() > super::MAX_ACKNOWLEDGEMENTS {
+                return Err(Error::InvalidRequest);
             }
-            let internal = internal(connection.slot, id)?;
-            if let Some(completion) = block.completion(internal)? {
-                let mut response = Message::new(
-                    SUCCESS,
-                    &[completion.status as u64, completion.bytes as u64],
-                )?;
-                let delivered = deliver(reply, &mut response)?;
-                if delivered {
-                    block.acknowledge(internal)?;
+            let mut batch = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let id = u32::try_from(id).map_err(|_| Error::InvalidRequest)?;
+                if batch.contains(&id) {
+                    return Err(Error::InvalidRequest);
                 }
-                Ok(Response::Delivered(delivered))
-            } else if *wait == 1 {
-                Ok(Response::Pending(u64::from(id)))
-            } else {
-                Err(Error::Busy)
+                if connection
+                    .acknowledgements
+                    .iter()
+                    .any(|ack| ack.ids.contains(&id))
+                {
+                    return Err(Error::Busy);
+                }
+                batch.push(id);
+            }
+            match finish_batch(block, connection.slot, &batch, reply)? {
+                Some(delivered) => {
+                    if delivered {
+                        connection.active.retain(|id| !batch.contains(id));
+                    }
+                    Ok(Response::Delivered)
+                }
+                None if *wait == 1 => Ok(Response::Pending(batch)),
+                None => Err(Error::Busy),
             }
         }
         _ => Err(Error::InvalidRequest),
     }
 }
 
+fn finish_batch(
+    block: &mut Block<'_>,
+    slot: u32,
+    ids: &[u32],
+    reply: &Handle<Reply>,
+) -> Result<Option<bool>, Error> {
+    let mut words = Vec::with_capacity(ids.len() * 2);
+    let mut ready = true;
+    for &id in ids {
+        if let Some(completion) = block.completion(internal(slot, id)?)? {
+            words.extend_from_slice(&[completion.status as u64, completion.bytes as u64]);
+        } else {
+            ready = false;
+        }
+    }
+    if !ready {
+        return Ok(None);
+    }
+    let delivered = deliver(reply, &mut Message::new(SUCCESS, &words)?)?;
+    if delivered {
+        for &id in ids {
+            block.acknowledge(internal(slot, id)?)?;
+        }
+    }
+    Ok(Some(delivered))
+}
+
 fn complete(block: &mut Block<'_>, connection: &mut Connection) -> Result<(), Error> {
     let mut index = 0;
     while index < connection.acknowledgements.len() {
-        let (id, reply) = &connection.acknowledgements[index];
-        let internal = internal(connection.slot, *id)?;
-        if let Some(completion) = block.completion(internal)? {
-            if deliver(
-                reply,
-                &mut Message::new(
-                    SUCCESS,
-                    &[completion.status as u64, completion.bytes as u64],
-                )?,
-            )? {
-                block.acknowledge(internal)?;
-                connection.active.retain(|active| active != id);
+        let ack = &connection.acknowledgements[index];
+        if let Some(delivered) = finish_batch(block, connection.slot, &ack.ids, &ack.reply)? {
+            if delivered {
+                connection.active.retain(|id| !ack.ids.contains(id));
             }
             connection.acknowledgements.swap_remove(index);
         } else {

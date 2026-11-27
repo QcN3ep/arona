@@ -119,6 +119,7 @@ fn exercise(session: &Session) -> block::Info {
         assert_eq!(session.info().unwrap(), info);
         return info;
     }
+    bulk_transfers(session);
     let mut input = super::frames();
     input.write(0, &[0x79; 4096]).unwrap();
     let output = super::frames();
@@ -220,4 +221,56 @@ fn exercise(session: &Session) -> block::Info {
         session.read(id, 0, &output, 0, 512).unwrap();
     }
     info
+}
+
+fn bulk_transfers(session: &Session) {
+    let length = block::MAX_TRANSFER;
+    let mut input = process::task()
+        .allocate(
+            (length / 4096 + 1) as u64,
+            Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER,
+        )
+        .unwrap();
+    let mut output = process::task()
+        .allocate(
+            (length / 4096 + 1) as u64,
+            Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER,
+        )
+        .unwrap();
+    let bytes: alloc::vec::Vec<_> = (0..length).map(|index| (index % 251) as u8).collect();
+    input.write(4096, &bytes).unwrap();
+    output.write(0, &[0x23; 4096]).unwrap();
+    assert_eq!(
+        session.write(4000, 65536, &input, 0, length + 512),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(session.try_acknowledge(4000), Err(Error::NotFound));
+    session.write(4000, 65536, &input, 4096, length).unwrap();
+    assert_eq!(
+        session.acknowledge_many(&[4000, 4000], deadline()),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        session.acknowledge_many(&[4000, 4999], deadline()),
+        Err(Error::NotFound)
+    );
+    session.flush(4001).unwrap();
+    session.read(4002, 65536, &output, 4096, length).unwrap();
+    assert_eq!(
+        session
+            .acknowledge_many(&[4002, 4000, 4001], deadline())
+            .unwrap(),
+        alloc::vec![
+            super::success(length),
+            super::success(length),
+            super::success(0)
+        ]
+    );
+    let mut received = alloc::vec![0; length];
+    output.read(4096, &mut received).unwrap();
+    assert_eq!(received, bytes);
+    let mut prefix = [0; 4096];
+    output.read(0, &mut prefix).unwrap();
+    assert_eq!(prefix, [0x23; 4096]);
+    assert_eq!(session.try_acknowledge(4000), Err(Error::NotFound));
 }

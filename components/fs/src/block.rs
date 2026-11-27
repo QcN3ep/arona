@@ -5,11 +5,15 @@
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use devmgr::block::{Session, Status};
-use runtime::{FrameAllocation, Handle, Rights, Task, thread};
+use runtime::{
+    FrameAllocation, Handle, Rights, Task,
+    memory::{MappedPages, Permissions},
+    thread,
+};
 
 use crate::Error;
 
-/// Largest transfer a single frame-backed disk operation can carry.
+/// Largest on-disk filesystem block supported by the filesystem backends.
 pub const MAX_BLOCK_SIZE: usize = 4096;
 
 pub struct Disk {
@@ -24,6 +28,9 @@ pub struct Disk {
 struct State {
     session: Session,
     buffer: Handle<FrameAllocation>,
+    mapping: MappedPages,
+    transfer: usize,
+    batch: usize,
     next: u64,
     failed: bool,
 }
@@ -31,11 +38,20 @@ struct State {
 impl Disk {
     pub fn new(task: &Handle<Task>, session: Session) -> Result<Self, Error> {
         let info = session.info()?;
-        let buffer = task.allocate(1, Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER)?;
+        let batch = info.max_requests.min(devmgr::block::MAX_ACKNOWLEDGEMENTS);
+        let pages = (info.max_transfer * batch).div_ceil(4096) as u64;
+        let buffer = task.allocate(
+            pages,
+            Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER | Rights::MAP,
+        )?;
+        let mapping = MappedPages::map(&buffer, 0, pages, Permissions::ReadWrite)?;
         Ok(Self {
             state: RefCell::new(State {
                 session,
                 buffer,
+                mapping,
+                transfer: info.max_transfer,
+                batch,
                 next: 1,
                 failed: false,
             }),
@@ -103,7 +119,7 @@ impl Disk {
         if state.failed {
             return Err(Error::Unavailable);
         }
-        state.buffer.write(0, input)?;
+        state.mapping.write(0, input)?;
         let id = state.next;
         state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
         state.failed = true;
@@ -126,13 +142,87 @@ impl Disk {
             .session
             .read(id, offset, &state.buffer, 0, output.len())?;
         state.complete(id, output.len())?;
-        state.buffer.read(0, output)?;
+        state.mapping.read(0, output)?;
+        Ok(())
+    }
+
+    /// Writes non-overlapping ranges, combining adjacent ranges and acknowledging each batch together.
+    pub(crate) fn write_many(&self, writes: &[(u64, &[u8])]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        for &(offset, bytes) in writes {
+            self.validate(offset, bytes.len())?;
+        }
+        let mut ranges: Vec<_> = writes
+            .iter()
+            .map(|(offset, bytes)| (*offset, offset + bytes.len() as u64))
+            .collect();
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(Error::InvalidRequest);
+        }
+        let mut state = self.state.borrow_mut();
+        if state.failed {
+            return Err(Error::Unavailable);
+        }
+        let mut merged: Vec<(u64, Vec<u8>)> = Vec::new();
+        for &(offset, bytes) in writes {
+            if let Some((previous, data)) = merged.last_mut()
+                && *previous + data.len() as u64 == offset
+                && data.len() + bytes.len() <= state.transfer
+            {
+                data.extend_from_slice(bytes);
+            } else {
+                merged.push((offset, bytes.to_vec()));
+            }
+        }
+        for batch in merged.chunks(state.batch) {
+            state
+                .next
+                .checked_add(batch.len() as u64)
+                .filter(|next| *next <= u64::from(u32::MAX) + 1)
+                .ok_or(Error::Unavailable)?;
+            let mut pending = Vec::with_capacity(batch.len());
+            let mut failure = None;
+            for (index, (offset, bytes)) in batch.iter().enumerate() {
+                let buffer_offset = index * state.transfer;
+                if let Err(error) = state.mapping.write(buffer_offset, bytes) {
+                    failure = Some(error.into());
+                    break;
+                }
+                let id = state.next;
+                state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
+                match state
+                    .session
+                    .write(id, *offset, &state.buffer, buffer_offset, bytes.len())
+                {
+                    Ok(()) => pending.push((id, bytes.len())),
+                    Err(error) => {
+                        state.failed |= matches!(error, devmgr::Error::Call(_));
+                        failure = Some(error.into());
+                        break;
+                    }
+                }
+            }
+            let uncertain = state.failed;
+            let completion = if pending.is_empty() {
+                Ok(())
+            } else {
+                state.complete_many(&pending)
+            };
+            state.failed |= uncertain;
+            completion?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
     fn validate(&self, offset: u64, length: usize) -> Result<(), Error> {
         if length == 0
-            || length > MAX_BLOCK_SIZE
+            || length > self.state.borrow().transfer
             || !offset.is_multiple_of(self.block_size)
             || !(length as u64).is_multiple_of(self.block_size)
             || offset
@@ -147,12 +237,24 @@ impl Disk {
 
 impl State {
     fn complete(&mut self, id: u64, length: usize) -> Result<(), Error> {
+        self.complete_many(&[(id, length)])
+    }
+
+    fn complete_many(&mut self, pending: &[(u64, usize)]) -> Result<(), Error> {
+        self.failed = true;
         let deadline = thread::now_ns()?
             .checked_add(10_000_000_000)
             .ok_or(Error::Unavailable)?;
-        let completion = self.session.acknowledge(id, Some(deadline))?;
+        let ids: Vec<_> = pending.iter().map(|&(id, _)| id).collect();
+        let completions = self.session.acknowledge_many(&ids, Some(deadline))?;
         self.failed = false;
-        if completion.status != Status::Success || completion.bytes != length {
+        if completions
+            .iter()
+            .zip(pending)
+            .any(|(completion, &(_, length))| {
+                completion.status != Status::Success || completion.bytes != length
+            })
+        {
             return Err(Error::Io);
         }
         Ok(())

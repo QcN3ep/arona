@@ -84,14 +84,14 @@ The used length counts bytes written by the device, so a chain containing only d
 A chain containing device-writable buffers must report a nonzero length within their total capacity.
 The device driver then checks the result against its operation's requirements.
 
-Queue page frames and data buffers obtain bus addresses through the runtime's DMA interface, with synchronization performed before and after submission.
+Queue page frames and owned data buffers retain CPU mappings and obtain bus addresses through the runtime's DMA interface. Drivers access them with volatile loads and stores, with DMA barriers ordering CPU and device accesses.
 The driver holds the running queues and buffers and releases the DMA resources after the device has stopped and been reset.
 Block and RNG currently use queue 0.
 
 The block driver reads the first sector once and parses the MBR primary partition table.
 A session reports its accessible capacity, byte range, and block size, so a partition session sees offsets relative to the partition while the driver checks them against the whole disk.
-The block device transfers at most 4096 bytes at a time and maintains at most 16 requests.
-The client submits reads and writes with a request identity, queries or waits for completion, and then ACKs to release the corresponding result.
+The block device transfers at most 64 KiB at a time and maintains at most 16 requests.
+The client submits reads and writes with a request identity and acknowledges up to four completions in one message. Results remain available until the acknowledgement reply is delivered. The filesystem combines adjacent block writes into transfers of up to 64 KiB and waits for every submitted write before issuing a persistence barrier.
 The cancel interface returns a result depending on whether the request has already been handed to the device.
 When the device supports the FLUSH feature, the service provides the corresponding persistence boundary.
 

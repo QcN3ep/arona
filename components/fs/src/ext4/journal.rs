@@ -139,6 +139,7 @@ impl Journal {
         self.check_capacity(pending.len())?;
         let entries: Vec<_> = pending.iter().collect();
         let mut position = self.first;
+        let mut writes = Vec::new();
         for chunk in entries.chunks(self.tags()) {
             let mut descriptor = header(1, self.sequence, self.block_size);
             let mut tag = 12;
@@ -163,13 +164,30 @@ impl Journal {
                     descriptor[tag..tag + 16].copy_from_slice(&self.superblock[48..64]);
                     tag += 16;
                 }
-                self.write(disk, start, position + 1 + index as u32, &data)?;
+                writes.push((
+                    start
+                        + u64::from(self.locations[(position + 1 + index as u32) as usize])
+                            * self.block_size as u64,
+                    data,
+                ));
             }
             seal(&mut descriptor, self.block_size - 4, self.seed);
-            self.write(disk, start, position, &descriptor)?;
+            writes.push((
+                start + u64::from(self.locations[position as usize]) * self.block_size as u64,
+                descriptor,
+            ));
             position += chunk.len() as u32 + 1;
         }
-        self.write(disk, start, position, &vec![0; self.block_size])?;
+        writes.push((
+            start + u64::from(self.locations[position as usize]) * self.block_size as u64,
+            vec![0; self.block_size],
+        ));
+        disk.write_many(
+            &writes
+                .iter()
+                .map(|(offset, bytes)| (*offset, bytes.as_slice()))
+                .collect::<Vec<_>>(),
+        )?;
         self.checksummed = true;
         let features = be(&self.superblock, 40) | CSUM_V3;
         put(&mut self.superblock, 40, features);
@@ -179,12 +197,16 @@ impl Journal {
         seal(&mut commit, 16, self.seed);
         self.write(disk, start, position, &commit)?;
         disk.flush()?;
-        for (&number, bytes) in pending {
-            disk.write(
-                start + u64::from(number) * self.block_size as u64,
-                &bytes[..self.block_size],
-            )?;
-        }
+        let checkpoint: Vec<_> = pending
+            .iter()
+            .map(|(&number, bytes)| {
+                (
+                    start + u64::from(number) * self.block_size as u64,
+                    &bytes[..self.block_size],
+                )
+            })
+            .collect();
+        disk.write_many(&checkpoint)?;
         disk.flush()?;
         self.update(disk, start, 0, self.sequence.wrapping_add(1))
     }
