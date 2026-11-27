@@ -91,7 +91,9 @@ impl EntryContext {
                 }
                 if entry.stack_pointer == 0
                     || !valid_address(entry.stack_pointer, true)
-                    || !entry.stack_pointer.is_multiple_of(16)
+                    || !entry
+                        .stack_pointer
+                        .is_multiple_of(core::mem::size_of::<usize>())
                 {
                     return Err(ExecutionError::InvalidStack);
                 }

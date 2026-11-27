@@ -113,7 +113,9 @@ impl AddressSpace {
             .stack_pointer
             .checked_sub(1)
             .ok_or(ExecutionError::InvalidStack)?;
-        if !entry.stack_pointer.is_multiple_of(16)
+        if !entry
+            .stack_pointer
+            .is_multiple_of(core::mem::size_of::<usize>())
             || !permissions(stack)?.is_some_and(PagePermissions::writable)
         {
             return Err(ExecutionError::InvalidStack);

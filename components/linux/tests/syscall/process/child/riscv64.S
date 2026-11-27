@@ -157,7 +157,7 @@ child_tid_cleared:
     invoke 222
     blez a0, child_failure
     mv s6, a0
-    li t0, 8192
+    li t0, 8184
     add s6, s6, t0
     li a0, 17
     mv a1, s6

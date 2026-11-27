@@ -157,7 +157,7 @@ child_tid_cleared:
     invoke 222
     blez $a0, child_failure
     move $s6, $a0
-    li.d $t0, 8192
+    li.d $t0, 8184
     add.d $s6, $s6, $t0
     li.d $a0, 17
     move $a1, $s6
