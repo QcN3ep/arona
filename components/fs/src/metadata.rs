@@ -115,6 +115,65 @@ impl Metadata {
         Ok(info)
     }
 
+    /// Packs metadata into 8 IPC message words when timestamps have not diverged and `rdev` is zero.
+    pub(crate) fn encode_inline(self) -> Option<[u64; 8]> {
+        if self.rdev != 0
+            || u32::try_from(self.device).is_err()
+            || u32::try_from(self.mount).is_err()
+            || self.accessed != self.modified
+            || self.changed != self.modified
+            || (self.birth != Timestamp::default() && self.birth != self.modified)
+        {
+            return None;
+        }
+        let birth_present =
+            u64::from(self.birth == self.modified && self.birth != Timestamp::default());
+        Some([
+            self.inode,
+            self.size,
+            self.blocks,
+            u64::from(self.links) | (u64::from(self.mode) << 32),
+            u64::from(self.uid) | (u64::from(self.gid) << 32),
+            (self.device & 0xffff_ffff) | ((self.mount & 0xffff_ffff) << 32),
+            self.modified.seconds as u64,
+            u64::from(self.modified.nanoseconds) | (birth_present << 32),
+        ])
+    }
+
+    /// Reconstructs metadata from the 8-word compact representation produced by [`Self::encode_inline`].
+    pub(crate) fn decode_inline(words: &[u64; 8]) -> Result<Self, Error> {
+        let birth_flag = words[7] >> 32;
+        if birth_flag > 1 {
+            return Err(Error::InvalidRequest);
+        }
+        let modified = Timestamp {
+            seconds: words[6] as i64,
+            nanoseconds: words[7] as u32,
+        };
+        let info = Self {
+            device: words[5] & 0xffff_ffff,
+            mount: words[5] >> 32,
+            rdev: 0,
+            inode: words[0],
+            size: words[1],
+            blocks: words[2],
+            links: words[3] as u32,
+            mode: (words[3] >> 32) as u32,
+            uid: words[4] as u32,
+            gid: (words[4] >> 32) as u32,
+            accessed: modified,
+            modified,
+            changed: modified,
+            birth: if birth_flag == 1 {
+                modified
+            } else {
+                Timestamp::default()
+            },
+        };
+        info.validate()?;
+        Ok(info)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if crate::FileType::from_mode(self.mode) == crate::FileType::Unknown
             || self.mode & !0o177777 != 0

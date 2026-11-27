@@ -4,17 +4,17 @@ mod path;
 mod pending;
 mod request;
 mod response;
+mod scratch;
 
-pub use path::{OpenedNode, PendingNode};
-
+pub use path::{OpenedNode, PendingNode, PendingResolve, ResolveState};
 pub use pending::{
     Pending, PendingAppend, PendingDirectory, PendingDirectoryPage, PendingHugepageInfo,
-    PendingMapping, PendingMetadata, PendingOpen, PendingPageMap, PendingRead, PendingSize,
-    PendingTruncate, PendingWrite,
+    PendingMapping, PendingMetadata, PendingOp, PendingOpen, PendingPageMap, PendingRead,
+    PendingSize, PendingStatistics, PendingTruncate, PendingVolume, PendingWrite,
 };
-pub use pending::{PendingStatistics, PendingVolume};
+pub use scratch::{ScratchBuffer, ScratchHold, ScratchPool};
 
-use alloc::sync::Arc;
+use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use runtime::{
     Channel, FrameAllocation, Handle, Rights, Task,
@@ -23,7 +23,7 @@ use runtime::{
 
 use crate::{
     Error,
-    protocol::{self, CHANNEL_RIGHTS, call, transfer},
+    protocol::{self, CHANNEL_RIGHTS, call, call_with_reply, transfer},
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -33,6 +33,7 @@ pub struct Client<'a> {
     task: &'a Handle<Task>,
     channel: Handle<Channel>,
     identity: Arc<()>,
+    scratch: Rc<ScratchPool>,
 }
 
 pub struct File<'a> {
@@ -40,6 +41,7 @@ pub struct File<'a> {
     channel: Handle<Channel>,
     length: Arc<AtomicUsize>,
     revision: u64,
+    scratch: Rc<ScratchPool>,
 }
 
 pub struct Directory<'a> {
@@ -51,7 +53,7 @@ pub struct Directory<'a> {
 impl<'a> Client<'a> {
     pub fn statfs(&self, path: &[u8], deadline: u64) -> Result<crate::Statistics, Error> {
         self.start_statistics_at(None, path)?
-            .wait(runtime::ipc::WaitMode::Until(deadline))
+            .wait(WaitMode::Until(deadline))
     }
 
     pub fn from_channel(task: &'a Handle<Task>, channel: Handle<Channel>) -> Self {
@@ -59,7 +61,35 @@ impl<'a> Client<'a> {
             task,
             channel,
             identity: Arc::new(()),
+            scratch: ScratchPool::new(),
         }
+    }
+
+    /// Registers mount prefixes managed outside the file service so [`Self::start_resolve_at`]
+    /// yields partial paths when crossing into them.
+    pub fn set_foreign_mounts(&self, mounts: &[&[u8]], deadline: u64) -> Result<(), Error> {
+        if mounts.len() > 32 {
+            return Err(Error::InvalidRequest);
+        }
+        let mut raw = Vec::new();
+        for &mount in mounts {
+            crate::path::components(mount)?;
+            let len = u16::try_from(mount.len()).map_err(|_| Error::InvalidRequest)?;
+            raw.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(mount);
+        }
+        if raw.len() > PAGE_SIZE {
+            return Err(Error::InvalidRequest);
+        }
+        let (buffer, handle) = self.scratch.input(self.task, &raw)?;
+        let mut request = Message::new(
+            protocol::SET_FOREIGN_MOUNTS,
+            &[mounts.len() as u64, raw.len() as u64],
+        )?;
+        transfer(&mut request, handle, Rights::READ)?;
+        let reply = call(&self.channel, &mut request, deadline)?;
+        buffer.recycle();
+        response::complete_empty(reply)
     }
 
     pub fn channel(&self) -> &Handle<Channel> {
@@ -88,7 +118,7 @@ impl<'a> Client<'a> {
 
     pub fn open_directory(&self, path: &[u8], deadline: u64) -> Result<Directory<'a>, Error> {
         self.start_open_directory(path)?
-            .wait(runtime::ipc::WaitMode::Until(deadline))
+            .wait(WaitMode::Until(deadline))
     }
 
     /// Flushes every mounted filesystem and reports the first flush failure.
@@ -97,15 +127,14 @@ impl<'a> Client<'a> {
     }
 
     pub fn sync(&self, deadline: u64) -> Result<(), Error> {
-        self.start_sync()?
-            .wait(runtime::ipc::WaitMode::Until(deadline))
+        self.start_sync()?.wait(WaitMode::Until(deadline))
     }
 
     pub fn metadata(&self, path: &[u8], deadline: u64) -> Result<crate::Metadata, Error> {
-        let mut request = Message::new(protocol::METADATA, &[path.len() as u64])?;
-        transfer(&mut request, self.path(path)?, Rights::READ)?;
-        let (mut request, output) = request::metadata_request(self.task, request)?;
-        response::complete_metadata(output, call(&self.channel, &mut request, deadline)?)
+        let (mut request, hold) = self.path_message(protocol::METADATA, path)?;
+        let reply = call_with_reply(&self.channel, &mut request, deadline)?;
+        hold.recycle();
+        response::complete_metadata(reply)
     }
 
     pub fn hard_link(&self, source: &[u8], target: &[u8], deadline: u64) -> Result<(), Error> {
@@ -113,39 +142,35 @@ impl<'a> Client<'a> {
     }
 
     pub fn symlink(&self, target: &[u8], path: &[u8], deadline: u64) -> Result<(), Error> {
-        let mut request = self.symlink_message(target, path)?;
-        response::complete_empty(call(&self.channel, &mut request, deadline)?)
+        let (mut request, hold) = self.symlink_message(target, path)?;
+        let reply = call(&self.channel, &mut request, deadline)?;
+        hold.recycle();
+        response::complete_empty(reply)
     }
 
-    pub fn read_link(&self, path: &[u8], deadline: u64) -> Result<alloc::vec::Vec<u8>, Error> {
-        let request = self.path_message(protocol::READ_LINK, path)?;
-        let (mut request, output) = request::output_request(self.task, request, PAGE_SIZE)?;
-        response::complete_read(
-            (output, PAGE_SIZE - 1),
-            call(&self.channel, &mut request, deadline)?,
-        )
+    pub fn read_link(&self, path: &[u8], deadline: u64) -> Result<Vec<u8>, Error> {
+        let (request, hold) = self.path_message(protocol::READ_LINK, path)?;
+        let (mut request, output) =
+            request::output_request(&self.scratch, self.task, request, PAGE_SIZE)?;
+        let reply = call(&self.channel, &mut request, deadline)?;
+        hold.recycle();
+        response::complete_read((output, PAGE_SIZE - 1), reply)
     }
 
     fn open_request(&self, method: u64, path: &[u8], deadline: u64) -> Result<File<'a>, Error> {
-        let (mut request, file) =
+        let (mut request, file, hold) =
             self.open_message(method, path, CHANNEL_RIGHTS | Rights::TRANSFER)?;
-        response::complete_open(
-            (self.task, file),
-            call(&self.channel, &mut request, deadline)?,
-        )
+        let reply = call(&self.channel, &mut request, deadline)?;
+        response::complete_open((self.task, file, Rc::clone(&self.scratch), hold), reply)
     }
+
     fn path_request(&self, method: u64, path: &[u8], deadline: u64) -> Result<(), Error> {
-        let mut request = self.path_message(method, path)?;
-        response::complete_empty(call(&self.channel, &mut request, deadline)?)
+        let (mut request, hold) = self.path_message(method, path)?;
+        let reply = call(&self.channel, &mut request, deadline)?;
+        hold.recycle();
+        response::complete_empty(reply)
     }
-    fn path(&self, path: &[u8]) -> Result<Handle<runtime::FrameAllocation>, Error> {
-        crate::path::components(path)?;
-        let mut frames = self
-            .task
-            .allocate(1, Rights::READ_WRITE | Rights::TRANSFER)?;
-        frames.write(0, path)?;
-        Ok(frames)
-    }
+
     pub fn mkdir(&self, path: &str, deadline: u64) -> Result<(), Error> {
         self.mkdir_bytes(path.as_bytes(), deadline)
     }
@@ -171,22 +196,20 @@ impl<'a> Client<'a> {
         target: &[u8],
         deadline: u64,
     ) -> Result<(), Error> {
-        let mut request = self.pair_message(method, source, target)?;
-        response::complete_empty(call(&self.channel, &mut request, deadline)?)
+        let (mut request, hold) = self.pair_message(method, source, target)?;
+        let reply = call(&self.channel, &mut request, deadline)?;
+        hold.recycle();
+        response::complete_empty(reply)
     }
 
-    pub fn read_dir(
-        &self,
-        path: &str,
-        deadline: u64,
-    ) -> Result<alloc::vec::Vec<crate::DirEntry>, Error> {
+    pub fn read_dir(&self, path: &str, deadline: u64) -> Result<Vec<crate::DirEntry>, Error> {
         self.read_dir_bytes(path.as_bytes(), deadline)
     }
     pub fn read_dir_bytes(
         &self,
         path: &[u8],
         deadline: u64,
-    ) -> Result<alloc::vec::Vec<crate::DirEntry>, Error> {
+    ) -> Result<Vec<crate::DirEntry>, Error> {
         self.open_directory(path, deadline)?.read_dir(deadline)
     }
 }
@@ -202,9 +225,8 @@ impl File<'_> {
     }
 
     pub fn metadata(&self, deadline: u64) -> Result<crate::Metadata, Error> {
-        let (mut request, output) =
-            request::metadata_request(self.task, Message::new(protocol::METADATA, &[])?)?;
-        response::complete_metadata(output, call(&self.channel, &mut request, deadline)?)
+        let mut request = Message::new(protocol::METADATA, &[])?;
+        response::complete_metadata(call_with_reply(&self.channel, &mut request, deadline)?)
     }
 
     pub fn set_attributes(
@@ -212,7 +234,7 @@ impl File<'_> {
         attributes: crate::Attributes,
         deadline: u64,
     ) -> Result<(), Error> {
-        let mut request = request::attributes_request(self.task, attributes)?;
+        let mut request = request::attributes_request(attributes)?;
         response::complete_empty(call(&self.channel, &mut request, deadline)?)
     }
 
@@ -220,8 +242,9 @@ impl File<'_> {
         if input.is_empty() {
             return Ok((self.size(deadline)?, 0));
         }
-        let mut request = self.write_message(protocol::APPEND, 0, input)?;
+        let (mut request, buffer) = self.write_message(protocol::APPEND, 0, input)?;
         let response = call(&self.channel, &mut request, deadline)?;
+        buffer.recycle();
         response::complete_append((&self.length, input.len()), response)
     }
 
@@ -238,6 +261,7 @@ impl File<'_> {
             channel,
             length: Arc::new(AtomicUsize::new(0)),
             revision: 0,
+            scratch: ScratchPool::new(),
         };
         file.size(deadline)?;
         Ok(file)
@@ -261,8 +285,9 @@ impl File<'_> {
         if length == 0 {
             return Ok(0);
         }
-        let mut request = self.write_message(protocol::WRITE, offset, input)?;
+        let (mut request, buffer) = self.write_message(protocol::WRITE, offset, input)?;
         let response = call(&self.channel, &mut request, deadline)?;
+        buffer.recycle();
         response::complete_write((&self.length, length), response)
     }
     pub fn truncate(&self, length: usize, deadline: u64) -> Result<(), Error> {
@@ -287,9 +312,10 @@ impl File<'_> {
         if length == 0 {
             return Ok(0);
         }
-        let (mut request, frames) = self.read_message(offset, length)?;
+        let (mut request, buffer) = self.read_message(offset, length)?;
         let count = response::read_count(call(&self.channel, &mut request, deadline)?, length)?;
-        frames.read(0, &mut output[..count])?;
+        buffer.read(0, &mut output[..count])?;
+        buffer.recycle();
         Ok(count)
     }
 }
@@ -322,8 +348,8 @@ impl Directory<'_> {
     ) -> Result<(), Error> {
         self.file.set_attributes(attributes, deadline)
     }
-    pub fn read_dir(&self, deadline: u64) -> Result<alloc::vec::Vec<crate::DirEntry>, Error> {
-        let mut result = alloc::vec::Vec::new();
+    pub fn read_dir(&self, deadline: u64) -> Result<Vec<crate::DirEntry>, Error> {
+        let mut result = Vec::new();
         loop {
             let page = self
                 .start_read_dir(result.len())?
@@ -386,7 +412,7 @@ impl MappingSource {
             .checked_add(10_000_000_000)
             .ok_or(Error::Unavailable)?;
         self.start_map(offset, writable)?
-            .wait(runtime::ipc::WaitMode::Until(deadline))
+            .wait(WaitMode::Until(deadline))
     }
 
     pub fn sync(&self) -> Result<(), Error> {
@@ -394,6 +420,6 @@ impl MappingSource {
             .checked_add(10_000_000_000)
             .ok_or(Error::Unavailable)?;
         pending::empty_call(&self.channel, Message::new(protocol::FSYNC, &[])?)?
-            .wait(runtime::ipc::WaitMode::Until(deadline))
+            .wait(WaitMode::Until(deadline))
     }
 }

@@ -269,19 +269,9 @@ fn lookup<'a>(
             return Err(ENOENT);
         }
         let resolved = paths.take()?;
-        if resolved.local {
-            return buffer
-                .write(process, resolved.info.ok_or(ENOENT)?)
-                .map(|result| Pending::Completed(Ok(result)));
-        }
-        let lookup = resolved.lookup;
-        Ok(Pending::Stat(Stat {
-            request: files
-                .start_metadata_at(lookup.directory(), &lookup.name, flags & 0x100 == 0)
-                .map_err(filesystem_error)?,
-            buffer,
-            _description: lookup.anchor,
-        }))
+        buffer
+            .write(process, resolved.info.ok_or(ENOENT)?)
+            .map(|result| Pending::Completed(Ok(result)))
     })();
     outcome(operation)
 }

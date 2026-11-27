@@ -2,19 +2,28 @@
 
 //! Reply validation shared by blocking and asynchronous file sessions.
 
-use super::{Directory, File};
+use super::{
+    Directory, File,
+    scratch::{ScratchBuffer, ScratchHold, ScratchPool},
+};
 use crate::{
     Error, Metadata,
     protocol::{self, response_result},
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use runtime::{Channel, FrameAllocation, Handle, Task, ipc::ReceivedMessage};
 
 pub(super) fn complete_open<'a>(
-    (task, channel): (&'a Handle<Task>, Handle<Channel>),
+    (task, channel, scratch, hold): (
+        &'a Handle<Task>,
+        Handle<Channel>,
+        Rc<ScratchPool>,
+        ScratchHold,
+    ),
     response: ReceivedMessage,
 ) -> Result<File<'a>, Error> {
+    hold.recycle();
     let response = response_result(response)?;
     let (size, revision) = match *response.words() {
         [size] => (size, 0),
@@ -27,6 +36,7 @@ pub(super) fn complete_open<'a>(
         channel,
         length: Arc::new(AtomicUsize::new(length)),
         revision,
+        scratch,
     })
 }
 
@@ -46,13 +56,22 @@ pub(super) fn read_count(response: ReceivedMessage, limit: usize) -> Result<usiz
 }
 
 pub(super) fn complete_read(
-    (frames, limit): (Handle<FrameAllocation>, usize),
+    (buffer, limit): (ScratchBuffer, usize),
     response: ReceivedMessage,
 ) -> Result<Vec<u8>, Error> {
     let count = read_count(response, limit)?;
     let mut bytes = alloc::vec![0; count];
-    frames.read(0, &mut bytes)?;
+    buffer.read(0, &mut bytes)?;
+    buffer.recycle();
     Ok(bytes)
+}
+
+pub(super) fn complete_read_held(
+    (buffer, limit, hold): (ScratchBuffer, usize, ScratchHold),
+    response: ReceivedMessage,
+) -> Result<Vec<u8>, Error> {
+    hold.recycle();
+    complete_read((buffer, limit), response)
 }
 
 /// Decodes a page mapping reply carrying exactly one frame allocation.
@@ -70,14 +89,34 @@ pub(super) fn complete_page_map(
         .map_err(|_| Error::InvalidData)
 }
 
-pub(super) fn complete_metadata(
-    output: Handle<FrameAllocation>,
-    response: ReceivedMessage,
-) -> Result<Metadata, Error> {
-    complete_empty(response)?;
+pub(super) fn complete_metadata(response: ReceivedMessage) -> Result<Metadata, Error> {
+    let mut response = protocol::response_status(response)?;
+    if response.handles().is_empty() {
+        let words: &[u64; 8] = response
+            .words()
+            .try_into()
+            .map_err(|_| Error::InvalidData)?;
+        return Metadata::decode_inline(words).map_err(|_| Error::InvalidData);
+    }
+    if !response.words().is_empty() || response.handles().len() != 1 {
+        return Err(Error::InvalidData);
+    }
+    let output = response
+        .take_handle(0)
+        .ok_or(Error::InvalidData)?
+        .downcast::<FrameAllocation>()
+        .map_err(|_| Error::InvalidData)?;
     let mut bytes = [0; Metadata::SIZE];
     output.read(0, &mut bytes)?;
     Metadata::decode(&bytes).map_err(|_| Error::InvalidData)
+}
+
+pub(super) fn complete_metadata_held(
+    hold: ScratchHold,
+    response: ReceivedMessage,
+) -> Result<Metadata, Error> {
+    hold.recycle();
+    complete_metadata(response)
 }
 
 pub(super) fn complete_empty(response: ReceivedMessage) -> Result<(), Error> {
@@ -86,6 +125,11 @@ pub(super) fn complete_empty(response: ReceivedMessage) -> Result<(), Error> {
     } else {
         Err(Error::InvalidData)
     }
+}
+
+pub(super) fn complete_op(hold: ScratchHold, response: ReceivedMessage) -> Result<(), Error> {
+    hold.recycle();
+    complete_empty(response)
 }
 
 pub(super) fn complete_write(
@@ -162,9 +206,16 @@ pub(super) fn directory_entries(bytes: &[u8], count: usize) -> Result<Vec<crate:
 }
 
 pub(super) fn complete_directory<'a>(
-    (task, channel, owner): (&'a Handle<Task>, Handle<Channel>, Arc<()>),
+    (task, channel, owner, scratch, hold): (
+        &'a Handle<Task>,
+        Handle<Channel>,
+        Arc<()>,
+        Rc<ScratchPool>,
+        ScratchHold,
+    ),
     response: ReceivedMessage,
 ) -> Result<Directory<'a>, Error> {
+    hold.recycle();
     let response = response_result(response)?;
     let [0, id] = *response.words() else {
         return Err(Error::InvalidData);
@@ -178,6 +229,7 @@ pub(super) fn complete_directory<'a>(
             channel,
             length: Arc::new(AtomicUsize::new(0)),
             revision: 0,
+            scratch,
         },
         id,
         owner,

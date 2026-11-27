@@ -39,7 +39,10 @@ pub(in crate::syscall) struct Resolve<'a> {
 }
 
 pub(super) fn start<'a>(
-    process: &Process<'a>,
+    process: &mut Process<'a>,
+    index: usize,
+    files: &fs::Client<'a>,
+    services: &Services<'a>,
     number: usize,
     args: [usize; 6],
 ) -> Option<Outcome<'a>> {
@@ -101,7 +104,7 @@ pub(super) fn start<'a>(
             if address == 0 && matches!(number, abi::NEWFSTATAT | abi::STATX) {
                 continue;
             }
-            let mut name = open::path_bytes(process, address)?;
+            let name = open::path_bytes(process, address)?;
             if name.is_empty() {
                 if !matches!(
                     number,
@@ -116,13 +119,16 @@ pub(super) fn start<'a>(
                 }
                 continue;
             }
-            if number == abi::MKDIRAT {
-                while name.len() > 1 && name.last() == Some(&b'/') {
-                    name.pop();
-                }
-            }
             let lookup = Lookup::from_name(process, directory, name)?;
-            walks.push_back(Walk::new(lookup, follow, missing)?);
+            let walk = if matches!(
+                number,
+                abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
+            ) {
+                Walk::new_trimmed(lookup, follow, missing)?
+            } else {
+                Walk::new(lookup, follow, missing)?
+            };
+            walks.push_back(walk);
         }
         Ok(Resolve {
             number,
@@ -134,7 +140,15 @@ pub(super) fn start<'a>(
         })
     })();
     Some(match operation {
-        Ok(resolve) => super::outcome(Ok(Pending::Resolve(Box::new(resolve)))),
+        Ok(mut resolve) => {
+            if resolve.walks.iter().all(Walk::starts_local)
+                && let Some(result) = resolve.poll(process, index, files, services)
+            {
+                Outcome::Complete(result)
+            } else {
+                super::outcome(Ok(Pending::Resolve(Box::new(resolve))))
+            }
+        }
         Err(error) => Outcome::Complete(Err(error)),
     })
 }

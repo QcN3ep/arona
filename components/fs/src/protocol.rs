@@ -42,6 +42,8 @@ pub const HUGEPAGE_INFO: u64 = 32;
 pub const MAPPING_INFO: u64 = 34;
 pub const MAP_PAGE: u64 = 35;
 pub const VOLUME_INFO: u64 = 36;
+pub const SET_FOREIGN_MOUNTS: u64 = 37;
+pub const RESOLVE: u64 = 38;
 
 pub const SUCCESS: u64 = 0;
 macro_rules! statuses {
@@ -96,6 +98,47 @@ pub fn transfer<T: runtime::Object>(
             rights,
         })
         .map_err(|_| Error::InvalidRequest)
+}
+
+/// Builds an IPC message that appends `bytes` inline after `header` when they fit in message words.
+pub(crate) fn message_with_inline(tag: u64, header: &[u64], bytes: &[u8]) -> Option<Message> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let inline_words = bytes.len().div_ceil(8);
+    let total = header.len().checked_add(inline_words)?;
+    if total > runtime::ipc::MESSAGE_WORDS {
+        return None;
+    }
+    let mut words = [0u64; runtime::ipc::MESSAGE_WORDS];
+    words[..header.len()].copy_from_slice(header);
+    for (index, chunk) in bytes.chunks(8).enumerate() {
+        let mut raw = [0u8; 8];
+        raw[..chunk.len()].copy_from_slice(chunk);
+        words[header.len() + index] = u64::from_le_bytes(raw);
+    }
+    Message::new(tag, &words[..total]).ok()
+}
+
+/// Extracts `length` non-NUL bytes packed by [`message_with_inline`], rejecting non-zero padding.
+pub(crate) fn unpack_inline(words: &[u64], length: usize) -> Result<alloc::vec::Vec<u8>, Error> {
+    if length == 0 || length > runtime::ipc::MESSAGE_WORDS * 8 || words.len() != length.div_ceil(8)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    let mut out = alloc::vec::Vec::with_capacity(length);
+    for (index, &word) in words.iter().enumerate() {
+        let raw = word.to_le_bytes();
+        let take = (length - index * 8).min(8);
+        out.extend_from_slice(&raw[..take]);
+        if raw[take..].iter().any(|&byte| byte != 0) {
+            return Err(Error::InvalidRequest);
+        }
+    }
+    if out.contains(&0) {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(out)
 }
 
 /// Sends a request and returns the raw reply.

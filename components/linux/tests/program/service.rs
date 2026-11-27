@@ -73,7 +73,7 @@ pub fn filesystem(
     image: &[u8],
     machine: Machine,
 ) -> (Service, fs::Control<'static>, fs::Client<'static>) {
-    let (service, channel) = launch(image, machine, process::REQUIRED_RIGHTS);
+    let (service, channel) = launch(image, machine, fs::service::REQUIRED_RIGHTS);
     let (frames, length) = archive.into_parts().unwrap();
     let control = fs::Control::start(process::task(), channel, frames, length, deadline()).unwrap();
     let client = control.connect(deadline()).unwrap();

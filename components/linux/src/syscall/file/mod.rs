@@ -52,7 +52,7 @@ pub(super) enum Pending<'a> {
     Pipe(pipe::PipeIo<'a>),
     Poll(poll::Poll<'a>),
     Open(open::Open<'a>),
-    Mount(mount::Mount<'a>),
+    Mount(alloc::boxed::Box<mount::Mount<'a>>),
     MountTable(mounts::Read),
     Path(path::PathOperation<'a>),
     Eventfd(eventfd::Pending<'a>),
@@ -62,8 +62,8 @@ pub(super) enum Pending<'a> {
     Write(io::Write<'a>),
     Seek(io::Seek<'a>),
     Access(access::Access<'a>),
-    Sendfile(sendfile::Sendfile<'a>),
-    Utimens(times::Utimens<'a>),
+    Sendfile(alloc::boxed::Box<sendfile::Sendfile<'a>>),
+    Utimens(alloc::boxed::Box<times::Utimens<'a>>),
     GlobalSync {
         request: fs::client::Pending<()>,
     },
@@ -93,7 +93,7 @@ pub(super) fn dispatch<'a>(
     number: usize,
     arguments: [usize; 6],
 ) -> Option<Outcome<'a>> {
-    if let Some(outcome) = resolve::start(process, number, arguments) {
+    if let Some(outcome) = resolve::start(process, index, files, services, number, arguments) {
         return Some(outcome);
     }
     dispatch_resolved(
@@ -203,7 +203,7 @@ fn dispatch_resolved<'a>(
                 .map(|request| Pending::GlobalSync { request })
                 .map_err(filesystem_error),
         ),
-        abi::FACCESSAT | abi::FACCESSAT2 => access::start(process, files, number, arguments, paths),
+        abi::FACCESSAT | abi::FACCESSAT2 => access::start(process, number, arguments, paths),
         abi::UTIMENSAT => times::start(process, files, services, arguments, paths),
         abi::SENDFILE => sendfile::start(process, arguments),
         abi::UMASK => Outcome::Complete(Ok(core::mem::replace(

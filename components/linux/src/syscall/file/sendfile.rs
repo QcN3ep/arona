@@ -91,7 +91,7 @@ fn build<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Result<Pending<'a>
         offset = usize::try_from(value).map_err(|_| EOVERFLOW)?;
     }
     if count == 0 {
-        return Ok(Pending::Sendfile(Sendfile {
+        return Ok(Pending::Sendfile(alloc::boxed::Box::new(Sendfile {
             source: Rc::clone(&input),
             destination,
             offset_address,
@@ -105,7 +105,7 @@ fn build<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Result<Pending<'a>
             read: None,
             write: None,
             eof: true,
-        }));
+        })));
     }
     let position = if offset_address == 0 {
         let position = input.position().ok_or(EBADF)?;
@@ -118,7 +118,7 @@ fn build<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Result<Pending<'a>
         OpenFileDescription::Regular { .. } => Some(destination.position().ok_or(EBADF)?),
         _ => None,
     };
-    Ok(Pending::Sendfile(Sendfile {
+    Ok(Pending::Sendfile(alloc::boxed::Box::new(Sendfile {
         source: Rc::clone(&input),
         destination,
         offset_address,
@@ -132,7 +132,7 @@ fn build<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Result<Pending<'a>
         read: None,
         write: None,
         eof: false,
-    }))
+    })))
 }
 
 fn descriptor<'a>(process: &Process<'a>, raw: usize) -> Result<Rc<OpenFileDescription<'a>>, Errno> {

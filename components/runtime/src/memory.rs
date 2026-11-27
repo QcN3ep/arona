@@ -440,6 +440,238 @@ fn decode_range(start: u64, length: u64) -> Result<Range<usize>, Error> {
         ..usize::try_from(end).map_err(|_| Error::Protocol)?)
 }
 
+/// Persistent mapping of a frame range in the current Task accessed via volatile pointer operations.
+///
+/// Using raw pointer reads and writes avoids forming Rust slice references over frames that may
+/// simultaneously be mapped in another Task or accessible to a DMA device.
+pub struct MappedPages {
+    inner: MappedInner,
+}
+
+#[cfg(all(feature = "program", target_os = "none"))]
+struct MappedInner {
+    mapping: Mapping<'static>,
+    writable: bool,
+}
+
+#[cfg(not(all(feature = "program", target_os = "none")))]
+enum MappedInner {}
+
+impl MappedPages {
+    /// Maps `count` pages starting at `offset` of `frames` into the current Task.
+    pub fn map(
+        frames: &Handle<FrameAllocation>,
+        offset: u64,
+        count: u64,
+        permissions: Permissions,
+    ) -> Result<Self, Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            let expected = count
+                .checked_mul(4096)
+                .filter(|bytes| *bytes != 0)
+                .and_then(|bytes| usize::try_from(bytes).ok())
+                .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
+            let mapping = crate::process::task().map(frames, offset, count, None, permissions)?;
+            let range = mapping.range().ok_or(Error::Protocol)?;
+            if range.len() != expected {
+                return Err(Error::Protocol);
+            }
+            Ok(Self {
+                inner: MappedInner {
+                    mapping,
+                    writable: permissions.writable(),
+                },
+            })
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (frames, offset, count, permissions);
+            Err(Error::Kernel(abi::Error::Unsupported))
+        }
+    }
+
+    /// Byte length of the active mapping, or zero after [`Self::unmap`].
+    pub fn len(&self) -> usize {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            self.inner.mapping.range.as_ref().map_or(0, Range::len)
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            match self.inner {}
+        }
+    }
+
+    /// Returns whether the mapping has zero active bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Explicitly removes the mapping from the current Task.
+    pub fn unmap(&mut self) -> Result<(), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            self.inner.mapping.unmap()?;
+            self.inner.writable = false;
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            match self.inner {}
+        }
+    }
+
+    /// Copies bytes from `offset` of the mapped pages into `output` using volatile loads.
+    pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            let Some(range) = self.inner.mapping.range.as_ref() else {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            };
+            let end = offset
+                .checked_add(output.len())
+                .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
+            if end > range.len() {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            if output.is_empty() {
+                return Ok(());
+            }
+            let mut addr = range.start + offset;
+            let mut rest = output;
+            while !rest.is_empty() && addr & 7 != 0 {
+                // SAFETY: `mapping` keeps `base..base + len` readable in the current Task,
+                // and `end <= len` bounds every byte load within that mapped range.
+                rest[0] = unsafe { core::ptr::read_volatile(addr as *const u8) };
+                addr += 1;
+                rest = &mut rest[1..];
+            }
+            while rest.len() >= 8 {
+                // SAFETY: `addr` is 8-byte aligned and `addr + 8 <= base + len` lies within
+                // the active readable mapping in the current Task.
+                let word = unsafe { core::ptr::read_volatile(addr as *const u64) };
+                rest[..8].copy_from_slice(&word.to_ne_bytes());
+                addr += 8;
+                rest = &mut rest[8..];
+            }
+            for slot in rest {
+                // SAFETY: `addr < base + len` lies within the active readable mapping.
+                *slot = unsafe { core::ptr::read_volatile(addr as *const u8) };
+                addr += 1;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, output);
+            match self.inner {}
+        }
+    }
+
+    /// Copies `input` into `offset` of the mapped pages using volatile stores.
+    pub fn write(&self, offset: usize, input: &[u8]) -> Result<(), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if !self.inner.writable {
+                return Err(Error::Kernel(abi::Error::Denied));
+            }
+            let Some(range) = self.inner.mapping.range.as_ref() else {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            };
+            let end = offset
+                .checked_add(input.len())
+                .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
+            if end > range.len() {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            if input.is_empty() {
+                return Ok(());
+            }
+            let mut addr = range.start + offset;
+            let mut rest = input;
+            while !rest.is_empty() && addr & 7 != 0 {
+                // SAFETY: `mapping` keeps `base..base + len` mapped ReadWrite in the current Task,
+                // and `end <= len` bounds every byte store within that mapped range.
+                unsafe { core::ptr::write_volatile(addr as *mut u8, rest[0]) };
+                addr += 1;
+                rest = &rest[1..];
+            }
+            while rest.len() >= 8 {
+                let word = u64::from_ne_bytes(rest[..8].try_into().unwrap());
+                // SAFETY: `addr` is 8-byte aligned and `addr + 8 <= base + len` lies within
+                // the active writable mapping in the current Task.
+                unsafe { core::ptr::write_volatile(addr as *mut u64, word) };
+                addr += 8;
+                rest = &rest[8..];
+            }
+            for &byte in rest {
+                // SAFETY: `addr < base + len` lies within the active writable mapping.
+                unsafe { core::ptr::write_volatile(addr as *mut u8, byte) };
+                addr += 1;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, input);
+            match self.inner {}
+        }
+    }
+
+    /// Writes `length` zero bytes starting at `offset` using volatile stores.
+    pub fn zero(&self, offset: usize, length: usize) -> Result<(), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if !self.inner.writable {
+                return Err(Error::Kernel(abi::Error::Denied));
+            }
+            let Some(range) = self.inner.mapping.range.as_ref() else {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            };
+            let end = offset
+                .checked_add(length)
+                .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
+            if end > range.len() {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            if length == 0 {
+                return Ok(());
+            }
+            let mut addr = range.start + offset;
+            let mut remaining = length;
+            while remaining > 0 && addr & 7 != 0 {
+                // SAFETY: `addr < base + len` lies within the active writable mapping.
+                unsafe { core::ptr::write_volatile(addr as *mut u8, 0) };
+                addr += 1;
+                remaining -= 1;
+            }
+            while remaining >= 8 {
+                // SAFETY: `addr` is 8-byte aligned and `addr + 8 <= base + len` lies within
+                // the active writable mapping in the current Task.
+                unsafe { core::ptr::write_volatile(addr as *mut u64, 0) };
+                addr += 8;
+                remaining -= 8;
+            }
+            while remaining > 0 {
+                // SAFETY: `addr < base + len` lies within the active writable mapping.
+                unsafe { core::ptr::write_volatile(addr as *mut u8, 0) };
+                addr += 1;
+                remaining -= 1;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, length);
+            match self.inner {}
+        }
+    }
+}
+
 /// Single-writer mapped status page backed by aligned 64-bit atomic words.
 pub struct AtomicPageWriter {
     inner: AtomicWriterInner,

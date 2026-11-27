@@ -26,7 +26,7 @@ pub(in crate::syscall) struct PathOperation<'a> {
 }
 
 enum Request<'a> {
-    Mutation(fs::client::Pending<()>),
+    Mutation(fs::client::PendingOp),
     ChangeDirectory(fs::client::PendingNode<'a>),
     ReadLink {
         request: fs::client::PendingRead,
@@ -173,8 +173,15 @@ fn start<'a>(
         return Err(abi::EROFS);
     }
     let lookup = resolved.lookup;
+    let raw_name = resolved.raw_name;
+    let source_info = resolved.info;
     if number == abi::UNLINKAT {
-        check_remove(&lookup.name, args[2])?;
+        check_remove(&raw_name, args[2])?;
+        if raw_name.ends_with(b"/")
+            && source_info.is_none_or(|info| info.mode & 0o170000 != 0o040000)
+        {
+            return Err(ENOTDIR);
+        }
     }
     let mut anchors = Vec::new();
     let request = match number {
@@ -228,7 +235,13 @@ fn start<'a>(
             )
         }
         abi::RENAMEAT | abi::RENAMEAT2 | abi::LINKAT => {
-            let (pending, anchor) = pair(process, files, number, args, &lookup, paths)?;
+            let (pending, anchor) = pair(
+                files,
+                number,
+                args,
+                (&lookup, &raw_name, source_info),
+                paths,
+            )?;
             anchors.extend(anchor);
             Request::Mutation(pending)
         }
@@ -352,13 +365,12 @@ fn write_cwd(process: &Process<'_>, address: usize, length: usize, name: &[u8]) 
 }
 
 fn pair<'a>(
-    _process: &Process<'a>,
     files: &fs::Client<'a>,
     number: usize,
     args: [usize; 6],
-    lookup: &Lookup<'a>,
+    (lookup, source_raw, source_info): (&Lookup<'a>, &[u8], Option<fs::Metadata>),
     paths: &mut super::resolve::Prepared<'a>,
-) -> Result<(fs::client::Pending<()>, Option<Rc<OpenFileDescription<'a>>>), Errno> {
+) -> Result<(fs::client::PendingOp, Option<Rc<OpenFileDescription<'a>>>), Errno> {
     let flags = if number == abi::RENAMEAT {
         0
     } else {
@@ -371,6 +383,23 @@ fn pair<'a>(
     if resolved.local {
         return Err(abi::EXDEV);
     }
+    if number != abi::LINKAT {
+        check_rename_entry(source_raw)?;
+        check_rename_entry(&resolved.raw_name)?;
+        let source_is_dir = source_info.is_some_and(|info| info.mode & 0o170000 == 0o040000);
+        if source_raw.ends_with(b"/") && !source_is_dir {
+            return Err(ENOTDIR);
+        }
+        if resolved.raw_name.ends_with(b"/")
+            && resolved
+                .info
+                .map_or(!source_is_dir, |info| info.mode & 0o170000 != 0o040000)
+        {
+            return Err(ENOTDIR);
+        }
+    } else {
+        check_rename_entry(&resolved.raw_name)?;
+    }
     let target = resolved.lookup;
     let source_path = (lookup.directory(), lookup.name.as_slice());
     let target_path = (target.directory(), target.name.as_slice());
@@ -381,6 +410,17 @@ fn pair<'a>(
     }
     .map_err(filesystem_error)?;
     Ok((pending, target.anchor))
+}
+
+fn check_rename_entry(name: &[u8]) -> Result<(), Errno> {
+    match name
+        .rsplit(|byte| *byte == b'/')
+        .find(|part| !part.is_empty())
+    {
+        None => Err(abi::EBUSY),
+        Some(b"." | b"..") => Err(EINVAL),
+        Some(_) => Ok(()),
+    }
 }
 
 fn check_remove(name: &[u8], flags: usize) -> Result<(), Errno> {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Resumable pathname traversal with native directory anchors.
+//! Resumable pathname traversal delegating native subpaths to the file service.
 
 use super::{Lookup, local};
 use crate::{
@@ -17,6 +17,7 @@ use runtime::{Call, Handle};
 
 pub(crate) struct Resolved<'a> {
     pub lookup: Lookup<'a>,
+    pub raw_name: Vec<u8>,
     pub path: Vec<u8>,
     pub info: Option<fs::Metadata>,
     pub local: bool,
@@ -24,66 +25,74 @@ pub(crate) struct Resolved<'a> {
 
 pub(crate) struct Walk<'a> {
     anchor: Option<Rc<OpenFileDescription<'a>>>,
+    raw_name: Vec<u8>,
     path: Vec<u8>,
     pending: VecDeque<Vec<u8>>,
-    name: Vec<u8>,
-    candidate: Vec<u8>,
     follow: bool,
     missing: bool,
     directory: bool,
     links: usize,
-    phase: Phase<'a>,
+    phase: Phase,
 }
 
-enum Phase<'a> {
-    Ready,
-    Base(fs::client::PendingRead),
-    Metadata(fs::client::PendingMetadata),
-    Link(fs::client::PendingRead),
-    Directory(fs::client::PendingNode<'a>),
-    DirectoryPath(fs::client::PendingRead),
+enum Phase {
+    Local,
+    Remote(fs::client::PendingResolve),
 }
 
 impl<'a> Walk<'a> {
     pub fn new(lookup: Lookup<'a>, follow: bool, missing: bool) -> Result<Self, Errno> {
-        let phase = match lookup.anchor.as_deref() {
-            Some(OpenFileDescription::Directory { session, .. }) => {
-                Phase::Base(session.start_path().map_err(filesystem_error)?)
+        Self::with_options(lookup, follow, missing, false)
+    }
+
+    pub fn new_trimmed(lookup: Lookup<'a>, follow: bool, missing: bool) -> Result<Self, Errno> {
+        Self::with_options(lookup, follow, missing, true)
+    }
+
+    fn with_options(
+        lookup: Lookup<'a>,
+        follow: bool,
+        missing: bool,
+        trim_trailing: bool,
+    ) -> Result<Self, Errno> {
+        let (anchor, path) = match lookup.anchor.as_deref() {
+            Some(OpenFileDescription::VirtualDirectory { path, .. }) => (None, path.clone()),
+            Some(OpenFileDescription::Directory { .. }) => (lookup.anchor, Vec::new()),
+            _ => (None, b"/".to_vec()),
+        };
+        let mut trimmed = lookup.name.as_slice();
+        if trim_trailing {
+            while trimmed.len() > 1 && trimmed.last() == Some(&b'/') {
+                trimmed = &trimmed[..trimmed.len() - 1];
             }
-            _ => Phase::Ready,
-        };
-        let path = match lookup.anchor.as_deref() {
-            Some(OpenFileDescription::VirtualDirectory { path, .. }) => path.clone(),
-            _ => b"/".to_vec(),
-        };
-        let pending = lookup
-            .name
-            .split(|byte| *byte == b'/')
-            .filter(|part| !part.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect();
+        }
+        let pending = split_components(trimmed);
+        let directory = trimmed.ends_with(b"/");
         Ok(Self {
-            anchor: lookup.anchor,
+            anchor,
+            raw_name: lookup.name,
             path,
             pending,
-            name: Vec::new(),
-            candidate: Vec::new(),
             follow,
             missing,
-            directory: lookup.name.ends_with(b"/"),
+            directory,
             links: 0,
-            phase,
+            phase: Phase::Local,
         })
+    }
+
+    pub fn starts_local(&self) -> bool {
+        if self.anchor.is_some() {
+            return false;
+        }
+        let first = self.pending.front().map_or(b".".as_slice(), Vec::as_slice);
+        local::contains(&join(&self.path, first))
     }
 
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
-            Phase::Ready => None,
-            Phase::Base(request) | Phase::Link(request) | Phase::DirectoryPath(request) => {
-                Some(request.call())
-            }
-            Phase::Metadata(request) => Some(request.call()),
-            Phase::Directory(request) => Some(request.call()),
+            Phase::Local => None,
+            Phase::Remote(request) => Some(request.call()),
         }
     }
 
@@ -96,7 +105,7 @@ impl<'a> Walk<'a> {
         loop {
             match self.step(process, files, services) {
                 Ok(Some(result)) => return Some(Ok(result)),
-                Ok(None) if matches!(self.phase, Phase::Ready) => {}
+                Ok(None) if matches!(self.phase, Phase::Local) => {}
                 Ok(None) => return None,
                 Err(error) => return Some(Err(error)),
             }
@@ -109,91 +118,139 @@ impl<'a> Walk<'a> {
         files: &fs::Client<'a>,
         services: &Services<'_>,
     ) -> Result<Option<Resolved<'a>>, Errno> {
-        match &mut self.phase {
-            Phase::Base(request) => {
-                let Some(result) = completion(request.try_complete()) else {
-                    return Ok(None);
-                };
-                self.path = result.map_err(filesystem_error)?;
-                self.phase = Phase::Ready;
-            }
-            Phase::Ready => {
-                self.name = self.pending.pop_front().unwrap_or_else(|| b".".to_vec());
-                self.candidate = join(&self.path, &self.name);
-                if self.name.len() > 255 || self.candidate.len() >= 4096 {
-                    return Err(ENAMETOOLONG);
+        if let Phase::Remote(request) = &mut self.phase {
+            let Some(result) = completion(request.try_complete()) else {
+                return Ok(None);
+            };
+            return match result.map_err(filesystem_error)? {
+                fs::ResolveOutcome::Complete { path, info } => Ok(Some(Resolved {
+                    lookup: Lookup {
+                        name: path.clone(),
+                        anchor: None,
+                    },
+                    raw_name: core::mem::take(&mut self.raw_name),
+                    path,
+                    info,
+                    local: false,
+                })),
+                fs::ResolveOutcome::Partial {
+                    path,
+                    remaining,
+                    directory,
+                    links,
+                } => {
+                    self.anchor = None;
+                    self.directory = directory;
+                    self.links = links;
+                    self.pending = split_components(&remaining);
+                    self.phase = Phase::Local;
+                    self.eval_local(process, services, path)
                 }
-                if local::contains(&self.candidate) {
-                    let info = local::metadata(process, services, &self.candidate);
-                    match info {
-                        Ok(info) if info.mode & 0o170000 == 0o120000 && self.follows() => {
-                            let target = local::link(process, &self.candidate).ok_or(ENOENT)?;
-                            self.expand(target)?;
-                        }
-                        result => return self.accept(files, result, true),
-                    }
-                } else {
-                    let lookup = self.lookup();
-                    self.phase = Phase::Metadata(
-                        files
-                            .start_metadata_at(lookup.directory(), &lookup.name, false)
-                            .map_err(filesystem_error)?,
-                    );
-                }
-            }
-            Phase::Metadata(request) => {
-                let Some(result) = completion(request.try_complete()) else {
-                    return Ok(None);
-                };
-                let result = result.map_err(filesystem_error);
-                if result
-                    .as_ref()
-                    .is_ok_and(|info| info.mode & 0o170000 == 0o120000)
-                    && self.follows()
-                {
-                    let lookup = self.lookup();
-                    self.phase = Phase::Link(
-                        files
-                            .start_read_link_at(lookup.directory(), &lookup.name)
-                            .map_err(filesystem_error)?,
-                    );
-                } else {
-                    return self.accept(files, result, false);
-                }
-            }
-            Phase::Link(request) => {
-                let Some(result) = completion(request.try_complete()) else {
-                    return Ok(None);
-                };
-                self.expand(result.map_err(filesystem_error)?)?;
-            }
-            Phase::Directory(request) => {
-                let Some(result) = completion(request.try_complete()) else {
-                    return Ok(None);
-                };
-                let fs::client::OpenedNode::Directory(session) =
-                    result.map_err(filesystem_error)?
-                else {
-                    return Err(ENOTDIR);
-                };
-                self.phase = Phase::DirectoryPath(session.start_path().map_err(filesystem_error)?);
-                self.anchor = Some(
-                    crate::syscall::file::path::directory_descriptor(session, 0, false).description,
-                );
-            }
-            Phase::DirectoryPath(request) => {
-                let Some(result) = completion(request.try_complete()) else {
-                    return Ok(None);
-                };
-                self.path = result.map_err(filesystem_error)?;
-                self.phase = Phase::Ready;
-            }
+            };
         }
+        if self.anchor.is_some() {
+            return self.start_anchored_remote(files);
+        }
+        let name = self.pending.pop_front().unwrap_or_else(|| b".".to_vec());
+        if name.len() > 255 {
+            return Err(ENAMETOOLONG);
+        }
+        let candidate = join(&self.path, &name);
+        if candidate.len() >= 4096 {
+            return Err(ENAMETOOLONG);
+        }
+        if local::contains(&candidate) {
+            return self.eval_local(process, services, candidate);
+        }
+        if candidate == b"/" && !self.pending.is_empty() {
+            self.path = candidate;
+            return Ok(None);
+        }
+        let query = build_query(candidate, &mut self.pending)?;
+        let request = files
+            .start_resolve_at(
+                None,
+                &query,
+                fs::ResolveOptions {
+                    follow: self.follow,
+                    missing: self.missing,
+                    directory: self.directory,
+                    links: self.links,
+                },
+            )
+            .map_err(filesystem_error)?;
+        self.phase = Phase::Remote(request);
         Ok(None)
     }
 
-    fn follows(&self) -> bool {
-        self.follow || self.directory || !self.pending.is_empty()
+    fn start_anchored_remote(
+        &mut self,
+        files: &fs::Client<'a>,
+    ) -> Result<Option<Resolved<'a>>, Errno> {
+        let query = if self.pending.is_empty() {
+            b".".to_vec()
+        } else {
+            build_query(self.pending.pop_front().unwrap(), &mut self.pending)?
+        };
+        let session = match self.anchor.as_deref() {
+            Some(OpenFileDescription::Directory { session, .. }) => Some(session),
+            _ => None,
+        };
+        let request = files
+            .start_resolve_at(
+                session,
+                &query,
+                fs::ResolveOptions {
+                    follow: self.follow,
+                    missing: self.missing,
+                    directory: self.directory,
+                    links: self.links,
+                },
+            )
+            .map_err(filesystem_error)?;
+        self.phase = Phase::Remote(request);
+        Ok(None)
+    }
+
+    fn eval_local(
+        &mut self,
+        process: &Process<'a>,
+        services: &Services<'_>,
+        candidate: Vec<u8>,
+    ) -> Result<Option<Resolved<'a>>, Errno> {
+        let result = local::metadata(process, services, &candidate);
+        if let Ok(info) = result
+            && info.mode & 0o170000 == 0o120000
+            && (self.follow || self.directory || !self.pending.is_empty())
+        {
+            let target = local::link(process, &candidate).ok_or(ENOENT)?;
+            self.path = parent_of(&candidate);
+            self.expand(target)?;
+            return Ok(None);
+        }
+        let last = self.pending.is_empty();
+        let info = match result {
+            Err(ENOENT) if last && self.missing && !self.directory => None,
+            other => Some(other?),
+        };
+        if (!last || self.directory) && info.is_none_or(|info| info.mode & 0o170000 != 0o040000) {
+            return Err(ENOTDIR);
+        }
+        if last {
+            return Ok(Some(Resolved {
+                lookup: Lookup {
+                    name: candidate.clone(),
+                    anchor: None,
+                },
+                raw_name: core::mem::take(&mut self.raw_name),
+                path: candidate,
+                info,
+                local: true,
+            }));
+        }
+        self.path = candidate;
+        self.phase = Phase::Local;
+        Ok(None)
     }
 
     fn expand(&mut self, target: Vec<u8>) -> Result<(), Errno> {
@@ -221,81 +278,40 @@ impl<'a> Walk<'a> {
         {
             self.pending.push_front(part.to_vec());
         }
-        self.phase = Phase::Ready;
+        self.phase = Phase::Local;
         Ok(())
     }
+}
 
-    fn accept(
-        &mut self,
-        files: &fs::Client<'a>,
-        result: Result<fs::Metadata, Errno>,
-        local: bool,
-    ) -> Result<Option<Resolved<'a>>, Errno> {
-        let last = self.pending.is_empty();
-        let info = match result {
-            Err(ENOENT) if last && self.missing && !self.directory => None,
-            result => Some(result?),
-        };
-        if (!last || self.directory) && info.is_none_or(|info| info.mode & 0o170000 != 0o040000) {
-            return Err(ENOTDIR);
-        }
-        if last {
-            let lookup = if local {
-                Lookup {
-                    name: self.candidate.clone(),
-                    anchor: None,
-                }
-            } else {
-                self.lookup()
-            };
-            return Ok(Some(Resolved {
-                lookup,
-                path: self.candidate.clone(),
-                info,
-                local,
-            }));
-        }
-        if local {
-            self.path = self.candidate.clone();
-            self.anchor = None;
-            self.phase = Phase::Ready;
-        } else {
-            let lookup = self.lookup();
-            self.phase = Phase::Directory(
-                files
-                    .start_open_at(
-                        lookup.directory(),
-                        &lookup.name,
-                        fs::OpenOptions {
-                            path_only: true,
-                            write: false,
-                            create: false,
-                            exclusive: false,
-                            truncate: false,
-                            permissions: 0,
-                        },
-                        false,
-                        true,
-                    )
-                    .map_err(filesystem_error)?,
-            );
-        }
-        Ok(None)
+fn split_components(path: &[u8]) -> VecDeque<Vec<u8>> {
+    path.split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn build_query(mut query: Vec<u8>, pending: &mut VecDeque<Vec<u8>>) -> Result<Vec<u8>, Errno> {
+    if query.len() > 255 && !query.starts_with(b"/") {
+        return Err(ENAMETOOLONG);
     }
-
-    fn lookup(&self) -> Lookup<'a> {
-        if local::contains(&self.path) || self.anchor.is_none() {
-            Lookup {
-                name: self.candidate.clone(),
-                anchor: None,
-            }
-        } else {
-            Lookup {
-                name: self.name.clone(),
-                anchor: self.anchor.clone(),
-            }
+    while let Some(part) = pending.pop_front() {
+        if part.len() > 255 {
+            return Err(ENAMETOOLONG);
+        }
+        if query != b"/" {
+            query.push(b'/');
+        }
+        query.extend_from_slice(&part);
+        if query.len() >= 4096 {
+            return Err(ENAMETOOLONG);
         }
     }
+    Ok(query)
+}
+
+fn parent_of(path: &[u8]) -> Vec<u8> {
+    let end = path.iter().rposition(|byte| *byte == b'/').unwrap_or(0);
+    path[..end.max(1)].to_vec()
 }
 
 fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
@@ -303,8 +319,7 @@ fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
         return base.to_vec();
     }
     if name == b".." {
-        let end = base.iter().rposition(|byte| *byte == b'/').unwrap_or(0);
-        return base[..end.max(1)].to_vec();
+        return parent_of(base);
     }
     let mut path = base.to_vec();
     if path != b"/" {

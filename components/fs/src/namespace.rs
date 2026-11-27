@@ -572,6 +572,29 @@ impl Namespace {
         }
         self.archive.open_bytes(&path).map(File::Archive)
     }
+
+    /// Returns whether `normalized_path` resolves under a client-registered mount rather than a longer native mount.
+    pub(crate) fn is_foreign(&self, normalized_path: &[u8], foreign_mounts: &[Vec<u8>]) -> bool {
+        if normalized_path.is_empty() || foreign_mounts.is_empty() {
+            return false;
+        }
+        let Some(foreign_len) = foreign_mounts
+            .iter()
+            .filter(|prefix| beneath(normalized_path, prefix))
+            .map(Vec::len)
+            .max()
+        else {
+            return false;
+        };
+        let mounts = self.mounts.borrow();
+        let native_len = mounts
+            .keys()
+            .filter(|prefix| beneath(normalized_path, prefix))
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        foreign_len > native_len
+    }
 }
 
 fn mounted_at<'a>(

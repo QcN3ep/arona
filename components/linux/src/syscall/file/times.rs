@@ -102,14 +102,14 @@ pub(in crate::syscall) fn start<'a>(
             }
         };
         let phase = start_target(&target, files)?;
-        Ok(Pending::Utimens(Utimens {
+        Ok(Pending::Utimens(alloc::boxed::Box::new(Utimens {
             target,
             times,
             now,
             phase,
             uid: process.credentials.euid,
             gid: process.credentials.egid,
-        }))
+        })))
     })();
     outcome(prepared)
 }

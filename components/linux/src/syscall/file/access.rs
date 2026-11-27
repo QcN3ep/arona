@@ -36,17 +36,15 @@ enum Source {
 
 pub(in crate::syscall) fn start<'a>(
     process: &Process<'a>,
-    files: &fs::Client<'a>,
     number: usize,
     arguments: [usize; 6],
     paths: &mut super::resolve::Prepared<'a>,
 ) -> Outcome<'a> {
-    outcome(build(process, files, number, arguments, paths))
+    outcome(build(process, number, arguments, paths))
 }
 
 fn build<'a>(
     process: &Process<'a>,
-    files: &fs::Client<'a>,
     number: usize,
     arguments: [usize; 6],
     paths: &mut super::resolve::Prepared<'a>,
@@ -77,30 +75,12 @@ fn build<'a>(
         return descriptor(process, arguments[0], requested, uid, gid);
     }
     let resolved = paths.take()?;
-    if resolved.local {
-        return Ok(Pending::Access(Access {
-            source: Source::Ready(resolved.info.ok_or(ENOENT)?),
-            requested,
-            uid,
-            gid,
-            _anchor: None,
-        }));
-    }
-    let lookup = resolved.lookup;
-    let request = files
-        .start_metadata_at(
-            lookup.directory(),
-            &lookup.name,
-            flags & AT_SYMLINK_NOFOLLOW == 0,
-        )
-        .map_err(filesystem_error)?;
-    Ok(Pending::Access(Access {
-        source: Source::Pending(request),
+    Ok(Pending::Completed(permit(
+        &resolved.info.ok_or(ENOENT)?,
         requested,
         uid,
         gid,
-        _anchor: lookup.anchor,
-    }))
+    )))
 }
 
 fn descriptor<'a>(

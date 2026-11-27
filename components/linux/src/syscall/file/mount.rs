@@ -173,7 +173,7 @@ fn start<'a>(
         })
     })();
     match request {
-        Ok(request) => outcome(Ok(Pending::Mount(request))),
+        Ok(request) => outcome(Ok(Pending::Mount(alloc::boxed::Box::new(request)))),
         Err(error) => Outcome::Complete(Err(error)),
     }
 }

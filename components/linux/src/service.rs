@@ -181,6 +181,7 @@ fn bootstrap(
     let deadline = runtime::thread::now_ns()?
         .checked_add(10_000_000_000)
         .ok_or(Error::InvalidRequest)?;
+    files.set_foreign_mounts(&[b"/dev", b"/proc", b"/sys"], deadline)?;
     let native = files.open("/bin/linux", deadline)?;
     let mut header = [0; 64];
     native.read_exact_at(0, &mut header)?;

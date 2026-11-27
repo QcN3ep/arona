@@ -33,6 +33,7 @@ pub use client::{Client, Directory, File};
 pub use control::{Control, MountControl};
 pub use metadata::{Attributes, Metadata, Timestamp};
 pub use open::OpenOptions;
+pub use path::{ResolveOptions, ResolveOutcome};
 pub use statistics::Statistics;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

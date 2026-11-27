@@ -22,7 +22,11 @@ pub fn start_fs(
     loader: &Loader,
     archive: Archive,
 ) -> Result<(Service, fs::Control<'static>, fs::Client<'static>), InitError> {
-    let (service, channel) = launch(loader, archive.open("/bin/fs")?, process::REQUIRED_RIGHTS)?;
+    let (service, channel) = launch(
+        loader,
+        archive.open("/bin/fs")?,
+        fs::service::REQUIRED_RIGHTS,
+    )?;
     let (frames, length) = archive.into_parts()?;
     let control = fs::Control::start(process::task(), channel, frames, length, deadline()?)?;
     let client = control.connect(deadline()?)?;
