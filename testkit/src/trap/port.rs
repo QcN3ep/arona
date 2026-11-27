@@ -60,9 +60,15 @@ fn scenario(_: usize) -> usize {
     assert_eq!(interrupted.info().kind, abi::trap::TrapInfo::INTERRUPTED);
     assert_eq!(interrupted.frame().general.pc, pc as u64);
     let token = interrupted.commit();
-    let initial = crate::register::read_trap(&port, token).unwrap();
+    let mut initial = crate::register::read_trap(&port, token).unwrap();
     assert_eq!(initial.pc, pc);
+    let floating = initial.floating.as_ref().unwrap();
+    assert_eq!(floating.registers, [0; 32]);
+    assert_eq!(floating.control, 0);
+    assert_eq!(floating.conditions, [0; 8]);
     let stack = crate::register::state_entry(&initial).stack_pointer;
+    // Resume GENERAL alone so the supervised program first acquires its zeroed FPU state lazily.
+    initial.floating = None;
     crate::register::resume_trap(&port, token, &initial).unwrap();
     forward_syscalls(&owner, &child, &user, &port, handle);
     owner
@@ -167,6 +173,10 @@ fn forward_syscalls(
         assert_eq!(owner.try_wait_many(&items).unwrap(), ready);
         let token = port.try_receive().unwrap().commit();
         let mut state = crate::register::read_trap(port, token).unwrap();
+        let floating = state.floating.as_ref().unwrap();
+        assert_eq!(floating.registers[0], 73);
+        assert_eq!(floating.registers[31], 73);
+        assert_ne!(floating.control, 0);
         let mut invalid = state.clone();
         invalid.pc = usize::MAX;
         assert!(crate::register::resume_trap(port, token, &invalid).is_err());
@@ -181,6 +191,9 @@ fn forward_syscalls(
                     end: entry.stack_pointer,
                 })
                 .unwrap();
+        } else {
+            // Leave the resident scalar registers untouched across a GENERAL-only resume.
+            state.floating = None;
         }
         crate::register::resume_trap(port, token, &state).unwrap();
         assert_eq!(

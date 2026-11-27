@@ -27,6 +27,9 @@ pub fn frequency(_firmware: usize) -> Option<u64> {
 }
 
 pub fn set_floating_enabled(enabled: bool) {
+    if enabled {
+        kernel::hardware::execution().flush_floating().unwrap();
+    }
     // SAFETY: The current processor must permit modifying EUEN, and no floating-point instructions may be executed during the modification.
     unsafe {
         asm!("csrxchg {}, {}, 0x2", inout(reg) usize::from(enabled) => _, in(reg) 1usize, options(nomem, nostack));

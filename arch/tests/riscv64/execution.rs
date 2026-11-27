@@ -29,6 +29,9 @@ pub fn frequency(dtb: usize) -> Option<u64> {
 }
 
 pub fn set_floating_enabled(enabled: bool) {
+    if enabled {
+        kernel::hardware::execution().flush_floating().unwrap();
+    }
     // SAFETY: The current processor must permit modifying sstatus, and no floating-point instructions may be executed during the modification.
     unsafe {
         if enabled {

@@ -10,8 +10,14 @@ This process also connects the kernel with the Linux compatibility service: call
 Installation specifies the stack range and the kernel handler function.
 When dispatching a user thread, the execution path prepares the corresponding kernel stack and context for that thread.
 
-RISC-V and LoongArch each save general-purpose registers, control state, and scalar floating-point state.
-On exit, the floating-point enable state is restored from the saved frame, and the LR/SC reservation state is cleared.
+RISC-V and LoongArch each save general-purpose registers and control state in the Trap frame.
+Scalar floating-point state is stored separately in each execution context.
+The processor retains an FPU owner across traps and context switches; a user thread that does not own the FPU resumes with floating point disabled.
+Its first floating-point instruction traps, saves the previous owner's dirty state, and restores the current context before retrying the instruction.
+RISC-V tracks writes through `sstatus.FS`; LoongArch conservatively treats an enabled user FPU as dirty because it has no equivalent dirty bit.
+Reading `FLOAT` synchronizes a resident owner's state, and updating `FLOAT` revokes ownership so the next use restores the update.
+Ownership is cleared before a context is freed.
+On exit, floating point is enabled only for the resident owner, and the LR/SC reservation state is cleared.
 The saved frame remains in the Trap handling path, and the common kernel accesses the information in it through unified events and user state.
 
 ## Common Events and Handling Results

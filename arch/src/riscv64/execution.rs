@@ -4,14 +4,15 @@ use core::{
     alloc::Layout,
     arch::{asm, naked_asm},
     convert::Infallible,
-    mem::{MaybeUninit, offset_of, size_of},
+    mem::{offset_of, size_of},
+    sync::atomic::Ordering,
 };
 
 use kernel::hardware::{
     cpu::{Cpu, InterruptState},
     execution::{
-        ContextStart, ContextStorage, ContextTarget, Execution, ExecutionError, RegisterWrite,
-        UserEntry,
+        ContextStart, ContextStorage, ContextTarget, Execution, ExecutionError, FPU_OWNER,
+        FloatingState, RegisterWrite, UserEntry,
     },
 };
 
@@ -118,15 +119,14 @@ impl Execution for RiscvExecution {
                 .encode(),
             );
         } else {
+            // SAFETY: The owner and target are live contexts on this processor with interrupts and floating point disabled.
+            unsafe { crate::execution::sync_floating(context, save_floating) };
+            // SAFETY: The scalar state is initialized independently of whether this context has used the FPU.
+            let state = unsafe { &(*context).floating };
             let floating = abi::register::ScalarFloat {
-                registers: if frame.status & FS != 0 {
-                    // SAFETY: An enabled scalar FPU has saved every register in the frame.
-                    unsafe { frame.floating.assume_init() }
-                } else {
-                    [0; 32]
-                },
-                control: frame.fcsr as u32,
-                conditions: [0; 8],
+                registers: state.registers,
+                control: state.control as u32,
+                conditions: state.conditions,
             };
             let (bytes, length) = floating
                 .encode(layout)
@@ -171,9 +171,19 @@ impl Execution for RiscvExecution {
             frame.registers = general.registers.map(|register| register as usize);
         }
         if let Some(floating) = floating {
-            frame.floating = MaybeUninit::new(floating.registers);
-            frame.fcsr = floating.control as usize;
-            frame.status = (frame.status & !FS) | FS_CLEAN;
+            // Invalidate resident registers only after the entire update has passed validation.
+            let _ =
+                FPU_OWNER.compare_exchange(context as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
+            // SAFETY: This context is exclusively held, and ownership has been revoked before replacing its saved scalar state.
+            unsafe {
+                (*context).floating = FloatingState {
+                    registers: floating.registers,
+                    control: floating.control as usize,
+                    conditions: floating.conditions,
+                    dirty: false,
+                };
+            }
+            frame.status &= !FS;
         }
         Ok(())
     }
@@ -210,9 +220,7 @@ impl Execution for RiscvExecution {
             status: (status & !(FS | VS | SIE | SPIE | SUM | MXR)) | SPP,
             cause: 0,
             address: 0,
-            fcsr: 0,
             reason: crate::trap::EntryReason::Normal,
-            floating: MaybeUninit::new([0; 32]),
         };
         let mut continuation = KernelContinuation {
             tp,
@@ -235,7 +243,7 @@ impl Execution for RiscvExecution {
                 continuation.ra = start_user as *const () as usize;
                 continuation.sp = stack.end;
                 continuation.saved[0] = destination as usize;
-                frame.status = (frame.status & !SPP) | SPIE | FS_CLEAN;
+                frame.status = (frame.status & !SPP) | SPIE;
                 frame.pc = entry.pc;
                 frame.registers[2] = entry.stack_pointer;
                 frame.registers[4] = entry.thread_pointer;
@@ -249,11 +257,19 @@ impl Execution for RiscvExecution {
                 continuation,
                 entry,
                 status: ContextStatus::initial(start),
+                floating: FloatingState::new(),
             });
         }
         if matches!(start, ContextStart::Current) {
             state.context = destination.cast();
         }
+        Ok(())
+    }
+
+    fn flush_floating(&self) -> Result<(), ExecutionError> {
+        check_environment()?;
+        // SAFETY: The owner is retained by its Context, with interrupts and floating point disabled on this processor.
+        unsafe { crate::execution::flush_floating::<TrapFrame, KernelContinuation>(save_floating) };
         Ok(())
     }
 
@@ -347,9 +363,71 @@ fn check_environment() -> Result<(), ExecutionError> {
     Ok(())
 }
 
+// Traps installed before the first execution context still preserve privileged FPU use.
+static mut KERNEL_FLOATING: FloatingState = FloatingState::new();
+
 pub(super) extern "C" fn capture(frame: *mut TrapFrame) -> *mut TrapFrame {
-    // SAFETY: frame must be the complete frame of the current entry, and the entry state and current context must be exclusively held by the current processor.
-    unsafe { capture_frame(frame, &*core::ptr::addr_of!(trap::STATE)) }
+    // SAFETY: The entry has disabled interrupts and floating point; the frame and installed context belong exclusively to this processor.
+    unsafe {
+        let state = &*core::ptr::addr_of!(trap::STATE);
+        let context = state.context.cast::<Context>();
+        if (*frame).status & SPP == 0 {
+            if !context.is_null() && FPU_OWNER.load(Ordering::Relaxed) == context as u64 {
+                (*context).floating.dirty |= (*frame).status & FS == FS;
+            }
+        } else if (*frame).status & FS != 0 {
+            let floating = if context.is_null() {
+                core::ptr::addr_of_mut!(KERNEL_FLOATING)
+            } else {
+                core::ptr::addr_of_mut!((*context).floating)
+            };
+            save_floating(floating);
+        }
+        capture_frame(frame, state)
+    }
+}
+
+pub(super) fn handle_floating(frame: *mut TrapFrame) -> bool {
+    // SAFETY: The normal trap entry owns this frame and its live context, with interrupts and floating point disabled.
+    unsafe {
+        let context = (*core::ptr::addr_of!(trap::STATE))
+            .context
+            .cast::<Context>();
+        if !context.is_null()
+            && (*frame).status & SPP == 0
+            && (*frame).cause == 2
+            && (*frame).status & FS == 0
+        {
+            // stval may omit the instruction. Retry once with FS enabled; a genuine illegal
+            // instruction traps again with FS enabled and reaches the ordinary handler.
+            crate::execution::claim_floating(context, save_floating, restore_floating);
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) extern "C" fn prepare_return(frame: *mut TrapFrame) {
+    // SAFETY: The current entry or initial user continuation owns this frame with interrupts disabled, and all resident scalar storage is live.
+    unsafe {
+        disable_floating();
+        if (*frame).status & SPP == 0 {
+            let context = (*core::ptr::addr_of!(trap::STATE)).context;
+            let owner = !context.is_null() && FPU_OWNER.load(Ordering::Relaxed) == context as u64;
+            (*frame).status = ((*frame).status & !FS) | if owner { FS_CLEAN } else { 0 };
+        } else if (*frame).status & FS != 0 {
+            crate::execution::flush_floating::<TrapFrame, KernelContinuation>(save_floating);
+            let context = (*core::ptr::addr_of!(trap::STATE))
+                .context
+                .cast::<Context>();
+            let floating = if context.is_null() {
+                core::ptr::addr_of!(KERNEL_FLOATING)
+            } else {
+                core::ptr::addr_of!((*context).floating)
+            };
+            restore_floating(floating);
+        }
+    }
 }
 
 /// # Safety
@@ -422,25 +500,38 @@ extern "C" fn start_kernel() -> ! {
 #[unsafe(naked)]
 extern "C" fn start_user() -> ! {
     naked_asm!(
+        "mv a0, s0",
+        "call {prepare_return}",
         "mv sp, s0",
         "mv a0, sp",
         "tail {restore}",
         restore = sym restore_frame,
+        prepare_return = sym prepare_return,
     );
 }
 
+/// # Safety
+///
+/// Interrupts must be disabled, and no floating-point instructions may run until explicitly enabled.
+unsafe fn disable_floating() {
+    // SAFETY: The current processor permits privileged extension control.
+    unsafe {
+        asm!("csrc sstatus, {}", in(reg) FS, options(nomem, nostack));
+    }
+}
+
+/// # Safety
+///
+/// The scalar state must be valid and exclusively held on this processor with interrupts and floating point disabled.
 #[unsafe(naked)]
-pub(super) extern "C" fn save_floating(_frame: &mut TrapFrame) {
+unsafe extern "C" fn save_floating(_state: *mut FloatingState) {
     naked_asm!(
         ".option push",
         ".option arch, +f, +d",
-        "ld t0, {status}(a0)",
-        "li t1, 0x6000",
-        "and t0, t0, t1",
-        "beqz t0, 2f",
+        "li t0, 0x6000",
+        "csrs sstatus, t0",
         "frcsr t0",
-        "sd t0, {fcsr}(a0)",
-        "addi a0, a0, {floating}",
+        "sd t0, {control}(a0)",
         "fsd f0, 0(a0)",
         "fsd f1, 8(a0)",
         "fsd f2, 16(a0)",
@@ -473,31 +564,26 @@ pub(super) extern "C" fn save_floating(_frame: &mut TrapFrame) {
         "fsd f29, 232(a0)",
         "fsd f30, 240(a0)",
         "fsd f31, 248(a0)",
-        "2:",
         "li t0, 0x6000",
         "csrc sstatus, t0",
         "ret",
         ".option pop",
-        status = const offset_of!(TrapFrame, status),
-        fcsr = const offset_of!(TrapFrame, fcsr),
-        floating = const offset_of!(TrapFrame, floating),
+        control = const offset_of!(FloatingState, control),
     );
 }
 
+/// # Safety
+///
+/// The scalar state must be valid and exclusively held on this processor with interrupts and floating point disabled.
 #[unsafe(naked)]
-extern "C" fn restore_floating(_frame: &TrapFrame) {
+unsafe extern "C" fn restore_floating(_state: *const FloatingState) {
     naked_asm!(
         ".option push",
         ".option arch, +f, +d",
-        "ld t0, {status}(a0)",
-        "li t1, 0x6000",
-        "and t0, t0, t1",
-        "csrc sstatus, t1",
+        "li t0, 0x6000",
         "csrs sstatus, t0",
-        "beqz t0, 2f",
-        "ld t0, {fcsr}(a0)",
+        "ld t0, {control}(a0)",
         "fscsr t0",
-        "addi a0, a0, {floating}",
         "fld f0, 0(a0)",
         "fld f1, 8(a0)",
         "fld f2, 16(a0)",
@@ -530,12 +616,11 @@ extern "C" fn restore_floating(_frame: &TrapFrame) {
         "fld f29, 232(a0)",
         "fld f30, 240(a0)",
         "fld f31, 248(a0)",
-        "2:",
+        "li t0, 0x6000",
+        "csrc sstatus, t0",
         "ret",
         ".option pop",
-        status = const offset_of!(TrapFrame, status),
-        fcsr = const offset_of!(TrapFrame, fcsr),
-        floating = const offset_of!(TrapFrame, floating),
+        control = const offset_of!(FloatingState, control),
     );
 }
 
@@ -547,7 +632,6 @@ pub(super) unsafe extern "C" fn restore_frame(_frame: &TrapFrame) -> ! {
     naked_asm!(
         ".option push",
         ".option arch, +a",
-        "call {restore_floating}",
         // Clear the LR/SC reservation left by the previous context; the written x0 slot is always zero.
         "sc.d zero, zero, (sp)",
         "ld t0, {pc}(sp)",
@@ -589,6 +673,5 @@ pub(super) unsafe extern "C" fn restore_frame(_frame: &TrapFrame) -> ! {
         ".option pop",
         pc = const offset_of!(TrapFrame, pc),
         status = const offset_of!(TrapFrame, status),
-        restore_floating = sym restore_floating,
     );
 }

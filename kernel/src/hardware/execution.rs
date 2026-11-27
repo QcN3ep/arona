@@ -2,7 +2,11 @@
 
 //! Exclusive context storage and its creation, restoration, and switching capability.
 
-use core::{alloc::Layout, convert::Infallible};
+use core::{
+    alloc::Layout,
+    convert::Infallible,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::memory::{self, HeapAllocation, MemoryError, VirtRange};
 
@@ -11,6 +15,36 @@ use super::{BindError, Slot, cpu::InterruptState};
 const MAX_CONTEXT_SIZE: usize = 4096;
 
 static SLOT: Slot<&'static dyn Execution> = Slot::new();
+
+/// Context identity (its stable storage address) owning the scalar FPU on the single supported processor.
+/// Architecture code must save a dirty owner before replacing it, with interrupts disabled.
+pub static FPU_OWNER: AtomicU64 = AtomicU64::new(0);
+
+/// Scalar floating-point storage kept independently of the trap frame.
+#[repr(C)]
+pub struct FloatingState {
+    pub registers: [u64; 32],
+    pub control: usize,
+    pub conditions: [u8; 8],
+    pub dirty: bool,
+}
+
+impl FloatingState {
+    pub const fn new() -> Self {
+        Self {
+            registers: [0; 32],
+            control: 0,
+            conditions: [0; 8],
+            dirty: false,
+        }
+    }
+}
+
+impl Default for FloatingState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub fn bind(execution: &'static dyn Execution) -> Result<(), BindError> {
     SLOT.bind(execution)
@@ -104,6 +138,19 @@ pub struct Context {
     storage: ContextStorage,
 }
 
+impl Drop for Context {
+    fn drop(&mut self) {
+        let _interrupts = super::cpu::InterruptGuard::new();
+        // Clear ownership before the storage address can be reused by another context.
+        let _ = FPU_OWNER.compare_exchange(
+            self.storage.address() as u64,
+            0,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 impl Context {
     pub(crate) fn target(&self) -> ContextTarget {
         ContextTarget {
@@ -194,6 +241,7 @@ fn check_interrupts() -> Result<(), ExecutionError> {
 /// # Safety
 ///
 /// Implementations may interpret only storage or `ContextTarget` addresses matching their declared layout while retained by the caller; all validation must complete before switching, and failure must not modify entry state or registers.
+/// A resident FPU owner may reference initialized context storage until `Context::drop` clears ownership before freeing it.
 /// A switch must not retain pointers to the `Context` wrapper object and may run only on the same processor with interrupts and scalar floating-point disabled.
 pub trait Execution: Sync {
     fn context_layout(&self) -> Layout;
@@ -221,6 +269,8 @@ pub trait Execution: Sync {
         start: ContextStart,
     ) -> Result<(), ExecutionError>;
     fn validate_switch(&self) -> Result<(), ExecutionError>;
+    /// Saves and releases the resident owner before privileged code enables scalar floating point.
+    fn flush_floating(&self) -> Result<(), ExecutionError>;
     fn switch(&self, current: &ContextStorage, next: &ContextStorage)
     -> Result<(), ExecutionError>;
     fn switch_current(&self, next: ContextTarget) -> Result<(), ExecutionError>;

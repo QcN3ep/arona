@@ -2,7 +2,7 @@
 
 use core::{
     arch::{asm, naked_asm},
-    mem::{MaybeUninit, offset_of, size_of},
+    mem::{offset_of, size_of},
 };
 
 use kernel::{
@@ -32,10 +32,7 @@ pub(super) struct TrapFrame {
     pub(super) instruction: usize,
     pub(super) interrupt_mask: usize,
     pub(super) extensions: usize,
-    pub(super) fcsr: usize,
-    pub(super) fcc: usize,
     pub(super) reason: EntryReason,
-    pub(super) floating: MaybeUninit<[u64; 32]>,
 }
 
 struct LoongArchTrap;
@@ -218,11 +215,9 @@ extern "C" fn save_frame() -> ! {
         "st.d $t1, $sp, {interrupt_mask}",
         "csrrd $t1, 0x2",
         "st.d $t1, $sp, {extensions}",
-        "st.d $zero, $sp, {fcsr}",
-        "st.d $zero, $sp, {fcc}",
         "ld.d $tp, $t0, {tp}",
-        "move $a0, $sp",
-        "bl {save_floating}",
+        "addi.d $t1, $zero, 1",
+        "csrxchg $zero, $t1, 0x2",
         "move $a0, $sp",
         "bl {capture}",
         "bl {handle}",
@@ -240,10 +235,7 @@ extern "C" fn save_frame() -> ! {
         instruction = const offset_of!(TrapFrame, instruction),
         interrupt_mask = const offset_of!(TrapFrame, interrupt_mask),
         extensions = const offset_of!(TrapFrame, extensions),
-        fcsr = const offset_of!(TrapFrame, fcsr),
-        fcc = const offset_of!(TrapFrame, fcc),
         capture = sym execution::capture,
-        save_floating = sym execution::save_floating,
         handle = sym handle,
         restore = sym execution::restore_frame,
     );
@@ -264,17 +256,20 @@ extern "C" fn handle(frame: *mut TrapFrame) -> *const TrapFrame {
     // SAFETY: `frame` must be the valid frame of the current entry.
     let (trap, reason) = unsafe { ((*frame).decode(), (*frame).reason) };
     if reason == EntryReason::Normal {
+        if execution::handle_floating(frame) {
+            return resume(frame);
+        }
         // SAFETY: STATE must already be installed, and local interrupts must be disabled during access.
         let handler = unsafe { (*core::ptr::addr_of!(STATE)).handler }.unwrap();
         match handler(trap) {
-            TrapOutcome::Resume => return frame,
+            TrapOutcome::Resume => return resume(frame),
             TrapOutcome::Return { status, values } => {
                 if let TrapEvent::Syscall { successor, .. } = trap.event {
                     // SAFETY: After the handler returns, the frame must still be exclusively owned by the current entry.
                     let frame = unsafe { &mut *frame };
                     frame.registers[4..7].copy_from_slice(&[status, values[0], values[1]]);
                     frame.pc = successor;
-                    return frame;
+                    return resume(frame);
                 }
             }
             TrapOutcome::Stop => {}
@@ -287,6 +282,11 @@ extern "C" fn handle(frame: *mut TrapFrame) -> *const TrapFrame {
         trap.origin, trap.pc, trap.event, frame.registers[3], frame.cause, frame.reason,
     ));
     CPU.halt()
+}
+
+fn resume(frame: *mut TrapFrame) -> *const TrapFrame {
+    execution::prepare_return(frame);
+    frame
 }
 
 impl TrapFrame {

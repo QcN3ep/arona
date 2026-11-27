@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use core::{alloc::Layout, convert::Infallible};
+use core::{alloc::Layout, convert::Infallible, sync::atomic::Ordering};
 
 use kernel::{
     hardware::{
         self,
-        execution::{ContextStart, ContextStorage, ContextTarget, ExecutionError, UserEntry},
+        execution::{
+            ContextStart, ContextStorage, ContextTarget, ExecutionError, FPU_OWNER, FloatingState,
+            UserEntry,
+        },
     },
     memory::VirtRange,
 };
@@ -19,6 +22,56 @@ pub(crate) struct SavedContext<F, C> {
     pub continuation: C,
     pub entry: EntryContext,
     pub status: ContextStatus,
+    pub floating: FloatingState,
+}
+
+/// # Safety
+///
+/// The owner must identify live context storage of this layout on the current processor.
+/// Interrupts and floating point must be disabled; `save` must enable the FPU only for the transfer.
+pub(crate) unsafe fn sync_floating<F, C>(
+    context: *mut SavedContext<F, C>,
+    save: unsafe extern "C" fn(*mut FloatingState),
+) {
+    if !context.is_null() && FPU_OWNER.load(Ordering::Relaxed) == context as u64 {
+        // SAFETY: The owning context remains allocated until ownership is cleared by Context::drop.
+        unsafe {
+            if (*context).floating.dirty {
+                save(core::ptr::addr_of_mut!((*context).floating));
+                (*context).floating.dirty = false;
+            }
+        }
+    }
+}
+
+/// # Safety
+///
+/// The owner must identify live context storage of this layout, and interrupts and floating point must be disabled.
+/// `save` must preserve all scalar state and disable the FPU after the transfer.
+pub(crate) unsafe fn flush_floating<F, C>(save: unsafe extern "C" fn(*mut FloatingState)) {
+    let owner = FPU_OWNER.load(Ordering::Relaxed) as *mut SavedContext<F, C>;
+    // SAFETY: The caller guarantees the resident owner's layout and exclusive access.
+    unsafe { sync_floating(owner, save) };
+    FPU_OWNER.store(0, Ordering::Relaxed);
+}
+
+/// # Safety
+///
+/// The current context and owner must be live storage of this layout, exclusively held on this processor.
+/// Interrupts and floating point must be disabled; transfer functions must disable the FPU before returning.
+pub(crate) unsafe fn claim_floating<F, C>(
+    context: *mut SavedContext<F, C>,
+    save: unsafe extern "C" fn(*mut FloatingState),
+    restore: unsafe extern "C" fn(*const FloatingState),
+) {
+    if FPU_OWNER.load(Ordering::Relaxed) != context as u64 {
+        // SAFETY: The caller retains both contexts, and the transfers access only their scalar state.
+        unsafe {
+            flush_floating::<F, C>(save);
+            restore(core::ptr::addr_of!((*context).floating));
+        }
+        FPU_OWNER.store(context as u64, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
