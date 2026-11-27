@@ -20,7 +20,7 @@ use super::{
 };
 
 pub(crate) struct File {
-    pub source: fs::client::MappingSource,
+    pub source: Rc<fs::client::MappingSource>,
     pub shared: bool,
     pub writable: bool,
     pub observed: Cell<(usize, u64)>,
@@ -133,15 +133,19 @@ fn synchronize_vma(
         } else if vma.kind == VmaKind::BeyondEof
             || (view.file.shared && generation != view.generation)
         {
-            refresh_unit(
-                tasks,
-                state,
-                &range,
-                vma.permissions,
-                vma.huge,
-                &view.file,
-                file_offset as usize,
-            )?;
+            if vma.huge {
+                refresh_unit(
+                    tasks,
+                    state,
+                    &range,
+                    vma.permissions,
+                    vma.huge,
+                    &view.file,
+                    file_offset as usize,
+                )?;
+            } else {
+                revoke_unit(tasks, state, &range, false)?;
+            }
             active_kind
         } else {
             vma.kind
@@ -278,7 +282,7 @@ pub(crate) fn copy(
     Ok(Rc::new(frames))
 }
 
-fn fs_error(error: fs::Error) -> runtime::Error {
+pub(super) fn fs_error(error: fs::Error) -> runtime::Error {
     match error {
         fs::Error::Runtime(error) => error,
         fs::Error::NoSpace => runtime::Error::Kernel(runtime::KernelError::NoMemory),

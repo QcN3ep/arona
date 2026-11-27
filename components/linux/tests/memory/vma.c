@@ -16,6 +16,7 @@ extern long test_syscall(long number, const long arguments[6]);
 #define SYS_CLONE 220
 #define SYS_MMAP 222
 #define SYS_MPROTECT 226
+#define SYS_MSYNC 227
 #define SYS_MADVISE 233
 #define SYS_WAIT4 260
 
@@ -23,10 +24,14 @@ extern long test_syscall(long number, const long arguments[6]);
 #define PROT_NONE 0
 #define PROT_READ_WRITE 3
 #define MAP_PRIVATE 2
+#define MAP_SHARED 1
 #define MAP_ANONYMOUS 0x20
 #define MAP_NORESERVE 0x4000
 #define MADV_DONTNEED 4
 #define SIGCHLD 17
+#define MS_INVALIDATE 2
+#define MS_SYNC 4
+#define PAGE 4096UL
 
 static void vma_fail(unsigned line) {
     char text[] = "VMA assertion line 0000\n";
@@ -118,9 +123,105 @@ static void batch_fork_scenarios(void) {
     }
 }
 
+static void file_paging_scenarios(const char *prefix) {
+    char path[96];
+    unsigned index = 0;
+    while (prefix[index]) {
+        path[index] = prefix[index];
+        index++;
+    }
+    path[index++] = '-';
+    unsigned long pid = (unsigned long)SC(172);
+    for (unsigned digit = 0; digit < 8; digit++) {
+        path[index++] = "0123456789abcdef"[pid & 15];
+        pid >>= 4;
+    }
+    path[index] = 0;
+    const unsigned long length = 256 * 1024;
+    long fd = SC(56, -100, P(path), 2 | 0x40 | 0x200, 0600);
+    CHECK(fd >= 0 && SC(46, fd, length + 17) == 0);
+    unsigned char seed = 0x31;
+    CHECK(SC(68, fd, P(&seed), 1, 0) == 1);
+    unsigned long before = resident_pages();
+    long base = SC(SYS_MMAP, 0, length + 2 * PAGE, PROT_READ_WRITE, MAP_PRIVATE, fd, 0);
+    CHECK(base > 0 && resident_pages() == before);
+    CHECK(SC(SYS_MUNMAP, base + length + PAGE, PAGE) == 0);
+    volatile unsigned char *bytes = (volatile unsigned char *)base;
+    unsigned long window = ((unsigned long)base + 65535) & ~65535UL;
+    volatile unsigned char *around = (volatile unsigned char *)window;
+    CHECK(around[PAGE] == 0);
+    CHECK(resident_pages() == before + 16);
+    around[PAGE] = 0x5a;
+    CHECK(around[2 * PAGE] == 0 && resident_pages() == before + 16);
+    long child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(around[PAGE] == 0x5a && around[2 * PAGE] == 0);
+        around[PAGE] = 0x11;
+        around[2 * PAGE] = 0x22;
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    int status = -1;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && status == 0);
+    CHECK(around[PAGE] == 0x5a && around[2 * PAGE] == 0);
+    CHECK(SC(SYS_MSYNC, base, length + 2 * PAGE, MS_INVALIDATE) == -12);
+    CHECK(resident_pages() == before + 16 && around[PAGE] == 0x5a);
+
+    // Only the modified private page survives invalidation of the cache frames.
+    CHECK(SC(SYS_MSYNC, base, length + PAGE, MS_SYNC | MS_INVALIDATE) == 0);
+    CHECK(resident_pages() == before + 1);
+    CHECK(around[PAGE] == 0x5a);
+    unsigned char byte = 0xff;
+    CHECK(SC(67, fd, P(&byte), 1, window + PAGE - (unsigned long)base) == 1 && byte == 0);
+    byte = 0x62;
+    CHECK(SC(68, fd, P(&byte), 1, window + 2 * PAGE - (unsigned long)base) == 1);
+    CHECK(around[2 * PAGE] == 0x62 && around[PAGE] == 0x5a);
+
+    // A syscall output into an untouched private mapping must also break CoW.
+    CHECK(SC(67, fd, base + 192 * 1024 + PAGE - 1, 2, 0) == 2);
+    CHECK(bytes[192 * 1024 + PAGE - 1] == seed && bytes[192 * 1024 + PAGE] == 0);
+    byte = 0xff;
+    CHECK(SC(67, fd, P(&byte), 1, 192 * 1024 + PAGE - 1) == 1 && byte == 0);
+    CHECK(bytes[length + 16] == 0 && bytes[length + PAGE - 1] == 0);
+    CHECK(SC(SYS_MSYNC, base, length + PAGE, MS_INVALIDATE) == 0);
+    CHECK(resident_pages() == before + 3);
+    CHECK(SC(46, fd, PAGE) == 0 && resident_pages() == before);
+    child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        (void)bytes[2 * PAGE];
+        SC(SYS_EXIT_GROUP, 1);
+        for (;;) {}
+    }
+    status = -1;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && (status & 0x7f) == 7);
+    CHECK(SC(46, fd, length + 17) == 0 && resident_pages() == before);
+    CHECK(around[PAGE] == 0);
+    CHECK(SC(SYS_MUNMAP, base, length + PAGE) == 0 && resident_pages() == before);
+
+    // Shared writes survive synchronization and a later demand fault, including after close.
+    base = SC(SYS_MMAP, 0, length, PROT_READ_WRITE, MAP_SHARED, fd, 0);
+    CHECK(base > 0 && resident_pages() == before);
+    CHECK(SC(46, fd, length - PAGE) == 0 && SC(46, fd, length + 17) == 0);
+    CHECK(resident_pages() == before);
+    bytes = (volatile unsigned char *)base;
+    bytes[0] = 0x77;
+    CHECK(SC(SYS_MSYNC, base, length, MS_SYNC | MS_INVALIDATE) == 0);
+    CHECK(resident_pages() == before);
+    byte = 0;
+    CHECK(SC(67, fd, P(&byte), 1, 0) == 1 && byte == 0x77);
+    CHECK(SC(SYS_CLOSE, fd) == 0);
+    CHECK(bytes[0] == 0x77);
+    CHECK(SC(SYS_MUNMAP, base, length) == 0 && resident_pages() == before);
+    CHECK(SC(35, -100, P(path), 0) == 0);
+}
+
 void vma_scenarios(void) {
     noreserve_scenarios();
     batch_fork_scenarios();
+    file_paging_scenarios("/dev/shm/arona-file-paging");
+    file_paging_scenarios("/var/arona-file-paging");
     // Reserve 512 MiB of PROT_NONE space (> 131072 base pages, exceeding MAX_USER_MAPPING_RECORDS),
     // promote sparse slices, fault pages on demand, and discard materialized ranges.
     const unsigned long arena_size = 512UL * 1024 * 1024;

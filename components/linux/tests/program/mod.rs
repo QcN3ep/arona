@@ -59,7 +59,7 @@ fn main() {
         .mount_hugepages(b"/dev/hugepages", service::deadline())
         .unwrap();
     mounts
-        .mount_tmpfs(b"/dev/shm", 64 * 1024, service::deadline())
+        .mount_tmpfs(b"/dev/shm", 2 * 1024 * 1024, service::deadline())
         .unwrap();
     mount_target_bounds(&mounts, &files);
     let (_linux, channel) = service::launch(&native, machine, linux::service::REQUIRED_RIGHTS);

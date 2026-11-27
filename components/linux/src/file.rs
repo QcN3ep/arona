@@ -64,6 +64,8 @@ pub(crate) enum OpenFileDescription<'a> {
     },
     Regular {
         file: fs::File<'a>,
+        /// Mapping identity and huge page granule, reused across mmap calls.
+        mapping: RefCell<Option<Rc<fs::client::MappingSource>>>,
         flags: Cell<u32>,
         offset: Cell<usize>,
         busy: Cell<bool>,
@@ -294,6 +296,7 @@ impl<'a> Descriptor<'a> {
             node: None,
             description: Rc::new(OpenFileDescription::Regular {
                 file,
+                mapping: RefCell::new(None),
                 flags: Cell::new(flags),
                 offset: Cell::new(0),
                 busy: Cell::new(false),

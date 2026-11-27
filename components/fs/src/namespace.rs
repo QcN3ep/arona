@@ -50,7 +50,7 @@ type Mounted = Box<dyn backend::Backend>;
 type MountedFile = Box<dyn backend::File>;
 
 pub enum File {
-    Archive(archive::File),
+    Archive(MountedFile),
     Mounted(MountedFile),
 }
 
@@ -559,7 +559,9 @@ impl Namespace {
                 .open_path(relative(&path, prefix))
                 .and_then(|file| self.cache.wrap(file).map(File::Mounted));
         }
-        self.archive.open_path(&path).map(File::Archive)
+        self.archive
+            .open_path(&path)
+            .and_then(|file| self.cache.wrap(Box::new(file)).map(File::Archive))
     }
 
     pub fn open_bytes(&self, path: &[u8]) -> Result<File, Error> {
@@ -570,7 +572,9 @@ impl Namespace {
                 .open_bytes(relative(&path, prefix))
                 .and_then(|file| self.cache.wrap(file).map(File::Mounted));
         }
-        self.archive.open_bytes(&path).map(File::Archive)
+        self.archive
+            .open_bytes(&path)
+            .and_then(|file| self.cache.wrap(Box::new(file)).map(File::Archive))
     }
 
     /// Returns whether `normalized_path` resolves under a client-registered mount rather than a longer native mount.
@@ -661,8 +665,7 @@ impl File {
 
     pub fn metadata(&self) -> Result<crate::Metadata, Error> {
         match self {
-            Self::Archive(file) => Ok(file.metadata()),
-            Self::Mounted(file) => file.metadata(),
+            Self::Archive(file) | Self::Mounted(file) => file.metadata(),
         }
     }
     pub fn set_attributes(&self, attributes: crate::Attributes) -> Result<(), Error> {
@@ -708,8 +711,7 @@ impl File {
         task: &'static Handle<runtime::Task>,
     ) -> Result<Handle<runtime::FrameAllocation>, Error> {
         match self {
-            Self::Archive(_) => Err(Error::Unsupported),
-            Self::Mounted(file) => file.mapping_state(task),
+            Self::Archive(file) | Self::Mounted(file) => file.mapping_state(task),
         }
     }
     pub(crate) fn map_page(
@@ -719,14 +721,15 @@ impl File {
         writable: bool,
     ) -> Result<Handle<runtime::FrameAllocation>, Error> {
         match self {
-            Self::Archive(_) => Err(Error::Unsupported),
-            Self::Mounted(file) => file.map_page(task, offset, writable),
+            Self::Archive(file) | Self::Mounted(file) => file.map_page(task, offset, writable),
         }
     }
     pub(crate) fn content_revision(&self) -> u64 {
         match self {
             Self::Archive(file)
-                if crate::FileType::from_mode(file.metadata().mode) == crate::FileType::Regular =>
+                if file.metadata().is_ok_and(|metadata| {
+                    crate::FileType::from_mode(metadata.mode) == crate::FileType::Regular
+                }) =>
             {
                 1
             }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Demand paging with adaptive fault-around and copy-on-write fault resolution.
+//! Anonymous and file demand paging with fault-around and copy-on-write resolution.
 
 use alloc::rc::Rc;
 use core::ops::Range;
@@ -10,9 +10,9 @@ use runtime::{
 };
 
 use super::{
-    AddressSpace, HUGE_FRAMES,
-    frames::{FRAME_RIGHTS, Span, SpanFrames},
-    space::{MAX_FAULT_PAGES, VmaKind},
+    AddressSpace, HUGE_FRAMES, files,
+    frames::{FRAME_RIGHTS, Span, SpanFrames, strip_write},
+    space::{MAX_FAULT_PAGES, MIN_FAULT_PAGES, VmaKind},
 };
 use crate::elf::PAGE_SIZE;
 
@@ -24,6 +24,12 @@ enum FaultPlan {
     Demand {
         window: Range<usize>,
         page: usize,
+        permissions: Permissions,
+    },
+    FileDemand {
+        window: Range<usize>,
+        offset: usize,
+        file: Rc<files::File>,
         permissions: Permissions,
     },
     Upgrade {
@@ -48,7 +54,7 @@ enum FaultPlan {
 }
 
 impl AddressSpace {
-    /// Resolves a demand-zero or copy-on-write fault when permitted by the VMA.
+    /// Resolves a demand-zero, file, or copy-on-write fault permitted by the VMA.
     pub fn resolve_fault(&self, address: usize, access: u64) -> Result<bool, runtime::Error> {
         if access > 2 || address < self.bounds.start || address >= self.bounds.end {
             return Ok(false);
@@ -63,6 +69,19 @@ impl AddressSpace {
                 page,
                 permissions,
             } => self.materialize_demand(window, page, permissions),
+            FaultPlan::FileDemand {
+                window,
+                offset,
+                file,
+                permissions,
+            } => {
+                self.materialize_file(window, offset, &file, page, permissions)?;
+                if access == 1 && !file.shared {
+                    self.resolve_fault(page, access)
+                } else {
+                    Ok(true)
+                }
+            }
             FaultPlan::Upgrade { range, from, to } => self.upgrade_cow(range, from, to),
             FaultPlan::CopyPage {
                 page,
@@ -136,7 +155,19 @@ impl AddressSpace {
                 permissions,
             });
         }
-        if kind != VmaKind::Anonymous || huge {
+        if huge {
+            return None;
+        }
+        if let Some(view) = &vma.file {
+            let window = fault_window(&state, vma_range, page, MIN_FAULT_PAGES);
+            return Some(FaultPlan::FileDemand {
+                offset: vma.file_offset as usize + (window.start - vma.start),
+                window,
+                file: Rc::clone(&view.file),
+                permissions,
+            });
+        }
+        if kind != VmaKind::Anonymous {
             return None;
         }
         let window = fault_window(&state, vma_range, page, fault_pages);
@@ -164,6 +195,63 @@ impl AddressSpace {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn materialize_file(
+        &self,
+        window: Range<usize>,
+        offset: usize,
+        file: &files::File,
+        page: usize,
+        permissions: Permissions,
+    ) -> Result<(), runtime::Error> {
+        self.map_file_page(page, offset + (page - window.start), file, permissions)?;
+        for address in (window.start..window.end).step_by(PAGE_SIZE) {
+            if address != page
+                && self
+                    .map_file_page(
+                        address,
+                        offset + (address - window.start),
+                        file,
+                        permissions,
+                    )
+                    .is_err()
+            {
+                // Adjacent pages are optional; a later fault retries their acquisition.
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn map_file_page(
+        &self,
+        address: usize,
+        offset: usize,
+        file: &files::File,
+        permissions: Permissions,
+    ) -> Result<(), runtime::Error> {
+        let frames = Rc::new(
+            file.source
+                .map(offset, file.writable)
+                .map_err(files::fs_error)?,
+        );
+        let cow = !file.shared;
+        let mapped_permissions = if cow {
+            strip_write(permissions)
+        } else {
+            permissions
+        };
+        self.tasks.map(&frames, 0, 1, address, mapped_permissions)?;
+        self.state.borrow_mut().insert_span(Span {
+            start: address,
+            end: address + PAGE_SIZE,
+            frames: SpanFrames::external(frames, 0, 1),
+            mapped_permissions,
+            cow,
+            huge: false,
+        });
+        Ok(())
     }
 
     fn map_demand_range(
@@ -314,12 +402,6 @@ impl AddressSpace {
             if !self.resolve_fault(cursor, access)? {
                 return Err(runtime::Error::Kernel(KernelError::BadAddress));
             }
-            let next = self
-                .state
-                .borrow()
-                .find_span(cursor)
-                .map_or(cursor + PAGE_SIZE, |span| span.end);
-            cursor = next;
         }
         Ok(())
     }

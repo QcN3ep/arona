@@ -5,7 +5,7 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::ops::Range;
 use runtime::{
-    FrameAllocation, Handle, KernelError, Task, TrapPort,
+    Handle, KernelError, Task, TrapPort,
     memory::{HUGE_PAGE_SIZE, Permissions, PermissionsExt},
     process::SupervisedTask,
 };
@@ -254,66 +254,7 @@ impl AddressSpace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn install_private_file(
-        &self,
-        address: Option<usize>,
-        exact: bool,
-        replace: bool,
-        length: usize,
-        permissions: Permissions,
-        file_offset: u64,
-        origin: Option<Rc<Origin>>,
-        frames: Option<Handle<FrameAllocation>>,
-        page_count: usize,
-    ) -> Result<usize, runtime::Error> {
-        self.with_target(address, length, PAGE_SIZE, exact, replace, |start| {
-            let mapped_len = page_count * PAGE_SIZE;
-            if let Some(frames) = frames
-                && page_count > 0
-            {
-                let frames = Rc::new(frames);
-                let count = page_count as u64;
-                self.tasks.map(&frames, 0, count, start, permissions)?;
-                let mut state = self.state.borrow_mut();
-                state.insert_vma(Vma {
-                    start,
-                    end: start + mapped_len,
-                    permissions,
-                    kind: VmaKind::File,
-                    origin: origin.clone(),
-                    file_offset,
-                    file: None,
-                    huge: false,
-                    fault_pages: MIN_FAULT_PAGES,
-                });
-                state.insert_span(Span {
-                    start,
-                    end: start + mapped_len,
-                    frames: SpanFrames::new(frames, 0, count),
-                    mapped_permissions: permissions,
-                    cow: false,
-                    huge: false,
-                });
-            }
-            if mapped_len < length {
-                self.state.borrow_mut().insert_vma(Vma {
-                    start: start + mapped_len,
-                    end: start + length,
-                    permissions,
-                    kind: VmaKind::BeyondEof,
-                    origin,
-                    file_offset: file_offset + mapped_len as u64,
-                    file: None,
-                    huge: false,
-                    fault_pages: MIN_FAULT_PAGES,
-                });
-            }
-            Ok(())
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn install_shared_file(
+    pub(crate) fn install_file(
         &self,
         address: Option<usize>,
         exact: bool,
@@ -323,33 +264,23 @@ impl AddressSpace {
         file_offset: u64,
         origin: Option<Rc<Origin>>,
         view: files::View,
-        pages: Vec<Handle<FrameAllocation>>,
     ) -> Result<usize, runtime::Error> {
-        let kind = if view.file.writable {
-            VmaKind::File
-        } else {
+        let kind = if view.file.shared && !view.file.writable {
             VmaKind::ReadOnlyFile
+        } else {
+            VmaKind::File
         };
         self.with_target(address, length, PAGE_SIZE, exact, replace, |start| {
-            let mapped_len = pages.len() * PAGE_SIZE;
-            for (index, frame) in pages.into_iter().enumerate() {
-                let page_addr = start + index * PAGE_SIZE;
-                let frame = Rc::new(frame);
-                self.tasks.map(&frame, 0, 1, page_addr, permissions)?;
-                self.state.borrow_mut().insert_span(Span {
-                    start: page_addr,
-                    end: page_addr + PAGE_SIZE,
-                    frames: SpanFrames::new(frame, 0, 1),
-                    mapped_permissions: permissions,
-                    cow: false,
-                    huge: false,
-                });
-            }
+            let active_len = view
+                .size
+                .saturating_sub(file_offset as usize)
+                .min(length)
+                .next_multiple_of(PAGE_SIZE);
             let mut state = self.state.borrow_mut();
-            if mapped_len > 0 {
+            if active_len > 0 {
                 state.insert_vma(Vma {
                     start,
-                    end: start + mapped_len,
+                    end: start + active_len,
                     permissions,
                     kind,
                     origin: origin.clone(),
@@ -359,14 +290,14 @@ impl AddressSpace {
                     fault_pages: MIN_FAULT_PAGES,
                 });
             }
-            if mapped_len < length {
+            if active_len < length {
                 state.insert_vma(Vma {
-                    start: start + mapped_len,
+                    start: start + active_len,
                     end: start + length,
                     permissions,
                     kind: VmaKind::BeyondEof,
                     origin,
-                    file_offset: file_offset + mapped_len as u64,
+                    file_offset: file_offset + active_len as u64,
                     file: Some(view),
                     huge: false,
                     fault_pages: MIN_FAULT_PAGES,
@@ -555,7 +486,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    pub fn msync(&self, range: Range<usize>) -> Result<(), runtime::Error> {
+    pub fn msync(&self, range: Range<usize>, invalidate: bool) -> Result<(), runtime::Error> {
         if range.start < self.bounds.start || range.end > self.bounds.end {
             return Err(runtime::Error::Kernel(KernelError::BadAddress));
         }
@@ -582,6 +513,31 @@ impl AddressSpace {
         };
         for file in sources {
             file.source.sync().map_err(|_| runtime::Error::Protocol)?;
+        }
+        if invalidate {
+            self.invalidate_file_spans(range)?;
+        }
+        Ok(())
+    }
+
+    fn invalidate_file_spans(&self, range: Range<usize>) -> Result<(), runtime::Error> {
+        let ranges: Vec<_> = {
+            let state = self.state.borrow();
+            state
+                .spans
+                .values()
+                .filter(|span| {
+                    span.start < range.end
+                        && span.end > range.start
+                        && span.frames.is_external()
+                        && !span.huge
+                })
+                .map(|span| span.start.max(range.start)..span.end.min(range.end))
+                .collect()
+        };
+        for sub in ranges {
+            self.tasks.unmap_range(&self.state, sub.clone())?;
+            self.state.borrow_mut().remove_spans(sub);
         }
         Ok(())
     }

@@ -15,6 +15,7 @@ struct Backing {
     handle: Rc<Handle<FrameAllocation>>,
     base: u64,
     refs: RefCell<Vec<u32>>,
+    external: bool,
 }
 
 /// Reference-counted subrange of a [`FrameAllocation`] tracking per-page CoW sharing.
@@ -26,11 +27,26 @@ pub(crate) struct SpanFrames {
 
 impl SpanFrames {
     pub fn new(handle: Rc<Handle<FrameAllocation>>, offset: u64, count: u64) -> Self {
+        Self::with_backing(handle, offset, count, false)
+    }
+
+    /// Retains file cache frames whose owners are outside this address space.
+    pub fn external(handle: Rc<Handle<FrameAllocation>>, offset: u64, count: u64) -> Self {
+        Self::with_backing(handle, offset, count, true)
+    }
+
+    fn with_backing(
+        handle: Rc<Handle<FrameAllocation>>,
+        offset: u64,
+        count: u64,
+        external: bool,
+    ) -> Self {
         Self {
             backing: Rc::new(Backing {
                 handle,
                 base: offset,
                 refs: RefCell::new(alloc::vec![1; count as usize]),
+                external,
             }),
             offset,
             count,
@@ -82,7 +98,12 @@ impl SpanFrames {
 
     pub fn is_unique(&self, rel_frame: usize) -> bool {
         let index = (self.offset - self.backing.base) as usize + rel_frame;
-        self.backing.refs.borrow()[index] == 1
+        // The filesystem and other mappings retain cache pages outside these CoW counts.
+        !self.backing.external && self.backing.refs.borrow()[index] == 1
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.backing.external
     }
 }
 

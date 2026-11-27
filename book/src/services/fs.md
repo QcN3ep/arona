@@ -83,7 +83,7 @@ Unmounting fails with `Busy` while any file or directory session still reference
 Closing the mount-control channel also removes its user mounts, without waiting for their sessions.
 
 Mounted regular files expose pages shared by file I/O and memory mappings.
-The file service caches regular file contents in 64 KiB blocks. Ordinary I/O and mmap use the same content. Each block contains independently owned 4 KiB pages, which are promoted to shared page frames when first mapped. Tmpfs owns this content directly.
+The file service caches regular file contents, including immutable boot archive files, in 64 KiB blocks. Ordinary I/O and mmap use the same content. Each block contains independently owned 4 KiB pages, which are promoted to shared page frames when first mapped. Tmpfs owns this content directly.
 Ordinary writes reserve backing space before accepting cached data. The service writes dirty disk-backed blocks at synchronization, cache eviction, and final release. Writable mapped blocks are included in every synchronization because user stores do not report dirty pages. Failed writeback retains the dirty content and is reported by explicit synchronization.
 Mappings keep their file session alive. Truncation removes discarded cache blocks, zeroes the retained tail, and publishes a new mapping generation. Extension zeroes newly exposed bytes. Retained mappings continue to share the retained file content.
 Startup mounts provide tmpfs at `/dev/shm` and hugetlbfs at `/dev/hugepages`.

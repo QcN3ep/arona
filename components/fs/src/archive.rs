@@ -37,6 +37,7 @@ pub struct File {
     range: Range<usize>,
     metadata: crate::Metadata,
     files: u64,
+    path: Vec<u8>,
 }
 
 pub struct Directory {
@@ -361,6 +362,7 @@ impl Archive {
             frames: Rc::clone(&self.frames),
             range: entry.range.clone(),
             files: self.files,
+            path,
         })
     }
 }
@@ -377,6 +379,52 @@ impl ReadAt for File {
                 .read(self.range.start + offset, &mut output[..length])?;
         }
         Ok(length)
+    }
+}
+
+impl crate::backend::File for File {
+    fn statistics(&self) -> Result<crate::Statistics, Error> {
+        self.statistics()
+    }
+
+    fn path(&self) -> Result<Vec<u8>, Error> {
+        Ok(self.path.clone())
+    }
+
+    fn metadata(&self) -> Result<crate::Metadata, Error> {
+        Ok(self.metadata())
+    }
+
+    fn parent_metadata(&self) -> Result<Option<crate::Metadata>, Error> {
+        Ok(None)
+    }
+
+    fn read_dir(&self) -> Result<Vec<crate::DirEntry>, Error> {
+        Err(Error::NotDirectory)
+    }
+
+    fn check_writable(&self) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+
+    fn set_attributes(&self, _attributes: crate::Attributes) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+
+    fn append(&self, _bytes: &[u8]) -> Result<(usize, usize), Error> {
+        Err(Error::ReadOnly)
+    }
+
+    fn write_at(&self, _offset: usize, _bytes: &[u8]) -> Result<usize, Error> {
+        Err(Error::ReadOnly)
+    }
+
+    fn truncate(&self, _size: usize) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+
+    fn fsync(&self) -> Result<(), Error> {
+        Ok(())
     }
 }
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Asynchronous file probes and page acquisition for file-backed mappings.
+//! Cached file mapping identities, lazy base pages, and eager huge page acquisition.
 
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
-use runtime::{Call, FrameAllocation, Handle, Rights, memory::PermissionsExt};
+use runtime::{Call, Handle, memory::PermissionsExt};
 
 use super::{
     HUGE_PAGE_SIZE, MAP_PRIVATE, MapRequest, O_WRONLY, VmaKind, allocate_huge,
@@ -15,13 +15,12 @@ use crate::{
     memory::{HugeBlock, Origin, Reservation},
     process::Process,
     syscall::{
-        abi::{EACCES, EINVAL, EIO, ENOMEM, EOVERFLOW, Errno, SyscallResult},
+        abi::{EACCES, EINVAL, EIO, ENOMEM, Errno, SyscallResult},
         file::{completion, filesystem_error},
     },
 };
 
 const MAPPING_TIMEOUT_NS: u64 = 10_000_000_000;
-const PRIVATE_READ_CHUNK: usize = 64 * PAGE_SIZE;
 
 pub(in crate::syscall) struct Pending<'a>(Box<FileMapping<'a>>);
 
@@ -36,13 +35,9 @@ impl<'a> Pending<'a> {
 
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.0.request {
-            Stage::Info(request) => Some(request.call()),
             Stage::Source(request) => Some(request.call()),
-            Stage::MapPage(request) => Some(request.call()),
-            Stage::Metadata(request) => Some(request.call()),
             Stage::MapHuge(request) => Some(request.call()),
-            Stage::Read(request) => request.call(),
-            Stage::Prepare => None,
+            Stage::Cached(_) | Stage::Prepare => None,
         }
     }
 
@@ -59,22 +54,14 @@ pub(in crate::syscall) struct FileMapping<'a> {
     request: Stage,
     arguments: MapRequest,
     length: usize,
-    size: usize,
-    shared_pages: Vec<Handle<FrameAllocation>>,
-    private_frames: Option<Handle<FrameAllocation>>,
-    private_target: usize,
-    private_done: usize,
     huge: Option<HugeMapping>,
     deadline: Option<u64>,
 }
 
 pub(super) enum Stage {
-    Info(fs::client::PendingHugepageInfo),
-    Metadata(fs::client::PendingMetadata),
     Source(fs::client::PendingMapping),
-    MapPage(fs::client::PendingPageMap),
+    Cached(Rc<fs::client::MappingSource>),
     MapHuge(fs::client::PendingPageMap),
-    Read(fs::client::PendingRead),
     Prepare,
 }
 
@@ -103,11 +90,6 @@ impl<'a> FileMapping<'a> {
             request,
             arguments,
             length,
-            size: 0,
-            shared_pages: Vec::new(),
-            private_frames: None,
-            private_target: 0,
-            private_done: 0,
             huge: None,
             deadline: mapping_deadline(),
         }
@@ -118,41 +100,15 @@ impl<'a> FileMapping<'a> {
     }
 
     fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        loop {
-            let result = match &mut self.request {
-                Stage::Info(_) => self.poll_info(process),
-                Stage::Source(_) => self.poll_source(process),
-                Stage::Metadata(_) => self.poll_metadata(process),
-                Stage::MapPage(_) => self.poll_map_page(process),
-                Stage::MapHuge(_) => self.poll_map_huge(process),
-                Stage::Read(_) => self.poll_read(process),
-                Stage::Prepare => self.advance(process),
-            };
-            if result.is_none()
-                && matches!(&self.request, Stage::Read(request) if request.call().is_none())
-            {
-                continue;
+        match &mut self.request {
+            Stage::Source(_) => self.poll_source(process),
+            Stage::Cached(source) => {
+                let source = Rc::clone(source);
+                self.prepare_source(process, source)
             }
-            return result;
+            Stage::MapHuge(_) => self.poll_map_huge(process),
+            Stage::Prepare => self.advance(process),
         }
-    }
-
-    fn poll_info(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        let Stage::Info(request) = &mut self.request else {
-            unreachable!()
-        };
-        let hugepage = match completion(request.try_complete()) {
-            Some(Ok(size)) => size,
-            Some(Err(error)) => return self.fail(filesystem_error(error)),
-            None => return self.wait(),
-        };
-        if hugepage == 0 {
-            return self.start_ordinary();
-        }
-        if let Err(error) = self.begin_huge(process, hugepage) {
-            return Some(Err(error));
-        }
-        self.start_source()
     }
 
     fn poll_source(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
@@ -160,15 +116,36 @@ impl<'a> FileMapping<'a> {
             unreachable!()
         };
         let source = match completion(request.try_complete()) {
-            Some(Ok(source)) => source,
+            Some(Ok(source)) => Rc::new(source),
             Some(Err(error)) => return self.fail(filesystem_error(error)),
             None => return self.wait(),
         };
+        if let OpenFileDescription::Regular { mapping, .. } = self.description.as_ref() {
+            *mapping.borrow_mut() = Some(Rc::clone(&source));
+        }
+        self.prepare_source(process, source)
+    }
+
+    fn prepare_source(
+        &mut self,
+        process: &Process<'_>,
+        source: Rc<fs::client::MappingSource>,
+    ) -> Option<SyscallResult> {
+        if source.granule != 0 {
+            if let Err(error) = self.begin_huge(process, source.granule) {
+                return self.fail(error);
+            }
+        } else if self.description.flags() & 3 == O_WRONLY
+            || (self.arguments.flags & 3 != MAP_PRIVATE
+                && self.description.flags() & 3 == super::O_RDONLY
+                && self.arguments.permissions.writable())
+        {
+            return self.fail(EACCES);
+        }
         let (size, generation) = match source.state() {
             Ok(state) => state,
             Err(error) => return self.fail(filesystem_error(error)),
         };
-        self.size = size;
         self.initial = Some((size, generation));
         if let Some(huge) = &mut self.huge {
             huge.size = size as u64;
@@ -183,60 +160,6 @@ impl<'a> FileMapping<'a> {
         process.address_space.registry().track(self.file.as_ref()?);
         self.request = Stage::Prepare;
         self.advance(process)
-    }
-
-    fn poll_metadata(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        let Stage::Metadata(request) = &mut self.request else {
-            unreachable!()
-        };
-        let metadata = match completion(request.try_complete()) {
-            Some(Ok(metadata)) => metadata,
-            Some(Err(error)) => return self.fail(filesystem_error(error)),
-            None => return self.wait(),
-        };
-        if self.huge.is_some() {
-            if !metadata.size.is_multiple_of(HUGE_PAGE_SIZE as u64) {
-                return self.fail(EINVAL);
-            }
-            if let Some(huge) = self.huge.as_mut() {
-                huge.size = metadata.size;
-            }
-            self.request = Stage::Prepare;
-            return self.advance_huge(process);
-        }
-        self.size = match usize::try_from(metadata.size) {
-            Ok(size) => size,
-            Err(_) => return self.fail(EOVERFLOW),
-        };
-        self.private_target = self
-            .size
-            .saturating_sub(self.arguments.offset)
-            .min(self.length);
-        let pages = self.private_target.div_ceil(PAGE_SIZE);
-        if pages > 0 {
-            let rights = Rights::READ_WRITE | Rights::MAP | Rights::EXECUTE;
-            let frames = match process.address_space.allocate(pages as u64, rights) {
-                Ok(frames) => frames,
-                Err(error) => return self.fail(mapping_error(error)),
-            };
-            self.private_frames = Some(frames);
-        }
-        self.request = Stage::Prepare;
-        self.advance_private(process)
-    }
-
-    fn poll_map_page(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        let Stage::MapPage(request) = &mut self.request else {
-            unreachable!()
-        };
-        let frames = match completion(request.try_complete()) {
-            Some(Ok(frames)) => frames,
-            Some(Err(error)) => return self.fail(filesystem_error(error)),
-            None => return self.wait(),
-        };
-        self.shared_pages.push(frames);
-        self.request = Stage::Prepare;
-        self.advance_shared(process)
     }
 
     fn poll_map_huge(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
@@ -281,37 +204,11 @@ impl<'a> FileMapping<'a> {
         self.advance_huge(process)
     }
 
-    fn poll_read(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        let Stage::Read(request) = &mut self.request else {
-            unreachable!()
-        };
-        let bytes = match completion(request.try_complete()) {
-            Some(Ok(bytes)) => bytes,
-            Some(Err(error)) => return self.fail(filesystem_error(error)),
-            None => return self.wait(),
-        };
-        if bytes.is_empty() {
-            self.private_done = self.private_target;
-        } else {
-            let Some(frames) = self.private_frames.as_mut() else {
-                return self.fail(EIO);
-            };
-            if let Err(error) = frames.write(self.private_done, &bytes) {
-                return self.fail(mapping_error(error));
-            }
-            self.private_done += bytes.len();
-        }
-        self.request = Stage::Prepare;
-        self.advance_private(process)
-    }
-
     fn advance(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
         if self.huge.is_some() {
             self.advance_huge(process)
-        } else if self.file.is_some() {
-            self.advance_shared(process)
         } else {
-            self.advance_private(process)
+            self.finish_ordinary(process)
         }
     }
 
@@ -325,49 +222,6 @@ impl<'a> FileMapping<'a> {
     fn fail(&mut self, error: Errno) -> Option<SyscallResult> {
         let _ = self.release_reservation();
         Some(Err(error))
-    }
-
-    fn start_ordinary(&mut self) -> Option<SyscallResult> {
-        if self.description.flags() & 3 == O_WRONLY {
-            return Some(Err(EACCES));
-        }
-        if self.arguments.flags & 3 != MAP_PRIVATE {
-            if self.description.flags() & 3 == super::O_RDONLY
-                && self.arguments.permissions.writable()
-            {
-                return Some(Err(EACCES));
-            }
-            return self.start_source();
-        }
-        self.start_metadata()
-    }
-
-    fn start_source(&mut self) -> Option<SyscallResult> {
-        let OpenFileDescription::Regular { file, .. } = self.description.as_ref() else {
-            return self.fail(EINVAL);
-        };
-        match file.start_mapping_source() {
-            Ok(request) => {
-                self.request = Stage::Source(request);
-                self.arm_deadline();
-                None
-            }
-            Err(error) => self.fail(filesystem_error(error)),
-        }
-    }
-
-    fn start_metadata(&mut self) -> Option<SyscallResult> {
-        let OpenFileDescription::Regular { file, .. } = self.description.as_ref() else {
-            unreachable!()
-        };
-        match file.start_metadata() {
-            Ok(request) => {
-                self.request = Stage::Metadata(request);
-                self.arm_deadline();
-                None
-            }
-            Err(error) => self.fail(filesystem_error(error)),
-        }
     }
 
     fn view(&self) -> Result<Option<crate::memory::files::View>, Errno> {
@@ -500,20 +354,7 @@ impl<'a> FileMapping<'a> {
         }
     }
 
-    fn advance_shared(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        let total_pages = self.length / PAGE_SIZE;
-        let offset = self.arguments.offset + self.shared_pages.len() * PAGE_SIZE;
-        if self.shared_pages.len() < total_pages && offset < self.size {
-            let file = self.file.as_ref()?;
-            return match file.source.start_map(offset, file.writable) {
-                Ok(request) => {
-                    self.request = Stage::MapPage(request);
-                    self.arm_deadline();
-                    None
-                }
-                Err(error) => self.fail(filesystem_error(error)),
-            };
-        }
+    fn finish_ordinary(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
         let view = match self.view() {
             Ok(Some(view)) => view,
             Ok(None) => return self.fail(EIO),
@@ -524,7 +365,7 @@ impl<'a> FileMapping<'a> {
         Some(
             process
                 .address_space
-                .install_shared_file(
+                .install_file(
                     hint,
                     self.arguments.exact,
                     self.arguments.replace,
@@ -533,43 +374,6 @@ impl<'a> FileMapping<'a> {
                     self.arguments.offset as u64,
                     self.origin.clone(),
                     view,
-                    core::mem::take(&mut self.shared_pages),
-                )
-                .map_err(|error| mmap_error(error, self.arguments.exact, self.arguments.replace)),
-        )
-    }
-
-    fn advance_private(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        if self.private_done < self.private_target {
-            let OpenFileDescription::Regular { file, .. } = self.description.as_ref() else {
-                unreachable!()
-            };
-            let chunk = (self.private_target - self.private_done).min(PRIVATE_READ_CHUNK);
-            return match file.start_read_at(self.arguments.offset + self.private_done, chunk) {
-                Ok(request) => {
-                    self.request = Stage::Read(request);
-                    self.arm_deadline();
-                    None
-                }
-                Err(error) => Some(Err(filesystem_error(error))),
-            };
-        }
-        let hint =
-            (self.arguments.address != 0).then_some(self.arguments.address & !(PAGE_SIZE - 1));
-        let pages = self.private_target.div_ceil(PAGE_SIZE);
-        Some(
-            process
-                .address_space
-                .install_private_file(
-                    hint,
-                    self.arguments.exact,
-                    self.arguments.replace,
-                    self.length,
-                    self.arguments.permissions,
-                    self.arguments.offset as u64,
-                    self.origin.clone(),
-                    self.private_frames.take(),
-                    pages,
                 )
                 .map_err(|error| mmap_error(error, self.arguments.exact, self.arguments.replace)),
         )

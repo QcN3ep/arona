@@ -200,7 +200,13 @@ fn start_file_mapping<'a>(
     if description.path_only() {
         return Err(EBADF);
     }
-    let OpenFileDescription::Regular { file, path, .. } = description.as_ref() else {
+    let OpenFileDescription::Regular {
+        file,
+        path,
+        mapping,
+        ..
+    } = description.as_ref()
+    else {
         return Err(ENODEV);
     };
     request
@@ -211,7 +217,10 @@ fn start_file_mapping<'a>(
     let origin = path
         .as_ref()
         .map(|path| Rc::new(Origin::File(Rc::clone(path))));
-    let stage = Stage::Info(file.start_hugepage_info().map_err(filesystem_error)?);
+    let stage = match mapping.borrow().as_ref() {
+        Some(source) => Stage::Cached(Rc::clone(source)),
+        None => Stage::Source(file.start_mapping_source().map_err(filesystem_error)?),
+    };
     Ok(Pending::new(Box::new(FileMapping::new(
         description,
         origin,
@@ -414,7 +423,9 @@ pub(super) fn msync(
         return Err(EINVAL);
     }
     let range = range(address, length)?;
-    space.msync(range).map_err(mapping_error)?;
+    space
+        .msync(range, flags & MS_INVALIDATE != 0)
+        .map_err(mapping_error)?;
     Ok(0)
 }
 

@@ -331,14 +331,16 @@ Advisory flags such as `MAP_DENYWRITE` and `MAP_STACK` are accepted without chan
 Anonymous shared mappings retain a shared backing relationship between the relevant processes.
 ELF segments and memory mappings may be writable and executable, including code and mutable data stored in the same page.
 
-Mounted regular files support shared mappings through pages held by the file service.
-Ordinary reads and writes use the same pages, and `msync` writes them back to the backing filesystem.
+Ordinary file mappings reserve VMAs and acquire pages from the file service on demand with a 64 KiB fault-around window.
+Each open file description caches its mapping identity and huge page granule.
+Private mappings initially share read-only cache pages and copy only the touched 4 KiB page on a write, including writes from syscalls.
+Ordinary reads and writes use the same cache pages, and `msync` writes shared changes back to the backing filesystem.
+`MS_INVALIDATE` removes resident file cache spans after synchronization, preserving modified private pages; later access faults them in again.
 A mapping keeps its open file identity after closing the descriptor or unlinking the name.
-Truncation revokes access beyond the new end of shared and huge file mappings in every guest address space before resuming the caller.
+Truncation revokes access beyond the new end of file mappings in every guest address space before resuming the caller.
 Access to that range raises `SIGBUS`, and growing the file makes it accessible again with fresh contents.
 Read-only shared mappings cannot gain write permission through `mprotect`.
-Private mappings copy file contents, while shared mappings retain the same backing across fork.
-Ordinary private file mappings do not yet follow later truncation.
+Shared mappings retain the same backing across fork.
 The boot archive supports private mappings.
 
 Huge mappings use `MAP_HUGETLB`, optionally with `MAP_HUGE_2MB`, or a file under `/dev/hugepages`.
@@ -354,7 +356,7 @@ Both shared and private huge file mappings are supported.
 When moving, file-private mappings keep their data and beyond-end-of-file pages keep their fault behavior.
 `MREMAP_FIXED` moves a mapping to the requested address, replaces the mapping already present there, and rejects a destination that overlaps the source range.
 Invalid flags, sizes, alignments, and addresses are rejected before any mapping changes, and a failure during a move restores the source and any replaced destination pages.
-Growing a private file mapping returns `ENOMEM` because the remap path has no synchronous file read, and `MREMAP_DONTUNMAP` returns `EOPNOTSUPP`.
+Growing a file mapping through `mremap` returns `ENOMEM`, and `MREMAP_DONTUNMAP` returns `EOPNOTSUPP`.
 User buffer reads and writes are completed through the target Task's memory interface and converted into Linux address errors.
 
 When duplicating a process, private spans are shared copy-on-write and downgraded to read-only in both Tasks until a write fault either upgrades a uniquely owned span in place or copies the touched page, while shared mappings remain aliased.
