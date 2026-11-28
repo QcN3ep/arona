@@ -641,7 +641,7 @@ fn mount_control_block(
     );
     assert_eq!(
         mounts.mount_block(
-            b"/bin",
+            b"/",
             Session::open(process::task(), device, id).unwrap(),
             0,
             SIZE,

@@ -59,8 +59,8 @@ static void exec_group_check(int expect_success) {
 static void access_enforcement(void) {
     unsigned int group = 456;
     CHECK(SC(SYS_SETGROUPS, 1, P(&group)) == 0);
-    CHECK(SC(SYS_SETRESUID, 999, 999, 0) == 0);
     CHECK(SC(SYS_SETRESGID, 7, 7, 0) == 0);
+    CHECK(SC(SYS_SETRESUID, 999, 999, 0) == 0);
 
     long fd = misc_open("/var/misc-group", O_RDONLY, 0);
     CHECK(fd >= 0);

@@ -408,9 +408,70 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
         client.open("/var/data/message", deadline()),
         Err(Error::NotFound)
     ));
+    mount_control_block(&control, &client, device, id);
     drop(client);
     drop(control);
     worker.join().unwrap();
+}
+
+fn mount_control_block(
+    control: &fs::Control<'_>,
+    client: &fs::Client<'_>,
+    device: &runtime::Handle<runtime::Channel>,
+    id: u32,
+) {
+    let until = deadline();
+    control.mount_tmpfs(b"/tmp", 0, until).unwrap();
+    client.mkdir("/tmp/ext4", until).unwrap();
+    let mounts = control.mount_control(until).unwrap();
+    assert_eq!(
+        mounts.mount_block(
+            b"/tmp/ext4",
+            Session::open(process::task(), device, id).unwrap(),
+            0,
+            SLICE,
+            Some(fs::BlockFsType::Fat32),
+            until,
+        ),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        mounts.mount_block(
+            b"/",
+            Session::open(process::task(), device, id).unwrap(),
+            0,
+            SLICE,
+            Some(fs::BlockFsType::Ext4),
+            until,
+        ),
+        Err(Error::InvalidRequest)
+    );
+    mounts
+        .mount_block(
+            b"/tmp/ext4",
+            Session::open(process::task(), device, id).unwrap(),
+            0,
+            SLICE,
+            Some(fs::BlockFsType::Ext4),
+            until,
+        )
+        .unwrap();
+    let file = client.create("/tmp/ext4/mount-control.txt", until).unwrap();
+    file.write_at(0, b"mount-control", until).unwrap();
+    drop(file);
+    let check = client.open("/tmp/ext4/mount-control.txt", until).unwrap();
+    let mut data = [0; 13];
+    assert_eq!(check.read_at(0, &mut data, until).unwrap(), 13);
+    assert_eq!(&data, b"mount-control");
+    drop(check);
+    client.unlink("/tmp/ext4/mount-control.txt", until).unwrap();
+    mounts.unmount(b"/tmp/ext4", until).unwrap();
+    assert_eq!(
+        client.open("/tmp/ext4/data/message", until).err(),
+        Some(Error::NotFound)
+    );
+    client.unlink("/tmp/ext4", until).unwrap();
+    control.unmount(b"/tmp", until).unwrap();
 }
 
 fn memory_volumes(control: &fs::Control<'_>, client: &fs::Client<'_>) {
