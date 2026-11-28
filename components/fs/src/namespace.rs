@@ -383,7 +383,13 @@ impl Namespace {
     }
 
     pub fn set_attributes(&self, path: &[u8], attributes: crate::Attributes) -> Result<(), Error> {
-        self.open_path(path)?.set_attributes(attributes)
+        let path = normalize(path)?;
+        let info = self.metadata(&path)?;
+        if crate::FileType::from_mode(info.mode) == crate::FileType::Directory {
+            self.open_directory(&path)?.set_attributes(attributes)
+        } else {
+            self.open_path(&path)?.set_attributes(attributes)
+        }
     }
 
     pub(crate) fn observe_error<T>(&self, response: Result<T, Error>) -> Result<T, Error> {

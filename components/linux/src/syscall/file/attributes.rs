@@ -26,7 +26,6 @@ enum Target<'a> {
         follow: bool,
     },
     Descriptor(Rc<OpenFileDescription<'a>>),
-    Node(fs::client::OpenedNode<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -39,18 +38,18 @@ enum Operation {
 pub(in crate::syscall) struct SetAttributes<'a> {
     target: Target<'a>,
     operation: Operation,
-    phase: Phase<'a>,
+    phase: Phase,
     identity: AccessIdentity,
 }
 
-enum Phase<'a> {
-    Resolve(fs::client::PendingNode<'a>),
+enum Phase {
     Metadata(fs::client::PendingMetadata),
     Clock {
         request: devmgr::device::Pending<devmgr::rtc::Timestamp>,
         attributes: fs::Attributes,
     },
     Update(fs::client::Pending<()>),
+    UpdatePath(fs::client::PendingOp),
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/chmod.2.html
@@ -230,43 +229,31 @@ fn start<'a>(
     })))
 }
 
-fn start_target<'a>(target: &Target<'a>, files: &fs::Client<'a>) -> Result<Phase<'a>, Errno> {
+fn start_target<'a>(target: &Target<'a>, files: &fs::Client<'a>) -> Result<Phase, Errno> {
     if let Target::Path {
         directory,
         name,
         follow,
     } = target
     {
-        let directory = directory.as_ref().and_then(|anchor| match anchor.as_ref() {
-            OpenFileDescription::Directory { session, .. } => Some(session),
-            _ => None,
-        });
         let request = files
-            .start_open_at(
-                directory,
-                name,
-                fs::OpenOptions {
-                    path_only: true,
-                    write: false,
-                    create: false,
-                    exclusive: false,
-                    truncate: false,
-                    permissions: 0,
-                },
-                *follow,
-                false,
-            )
+            .start_metadata_at(anchor_directory(directory), name, *follow)
             .map_err(filesystem_error)?;
-        Ok(Phase::Resolve(request))
-    } else {
-        Ok(Phase::Metadata(metadata(target)?))
+        return Ok(Phase::Metadata(request));
     }
+    metadata(target).map(Phase::Metadata)
 }
 
+fn anchor_directory<'a, 'b>(
+    directory: &'b Option<Rc<OpenFileDescription<'a>>>,
+) -> Option<&'b fs::Directory<'a>> {
+    directory.as_ref().and_then(|anchor| match anchor.as_ref() {
+        OpenFileDescription::Directory { session, .. } => Some(session),
+        _ => None,
+    })
+}
 fn metadata(target: &Target<'_>) -> Result<fs::client::PendingMetadata, Errno> {
     match target {
-        Target::Node(fs::client::OpenedNode::File(file)) => file.start_metadata(),
-        Target::Node(fs::client::OpenedNode::Directory(directory)) => directory.start_metadata(),
         Target::Descriptor(description) => match description.as_ref() {
             OpenFileDescription::Regular { file, .. } => file.start_metadata(),
             OpenFileDescription::Directory { session, .. } => session.start_metadata(),
@@ -344,15 +331,30 @@ fn apply_owner(
     })
 }
 
+fn begin_update(
+    target: &Target<'_>,
+    attributes: fs::Attributes,
+    files: &fs::Client<'_>,
+) -> Result<Phase, Errno> {
+    if let Target::Path {
+        directory,
+        name,
+        follow,
+    } = target
+    {
+        return files
+            .start_set_attributes_at(anchor_directory(directory), name, attributes, *follow)
+            .map(Phase::UpdatePath)
+            .map_err(filesystem_error);
+    }
+    start_update(target, attributes).map(Phase::Update)
+}
+
 fn start_update(
     target: &Target<'_>,
     attributes: fs::Attributes,
 ) -> Result<fs::client::Pending<()>, Errno> {
     match target {
-        Target::Node(fs::client::OpenedNode::File(file)) => file.start_set_attributes(attributes),
-        Target::Node(fs::client::OpenedNode::Directory(directory)) => {
-            directory.start_set_attributes(attributes)
-        }
         Target::Descriptor(description) => match description.as_ref() {
             OpenFileDescription::Regular { file, .. } => file.start_set_attributes(attributes),
             OpenFileDescription::Directory { session, .. } => {
@@ -368,28 +370,19 @@ fn start_update(
 impl SetAttributes<'_> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
-            Phase::Resolve(request) => Some(request.call()),
-            Phase::Metadata(request) => Some(request.call()),
+            Phase::Metadata(request) => request.call(),
             Phase::Clock { request, .. } => Some(request.call()),
             Phase::Update(request) => Some(request.call()),
+            Phase::UpdatePath(request) => Some(request.call()),
         }
     }
 
-    pub fn poll(&mut self, services: &Services<'_>) -> Option<SyscallResult> {
+    pub fn poll(
+        &mut self,
+        services: &Services<'_>,
+        files: &fs::Client<'_>,
+    ) -> Option<SyscallResult> {
         match &mut self.phase {
-            Phase::Resolve(request) => {
-                let node = match completion(request.try_complete())? {
-                    Ok(node) => node,
-                    Err(error) => return Some(Err(filesystem_error(error))),
-                };
-                self.target = Target::Node(node);
-                let request = match metadata(&self.target) {
-                    Ok(request) => request,
-                    Err(error) => return Some(Err(error)),
-                };
-                self.phase = Phase::Metadata(request);
-                None
-            }
             Phase::Metadata(request) => {
                 let info = match completion(request.try_complete())? {
                     Ok(info) => info,
@@ -410,11 +403,11 @@ impl SetAttributes<'_> {
                     };
                     return None;
                 }
-                let request = match start_update(&self.target, attributes) {
+                let request = match begin_update(&self.target, attributes, files) {
                     Ok(request) => request,
                     Err(error) => return Some(Err(error)),
                 };
-                self.phase = Phase::Update(request);
+                self.phase = request;
                 None
             }
             Phase::Clock {
@@ -433,14 +426,19 @@ impl SetAttributes<'_> {
                     seconds: timestamp.seconds,
                     nanoseconds: timestamp.nanoseconds,
                 };
-                let request = match start_update(&self.target, updated) {
+                let request = match begin_update(&self.target, updated, files) {
                     Ok(request) => request,
                     Err(error) => return Some(Err(error)),
                 };
-                self.phase = Phase::Update(request);
+                self.phase = request;
                 None
             }
             Phase::Update(request) => Some(
+                completion(request.try_complete())?
+                    .map(|()| 0)
+                    .map_err(filesystem_error),
+            ),
+            Phase::UpdatePath(request) => Some(
                 completion(request.try_complete())?
                     .map(|()| 0)
                     .map_err(filesystem_error),

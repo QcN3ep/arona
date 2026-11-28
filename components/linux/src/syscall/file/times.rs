@@ -30,7 +30,6 @@ enum Target<'a> {
         follow: bool,
     },
     Descriptor(Rc<OpenFileDescription<'a>>),
-    Node(fs::client::OpenedNode<'a>),
 }
 
 /// An in-flight timestamp update.
@@ -38,14 +37,14 @@ pub(in crate::syscall) struct Utimens<'a> {
     target: Target<'a>,
     times: [Time; 2],
     now: fs::Timestamp,
-    phase: Phase<'a>,
+    phase: Phase,
     identity: AccessIdentity,
 }
 
-enum Phase<'a> {
-    Resolve(fs::client::PendingNode<'a>),
+enum Phase {
     Metadata(fs::client::PendingMetadata),
     Update(fs::client::Pending<()>),
+    UpdatePath(fs::client::PendingOp),
 }
 
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -153,43 +152,32 @@ fn read_times(process: &Process<'_>, address: usize) -> Result<[Time; 2], Errno>
     Ok([parse(0)?, parse(16)?])
 }
 
-fn start_target<'a>(target: &Target<'a>, files: &fs::Client<'a>) -> Result<Phase<'a>, Errno> {
+fn start_target<'a>(target: &Target<'a>, files: &fs::Client<'a>) -> Result<Phase, Errno> {
     if let Target::Path {
         directory,
         name,
         follow,
     } = target
     {
-        let directory = directory.as_ref().and_then(|anchor| match anchor.as_ref() {
-            OpenFileDescription::Directory { session, .. } => Some(session),
-            _ => None,
-        });
         let request = files
-            .start_open_at(
-                directory,
-                name,
-                fs::OpenOptions {
-                    path_only: true,
-                    write: false,
-                    create: false,
-                    exclusive: false,
-                    truncate: false,
-                    permissions: 0,
-                },
-                *follow,
-                false,
-            )
+            .start_metadata_at(anchor_directory(directory), name, *follow)
             .map_err(filesystem_error)?;
-        Ok(Phase::Resolve(request))
-    } else {
-        Ok(Phase::Metadata(metadata(target)?))
+        return Ok(Phase::Metadata(request));
     }
+    Ok(Phase::Metadata(metadata(target)?))
+}
+
+fn anchor_directory<'a, 'b>(
+    directory: &'b Option<Rc<OpenFileDescription<'a>>>,
+) -> Option<&'b fs::Directory<'a>> {
+    directory.as_ref().and_then(|anchor| match anchor.as_ref() {
+        OpenFileDescription::Directory { session, .. } => Some(session),
+        _ => None,
+    })
 }
 
 fn metadata(target: &Target<'_>) -> Result<fs::client::PendingMetadata, Errno> {
     match target {
-        Target::Node(fs::client::OpenedNode::File(file)) => file.start_metadata(),
-        Target::Node(fs::client::OpenedNode::Directory(directory)) => directory.start_metadata(),
         Target::Descriptor(description) => match description.as_ref() {
             OpenFileDescription::Regular { file, .. } => file.start_metadata(),
             OpenFileDescription::Directory { session, .. } => session.start_metadata(),
@@ -203,27 +191,14 @@ fn metadata(target: &Target<'_>) -> Result<fs::client::PendingMetadata, Errno> {
 impl<'a> Utimens<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
-            Phase::Resolve(request) => Some(request.call()),
             Phase::Metadata(request) => request.call(),
             Phase::Update(request) => Some(request.call()),
+            Phase::UpdatePath(request) => Some(request.call()),
         }
     }
 
-    pub fn poll(&mut self) -> Option<SyscallResult> {
+    pub fn poll(&mut self, files: &fs::Client<'_>) -> Option<SyscallResult> {
         match &mut self.phase {
-            Phase::Resolve(request) => {
-                let node = match completion(request.try_complete())? {
-                    Ok(node) => node,
-                    Err(error) => return Some(Err(filesystem_error(error))),
-                };
-                self.target = Target::Node(node);
-                let request = match metadata(&self.target) {
-                    Ok(request) => request,
-                    Err(error) => return Some(Err(error)),
-                };
-                self.phase = Phase::Metadata(request);
-                self.poll()
-            }
             Phase::Metadata(request) => {
                 let info = match completion(request.try_complete())? {
                     Ok(info) => info,
@@ -256,14 +231,19 @@ impl<'a> Utimens<'a> {
                     modified: resolve(&self.times[1], info.modified),
                     changed: now,
                 };
-                let request = match start_update(&self.target, attributes) {
+                let request = match begin_update(&self.target, attributes, files) {
                     Ok(request) => request,
                     Err(error) => return Some(Err(error)),
                 };
-                self.phase = Phase::Update(request);
+                self.phase = request;
                 None
             }
             Phase::Update(request) => Some(
+                completion(request.try_complete())?
+                    .map(|()| 0)
+                    .map_err(filesystem_error),
+            ),
+            Phase::UpdatePath(request) => Some(
                 completion(request.try_complete())?
                     .map(|()| 0)
                     .map_err(filesystem_error),
@@ -272,15 +252,30 @@ impl<'a> Utimens<'a> {
     }
 }
 
+fn begin_update(
+    target: &Target<'_>,
+    attributes: fs::Attributes,
+    files: &fs::Client<'_>,
+) -> Result<Phase, Errno> {
+    if let Target::Path {
+        directory,
+        name,
+        follow,
+    } = target
+    {
+        return files
+            .start_set_attributes_at(anchor_directory(directory), name, attributes, *follow)
+            .map(Phase::UpdatePath)
+            .map_err(filesystem_error);
+    }
+    start_update(target, attributes).map(Phase::Update)
+}
+
 fn start_update(
     target: &Target<'_>,
     attributes: fs::Attributes,
 ) -> Result<fs::client::Pending<()>, Errno> {
     match target {
-        Target::Node(fs::client::OpenedNode::File(file)) => file.start_set_attributes(attributes),
-        Target::Node(fs::client::OpenedNode::Directory(directory)) => {
-            directory.start_set_attributes(attributes)
-        }
         Target::Descriptor(description) => match description.as_ref() {
             OpenFileDescription::Regular { file, .. } => file.start_set_attributes(attributes),
             OpenFileDescription::Directory { session, .. } => {
