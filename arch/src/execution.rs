@@ -64,6 +64,8 @@ pub(crate) unsafe fn claim_floating<F, C>(
     save: unsafe extern "C" fn(*mut FloatingState),
     restore: unsafe extern "C" fn(*const FloatingState),
 ) {
+    // SAFETY: The caller retains exclusive context storage on this processor.
+    unsafe { (*context).floating.used = true };
     if FPU_OWNER.load(Ordering::Relaxed) != context as u64 {
         // SAFETY: The caller retains both contexts, and the transfers access only their scalar state.
         unsafe {

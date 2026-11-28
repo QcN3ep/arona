@@ -36,12 +36,11 @@ topics!(task {
     ADDRESS_SPACE = 17 => MAP_MEMORY;
 });
 topics!(thread {
-    /// Returns `[Lifecycle, exit_status]` without exposing scheduler states.
-    LIFECYCLE = 16 => WAIT;
+    /// Writes thread::Snapshot (lifecycle, exit status, and CPU nanoseconds).
+    /// No query parameters; live threads report zero status.
+    LIFECYCLE = 16 => READ_WAIT;
     /// Returns `[thread_id, 0]`, unique for the lifetime of the kernel.
     IDENTITY = 17 => READ;
-    /// Returns `[cpu_nanoseconds, 0]`, including the current execution interval.
-    CPU_TIME = 18 => READ;
     /// Returns `[weight, 0]` for the thread's relative CPU share.
     SCHEDULING = 19 => READ;
     /// Queries a u64 group ID and writes the ISA register record before START.

@@ -368,6 +368,8 @@ Hot executable files and their read-only ELF segments are cached across `execve`
 `execve` constructs a fresh execution environment and handles thread, file, and signal state according to exec semantics.
 The `execve` path also recognizes a `#!` interpreter line.
 It passes the optional argument as one string, followed by the script path and the original arguments after `argv[0]`.
+`execve` snapshots argv and envp with separate caches for pointer pages and string pages, using checked addresses and fallible allocation.
+An unaligned pointer can span two guest pages; each page must be readable. A copy failure preserves the current image.
 Interpreter scripts may nest up to four levels.
 
 ## System V Shared Memory
@@ -408,8 +410,12 @@ Invalid control commands return `EINVAL`.
 The PID namespace records PIDs, TIDs, parent-child relationships, process groups, sessions, and exit changes.
 `clone` distinguishes process duplication from thread creation by flags and establishes the corresponding resource relationships respectively.
 A process clone with a nonzero `child_stack` starts the child on that stack top, while a zero value keeps the copied parent stack.
+Both process and thread clones initialize and start the native thread with one `SPAWN_THREAD` operation, inheriting the Linux scheduling weight and any used floating state.
+Requested TID writes happen before the child can run; native spawn failure restores completed writes.
+Creation also requires a native exit notification binding. If binding fails after a combined spawn, the service terminates that native thread and restores the TID writes before publishing any Linux thread record.
 A process clone with `CLONE_VM | CLONE_VFORK` shares the parent's virtual address space and suspends the calling parent thread until the child executes a new image or exits.
 `wait4` and `waitid` observe child process changes, and thread exits and process group exits are handled along their respective paths.
+Native exit notifications identify completed threads. Reaping reads the final status and CPU time together from one thread snapshot, and adds that thread's CPU total once before removing it.
 When requested, wait calls return the child's recorded thread execution time in the user-time fields of `rusage`.
 The peak resident set size is reported in KiB.
 The remaining resource counters are zero.

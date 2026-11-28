@@ -103,10 +103,9 @@ pub fn install(
 }
 
 fn encode(machine: Machine, state: &UserState, bytes: &mut [u8]) {
-    let saved = state
-        .floating
-        .as_ref()
-        .expect("signal frame without floating registers");
+    // A never-used FPU has architectural zero state without a native register query.
+    let initial = runtime::register::ScalarFloat::default();
+    let saved = state.floating.as_ref().unwrap_or(&initial);
     word(bytes, CONTEXT, state.pc);
     let (registers, floating, control) = match machine {
         Machine::Riscv64 => {

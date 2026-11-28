@@ -5,6 +5,11 @@
 pub const GENERAL: u64 = 1;
 pub const FLOAT: u64 = 2;
 
+/// TrapInfo::active_groups bit for initialized general registers (independent of group IDs).
+pub const GENERAL_ACTIVE: u64 = 1 << 0;
+/// TrapInfo::active_groups bit for floating state initialized by use or an explicit write.
+pub const FLOAT_ACTIVE: u64 = 1 << 1;
+
 /// Borrowed group contents for an atomic update; this view is not a wire layout.
 #[derive(Clone, Copy)]
 pub struct Write<'a> {

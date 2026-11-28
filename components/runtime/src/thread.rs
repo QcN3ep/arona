@@ -4,7 +4,7 @@
 
 use crate::{BorrowedHandle, Error, Handle, HandleInfo, Rights, Task, Thread};
 use abi::method::{task, thread};
-pub use abi::thread::{Lifecycle, UserEntry};
+pub use abi::thread::{Lifecycle, Snapshot, UserEntry};
 use core::marker::PhantomData;
 
 #[cfg(all(feature = "program", target_os = "none"))]
@@ -209,8 +209,11 @@ impl Handle<Thread> {
     pub fn state(&self) -> Result<(Lifecycle, usize), Error> {
         self.borrow().state()
     }
+    pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        self.borrow().snapshot()
+    }
     pub fn cpu_time_ns(&self) -> Result<u64, Error> {
-        Ok(self.borrow().query(abi::info::thread::CPU_TIME)?[0])
+        Ok(self.snapshot()?.cpu_ns)
     }
     pub fn terminate(&self, status: usize) -> Result<(), Error> {
         // SAFETY: TERMINATE takes only handles and scalar values, with no local buffers.
@@ -226,6 +229,26 @@ impl Handle<Thread> {
     }
 }
 impl BorrowedHandle<'_, Thread> {
+    pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        let mut bytes = [0; Snapshot::SIZE];
+        // SAFETY: The output is exclusively borrowed until INFO returns.
+        let [length, _] = unsafe {
+            self.invoke(
+                abi::method::INFO,
+                [
+                    abi::info::thread::LIFECYCLE,
+                    0,
+                    0,
+                    bytes.as_mut_ptr() as u64,
+                    bytes.len() as u64,
+                ],
+            )
+        }?;
+        if length != bytes.len() as u64 {
+            return Err(Error::Protocol);
+        }
+        Snapshot::decode(&bytes).ok_or(Error::Protocol)
+    }
     pub fn weight(&self) -> Result<u32, Error> {
         u32::try_from(self.query(abi::info::thread::SCHEDULING)?[0]).map_err(|_| Error::Protocol)
     }
@@ -234,8 +257,8 @@ impl BorrowedHandle<'_, Thread> {
         unsafe { self.invoke(thread::SET_SCHEDULING, [u64::from(weight), 0, 0, 0, 0]) }.map(|_| ())
     }
     pub fn state(&self) -> Result<(Lifecycle, usize), Error> {
-        let [state, status] = self.query(abi::info::thread::LIFECYCLE)?;
-        lifecycle(state, status)
+        let snapshot = self.snapshot()?;
+        Ok((snapshot.lifecycle, snapshot.status as usize))
     }
 }
 

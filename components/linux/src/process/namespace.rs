@@ -190,6 +190,29 @@ impl PidNamespace {
             },
         );
     }
+    /// Establish exit notification before publishing the Linux thread record.
+    pub fn watch_thread(
+        &self,
+        native_id: u64,
+        native: &Handle<runtime::Thread>,
+    ) -> Result<(), runtime::Error> {
+        if let Some(port) = &self.event_port {
+            port.bind(
+                native,
+                THREAD_KEY_BIT | native_id,
+                runtime::ipc::EXITED,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn unwatch_thread(&self, native_id: u64) {
+        if let Some(port) = &self.event_port {
+            let _ = port.unbind(THREAD_KEY_BIT | native_id);
+        }
+    }
+
     pub fn register_thread(
         &self,
         pid: usize,
@@ -199,14 +222,6 @@ impl PidNamespace {
         signals: &Rc<RefCell<ThreadSignals>>,
     ) {
         self.native_threads.borrow_mut().insert(native_id, pid);
-        if let Some(port) = &self.event_port {
-            let _ = port.bind(
-                native.as_ref(),
-                THREAD_KEY_BIT | native_id,
-                runtime::ipc::EXITED,
-                true,
-            );
-        }
         self.threads.borrow_mut().insert(
             tid,
             ThreadRecord {
@@ -221,9 +236,7 @@ impl PidNamespace {
     pub fn remove_thread(&self, tid: usize) {
         if let Some(record) = self.threads.borrow_mut().remove(&tid) {
             self.native_threads.borrow_mut().remove(&record.native_id);
-            if let Some(port) = &self.event_port {
-                let _ = port.unbind(THREAD_KEY_BIT | record.native_id);
-            }
+            self.unwatch_thread(record.native_id);
         }
     }
     /// Resolve a process or thread identifier to an existing process identifier.

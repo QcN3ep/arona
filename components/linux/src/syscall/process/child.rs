@@ -71,34 +71,19 @@ fn spawn<'a>(
         // clone(2) starts the child on the caller-supplied stack top.
         process.machine.thread_state(&mut state, stack, None);
     }
-    let native = Rc::new(
-        address_space
-            .create_thread(
-                entry(process.machine, &state),
-                Rights::WAIT
-                    | Rights::START
-                    | Rights::SET_STATE
-                    | Rights::READ
-                    | Rights::TERMINATE
-                    | Rights::INTERRUPT,
-            )
-            .map_err(super::error)?,
-    );
-    let (policy, nice) = process.threads[index]
-        .inherit_scheduling(&native)
-        .map_err(super::error)?;
-    native.set_user_state(&state).map_err(super::error)?;
-    let native_id = native.id().map_err(super::error)?;
-    start(
+    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+    let (native, native_id) = start(
         process,
+        index,
         &address_space,
-        &native,
+        &state,
         pid,
         [
             (flags & PARENT_SETTID != 0).then_some(parent_tid),
             (flags & CHILD_SETTID != 0).then_some(child_tid),
         ],
     )?;
+    let native = Rc::new(native);
     let signals = Rc::new(core::cell::RefCell::new(process.signals.borrow().fork()));
     let thread_signals = Rc::new(core::cell::RefCell::new(
         crate::process::signal::ThreadSignals {
@@ -147,6 +132,7 @@ fn spawn<'a>(
             held: None,
             vfork: None,
             interrupt_requested: false,
+            exited: false,
         }],
         deferred_resume: None,
         allow_deferred_resume: false,
@@ -234,11 +220,12 @@ fn entry(machine: crate::elf::Machine, state: &runtime::trap::UserState) -> User
 
 fn start(
     process: &Process<'_>,
+    index: usize,
     child: &crate::memory::AddressSpace,
-    native: &runtime::Handle<runtime::Thread>,
+    state: &runtime::trap::UserState,
     pid: usize,
     [parent_tid, child_tid]: [Option<usize>; 2],
-) -> Result<(), Errno> {
+) -> Result<(runtime::Handle<runtime::Thread>, u64), Errno> {
     let child_previous = child_tid.and_then(|address| {
         let mut bytes = [0; 4];
         child
@@ -266,14 +253,30 @@ fn start(
     if let Some(address) = child_tid {
         let _ = child.write(address, &(pid as u32).to_le_bytes());
     }
-    if let Err(error) = native.start() {
-        if let Some((address, bytes)) = child_previous {
-            let _ = child.write(address, &bytes);
+    let spawned = child
+        .spawn_thread(
+            entry(process.machine, state),
+            state,
+            process.threads[index].scheduling_weight(),
+            Rights::READ_WAIT | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
+        )
+        .and_then(|(native, id)| {
+            if let Err(error) = process.namespace.watch_thread(id, &native) {
+                let _ = native.terminate(0);
+                return Err(error);
+            }
+            Ok((native, id))
+        });
+    match spawned {
+        Ok(thread) => Ok(thread),
+        Err(error) => {
+            if let Some((address, bytes)) = child_previous {
+                let _ = child.write(address, &bytes);
+            }
+            if let Some((address, bytes)) = previous {
+                let _ = process.address_space.write(address, &bytes);
+            }
+            Err(super::error(error))
         }
-        if let Some((address, bytes)) = previous {
-            let _ = process.address_space.write(address, &bytes);
-        }
-        return Err(super::error(error));
     }
-    Ok(())
 }

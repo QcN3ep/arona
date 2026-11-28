@@ -160,4 +160,7 @@ When small objects are allocated repeatedly, free slabs remain cached for reuse 
 `HeapStats` provides heap usage and cache statistics.
 
 Kernel thread stacks use `KernelStack` to hold page frames and a mapping, with a guard page established beside the stack.
-A stack is reclaimed by the scheduling path only after the corresponding execution context has left it.
+A stack is released by the scheduling path only after the corresponding execution context has left it.
+Up to 24 idle sixteen-page stacks retain their privileged mappings and unmapped guards for reuse without clearing, remapping, or invalidating translations.
+Cached contents remain inaccessible to user programs. Other stack sizes release their mappings immediately.
+`reclaim_heap` drains idle stack mappings before reclaiming free heap slabs; reclamation runs explicitly outside allocation locks.

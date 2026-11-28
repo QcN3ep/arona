@@ -179,11 +179,15 @@ fn exit_round_trips() {
                 assert_eq!(target.state(), ThreadState::Dead(73));
                 let guard = super::STACKS[0].load(Ordering::Relaxed);
                 let space = memory::manager().kernel_address_space();
-                for address in
-                    (guard..guard + 5 * hardware::mmu::PAGE_SIZE).step_by(hardware::mmu::PAGE_SIZE)
-                {
-                    assert_eq!(space.query(address), Ok(None));
-                }
+                assert!(space.query(guard).unwrap().unwrap().mapping.is_none());
+                assert!(
+                    space
+                        .query(guard + hardware::mmu::PAGE_SIZE)
+                        .unwrap()
+                        .unwrap()
+                        .mapping
+                        .is_some()
+                );
                 assert_eq!(target.wait_until(0), Ok(Some(73)));
                 index
             },

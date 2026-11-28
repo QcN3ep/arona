@@ -65,8 +65,53 @@ exec_process:
     la.pcrel $t0, environment
     st.d $t0, $sp, 24
     st.d $zero, $sp, 32
+    # Snapshot an unaligned argv pointer crossing a page and an argument crossing another.
+    li.d $a0, 0
+    li.d $a1, 12288
+    li.d $a2, 3
+    li.d $a3, 0x22
+    li.d $a4, -1
+    li.d $a5, 0
+    invoke 222
+    blez $a0, exec_failure
+    move $s6, $a0
+    li.d $t0, 8191
+    add.d $t0, $s6, $t0
+    li.d $t1, 90
+    st.b $t1, $t0, 0
+    st.b $zero, $t0, 1
+    st.d $t0, $sp, 8
+    li.d $t0, 4093
+    add.d $s7, $s6, $t0
+    move $t0, $sp
+    move $t1, $s7
+    li.d $t2, 24
+1:
+    ld.bu $t3, $t0, 0
+    st.b $t3, $t1, 0
+    addi.d $t0, $t0, 1
+    addi.d $t1, $t1, 1
+    addi.d $t2, $t2, -1
+    bnez $t2, 1b
+    li.d $t0, 4096
+    add.d $a0, $s6, $t0
+    li.d $a1, 4096
+    li.d $a2, 0
+    invoke 226
+    expect 0
     la.pcrel $a0, executable
-    move $a1, $sp
+    move $a1, $s7
+    addi.d $a2, $sp, 24
+    invoke 221
+    expect -14
+    li.d $t0, 4096
+    add.d $a0, $s6, $t0
+    li.d $a1, 4096
+    li.d $a2, 3
+    invoke 226
+    expect 0
+    la.pcrel $a0, executable
+    move $a1, $s7
     addi.d $a2, $sp, 24
     invoke 221
     b exec_failure

@@ -86,6 +86,9 @@ The receiver still commits delivery only after copying the frame to user memory;
 Each delivered token corresponds to one suspension of a specific thread and carries its trap generation.
 Additional register groups such as `FLOAT` are read on demand through `INFO` on the TrapPort using `{token, group_id}`, and updates are submitted via `RESUME` or combined with the next receive via `RESUME_WAIT`.
 GENERAL and FLOAT use the layouts of the running ISA.
+`TrapInfo::active_groups` uses the independent `GENERAL_ACTIVE` and `FLOAT_ACTIVE` flag bits.
+GENERAL is always initialized; FLOAT becomes active after the thread first acquires the FPU or receives an explicit FLOAT update.
+A supervisor can preserve unused floating state as architectural zeros without fetching it. Explicit FLOAT reads still return initialized zero registers before first use.
 The kernel validates the complete update before changing any registers. A failed update preserves the delivered trap so it remains available for retry or cancellation.
 The kernel verifies the address and execution conditions of the target state and wakes the corresponding thread.
 For a syscall whose only changes are its result and successor PC, `REPLY(token, value)` updates RISC-V `x10` or LoongArch `$r4` and sets the PC to the successor recorded in `TrapInfo`.

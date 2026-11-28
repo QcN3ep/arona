@@ -54,6 +54,8 @@ fork_process:
     expect -10
     sw zero, 8(s3)
     sw zero, 128(sp)
+    li t0, 0x4000000000000000
+    fmv.d.x f30, t0
     li a0, 0x1700011
     li a1, 0
     addi a2, sp, 128
@@ -90,6 +92,9 @@ wait_child_tid:
     expect -11
     j wait_child_tid
 child_tid_cleared:
+    fmv.x.d t0, f30
+    li t1, 0x4000000000000000
+    bne t0, t1, child_failure
     mv a0, s5
     li a1, 1
     li a2, 0
@@ -196,6 +201,10 @@ child_stack_child:
     li a0, 42
     invoke 94
 busy_child:
+    fmv.x.d t0, f30
+    li t1, 0x4000000000000000
+    bne t0, t1, child_failure
+    fmv.d.x f30, zero
     invoke 172
     lw t0, 132(sp)
     bne a0, t0, child_failure

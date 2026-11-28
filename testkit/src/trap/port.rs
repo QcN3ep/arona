@@ -58,6 +58,10 @@ fn scenario(_: usize) -> usize {
     assert_eq!(user.state(), ThreadState::Blocked);
     let interrupted = port.try_receive().unwrap();
     assert_eq!(interrupted.info().kind, abi::trap::TrapInfo::INTERRUPTED);
+    assert_eq!(
+        interrupted.info().active_groups,
+        abi::register::GENERAL_ACTIVE
+    );
     assert_eq!(interrupted.frame().general.pc, pc as u64);
     let token = interrupted.commit();
     assert_eq!(port.reply(token, 0), Err(ForwardError::InvalidState));
@@ -171,6 +175,10 @@ fn forward_syscalls(
         let info = delivery.info();
         assert_eq!(info.thread, user.id());
         assert_eq!(info.kind, abi::trap::TrapInfo::SYSCALL);
+        assert_eq!(
+            info.active_groups,
+            abi::register::GENERAL_ACTIVE | abi::register::FLOAT_ACTIVE
+        );
         drop(delivery);
         assert_eq!(owner.try_wait_many(&items).unwrap(), ready);
         let token = port.try_receive().unwrap().commit();

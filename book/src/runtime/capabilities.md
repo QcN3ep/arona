@@ -70,6 +70,8 @@ The Task handle provides creating child Tasks, installing handles, termination, 
 `install` consumes the transferred Handle; on failure it returns the error together with the original Handle.
 
 The Thread handle provides operations such as start, state, terminate, wait, and id.
+`snapshot` reads lifecycle, exit status, and CPU nanoseconds together through `LIFECYCLE`, requiring `READ | WAIT`.
+The `state`, `cpu_time_ns`, and `wait` convenience methods use this same snapshot and require both rights.
 `weight` reads a thread's relative CPU share, and `set_weight` changes it.
 The runtime reads monotonic time through its granted Clock. It sleeps with an empty wait and yields through the current Thread.
 See [Program Runtime Environment](environment.md) for stack and result management of closure threads.
@@ -87,7 +89,8 @@ The VirtIO driver in devmgr uses this layer to establish device queues and data 
 ## Trap and Kernel Log
 
 `trap_port` creates a trap receiving and resumption endpoint, and `bind_trap` binds a supervised Task.
-Receiving from a `TrapPort` yields a `Trap` holding `TrapInfo`, the inline general-register snapshot, and a port token; floating-point registers are queried on demand.
+Receiving from a `TrapPort` yields a `Trap` holding `TrapInfo`, the inline general-register snapshot, and a port token; floating-point registers are queried on demand when `TrapInfo::active_groups` reports `FLOAT_ACTIVE`.
+`general_state` returns only the inline general registers; `state` and `load_floating` preserve initialized floating registers and leave never-used floating state absent.
 Resumption methods (`resume`, `resume_registers`, `resume_and_wait`, requiring `SET_STATE`) take `&mut Trap` and retain the pending trap on failure; dropping an unresumed `Trap` cancels it on the port.
 
 KernelLog's `read` accepts a cursor and an output slice and returns an optional borrowed record.

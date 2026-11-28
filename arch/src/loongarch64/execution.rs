@@ -77,6 +77,14 @@ impl Execution for LoongArchExecution {
         Ok(byte_length)
     }
 
+    fn active_register_groups(&self, storage: &ContextStorage) -> Result<u64, ExecutionError> {
+        check_environment()?;
+        let context = user_context(storage)?;
+        // SAFETY: The context is retained on this processor with interrupts disabled.
+        let used = unsafe { (*context).floating.used };
+        Ok(abi::register::GENERAL_ACTIVE | if used { abi::register::FLOAT_ACTIVE } else { 0 })
+    }
+
     fn user_entry(&self, storage: &ContextStorage) -> Result<UserEntry, ExecutionError> {
         check_environment()?;
         let context = user_context(storage)?;
@@ -172,6 +180,7 @@ impl Execution for LoongArchExecution {
                     control: floating.control as usize,
                     conditions: floating.conditions,
                     dirty: false,
+                    used: true,
                 };
             }
             frame.extensions &= !1;

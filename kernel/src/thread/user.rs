@@ -88,6 +88,7 @@ fn handle(trap: Trap) -> UserAction {
                         successor: trap.pc as u64,
                         detail: 0,
                         address: 0,
+                        active_groups: 0,
                     },
                 );
             }
@@ -111,6 +112,7 @@ fn forwarded_info(trap: Trap) -> Option<TrapInfo> {
         successor: trap.pc as u64,
         detail: 0,
         address: 0,
+        active_groups: 0,
     };
     match trap.event {
         TrapEvent::Syscall { successor, .. } => {
@@ -137,6 +139,18 @@ fn forwarded_info(trap: Trap) -> Option<TrapInfo> {
 }
 
 impl Thread {
+    pub(crate) fn active_register_groups(&self) -> Result<u64, ForwardError> {
+        Ok(self
+            .0
+            .data
+            .lock()
+            .resources
+            .as_ref()
+            .ok_or(ForwardError::InvalidState)?
+            .context
+            .active_register_groups()?)
+    }
+
     pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
         let _interrupts = InterruptGuard::new();
         let data = self.0.data.lock();
@@ -219,6 +233,7 @@ impl Thread {
                 successor: pc as u64,
                 detail: 0,
                 address: 0,
+                active_groups: 0,
             },
             Completion::Interrupted,
         ) {

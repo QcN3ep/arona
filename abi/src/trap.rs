@@ -8,6 +8,8 @@ pub struct TrapInfo {
     pub successor: u64,
     pub detail: u64,
     pub address: u64,
+    /// Initialized register group bits; See register::{GENERAL_ACTIVE, FLOAT_ACTIVE}.
+    pub active_groups: u64,
 }
 
 impl TrapInfo {
@@ -16,7 +18,7 @@ impl TrapInfo {
     pub const ILLEGAL_INSTRUCTION: u64 = 2;
     pub const EXCEPTION: u64 = 3;
     pub const INTERRUPTED: u64 = 4;
-    pub const SIZE: usize = 48;
+    pub const SIZE: usize = 56;
 
     pub fn encode(self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
@@ -27,6 +29,7 @@ impl TrapInfo {
             self.successor,
             self.detail,
             self.address,
+            self.active_groups,
         ]) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
@@ -43,8 +46,14 @@ impl TrapInfo {
             successor: word(3),
             detail: word(4),
             address: word(5),
+            active_groups: word(6),
         };
-        (info.kind <= Self::INTERRUPTED).then_some(info)
+        (info.kind <= Self::INTERRUPTED
+            && info.active_groups & crate::register::GENERAL_ACTIVE != 0
+            && info.active_groups
+                & !(crate::register::GENERAL_ACTIVE | crate::register::FLOAT_ACTIVE)
+                == 0)
+            .then_some(info)
     }
 }
 

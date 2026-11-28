@@ -19,11 +19,11 @@ fn sleeping_contender() {
     let fixture = Fixture::new(42, BUSY);
     fixture.thread.start().unwrap();
     for _ in 0..4 {
-        let before = fixture.thread.cpu_time_ns().unwrap();
+        let before = fixture.thread.snapshot().cpu_ns;
         thread::sleep_until(hardware::timer().now_ns().unwrap() + 20_000_000).unwrap();
         assert_eq!(fixture.entered(), 42);
         assert_eq!(fixture.marker(), 0);
-        assert!(fixture.thread.cpu_time_ns().unwrap() > before);
+        assert!(fixture.thread.snapshot().cpu_ns > before);
     }
     fixture.thread.terminate(19).unwrap();
     wait_dead(&fixture.thread);
@@ -70,11 +70,10 @@ fn fair_shares(yielding: bool) {
 }
 
 fn assert_shares(fixtures: &[Fixture; 3], mut weights: [u64; 3], yielding: bool) {
-    let before: [u64; 3] =
-        core::array::from_fn(|index| fixtures[index].thread.cpu_time_ns().unwrap());
+    let before: [u64; 3] = core::array::from_fn(|index| fixtures[index].thread.snapshot().cpu_ns);
     thread::sleep_until(hardware::timer().now_ns().unwrap() + 120_000_000).unwrap();
     let elapsed: [u64; 3] =
-        core::array::from_fn(|index| fixtures[index].thread.cpu_time_ns().unwrap() - before[index]);
+        core::array::from_fn(|index| fixtures[index].thread.snapshot().cpu_ns - before[index]);
     let mut total: u64 = elapsed.iter().sum();
     assert!(
         total >= 60_000_000,

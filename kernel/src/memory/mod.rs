@@ -179,9 +179,9 @@ impl MemoryManager {
         self.heap_allocator.stats()
     }
 
-    /// Reclaims the heap cache and returns the number of page frames reclaimed.
+    /// Reclaims idle kernel stacks and heap caches, returning the page frames reclaimed.
     pub fn reclaim_heap(&self) -> usize {
-        self.heap_allocator.reclaim()
+        stack::reclaim() + self.heap_allocator.reclaim()
     }
 
     pub fn allocate(

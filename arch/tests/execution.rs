@@ -229,10 +229,18 @@ fn run_execution(manager: &'static MemoryManager) {
     .unwrap();
     CONTEXTS.store(owned.as_ptr().cast_mut(), Ordering::Relaxed);
     for index in 2..4 {
+        assert_eq!(
+            context(index).active_register_groups().unwrap(),
+            abi::register::GENERAL_ACTIVE
+        );
         let mut state = context(index).user_state().unwrap();
         assert_eq!(state.floating.as_ref().unwrap().registers, [0; 32]);
         isa::set_user_marker(&mut state, index - 1);
         context(index).set_user_state(&state).unwrap();
+        assert_eq!(
+            context(index).active_register_groups().unwrap(),
+            abi::register::GENERAL_ACTIVE | abi::register::FLOAT_ACTIVE
+        );
     }
     kernel_round_trips();
     map_user(manager);

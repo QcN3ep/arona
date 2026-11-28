@@ -35,8 +35,10 @@ pub(in crate::syscall) fn start<'a>(
 ) -> Outcome<'a> {
     let result = (|| {
         let lookup = Lookup::new(process, crate::syscall::AT_FDCWD, args[0])?;
-        let argv = strings(process, args[1])?;
-        let envp = strings(process, args[2])?;
+        let mut pointers = PageReader::new(&process.address_space);
+        let mut strings = PageReader::new(&process.address_space);
+        let argv = strings.vector(args[1], &mut pointers)?;
+        let envp = strings.vector(args[2], &mut pointers)?;
         let arguments = Arguments {
             path: lookup.name.clone(),
             argv: if argv.is_empty() {
@@ -60,42 +62,73 @@ pub(in crate::syscall) fn start<'a>(
     }
 }
 
-fn strings(process: &Process<'_>, mut address: usize) -> Result<Vec<Vec<u8>>, Errno> {
-    let mut values = Vec::new();
-    if address == 0 {
-        return Ok(values);
+struct PageReader<'a> {
+    space: &'a AddressSpace,
+    page: Option<usize>,
+    bytes: [u8; crate::elf::PAGE_SIZE],
+}
+
+impl<'a> PageReader<'a> {
+    fn new(space: &'a AddressSpace) -> Self {
+        Self {
+            space,
+            page: None,
+            bytes: [0; crate::elf::PAGE_SIZE],
+        }
     }
-    loop {
-        let mut pointer = [0; 8];
-        process
-            .address_space
-            .read(address, &mut pointer)
-            .map_err(|_| EFAULT)?;
-        let pointer = u64::from_le_bytes(pointer) as usize;
-        if pointer == 0 {
+
+    fn remaining(&mut self, address: usize) -> Result<&[u8], Errno> {
+        let base = address - address % self.bytes.len();
+        if !self.space.bounds().contains(&address) {
+            return Err(EFAULT);
+        }
+        if self.page != Some(base) {
+            self.space.read(base, &mut self.bytes).map_err(|_| EFAULT)?;
+            self.page = Some(base);
+        }
+        Ok(&self.bytes[address - base..])
+    }
+
+    fn pointer(&mut self, address: usize) -> Result<usize, Errno> {
+        address.checked_add(8).ok_or(EFAULT)?;
+        let mut bytes = [0; 8];
+        let first = self.remaining(address)?;
+        let count = first.len().min(bytes.len());
+        bytes[..count].copy_from_slice(&first[..count]);
+        if count != bytes.len() {
+            let next = self.remaining(address + count)?;
+            bytes[count..].copy_from_slice(&next[..8 - count]);
+        }
+        Ok(u64::from_le_bytes(bytes) as usize)
+    }
+
+    fn vector(&mut self, mut address: usize, pointers: &mut Self) -> Result<Vec<Vec<u8>>, Errno> {
+        let mut values = Vec::new();
+        if address == 0 {
             return Ok(values);
         }
-        let mut value = Vec::new();
-        let mut cursor = pointer;
         loop {
-            let mut bytes = [0; crate::elf::PAGE_SIZE];
-            let length = bytes.len() - cursor % bytes.len();
-            process
-                .address_space
-                .read(cursor, &mut bytes[..length])
-                .map_err(|_| EFAULT)?;
-            let end = bytes[..length].iter().position(|byte| *byte == 0);
-            let count = end.unwrap_or(length);
-            value.try_reserve(count).map_err(|_| ENOMEM)?;
-            value.extend_from_slice(&bytes[..count]);
-            if end.is_some() {
-                break;
+            let pointer = pointers.pointer(address)?;
+            if pointer == 0 {
+                return Ok(values);
             }
-            cursor = cursor.checked_add(length).ok_or(EFAULT)?;
+            let mut value = Vec::new();
+            let mut cursor = pointer;
+            loop {
+                let bytes = self.remaining(cursor)?;
+                let end = bytes.iter().position(|byte| *byte == 0);
+                let count = end.unwrap_or(bytes.len());
+                value.try_reserve(count).map_err(|_| ENOMEM)?;
+                value.extend_from_slice(&bytes[..count]);
+                if end.is_some() {
+                    break;
+                }
+                cursor = cursor.checked_add(count).ok_or(EFAULT)?;
+            }
+            values.try_reserve(1).map_err(|_| ENOMEM)?;
+            values.push(value);
+            address = address.checked_add(8).ok_or(EFAULT)?;
         }
-        values.try_reserve(1).map_err(|_| ENOMEM)?;
-        values.push(value);
-        address = address.checked_add(8).ok_or(EFAULT)?;
     }
 }
 
@@ -256,11 +289,21 @@ fn replace(
         .set_user_state(&process.machine.initial(entry, stack))
         .map_err(super::error)?;
     let native_id = native.id().map_err(super::error)?;
-    native.start().map_err(super::error)?;
+    process
+        .namespace
+        .watch_thread(native_id, &native)
+        .map_err(super::error)?;
+    if let Err(error) = native.start() {
+        process.namespace.unwatch_thread(native_id);
+        return Err(super::error(error));
+    }
     let thread_signals = Rc::clone(&process.threads[index].signals);
     // Stop old user threads before releasing their robust locks. The old
     // address space stays alive until all owner-death updates finish.
-    process.terminate_threads(0).map_err(|_| EIO)?;
+    if process.terminate_threads(0).is_err() {
+        process.namespace.unwatch_thread(native_id);
+        return Err(EIO);
+    }
     for index in 0..process.threads.len() {
         process.robust_list_cleanup(index);
     }
@@ -312,6 +355,7 @@ fn replace(
         held: None,
         vfork: None,
         interrupt_requested: false,
+        exited: false,
     });
     process.files.close_on_exec();
     // Interval timers survive exec, but previous threads' CPU time is not carried over.

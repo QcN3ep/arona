@@ -342,7 +342,13 @@ fn record_packets(packets: &[PortPacket], guests: &mut Guests<'_>, shared: &Shar
             let native_id = packet.key & !THREAD_KEY_BIT;
             if let Some(pid) = shared.namespace.owner_of_native(native_id)
                 && let Some(running) = guests.running.get_mut(&pid)
+                && let Some(thread) = running
+                    .process
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.native_id == native_id)
             {
+                thread.exited = true;
                 running.process.has_exited_threads = true;
                 shared.namespace.wake(pid);
             }

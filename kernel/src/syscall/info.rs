@@ -3,10 +3,7 @@
 //! Authorized snapshots of object information.
 
 use super::error::CallError;
-use crate::{
-    task::{ObjectReference, Rights, Task, TaskState},
-    thread::ThreadState,
-};
+use crate::task::{ObjectReference, Rights, Task, TaskState};
 use abi::{Error, info, thread::Lifecycle};
 
 pub(super) fn invoke(
@@ -43,6 +40,14 @@ pub(super) fn invoke(
         let snapshot = crate::thread::scheduler::runnable_integral()?;
         return output(caller, args[3], args[4], &snapshot.encode());
     }
+    if let ObjectReference::Thread(thread) = target
+        && args[0] == info::thread::LIFECYCLE
+    {
+        if args[1..3] != [0; 2] {
+            return Err(Error::InvalidArgument.into());
+        }
+        return output(caller, args[3], args[4], &thread.snapshot().encode());
+    }
     if args[1..] != [0; 4] {
         return Err(Error::InvalidArgument.into());
     }
@@ -59,15 +64,10 @@ pub(super) fn invoke(
             TaskState::Dead(status) => [Lifecycle::Exited as u64, status as u64],
             _ => [Lifecycle::Live as u64, 0],
         },
-        (ObjectReference::Thread(thread), info::thread::LIFECYCLE) => match thread.state() {
-            ThreadState::Dead(status) => [Lifecycle::Exited as u64, status as u64],
-            _ => [Lifecycle::Live as u64, 0],
-        },
         (ObjectReference::Thread(thread), info::thread::SCHEDULING) => {
             [u64::from(thread.weight()), 0]
         }
         (ObjectReference::Thread(thread), info::thread::IDENTITY) => [thread.id(), 0],
-        (ObjectReference::Thread(thread), info::thread::CPU_TIME) => [thread.cpu_time_ns()?, 0],
         (ObjectReference::FrameAllocation(frames), info::memory::SIZE) => [frames.info().frames, 0],
         (ObjectReference::FrameAllocation(frames), info::memory::USAGE) => {
             [frames.info().mappings, frames.handle_owners()]

@@ -45,6 +45,7 @@ pub(crate) struct Thread<'a> {
     pub held: Option<syscall::Context>,
     pub vfork: Option<Rc<Vfork>>,
     pub interrupt_requested: bool,
+    pub exited: bool,
 }
 
 /// Completion state shared by a vfork parent and the child that owns its suspended context.
@@ -211,7 +212,11 @@ impl<'a> Process<'a> {
         native.set_user_state(&machine.initial(entry, stack))?;
         let id = native.id()?;
         let files = FileTable::new(alloc::rc::Rc::clone(&terminal));
-        native.start()?;
+        namespace.watch_thread(id, &native)?;
+        if let Err(error) = native.start() {
+            namespace.unwatch_thread(id);
+            return Err(error.into());
+        }
         let signals = Rc::default();
         let thread_signals = Rc::default();
         namespace.register(
@@ -254,6 +259,7 @@ impl<'a> Process<'a> {
                 held: None,
                 vfork: None,
                 interrupt_requested: false,
+                exited: false,
             }],
             deferred_resume: None,
             allow_deferred_resume: false,
@@ -296,7 +302,7 @@ impl<'a> Process<'a> {
         else {
             return Ok(());
         };
-        if self.has_exited_threads && self.threads[index].native.state()?.0 == Lifecycle::Exited {
+        if self.threads[index].exited {
             return Ok(());
         }
         self.threads[index].interrupt_requested = false;
@@ -365,15 +371,13 @@ impl<'a> Process<'a> {
         let mut still_exited = false;
         let mut index = 0;
         while index < self.threads.len() {
-            if self.has_exited_threads && self.threads[index].native.state()?.0 == Lifecycle::Exited
-            {
+            if self.threads[index].exited {
                 self.reap_thread(index)?;
                 progress = true;
                 continue;
             }
             progress |= delivery::poll(self, index)?;
-            if self.has_exited_threads && self.threads[index].native.state()?.0 == Lifecycle::Exited
-            {
+            if self.threads[index].exited {
                 self.reap_thread(index)?;
                 progress = true;
                 continue;
@@ -399,14 +403,16 @@ impl<'a> Process<'a> {
     }
 
     fn reap_thread(&mut self, index: usize) -> Result<(), Error> {
-        self.cpu_ns = self
-            .cpu_ns
-            .saturating_add(self.threads[index].native.cpu_time_ns().unwrap_or(0));
+        let snapshot = self.threads[index].native.snapshot()?;
+        if snapshot.lifecycle != Lifecycle::Exited {
+            return Err(runtime::Error::Kernel(runtime::KernelError::InvalidState).into());
+        }
+        self.cpu_ns = self.cpu_ns.saturating_add(snapshot.cpu_ns);
         if let Some(record) = self.namespace.processes.borrow_mut().get_mut(&self.pid) {
             record.usage.cpu_ns = self.cpu_ns;
         }
         self.robust_list_cleanup(index);
-        let status = self.threads[index].native.wait(0)?;
+        let status = snapshot.status as usize;
         self.clear_tid_cleanup(index);
         self.status = if status == usize::MAX {
             ExitStatus { code: 0, signal: 9 }
@@ -523,6 +529,7 @@ impl<'a> Process<'a> {
             .collect();
         for thread in &self.threads {
             thread.native.terminate(status)?;
+            self.has_exited_threads = true;
         }
         for thread in &mut self.threads {
             thread.clear_tid = 0;

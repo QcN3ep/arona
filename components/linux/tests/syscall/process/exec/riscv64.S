@@ -65,8 +65,53 @@ exec_process:
     la t0, environment
     sd t0, 24(sp)
     sd zero, 32(sp)
+    # Snapshot an unaligned argv pointer crossing a page and an argument crossing another.
+    li a0, 0
+    li a1, 12288
+    li a2, 3
+    li a3, 0x22
+    li a4, -1
+    li a5, 0
+    invoke 222
+    blez a0, exec_failure
+    mv s6, a0
+    li t0, 8191
+    add t0, s6, t0
+    li t1, 90
+    sb t1, 0(t0)
+    sb zero, 1(t0)
+    sd t0, 8(sp)
+    li t0, 4093
+    add s7, s6, t0
+    mv t0, sp
+    mv t1, s7
+    li t2, 24
+1:
+    lbu t3, 0(t0)
+    sb t3, 0(t1)
+    addi t0, t0, 1
+    addi t1, t1, 1
+    addi t2, t2, -1
+    bnez t2, 1b
+    li t0, 4096
+    add a0, s6, t0
+    li a1, 4096
+    li a2, 0
+    invoke 226
+    expect 0
     la a0, executable
-    mv a1, sp
+    mv a1, s7
+    addi a2, sp, 24
+    invoke 221
+    expect -14
+    li t0, 4096
+    add a0, s6, t0
+    li a1, 4096
+    li a2, 3
+    invoke 226
+    expect 0
+    la a0, executable
+    mv a1, s7
     addi a2, sp, 24
     invoke 221
     j exec_failure

@@ -220,10 +220,11 @@ impl TrapPortReference {
         &self,
         thread: Thread,
         generation: u64,
-        info: TrapInfo,
+        mut info: TrapInfo,
         completion: Completion,
     ) -> Result<(), ForwardError> {
         let _interrupts = InterruptGuard::new();
+        info.active_groups = thread.active_register_groups()?;
         let queued = {
             let mut state = self.0.lock();
             if state.closed {

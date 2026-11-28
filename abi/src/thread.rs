@@ -39,6 +39,45 @@ pub enum Lifecycle {
     Exited = 1,
 }
 
+/// One lifecycle and CPU-time observation. Exited threads have completed resource cleanup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    pub lifecycle: Lifecycle,
+    pub status: u64,
+    pub cpu_ns: u64,
+}
+
+impl Snapshot {
+    pub const SIZE: usize = 24;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
+            self.lifecycle as u64,
+            self.status,
+            self.cpu_ns,
+        ]) {
+            *chunk = word.to_le_bytes();
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+        let words = bytes.as_chunks::<8>().0;
+        let status = u64::from_le_bytes(words[1]);
+        let lifecycle = match u64::from_le_bytes(words[0]) {
+            0 if status == 0 => Lifecycle::Live,
+            1 => Lifecycle::Exited,
+            _ => return None,
+        };
+        Some(Self {
+            lifecycle,
+            status,
+            cpu_ns: u64::from_le_bytes(words[2]),
+        })
+    }
+}
+
 /// Combined creation and start request. Register groups use register::WriteRequest.
 /// Weight must fit in a nonzero u32; handle rights must be supported by Thread.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

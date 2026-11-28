@@ -78,6 +78,7 @@ pub fn run(regions: &[MemoryRegion]) {
     frame::run();
     address_space::run();
     heap_allocator::run();
+    stack::run();
 }
 
 pub fn concurrent() {

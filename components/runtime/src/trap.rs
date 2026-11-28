@@ -124,14 +124,14 @@ impl Trap {
     }
     pub fn state(&self) -> Result<UserState, Error> {
         let mut state = self.general_state()?;
-        state.floating = Some(crate::register::read_trap_floating(self.port, self.token)?);
+        self.load_floating(&mut state)?;
         Ok(state)
     }
     pub fn load_floating(&self, state: &mut UserState) -> Result<(), Error> {
         if self.token == 0 {
             return Err(Error::Kernel(abi::Error::InvalidState));
         }
-        if state.floating.is_none() {
+        if state.floating.is_none() && self.info.active_groups & abi::register::FLOAT_ACTIVE != 0 {
             state.floating = Some(crate::register::read_trap_floating(self.port, self.token)?);
         }
         Ok(())

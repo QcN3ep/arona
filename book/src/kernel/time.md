@@ -65,7 +65,9 @@ The kernel log records monotonic timestamps after timer initialization; earlier 
 
 The scheduler timestamps each dispatch and accounts for elapsed execution at scheduling events and before suspension.
 Each update advances the accounting timestamp, so overlapping queries and timer events do not count the same interval twice.
-A `CPU_TIME` query also adds the interval that is currently being dispatched, so a running thread reports live execution time instead of only time from its previous suspension.
+The Thread `LIFECYCLE` information topic writes one `thread::Snapshot` containing lifecycle, exit status, and CPU nanoseconds, and requires `READ | WAIT`.
+The snapshot adds the interval currently being dispatched, so a running thread reports live execution time.
+An exited snapshot reports the final status and CPU total after resource cleanup. The lifecycle and counter are observed together.
 The counter covers both user mode and kernel time spent on behalf of the thread; the kernel does not maintain separate user and system counters.
 Process-wide totals therefore sum the finished threads' counters with each live thread's current counter.
 `wait4` reports the accumulated value in the user-time fields of `rusage`, and the Linux service uses the same total for `ITIMER_VIRTUAL` and `ITIMER_PROF`.

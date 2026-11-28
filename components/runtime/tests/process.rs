@@ -141,6 +141,16 @@ fn supervised() {
         )
         .unwrap();
     let id = thread.id().unwrap();
+    let created = thread.snapshot().unwrap();
+    assert_eq!(created.lifecycle, thread::Lifecycle::Live);
+    assert_eq!(created.status, 0);
+    assert_eq!(created.cpu_ns, 0);
+    for rights in [Rights::READ, Rights::WAIT] {
+        assert_eq!(
+            thread.try_clone(rights).unwrap().snapshot(),
+            Err(Error::Kernel(abi::Error::Denied))
+        );
+    }
     thread.start().unwrap();
     runtime::ipc::wait_many(
         &[runtime::ipc::WaitItem::new(&port, runtime::ipc::READABLE)],
@@ -165,6 +175,11 @@ fn supervised() {
             .unwrap(),
         usize::MAX
     );
+    let exited = thread.snapshot().unwrap();
+    assert_eq!(exited.lifecycle, thread::Lifecycle::Exited);
+    assert_eq!(exited.status, usize::MAX as u64);
+    assert!(exited.cpu_ns > 0);
+    assert_eq!(thread.snapshot().unwrap(), exited);
     assert_eq!(
         child
             .task()
@@ -191,7 +206,7 @@ fn check_trap_resumption(
     #[cfg(target_arch = "riscv64")]
     {
         let mut invalid = state.clone();
-        invalid.floating.as_mut().unwrap().conditions[0] = 1;
+        invalid.floating.get_or_insert_default().conditions[0] = 1;
         assert_eq!(
             trap.resume(&invalid),
             Err(Error::Kernel(abi::Error::InvalidArgument))
@@ -208,7 +223,7 @@ fn check_trap_resumption(
     assert!(trap.is_pending());
     let mut invalid = state.clone();
     invalid.registers[12] ^= 73;
-    invalid.floating.as_mut().unwrap().control = u32::MAX;
+    invalid.floating.get_or_insert_default().control = u32::MAX;
     assert_eq!(
         trap.resume(&invalid),
         Err(Error::Kernel(abi::Error::InvalidArgument))
@@ -309,6 +324,8 @@ fn check_syscall_replies(port: &Handle<runtime::TrapPort>, entry: usize) {
     let register = 4;
     let mut expected = trap.state().unwrap();
     assert_eq!(trap.info.kind, runtime::trap::TrapInfo::SYSCALL);
+    assert_eq!(trap.info.active_groups, abi::register::GENERAL_ACTIVE);
+    assert!(expected.floating.is_none());
     assert_eq!(expected.pc, entry);
     trap.reply(37).unwrap();
     assert!(!trap.is_pending());
@@ -345,7 +362,10 @@ fn check_syscall_replies(port: &Handle<runtime::TrapPort>, entry: usize) {
     let mut last = port.receive(WaitMode::Forever).unwrap();
     expected.pc += 4;
     expected.registers[register] = 91;
-    assert_eq!(last.state().unwrap(), expected);
+    assert_eq!(last.general_state().unwrap().general(), expected.general());
+    if let Some(floating) = last.state().unwrap().floating {
+        assert_eq!(floating, runtime::register::ScalarFloat::default());
+    }
     assert_eq!(last.info.kind, runtime::trap::TrapInfo::ILLEGAL_INSTRUCTION);
     assert_eq!(last.reply(0), Err(Error::Kernel(abi::Error::InvalidState)));
     assert!(last.is_pending());

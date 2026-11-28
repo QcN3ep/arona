@@ -54,6 +54,8 @@ fork_process:
     expect -10
     st.w $zero, $s3, 8
     st.w $zero, $sp, 128
+    li.d $t0, 0x4000000000000000
+    movgr2fr.d $f30, $t0
     li.d $a0, 0x1700011
     li.d $a1, 0
     addi.d $a2, $sp, 128
@@ -90,6 +92,9 @@ wait_child_tid:
     expect -11
     b wait_child_tid
 child_tid_cleared:
+    movfr2gr.d $t0, $f30
+    li.d $t1, 0x4000000000000000
+    bne $t0, $t1, child_failure
     move $a0, $s5
     li.d $a1, 1
     li.d $a2, 0
@@ -196,6 +201,10 @@ child_stack_child:
     li.d $a0, 42
     invoke 94
 busy_child:
+    movfr2gr.d $t0, $f30
+    li.d $t1, 0x4000000000000000
+    bne $t0, $t1, child_failure
+    movgr2fr.d $f30, $zero
     invoke 172
     ld.w $t0, $sp, 132
     bne $a0, $t0, child_failure

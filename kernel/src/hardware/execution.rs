@@ -27,6 +27,7 @@ pub struct FloatingState {
     pub control: usize,
     pub conditions: [u8; 8],
     pub dirty: bool,
+    pub used: bool,
 }
 
 impl FloatingState {
@@ -36,6 +37,7 @@ impl FloatingState {
             control: 0,
             conditions: [0; 8],
             dirty: false,
+            used: false,
         }
     }
 }
@@ -169,6 +171,11 @@ impl Context {
         execution().read_registers(&self.storage, group, output)
     }
 
+    pub fn active_register_groups(&self) -> Result<u64, ExecutionError> {
+        check_interrupts()?;
+        execution().active_register_groups(&self.storage)
+    }
+
     pub fn set_registers(
         &self,
         groups: &[RegisterWrite<'_>],
@@ -252,6 +259,8 @@ pub trait Execution: Sync {
     fn context_layout(&self) -> Layout;
     fn register_groups(&self) -> &'static [u64];
     fn register_size(&self, group: u64) -> Result<usize, ExecutionError>;
+    /// Returns initialized register group bits that a user context copy must preserve.
+    fn active_register_groups(&self, storage: &ContextStorage) -> Result<u64, ExecutionError>;
     fn user_entry(&self, storage: &ContextStorage) -> Result<UserEntry, ExecutionError>;
     fn read_registers(
         &self,

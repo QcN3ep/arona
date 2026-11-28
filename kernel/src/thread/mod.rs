@@ -141,13 +141,11 @@ impl Thread {
         self.0.id
     }
 
-    pub fn cpu_time_ns(&self) -> Result<u64, ThreadError> {
+    pub fn snapshot(&self) -> abi::thread::Snapshot {
         let _interrupts = InterruptGuard::new();
-        let (cpu_ns, dispatched_ns) = {
-            let data = self.0.data.lock();
-            (data.cpu_ns, data.dispatched_ns)
-        };
-        let current = dispatched_ns
+        let data = self.0.data.lock();
+        let current = data
+            .dispatched_ns
             .and_then(|start| {
                 hardware::timer()
                     .now_ns()
@@ -155,7 +153,15 @@ impl Thread {
                     .map(|now| now.saturating_sub(start))
             })
             .unwrap_or(0);
-        Ok(cpu_ns.saturating_add(current))
+        let (lifecycle, status) = match data.state {
+            ThreadState::Dead(status) => (abi::thread::Lifecycle::Exited, status as u64),
+            _ => (abi::thread::Lifecycle::Live, 0),
+        };
+        abi::thread::Snapshot {
+            lifecycle,
+            status,
+            cpu_ns: data.cpu_ns.saturating_add(current),
+        }
     }
 
     pub fn new(entry: ThreadEntry, argument: usize) -> Result<Self, ThreadError> {

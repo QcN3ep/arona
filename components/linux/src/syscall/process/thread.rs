@@ -98,6 +98,7 @@ pub(super) fn clone(
         held: None,
         vfork: None,
         interrupt_requested: false,
+        exited: false,
     });
     process.refresh_record();
     Ok(tid)
@@ -159,12 +160,22 @@ fn start(
             return Err(EFAULT);
         }
     }
-    match process.address_space.spawn_thread(
-        entry,
-        state,
-        process.threads[index].scheduling_weight(),
-        Rights::WAIT | Rights::READ | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
-    ) {
+    let spawned = process
+        .address_space
+        .spawn_thread(
+            entry,
+            state,
+            process.threads[index].scheduling_weight(),
+            Rights::WAIT | Rights::READ | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
+        )
+        .and_then(|(native, id)| {
+            if let Err(error) = process.namespace.watch_thread(id, &native) {
+                let _ = native.terminate(0);
+                return Err(error);
+            }
+            Ok((native, id))
+        });
+    match spawned {
         Ok(thread) => Ok(thread),
         Err(error) => {
             for (address, previous) in writes {

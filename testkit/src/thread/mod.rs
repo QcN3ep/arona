@@ -67,6 +67,28 @@ pub fn run<P: crate::Platform>() {
     assert!(thread::current().is_none());
     for stack in &STACKS {
         let guard = stack.load(Ordering::Relaxed);
+        assert!(
+            manager
+                .kernel_address_space()
+                .query(guard)
+                .unwrap()
+                .unwrap()
+                .mapping
+                .is_none()
+        );
+        assert!(
+            manager
+                .kernel_address_space()
+                .query(guard + PAGE_SIZE)
+                .unwrap()
+                .unwrap()
+                .mapping
+                .is_some()
+        );
+    }
+    manager.reclaim_heap();
+    for stack in &STACKS {
+        let guard = stack.load(Ordering::Relaxed);
         for address in (guard..guard + 5 * PAGE_SIZE).step_by(PAGE_SIZE) {
             assert_eq!(manager.kernel_address_space().query(address), Ok(None));
         }
