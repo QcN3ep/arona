@@ -4,36 +4,35 @@
 
 use crate::{Case, CaseKind, perf::Perf};
 use core::fmt::{self, Write};
-use runtime::{Channel, DeviceSet, Handle, Rights, device::Mmio, ipc::WaitMode};
+use runtime::{
+    Channel, Device, DeviceSet, FrameAllocation, Handle, Rights, device::Mmio, ipc::WaitMode,
+};
 
 static DEVICES: spin::Once<Handle<DeviceSet>> = spin::Once::new();
+static ARCHIVE: spin::Mutex<Option<(Handle<FrameAllocation>, usize)>> = spin::Mutex::new(None);
 
 pub fn devices() -> &'static Handle<DeviceSet> {
     DEVICES.get().expect("test runner has not started")
+}
+
+/// Initial archive capability and its unpadded byte length.
+pub fn take_archive() -> (Handle<FrameAllocation>, usize) {
+    ARCHIVE
+        .lock()
+        .take()
+        .expect("initial archive already taken")
 }
 
 pub fn run(cases: &[&Case], bootstrap: Handle<Channel>) {
     let devices = DEVICES.call_once(|| {
         let mut startup = bootstrap.receive(WaitMode::Forever).unwrap();
         assert_eq!(startup.tag, 0);
-        startup.take_handle(1).unwrap().downcast().unwrap()
+        let length = startup.words()[0] as usize;
+        let frames = startup.take_handle(0).unwrap().downcast().unwrap();
+        *ARCHIVE.lock() = Some((frames, length));
+        startup.take_handle(0).unwrap().downcast().unwrap()
     });
-    let mut cursor = 0;
-    let id = loop {
-        let id = devices.next(cursor).unwrap().expect("no boot console");
-        if devices
-            .property(id, "console", "selected", &mut [0; 1])
-            .unwrap()
-            .is_some()
-        {
-            break id;
-        }
-        cursor = id;
-    };
-    let group = devices.describe(id).unwrap().group.unwrap();
-    let device = devices
-        .claim_group(group, Rights::READ | Rights::MAP)
-        .unwrap();
+    let (device, id) = console_device(devices);
     let mut console = Console(device.map_mmio(id, 0).unwrap());
     for case in cases {
         let kind = match case.kind {
@@ -69,10 +68,34 @@ pub fn run(cases: &[&Case], bootstrap: Handle<Channel>) {
         unreachable!()
     };
     writeln!(console, "KTEST RUN {name}").unwrap();
+    drop(console);
+    drop(device);
     let mut perf = Perf::new(iterations, start, end);
     run(&mut perf);
     perf.finish();
+    let (device, id) = console_device(devices);
+    let mut console = Console(device.map_mmio(id, 0).unwrap());
     writeln!(console, "KPERF UNITS {iterations}\nKTEST PASS {name}").unwrap();
+}
+
+fn console_device(devices: &Handle<DeviceSet>) -> (Handle<Device>, u32) {
+    let mut cursor = 0;
+    let id = loop {
+        let id = devices.next(cursor).unwrap().expect("no boot console");
+        if devices
+            .property(id, "console", "selected", &mut [0; 1])
+            .unwrap()
+            .is_some()
+        {
+            break id;
+        }
+        cursor = id;
+    };
+    let group = devices.describe(id).unwrap().group.unwrap();
+    let device = devices
+        .claim_group(group, Rights::READ | Rights::MAP)
+        .unwrap();
+    (device, id)
 }
 
 #[inline(never)]

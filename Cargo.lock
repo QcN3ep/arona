@@ -76,6 +76,7 @@ dependencies = [
  "arona-fs",
  "arona-net",
  "arona-runtime",
+ "arona-testkit-core",
 ]
 
 [[package]]

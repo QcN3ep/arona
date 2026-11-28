@@ -94,9 +94,10 @@ impl Options {
                         Some("system") => "system",
                         Some("runtime") => "runtime",
                         Some("fs") => "fs",
+                        Some("linux") => "linux",
                         _ => {
                             return Err(
-                                "--case supports kperf, runtime, fs, calibration, or system"
+                                "--case supports kperf, runtime, fs, linux, calibration, or system"
                                     .to_owned(),
                             );
                         }
@@ -151,7 +152,8 @@ impl Options {
                 "system input options require --case system without --artifacts".to_owned(),
             );
         }
-        if (!matches!(options.case, "kperf" | "runtime" | "fs") || options.artifacts.is_some())
+        if (!matches!(options.case, "kperf" | "runtime" | "fs" | "linux")
+            || options.artifacts.is_some())
             && (options.list || !options.filter.is_empty() || options.iterations.is_some())
         {
             return Err("--list, --filter, and --iterations require fresh kperf cases".to_owned());
@@ -178,7 +180,7 @@ pub(super) fn run(mut arguments: impl Iterator<Item = OsString>) -> Result<(), S
     }
     let options = Options::parse(arguments)?;
     let root = workspace_root()?;
-    if matches!(options.case, "kperf" | "runtime" | "fs") && options.artifacts.is_none() {
+    if matches!(options.case, "kperf" | "runtime" | "fs" | "linux") && options.artifacts.is_none() {
         return cases::run(options, &root);
     }
     execute_run(&options, &root)

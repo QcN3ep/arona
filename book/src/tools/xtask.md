@@ -272,3 +272,13 @@ Profile comparisons also show direct and inline function changes, source lines, 
 Functions match image, demangled name without the Rust symbol hash, and definition location when available. Source lines match exact recorded locations.
 Unmatched groups appear as added or removed. Absolute PCs are not matched across builds.
 The Markdown report shows the 20 largest changes in each grouping. JSON retains every group, and `diff.log` retains full tool diagnostics.
+
+### Linux service performance cases
+
+`cargo xtask perf run riscv64 --case linux --release` runs registered cases through
+separate Linux, filesystem and device service Tasks. Each iteration launches a
+program that performs 256 operations with an active interval timer. The interval
+includes program loading, timer setup, the calls and program teardown; service
+startup occurs before measurement. The cases cover parent identity queries and
+one-byte accesses to the zero and null devices. Use the same case and iteration
+count when comparing instruction counts.

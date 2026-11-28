@@ -307,7 +307,7 @@ fn shm_guest(options: &BuildOptions, root: &Path, target: &Path) -> Result<Vec<u
     )
 }
 
-fn compile_guest(
+pub(super) fn compile_guest(
     options: &BuildOptions,
     root: &Path,
     target: &Path,
