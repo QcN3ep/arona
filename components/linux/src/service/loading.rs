@@ -15,6 +15,7 @@ use runtime::{
 };
 
 pub(super) struct Loading<'a> {
+    pub id: u64,
     pub reply: Handle<Reply>,
     arguments: Arguments,
     terminal: Rc<Terminal>,
@@ -80,6 +81,7 @@ impl<'a> Loading<'a> {
         })();
         match decoded {
             Ok((arguments, terminal, stage, mount)) => Ok(Self {
+                id: 0,
                 reply,
                 arguments,
                 terminal,

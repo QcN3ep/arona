@@ -39,6 +39,7 @@ pub(super) fn dispatch<'a>(
         | abi::NANOSLEEP
         | abi::CLOCK_NANOSLEEP => clock::dispatch(process, services, number, args),
         abi::GETITIMER | abi::SETITIMER => {
+            process.waits_dirty |= number == abi::SETITIMER;
             Outcome::Complete(timer::dispatch(process, number, args))
         }
         abi::GETRANDOM => random::start(process, services, args),

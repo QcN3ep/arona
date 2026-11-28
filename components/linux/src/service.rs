@@ -2,6 +2,7 @@
 
 //! Startup and asynchronous event handling for the Linux service.
 
+mod events;
 mod load;
 mod loading;
 
@@ -14,7 +15,7 @@ use core::cell::RefCell;
 use fs::ReadAt;
 use runtime::{
     Channel, Handle, Port, Reply, Rights, Task, TrapPort,
-    ipc::{self, Message, PEER_CLOSED, PortPacket, READABLE, ReceivedMessage, WaitItem, WaitMode},
+    ipc::{Message, PEER_CLOSED, PortPacket, READABLE, ReceivedMessage, WaitItem, WaitMode},
     trap::Trap,
 };
 
@@ -29,11 +30,13 @@ use crate::{
     },
     protocol,
 };
+use events::{Events, Owner};
 use loading::Loading;
 
 const KEY_CONTROL: u64 = 1;
 const KEY_TRAP: u64 = 2;
 const KEY_SAMPLER: u64 = 3;
+const KEY_DEADLINE: u64 = 4;
 const SLICE_NS: u64 = 5_000_000;
 
 pub const REQUIRED_RIGHTS: Rights = runtime::process::REQUIRED_RIGHTS
@@ -49,12 +52,20 @@ struct Running<'a> {
     reply: Option<Handle<Reply>>,
 }
 
-#[derive(Default)]
 struct Guests<'a> {
     loading: Vec<Loading<'a>>,
     running: BTreeMap<usize, Running<'a>>,
-    terminals: Vec<Weak<Terminal>>,
-    external_pids: BTreeSet<usize>,
+    terminals: BTreeMap<u64, Weak<Terminal>>,
+    terminal_ready: BTreeSet<u64>,
+    loading_ready: BTreeSet<u64>,
+    next_loading: u64,
+    events: Events,
+    deadlines: BTreeMap<usize, u64>,
+    deadline: Handle<runtime::Timer>,
+    _deadline_event: Handle<runtime::Event>,
+    armed_deadline: Option<u64>,
+    control_ready: bool,
+    sampler_ready: bool,
     broad_pids: BTreeSet<usize>,
 }
 
@@ -62,7 +73,7 @@ struct LoopContext<'a, 'b> {
     task: &'a Handle<Task>,
     control: &'b Handle<Channel>,
     trap_port: &'b Rc<Handle<TrapPort>>,
-    event_port: &'b Handle<Port>,
+    event_port: &'b Rc<Handle<Port>>,
     files: &'b fs::Client<'a>,
     machine: Machine,
     services: &'b Services<'a>,
@@ -106,7 +117,7 @@ pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
         task,
         control: &control,
         trap_port: &trap_port,
-        event_port: event_port.as_ref(),
+        event_port: &event_port,
         files: &files,
         machine,
         services: &services,
@@ -116,7 +127,7 @@ pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
 }
 
 fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> Result<(), Error> {
-    let mut guests = Guests::default();
+    let mut guests = Guests::new(ctx)?;
     let mut next_trap: Option<Trap> = None;
     let mut trap_count: u32 = 0;
     let mut slice_deadline = next_slice()?;
@@ -129,18 +140,21 @@ fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> 
                 continue;
             }
         }
-        if let Some(sampler) = sampler {
+        drain_port(ctx.event_port, &mut guests, ctx.shared)?;
+        if core::mem::take(&mut guests.sampler_ready)
+            && let Some(sampler) = sampler
+        {
             sampler.poll(ctx.services.system.as_ref().unwrap(), &ctx.services.loads)?;
         }
-        drain_port(ctx.event_port, &mut guests, ctx.shared)?;
-        let mut progress = poll_terminals(&mut guests.terminals, &ctx.shared.namespace);
+        let mut progress = poll_terminals(&mut guests, ctx.shared)?;
         progress |= poll_loading(&mut guests, ctx)?;
-        progress |= poll_external(&mut guests, ctx)?;
         progress |= guests.drain_woken(ctx.shared, ctx.files, ctx.services, true)?;
-        match drain_control(ctx.control, ctx.task, ctx.files, &mut guests.loading)? {
-            ControlOutcome::Closed => return Ok(()),
-            ControlOutcome::Progress => progress = true,
-            ControlOutcome::Idle => {}
+        if core::mem::take(&mut guests.control_ready) {
+            match drain_control(ctx.control, ctx.task, ctx.files, &mut guests)? {
+                ControlOutcome::Closed => return Ok(()),
+                ControlOutcome::Progress => progress = true,
+                ControlOutcome::Idle => {}
+            }
         }
         match ctx.trap_port.receive(WaitMode::Poll) {
             Ok(trap) => {
@@ -151,6 +165,7 @@ fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> 
             Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
             Err(error) => return Err(error.into()),
         }
+        guests.arm_deadline()?;
         if !progress {
             wait_events(ctx.event_port, &mut guests, ctx.shared)?;
             slice_deadline = next_slice()?;
@@ -275,7 +290,7 @@ fn drain_control<'a>(
     control: &Handle<Channel>,
     task: &Handle<Task>,
     files: &fs::Client<'a>,
-    loading: &mut Vec<Loading<'a>>,
+    guests: &mut Guests<'a>,
 ) -> Result<ControlOutcome, Error> {
     let mut progress = false;
     loop {
@@ -283,7 +298,13 @@ fn drain_control<'a>(
             Ok(mut request) => {
                 if let Some(reply) = request.take_reply() {
                     match Loading::new(task, files, request, reply) {
-                        Ok(request) => loading.push(request),
+                        Ok(mut request) => {
+                            let id = guests.next_loading;
+                            guests.next_loading = id.checked_add(1).ok_or(Error::NoMemory)?;
+                            request.id = id;
+                            guests.loading_ready.insert(id);
+                            guests.loading.push(request);
+                        }
                         Err((error, reply)) => reply_error(reply, error)?,
                     }
                 }
@@ -325,29 +346,58 @@ fn record_packets(packets: &[PortPacket], guests: &mut Guests<'_>, shared: &Shar
                 running.process.has_exited_threads = true;
                 shared.namespace.wake(pid);
             }
+        } else {
+            match packet.key {
+                KEY_CONTROL => guests.control_ready = true,
+                KEY_SAMPLER => guests.sampler_ready = true,
+                KEY_DEADLINE => guests.expire_deadlines(shared),
+                _ => match guests.events.ready(packet.key) {
+                    Some(Owner::Process(pid)) => shared.namespace.wake(pid),
+                    Some(Owner::Loading(id)) => {
+                        guests.loading_ready.insert(id);
+                    }
+                    Some(Owner::Terminal(id)) => {
+                        guests.terminal_ready.insert(id);
+                    }
+                    None => {}
+                },
+            }
         }
     }
 }
 
-fn poll_terminals(terminals: &mut Vec<Weak<Terminal>>, namespace: &PidNamespace) -> bool {
-    let mut progress = namespace.poll_terminals();
-    terminals.retain(|weak| {
-        let Some(terminal) = weak.upgrade() else {
-            return false;
+fn poll_terminals(guests: &mut Guests<'_>, shared: &Shared) -> Result<bool, Error> {
+    let mut progress = shared.namespace.poll_terminals();
+    while let Some(id) = guests.terminal_ready.pop_first() {
+        let Some(terminal) = guests.terminals.get(&id).and_then(Weak::upgrade) else {
+            guests.terminals.remove(&id);
+            guests.events.remove(Owner::Terminal(id))?;
+            continue;
         };
         progress |= terminal.poll();
         if terminal.failed() {
-            progress |= namespace.hangup_terminal(&terminal);
+            progress |= shared.namespace.hangup_terminal(&terminal);
         }
         while let Some(number) = terminal.take_signal() {
             if let Some((session, group)) = terminal.control() {
-                namespace.signal_group(session, group, number);
+                shared.namespace.signal_group(session, group, number);
             }
             progress = true;
         }
-        true
-    });
-    progress
+        let input = terminal.input();
+        let mut items = Vec::new();
+        if let Some(input) = input.as_ref() {
+            items.push(WaitItem::new(input.call(), READABLE));
+            if let Some(call) = input.echo_call() {
+                items.push(WaitItem::new(call, READABLE));
+            }
+        }
+        if let Some(event) = terminal.change_event() {
+            items.push(WaitItem::new(event, 1));
+        }
+        guests.events.sync(Owner::Terminal(id), &items)?;
+    }
+    Ok(progress)
 }
 
 fn handle_trap<'a>(
@@ -367,12 +417,12 @@ fn handle_trap<'a>(
         running.process.allow_deferred_resume = false;
         result?;
     }
-    guests.adopt_children(pid);
-    guests.sync_pid(pid);
+    guests.adopt_children(pid)?;
+    guests.sync_pid(pid)?;
     if !ctx.shared.namespace.ptys_empty() {
         ctx.shared.namespace.poll_terminals();
     }
-    guests.drain_woken(ctx.shared, ctx.files, ctx.services, true)?;
+    guests.drain_woken(ctx.shared, ctx.files, ctx.services, false)?;
     guests.finish_if_exited(pid)?;
     let Some(mut context) = guests
         .running
@@ -394,7 +444,7 @@ fn handle_trap<'a>(
         }
         return Ok(None);
     }
-    if can_resume_wait && guests.loading.is_empty() && guests.external_pids.is_empty() {
+    if can_resume_wait {
         return match context.resume_and_wait(WaitMode::Until(slice_deadline)) {
             Ok(next) => Ok(Some(next)),
             Err(runtime::Error::Kernel(
@@ -427,8 +477,10 @@ fn handle_trap<'a>(
 
 fn poll_loading<'a>(guests: &mut Guests<'a>, ctx: &LoopContext<'a, '_>) -> Result<bool, Error> {
     let mut progress = false;
-    let mut index = 0;
-    while index < guests.loading.len() {
+    while let Some(id) = guests.loading_ready.pop_first() {
+        let Some(index) = guests.loading.iter().position(|request| request.id == id) else {
+            continue;
+        };
         match guests.loading[index].poll(
             ctx.task,
             ctx.trap_port,
@@ -438,83 +490,128 @@ fn poll_loading<'a>(guests: &mut Guests<'a>, ctx: &LoopContext<'a, '_>) -> Resul
             ctx.shared,
         ) {
             Ok(Some(process)) => {
+                guests.events.remove(Owner::Loading(id))?;
                 let pending = guests.loading.swap_remove(index);
                 guests.insert(Running {
                     process,
                     reply: Some(pending.reply),
-                });
+                })?;
+                progress = true;
             }
             Ok(None) => {
-                index += 1;
-                continue;
+                let mut items = Vec::new();
+                guests.loading[index].waits(&mut items);
+                guests.events.sync(Owner::Loading(id), &items)?;
+                if items.is_empty() {
+                    guests.loading_ready.insert(id);
+                    return Ok(true);
+                }
             }
             Err(error) => {
+                guests.events.remove(Owner::Loading(id))?;
                 reply_error(guests.loading.swap_remove(index).reply, error)?;
+                progress = true;
             }
         }
-        progress = true;
-    }
-    Ok(progress)
-}
-
-fn poll_external<'a>(guests: &mut Guests<'a>, ctx: &LoopContext<'a, '_>) -> Result<bool, Error> {
-    if guests.external_pids.is_empty() {
-        return Ok(false);
-    }
-    let pids: Vec<usize> = guests.external_pids.iter().copied().collect();
-    let mut progress = false;
-    for pid in pids {
-        progress |= guests.poll_pid(pid, ctx.files, ctx.services)?;
     }
     Ok(progress)
 }
 
 impl<'a> Guests<'a> {
-    fn insert(&mut self, running: Running<'a>) {
-        let pid = running.process.pid;
-        let terminal = &running.process.terminal;
-        if !self
-            .terminals
-            .iter()
-            .any(|existing| existing.as_ptr() == Rc::as_ptr(terminal))
-        {
-            self.terminals.push(Rc::downgrade(terminal));
-        }
-        self.sync_flags(pid, &running.process);
-        self.running.insert(pid, running);
+    fn new(ctx: &LoopContext<'a, '_>) -> Result<Self, Error> {
+        let event = ctx.task.event(Rights::WAIT | Rights::SIGNAL)?;
+        let deadline = ctx.task.timer(&event, 1, Rights::WRITE)?;
+        ctx.event_port.bind(&event, KEY_DEADLINE, 1, false)?;
+        Ok(Self {
+            loading: Vec::new(),
+            running: BTreeMap::new(),
+            terminals: BTreeMap::new(),
+            terminal_ready: BTreeSet::new(),
+            loading_ready: BTreeSet::new(),
+            next_loading: 1,
+            events: Events::new(Rc::clone(ctx.event_port)),
+            deadlines: BTreeMap::new(),
+            deadline,
+            _deadline_event: event,
+            armed_deadline: None,
+            control_ready: true,
+            sampler_ready: false,
+            broad_pids: BTreeSet::new(),
+        })
     }
 
-    fn sync_pid(&mut self, pid: usize) {
-        if let Some(running) = self.running.get(&pid) {
-            let (external, broad) = running.process.wait_flags();
-            if external {
-                self.external_pids.insert(pid);
-            } else {
-                self.external_pids.remove(&pid);
+    fn insert(&mut self, running: Running<'a>) -> Result<(), Error> {
+        let pid = running.process.pid;
+        let terminal = &running.process.terminal;
+        let id = Rc::as_ptr(terminal) as usize as u64;
+        if self
+            .terminals
+            .get(&id)
+            .is_none_or(|weak| weak.strong_count() == 0)
+        {
+            self.events.remove(Owner::Terminal(id))?;
+            self.terminals.insert(id, Rc::downgrade(terminal));
+            self.terminal_ready.insert(id);
+        }
+        self.running.insert(pid, running);
+        self.sync_pid(pid)
+    }
+
+    fn sync_pid(&mut self, pid: usize) -> Result<(), Error> {
+        if let Some(running) = self.running.get_mut(&pid) {
+            if !core::mem::take(&mut running.process.waits_dirty) {
+                return Ok(());
             }
-            if broad {
+            if running.process.needs_broad_poll() {
                 self.broad_pids.insert(pid);
             } else {
                 self.broad_pids.remove(&pid);
             }
+            let mut items = Vec::new();
+            running.process.waits(&mut items);
+            self.events.sync(Owner::Process(pid), &items)?;
+            match running.process.deadline() {
+                Some(deadline) => {
+                    let deadline = self
+                        .deadlines
+                        .get(&pid)
+                        .map_or(deadline, |old| (*old).min(deadline));
+                    self.deadlines.insert(pid, deadline);
+                }
+                None => {
+                    self.deadlines.remove(&pid);
+                }
+            }
         }
+        Ok(())
     }
 
-    fn sync_flags(&mut self, pid: usize, process: &Process<'a>) {
-        let (external, broad) = process.wait_flags();
-        if external {
-            self.external_pids.insert(pid);
-        } else {
-            self.external_pids.remove(&pid);
+    fn arm_deadline(&mut self) -> Result<(), Error> {
+        let deadline = self.deadlines.values().copied().min();
+        if deadline != self.armed_deadline {
+            match deadline {
+                Some(deadline) => self.deadline.arm(deadline)?,
+                None => self.deadline.cancel()?,
+            }
+            self.armed_deadline = deadline;
         }
-        if broad {
-            self.broad_pids.insert(pid);
-        } else {
-            self.broad_pids.remove(&pid);
-        }
+        Ok(())
     }
 
-    fn adopt_children(&mut self, pid: usize) {
+    fn expire_deadlines(&mut self, shared: &Shared) {
+        self.armed_deadline = None;
+        let now = runtime::thread::now_ns().unwrap_or(u64::MAX);
+        self.deadlines.retain(|pid, deadline| {
+            if *deadline <= now {
+                shared.namespace.wake(*pid);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn adopt_children(&mut self, pid: usize) -> Result<(), Error> {
         let children = self
             .running
             .get_mut(&pid)
@@ -524,8 +621,9 @@ impl<'a> Guests<'a> {
             self.insert(Running {
                 process,
                 reply: None,
-            });
+            })?;
         }
+        Ok(())
     }
 
     fn finish_if_exited(&mut self, pid: usize) -> Result<bool, Error> {
@@ -536,7 +634,8 @@ impl<'a> Guests<'a> {
         {
             return Ok(false);
         }
-        self.external_pids.remove(&pid);
+        self.deadlines.remove(&pid);
+        self.events.remove(Owner::Process(pid))?;
         self.broad_pids.remove(&pid);
         let finished = self.running.remove(&pid).unwrap();
         let status = finished.process.status();
@@ -545,10 +644,25 @@ impl<'a> Guests<'a> {
             .namespace
             .exit(pid, status, finished.process.cpu_ns);
         drop(finished.process);
+        self.reclaim_terminals()?;
         if let Some(reply) = finished.reply {
             let _ = reply.send(&mut Message::new(0, &[status.encode() as u64])?);
         }
         Ok(true)
+    }
+
+    fn reclaim_terminals(&mut self) -> Result<(), Error> {
+        let dead: Vec<_> = self
+            .terminals
+            .iter()
+            .filter_map(|(&id, terminal)| (terminal.strong_count() == 0).then_some(id))
+            .collect();
+        for id in dead {
+            self.terminals.remove(&id);
+            self.terminal_ready.remove(&id);
+            self.events.remove(Owner::Terminal(id))?;
+        }
+        Ok(())
     }
 
     fn poll_pid(
@@ -558,7 +672,8 @@ impl<'a> Guests<'a> {
         services: &Services<'a>,
     ) -> Result<bool, Error> {
         let Some(running) = self.running.get_mut(&pid) else {
-            self.external_pids.remove(&pid);
+            self.deadlines.remove(&pid);
+            self.events.remove(Owner::Process(pid))?;
             self.broad_pids.remove(&pid);
             return Ok(false);
         };
@@ -566,8 +681,8 @@ impl<'a> Guests<'a> {
         if !running.process.children.is_empty() {
             progress = true;
         }
-        self.adopt_children(pid);
-        self.sync_pid(pid);
+        self.adopt_children(pid)?;
+        self.sync_pid(pid)?;
         progress |= self.finish_if_exited(pid)?;
         Ok(progress)
     }
@@ -606,52 +721,10 @@ fn wait_events(
     guests: &mut Guests<'_>,
     shared: &Shared,
 ) -> Result<(), Error> {
-    let live_terminals: Vec<Rc<Terminal>> =
-        guests.terminals.iter().filter_map(Weak::upgrade).collect();
-    let inputs: Vec<_> = live_terminals
-        .iter()
-        .filter_map(|terminal| terminal.input())
-        .collect();
-    let mut items = alloc::vec![WaitItem::new(event_port, READABLE)];
-    for input in &inputs {
-        items.push(WaitItem::new(input.call(), READABLE));
-        if let Some(call) = input.echo_call() {
-            items.push(WaitItem::new(call, READABLE));
-        }
-    }
-    for terminal in &live_terminals {
-        if let Some(event) = terminal.resume_event() {
-            items.push(WaitItem::new(event, 1));
-        }
-    }
-    for pending in &guests.loading {
-        pending.waits(&mut items);
-    }
-    let mut deadline: Option<u64> = None;
-    for &pid in &guests.external_pids {
-        if let Some(guest) = guests.running.get(&pid) {
-            guest.process.waits(&mut items);
-            if let Some(next) = guest.process.deadline() {
-                deadline = Some(deadline.map_or(next, |current| current.min(next)));
-            }
-        }
-    }
-    let mode = deadline.map_or(WaitMode::Forever, WaitMode::Until);
-    if items.len() == 1 {
-        let mut packets = [PortPacket { key: 0, signals: 0 }; 16];
-        return match event_port.wait(&mut packets, mode) {
-            Ok(count) => {
-                record_packets(&packets[..count], guests, shared);
-                Ok(())
-            }
-            Err(runtime::Error::Kernel(runtime::KernelError::TimedOut)) => Ok(()),
-            Err(error) => Err(error.into()),
-        };
-    }
-    match ipc::wait_many(&items, mode) {
-        Ok(_) | Err(runtime::Error::Kernel(runtime::KernelError::TimedOut)) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    let mut packets = [PortPacket { key: 0, signals: 0 }; 16];
+    let count = event_port.wait(&mut packets, WaitMode::Forever)?;
+    record_packets(&packets[..count], guests, shared);
+    Ok(())
 }
 
 fn native_resources(mut message: ReceivedMessage) -> Result<Services<'static>, Error> {

@@ -130,10 +130,6 @@ fn wait_deadline(
 }
 
 impl Pending {
-    pub fn has_deadline(&self) -> bool {
-        self.deadline.deadline().is_some()
-    }
-
     pub fn restart_info(&self) -> Option<(u64, bool)> {
         self.realtime
             .map(|deadline| (deadline, true))

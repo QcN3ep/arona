@@ -39,7 +39,11 @@ For example, when the Shell waits for a line of terminal input, the delivered `T
 After a character arrives on the UART, the service continues this read, writes the data and return value back to the program, and then resumes execution.
 Files, child processes, futexes, and timed waits are also saved as pending operations.
 The main loop continues to handle control requests, Traps from other programs, and suspended operations.
-When there is no progress, the relevant Calls, events, thread exits, and ports are added to a multi-object wait.
+Calls, timer events, terminal input, native thread exits, control requests, and the TrapPort report readiness through one Port.
+Subscriptions remain installed until their owner's wait sources change; one-shot subscriptions are rearmed after processing their notification.
+Completed calls use `resume_and_wait` to resume the guest and receive its next trap, including while another process has an active timer or asynchronous request.
+The service returns to external event handling after at most 256 traps or a five-millisecond slice, and polls local dependency changes at these boundaries.
+When there is no progress, it waits on the Port; memory-operation deadlines and finite CPU limits share a native deadline timer.
 
 | Implementation group | Corresponding content |
 |---|---|

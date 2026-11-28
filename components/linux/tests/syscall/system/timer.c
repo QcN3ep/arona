@@ -138,7 +138,11 @@ static void wait_cpu(volatile unsigned *count, unsigned target) {
 
 static void wait_child(long child) {
     int status = -1;
-    CHECK(SC(260, child, P(&status), 0, 0) == child);
+    long result;
+    do {
+        result = SC(260, child, P(&status), 0, 0);
+    } while (result == -4);
+    CHECK(result == child);
     CHECK(status == 42 << 8);
 }
 
@@ -190,6 +194,26 @@ void timer_selftest(void) {
     unsigned stopped = real_count;
     sleep_us(60000);
     CHECK(real_count == stopped);
+
+    // An alarm owner keeps running while another process performs short calls and waits.
+    unsigned before_child = real_count;
+    set_timer(0, 0, 0, 0, 50000);
+    long busy_child = SC(220, 17, 0, 0, 0, 0);
+    if (busy_child == 0) {
+        long parent = SC(173);
+        for (unsigned call = 0; call < 2048; ++call) {
+            CHECK(SC(173) == parent);
+        }
+        sleep_us(10000);
+        SC(94, 42);
+        for (;;) {
+        }
+    }
+    CHECK(busy_child > 0);
+    wait_child(busy_child);
+    wait_real(before_child + 1);
+    get_timer(0, &timer);
+    CHECK(zero(&timer.value));
 
     set_timer(1, 0, 0, 0, 100000);
     sleep_us(150000);

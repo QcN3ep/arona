@@ -78,6 +78,10 @@ fn getppid_alarm_256(perf: &mut Perf) {
     measure(perf, b"getppid");
 }
 #[kperf]
+fn getppid_alarm_4096(perf: &mut Perf) {
+    measure(perf, b"Getppid");
+}
+#[kperf]
 fn zero_read_alarm_256(perf: &mut Perf) {
     measure(perf, b"read");
 }

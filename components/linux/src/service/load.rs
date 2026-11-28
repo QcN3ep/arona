@@ -66,14 +66,6 @@ impl Sampler {
         }
         self.previous = sample;
         self.deadline = sample.sample_ns.saturating_add(INTERVAL);
-        // The event may already have been consumed by the service wait.
-        match runtime::ipc::wait_many(
-            &[runtime::ipc::WaitItem::new(&self.event, 1)],
-            runtime::ipc::WaitMode::Poll,
-        ) {
-            Ok(_) | Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
-            Err(error) => return Err(error.into()),
-        }
         self.timer.arm(self.deadline)?;
         Ok(())
     }

@@ -53,6 +53,7 @@ fn change(process: &mut Process<'_>, arguments: [usize; 6]) -> SyscallResult {
     }
     if let Some(value) = requested {
         process.limits.set(resource, value);
+        process.waits_dirty = true;
         if resource == limits::NOFILE {
             process.files.set_maximum(process.limits.file_descriptors());
         }

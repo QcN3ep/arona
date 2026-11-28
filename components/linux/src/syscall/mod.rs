@@ -68,20 +68,6 @@ enum Operation<'a> {
 }
 
 impl<'a> Operation<'a> {
-    fn has_external(&self) -> bool {
-        match self {
-            Self::WaitChild(_) => false,
-            Self::Futex(operation) => operation.has_deadline(),
-            Self::File(operation) => operation.has_external(),
-            Self::Exec(_)
-            | Self::Signal(_)
-            | Self::Socket(_)
-            | Self::Memory(_)
-            | Self::System(_)
-            | Self::Mqueue(_) => true,
-        }
-    }
-
     fn needs_broad_poll(&self) -> bool {
         match self {
             Self::File(operation) => operation.needs_broad_poll(),
@@ -246,11 +232,13 @@ pub(crate) fn dispatch<'a>(
             }
         }
         Outcome::Pending(operation) => {
+            process.waits_dirty = true;
             process.threads[index].pending = Some(Pending { context, operation });
             let _ = poll(process, index, files, services)?;
             Ok(())
         }
         Outcome::Vfork { wait } => {
+            process.waits_dirty = true;
             // The parent thread resumes only after the child execs or exits.
             process.threads[index].vfork = Some(wait);
             process.threads[index].held = Some(context);
@@ -316,10 +304,6 @@ pub(crate) fn poll<'a>(
 }
 
 impl Pending<'_> {
-    pub fn has_external(&self) -> bool {
-        self.operation.has_external()
-    }
-
     pub fn needs_broad_poll(&self) -> bool {
         self.operation.needs_broad_poll()
     }

@@ -18,7 +18,7 @@ const PTY_CAPACITY: usize = 4096;
 pub(crate) struct Terminal {
     exclusive: Rc<Cell<bool>>,
     stopped: Rc<Cell<bool>>,
-    resume: Option<Handle<Event>>,
+    changed: Option<Handle<Event>>,
     backend: Backend,
     state: Rc<RefCell<State>>,
     control: Rc<Cell<Option<(usize, usize)>>>,
@@ -211,7 +211,7 @@ impl Terminal {
         Ok(Self {
             exclusive: Rc::default(),
             stopped: Rc::default(),
-            resume: Some(task.event(Rights::WAIT | Rights::SIGNAL)?),
+            changed: Some(task.event(Rights::WAIT | Rights::SIGNAL)?),
             backend: Backend::Console {
                 output,
                 source: input,
@@ -234,7 +234,7 @@ impl Terminal {
         Self {
             exclusive: Rc::clone(&pair.exclusive),
             stopped: Rc::clone(&pair.stopped),
-            resume: None,
+            changed: None,
             state: Rc::clone(&pair.state),
             control: Rc::clone(&pair.control),
             backend: Backend::Pty { pair, side },
@@ -556,13 +556,17 @@ impl Terminal {
     /// Resumes terminal output and wakes the service, which then re-polls stopped writers.
     pub fn start_output(&self) {
         self.stopped.set(false);
-        if let Some(resume) = &self.resume {
-            let _ = resume.signal(1);
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Some(changed) = &self.changed {
+            let _ = changed.signal(1);
         }
     }
 
-    pub fn resume_event(&self) -> Option<&Handle<Event>> {
-        self.resume.as_ref()
+    pub fn change_event(&self) -> Option<&Handle<Event>> {
+        self.changed.as_ref()
     }
 
     pub fn exclusive(&self) -> bool {
@@ -602,6 +606,7 @@ impl Terminal {
             pair.write_master(&echo);
             return Ok(());
         }
+        self.notify();
         if echo.is_empty() {
             return Ok(());
         }

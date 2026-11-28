@@ -468,6 +468,23 @@ pub struct WaitItem<'a> {
     _handle: PhantomData<&'a ()>,
 }
 impl<'a> WaitItem<'a> {
+    /// Handle identity and readiness mask used by this borrowed wait source.
+    pub fn identity(&self) -> (u64, u64) {
+        (self.raw.handle.raw(), self.raw.conditions)
+    }
+
+    /// Retains a readiness subscription to this source in `port`.
+    pub fn bind(&self, port: &Handle<Port>, key: u64, once: bool) -> Result<(), Error> {
+        let options = if once { PORT_ONCE } else { 0 };
+        // SAFETY: BIND takes the borrowed source handle and scalar values only.
+        unsafe {
+            port.borrow().invoke(
+                method::port::BIND,
+                [self.raw.handle.raw(), key, self.raw.conditions, options, 0],
+            )
+        }
+        .map(|_| ())
+    }
     pub fn new<T: Object>(handle: &'a Handle<T>, conditions: u64) -> Self {
         Self {
             raw: abi::ipc::WaitItem {

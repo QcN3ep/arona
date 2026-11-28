@@ -7,6 +7,11 @@ static long call(long n, long a, long b, long c, long d) {
     return perf_syscall(n, args);
 }
 int perf_main(const char *operation) {
+    int count = 256;
+    if (*operation == 'G') {
+        count = 4096;
+        operation = "getppid";
+    }
     if (*operation == 'x') return 42;
     const long alarm[4] = {0, 0, 1800, 0};
     if (call(103, 0, (long)alarm, 0, 0) != 0) return 1;
@@ -60,7 +65,7 @@ int perf_main(const char *operation) {
         if (fd < 0) return 2;
     }
     char byte = 0;
-    for (int i = 0; i < 256; ++i) {
+    for (int i = 0; i < count; ++i) {
         long value = *operation == 'g' ? call(173, 0, 0, 0, 0)
             : call(*operation == 'r' ? 63 : 64, fd, (long)&byte, 1, 0);
         if (value < 0 || (*operation != 'g' && value != 1)) return 3;

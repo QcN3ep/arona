@@ -115,6 +115,7 @@ pub(crate) struct Process<'a> {
     pub deferred_resume: Option<syscall::Context>,
     pub allow_deferred_resume: bool,
     pub has_exited_threads: bool,
+    pub waits_dirty: bool,
     pub files: FileTable<'a>,
     pub terminal: alloc::rc::Rc<crate::file::terminal::Terminal>,
     pub cwd: Option<alloc::rc::Rc<crate::file::OpenFileDescription<'a>>>,
@@ -257,6 +258,7 @@ impl<'a> Process<'a> {
             deferred_resume: None,
             allow_deferred_resume: false,
             has_exited_threads: false,
+            waits_dirty: true,
             files,
             terminal,
             cwd: None,
@@ -298,6 +300,12 @@ impl<'a> Process<'a> {
             return Ok(());
         }
         self.threads[index].interrupt_requested = false;
+        let before = (
+            self.resident_bytes(),
+            self.address_space.mapped(),
+            self.threads.len(),
+            self.signals.borrow().stopped,
+        );
         let result = match trap.info.kind {
             TrapInfo::SYSCALL => syscall::dispatch(self, index, trap, files, services),
             TrapInfo::INTERRUPTED => {
@@ -333,7 +341,16 @@ impl<'a> Process<'a> {
             }
         };
         result?;
-        self.refresh_record();
+        let after = (
+            self.resident_bytes(),
+            self.address_space.mapped(),
+            self.threads.len(),
+            self.signals.borrow().stopped,
+        );
+        self.waits_dirty |= before.2 != after.2 || before.3 != after.3;
+        if self.waits_dirty || before != after {
+            self.refresh_record();
+        }
         Ok(())
     }
 
@@ -342,6 +359,7 @@ impl<'a> Process<'a> {
         files: &fs::Client<'a>,
         services: &crate::Services<'a>,
     ) -> Result<bool, Error> {
+        self.waits_dirty = true;
         let mut progress = timer::poll(self)?;
         progress |= self.enforce_cpu_limit();
         let mut still_exited = false;
@@ -369,6 +387,9 @@ impl<'a> Process<'a> {
             index += 1;
         }
         self.has_exited_threads = still_exited;
+        if self.timers.needs_cpu() {
+            progress |= timer::poll(self)?;
+        }
         if self.threads.is_empty() {
             self.release_vfork();
         } else {
@@ -616,23 +637,14 @@ impl<'a> Process<'a> {
         limit.current != crate::limits::INFINITY || limit.maximum != crate::limits::INFINITY
     }
 
-    pub fn wait_flags(&self) -> (bool, bool) {
-        let stopped = self.signals.borrow().stopped;
-        let external = self.timers.is_active()
-            || self.has_finite_cpu_limit()
-            || (!stopped
-                && self
-                    .threads
-                    .iter()
-                    .any(|thread| thread.pending.as_ref().is_some_and(Pending::has_external)));
-        let broad = !stopped
+    pub fn needs_broad_poll(&self) -> bool {
+        !self.signals.borrow().stopped
             && self.threads.iter().any(|thread| {
                 thread
                     .pending
                     .as_ref()
                     .is_some_and(Pending::needs_broad_poll)
-            });
-        (external, broad)
+            })
     }
 
     pub fn waits<'b>(&'b self, items: &mut Vec<WaitItem<'b>>) {

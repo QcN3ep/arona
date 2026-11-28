@@ -151,6 +151,7 @@ fn spawn<'a>(
         deferred_resume: None,
         allow_deferred_resume: false,
         has_exited_threads: false,
+        waits_dirty: true,
         files: process.files.fork(),
         terminal: Rc::clone(&process.terminal),
         cwd: process.cwd.clone(),
