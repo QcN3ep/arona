@@ -313,38 +313,15 @@ impl<'a> Process<'a> {
             self.signals.borrow().stopped,
         );
         let result = match trap.info.kind {
-            TrapInfo::SYSCALL => syscall::dispatch(self, index, trap, files, services),
-            TrapInfo::INTERRUPTED => {
-                let state = trap.general_state()?;
-                delivery::resume(
-                    self,
-                    index,
-                    syscall::Context::new(self.machine, trap, state),
-                )
-            }
-            TrapInfo::PAGE_FAULT => {
-                let state = trap.general_state()?;
-                let context = syscall::Context::new(self.machine, trap, state);
-                match self
-                    .address_space
-                    .resolve_fault(context.trap.info.address as usize, context.trap.info.detail)
-                {
-                    Ok(true) => delivery::resume(self, index, context),
-                    Ok(false) => delivery::fault(self, index, context),
-                    Err(runtime::Error::Kernel(runtime::KernelError::NoMemory)) => {
-                        delivery::terminate(self, signal::KILL)
-                    }
-                    Err(error) => Err(error.into()),
+            TrapInfo::SYSCALL => {
+                // Poll after dispatch releases its syscall decoding and outcome temporaries.
+                if syscall::dispatch(self, index, trap, files, services)? {
+                    let _ = syscall::poll(self, index, files, services)?;
                 }
+                Ok(())
             }
-            _ => {
-                let state = trap.general_state()?;
-                delivery::fault(
-                    self,
-                    index,
-                    syscall::Context::new(self.machine, trap, state),
-                )
-            }
+            TrapInfo::INTERRUPTED => self.interrupted_trap(index, trap),
+            _ => self.fault_trap(index, trap),
         };
         result?;
         let after = (
@@ -358,6 +335,34 @@ impl<'a> Process<'a> {
             self.refresh_record();
         }
         Ok(())
+    }
+
+    fn interrupted_trap(&mut self, index: usize, trap: Trap) -> Result<(), Error> {
+        let state = trap.general_state()?;
+        delivery::resume(
+            self,
+            index,
+            syscall::Context::new(self.machine, trap, state),
+        )
+    }
+
+    fn fault_trap(&mut self, index: usize, trap: Trap) -> Result<(), Error> {
+        let state = trap.general_state()?;
+        let context = syscall::Context::new(self.machine, trap, state);
+        if context.trap.info.kind == TrapInfo::PAGE_FAULT {
+            match self
+                .address_space
+                .resolve_fault(context.trap.info.address as usize, context.trap.info.detail)
+            {
+                Ok(true) => return delivery::resume(self, index, context),
+                Ok(false) => {}
+                Err(runtime::Error::Kernel(runtime::KernelError::NoMemory)) => {
+                    return delivery::terminate(self, signal::KILL);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        delivery::fault(self, index, context)
     }
 
     pub fn poll(

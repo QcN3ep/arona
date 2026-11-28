@@ -65,7 +65,7 @@ pub(in crate::syscall) fn start<'a>(
 struct PageReader<'a> {
     space: &'a AddressSpace,
     page: Option<usize>,
-    bytes: [u8; crate::elf::PAGE_SIZE],
+    bytes: Vec<u8>,
 }
 
 impl<'a> PageReader<'a> {
@@ -73,16 +73,22 @@ impl<'a> PageReader<'a> {
         Self {
             space,
             page: None,
-            bytes: [0; crate::elf::PAGE_SIZE],
+            bytes: Vec::new(),
         }
     }
 
     fn remaining(&mut self, address: usize) -> Result<&[u8], Errno> {
-        let base = address - address % self.bytes.len();
+        let base = address - address % crate::elf::PAGE_SIZE;
         if !self.space.bounds().contains(&address) {
             return Err(EFAULT);
         }
         if self.page != Some(base) {
+            if self.bytes.is_empty() {
+                self.bytes
+                    .try_reserve_exact(crate::elf::PAGE_SIZE)
+                    .map_err(|_| ENOMEM)?;
+                self.bytes.resize(crate::elf::PAGE_SIZE, 0);
+            }
             self.space.read(base, &mut self.bytes).map_err(|_| EFAULT)?;
             self.page = Some(base);
         }

@@ -80,7 +80,32 @@ struct LoopContext<'a, 'b> {
     shared: &'b Shared,
 }
 
+struct Service<'a> {
+    files: fs::Client<'a>,
+    machine: Machine,
+    services: Services<'a>,
+    sampler: Option<load::Sampler>,
+    event_port: Rc<Handle<Port>>,
+    trap_port: Rc<Handle<TrapPort>>,
+    shared: Shared,
+}
+
 pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
+    let mut service = initialize(task, &control)?;
+    let ctx = LoopContext {
+        task,
+        control: &control,
+        trap_port: &service.trap_port,
+        event_port: &service.event_port,
+        files: &service.files,
+        machine: service.machine,
+        services: &service.services,
+        shared: &service.shared,
+    };
+    serve(&ctx, &mut service.sampler)
+}
+
+fn initialize<'a>(task: &'a Handle<Task>, control: &Handle<Channel>) -> Result<Service<'a>, Error> {
     let native = native_resources(control.receive(WaitMode::Forever)?)?;
     let mut startup = control.receive(WaitMode::Forever)?;
     let reply = startup.take_reply().ok_or(Error::InvalidRequest)?;
@@ -94,14 +119,14 @@ pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
     services.system = native.system;
     services.generator = native.generator;
     services.initialize(task)?;
-    let mut sampler = services
+    let sampler = services
         .system
         .as_ref()
         .map(|system| load::Sampler::new(task, system))
         .transpose()?;
     let event_port = Rc::new(task.port(Rights::READ | Rights::WRITE | Rights::WAIT)?);
     let trap_port = Rc::new(task.trap_port(Rights::READ | Rights::WAIT | Rights::SET_STATE)?);
-    event_port.bind(&control, KEY_CONTROL, READABLE | PEER_CLOSED, false)?;
+    event_port.bind(control, KEY_CONTROL, READABLE | PEER_CLOSED, false)?;
     event_port.bind(trap_port.as_ref(), KEY_TRAP, READABLE, false)?;
     if let Some(sampler) = &sampler {
         event_port.bind(sampler.event(), KEY_SAMPLER, 1, false)?;
@@ -113,17 +138,15 @@ pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
         executables: Rc::default(),
     };
     reply.send(&mut Message::new(0, &[])?)?;
-    let ctx = LoopContext {
-        task,
-        control: &control,
-        trap_port: &trap_port,
-        event_port: &event_port,
-        files: &files,
+    Ok(Service {
+        files,
         machine,
-        services: &services,
-        shared: &shared,
-    };
-    serve(&ctx, &mut sampler)
+        services,
+        sampler,
+        event_port,
+        trap_port,
+        shared,
+    })
 }
 
 fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> Result<(), Error> {
@@ -140,37 +163,56 @@ fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> 
                 continue;
             }
         }
-        drain_port(ctx.event_port, &mut guests, ctx.shared)?;
-        if core::mem::take(&mut guests.sampler_ready)
-            && let Some(sampler) = sampler
-        {
-            sampler.poll(ctx.services.system.as_ref().unwrap(), &ctx.services.loads)?;
-        }
-        let mut progress = poll_terminals(&mut guests, ctx.shared)?;
-        progress |= poll_loading(&mut guests, ctx)?;
-        progress |= guests.drain_woken(ctx.shared, ctx.files, ctx.services, true)?;
-        if core::mem::take(&mut guests.control_ready) {
-            match drain_control(ctx.control, ctx.task, ctx.files, &mut guests)? {
-                ControlOutcome::Closed => return Ok(()),
-                ControlOutcome::Progress => progress = true,
-                ControlOutcome::Idle => {}
-            }
-        }
-        match ctx.trap_port.receive(WaitMode::Poll) {
-            Ok(trap) => {
-                slice_deadline = next_slice()?;
-                next_trap = Some(trap);
-                continue;
-            }
-            Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
-            Err(error) => return Err(error.into()),
-        }
-        guests.arm_deadline()?;
-        if !progress {
-            wait_events(ctx.event_port, &mut guests, ctx.shared)?;
-            slice_deadline = next_slice()?;
+        if !poll_events(
+            &mut guests,
+            ctx,
+            sampler,
+            &mut next_trap,
+            &mut slice_deadline,
+        )? {
+            return Ok(());
         }
     }
+}
+
+fn poll_events<'a>(
+    guests: &mut Guests<'a>,
+    ctx: &LoopContext<'a, '_>,
+    sampler: &mut Option<load::Sampler>,
+    next_trap: &mut Option<Trap>,
+    slice_deadline: &mut u64,
+) -> Result<bool, Error> {
+    drain_port(ctx.event_port, guests, ctx.shared)?;
+    if core::mem::take(&mut guests.sampler_ready)
+        && let Some(sampler) = sampler
+    {
+        sampler.poll(ctx.services.system.as_ref().unwrap(), &ctx.services.loads)?;
+    }
+    let mut progress = poll_terminals(guests, ctx.shared)?;
+    progress |= poll_loading(guests, ctx)?;
+    progress |= guests.drain_woken(ctx.shared, ctx.files, ctx.services, true)?;
+    if core::mem::take(&mut guests.control_ready) {
+        match drain_control(ctx.control, ctx.task, ctx.files, guests)? {
+            ControlOutcome::Closed => return Ok(false),
+            ControlOutcome::Progress => progress = true,
+            ControlOutcome::Idle => {}
+        }
+    }
+    match ctx.trap_port.receive(WaitMode::Poll) {
+        Ok(trap) => {
+            *slice_deadline = next_slice()?;
+            *next_trap = Some(trap);
+            return Ok(true);
+        }
+        Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    guests.arm_deadline()?;
+    if !progress {
+        wait_events(ctx.event_port, guests, ctx.shared)?;
+        *slice_deadline = next_slice()?;
+    }
+    Ok(true)
 }
 
 fn bootstrap(
@@ -423,6 +465,17 @@ fn handle_trap<'a>(
         running.process.allow_deferred_resume = false;
         result?;
     }
+    finish_trap(guests, pid, thread_id, ctx, can_resume_wait, slice_deadline)
+}
+
+fn finish_trap<'a>(
+    guests: &mut Guests<'a>,
+    pid: usize,
+    thread_id: u64,
+    ctx: &LoopContext<'a, '_>,
+    can_resume_wait: bool,
+    slice_deadline: u64,
+) -> Result<Option<Trap>, Error> {
     guests.adopt_children(pid)?;
     guests.sync_pid(pid)?;
     if !ctx.shared.namespace.ptys_empty() {

@@ -136,90 +136,105 @@ pub(crate) fn dispatch<'a>(
     trap: Trap,
     files: &fs::Client<'a>,
     services: &crate::Services<'a>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let state = trap.general_state()?;
     let mut context = Context::new(process.machine, trap, state);
     context.dirty_full_regs = false;
+    let outcome = decode(process, index, &mut context, files, services)?;
+    finish(process, index, context, outcome)
+}
+
+fn decode<'a>(
+    process: &mut Process<'a>,
+    index: usize,
+    context: &mut Context,
+    files: &fs::Client<'a>,
+    services: &crate::Services<'a>,
+) -> Result<Outcome<'a>, Error> {
     let (number, arguments) = context.machine.syscall(&context.state);
     if !matches!(number, abi::FUTEX | abi::RT_SIGRETURN) {
         process.threads[index].signals.borrow_mut().restart = None;
     }
-    let mask = signal::temporary_mask(process, index, number, arguments);
-    let outcome = if let Err(error) = mask {
-        Outcome::Complete(Err(error))
-    } else if let Some(outcome) = signal::dispatch(process, index, &mut context, number, arguments)
-    {
-        outcome
-    } else if let Some(outcome) = socket::dispatch(process, services, number, arguments) {
-        outcome
-    } else if let Some(outcome) = mqueue::dispatch(process, services, number, arguments) {
-        outcome
-    } else if let Some(outcome) = file::dispatch(process, index, files, services, number, arguments)
-    {
-        outcome
-    } else if let Some(outcome) = system::dispatch(process, services, number, arguments) {
-        outcome
-    } else if let Some(outcome) =
-        process::dispatch(process, index, &context, number, arguments, services)
-    {
-        outcome
-    } else {
-        match number {
-            abi::EXECVE => process::exec::start(process, files, arguments),
-            abi::EXIT => process::exit(process, index, arguments[0])?,
-            abi::EXIT_GROUP => process::exit_group(process, arguments[0])?,
-            abi::BRK => Outcome::Complete(Ok(process
-                .address_space
-                .brk(arguments[0], process.limits.address_space())?)),
-            abi::MMAP => memory::mmap(process, arguments),
-            abi::MADVISE => Outcome::Complete(memory::madvise(&process.address_space, arguments)),
-            abi::MUNMAP => {
-                let result = memory::munmap(&process.address_space, arguments[0], arguments[1]);
-                if result.is_ok() {
-                    process.detach_shared_range(
-                        arguments[0],
-                        arguments[0].saturating_add(arguments[1]),
-                    );
-                }
-                Outcome::Complete(result)
+    if let Err(error) = signal::temporary_mask(process, index, number, arguments) {
+        return Ok(Outcome::Complete(Err(error)));
+    }
+    if let Some(outcome) = signal::dispatch(process, index, context, number, arguments) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = socket::dispatch(process, services, number, arguments) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = mqueue::dispatch(process, services, number, arguments) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = file::dispatch(process, index, files, services, number, arguments) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = system::dispatch(process, services, number, arguments) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = process::dispatch(process, index, context, number, arguments, services) {
+        return Ok(outcome);
+    }
+    Ok(match number {
+        abi::EXECVE => process::exec::start(process, files, arguments),
+        abi::EXIT => process::exit(process, index, arguments[0])?,
+        abi::EXIT_GROUP => process::exit_group(process, arguments[0])?,
+        abi::BRK => Outcome::Complete(Ok(process
+            .address_space
+            .brk(arguments[0], process.limits.address_space())?)),
+        abi::MMAP => memory::mmap(process, arguments),
+        abi::MADVISE => Outcome::Complete(memory::madvise(&process.address_space, arguments)),
+        abi::MUNMAP => {
+            let result = memory::munmap(&process.address_space, arguments[0], arguments[1]);
+            if result.is_ok() {
+                process
+                    .detach_shared_range(arguments[0], arguments[0].saturating_add(arguments[1]));
             }
-            abi::MREMAP => {
-                let result = memory::mremap(&process.address_space, arguments);
-                if let Ok(destination) = result {
-                    if destination != arguments[0]
-                        && let Some(mut attach) = process.attaches.remove(&arguments[0])
-                    {
-                        attach.mapped_length = arguments[2]
-                            .checked_next_multiple_of(crate::elf::PAGE_SIZE)
-                            .unwrap_or(attach.mapped_length);
-                        process.attaches.insert(destination, attach);
-                    }
-                    process.detach_shared_range(
-                        arguments[0],
-                        arguments[0].saturating_add(arguments[1]),
-                    );
-                }
-                Outcome::Complete(result)
-            }
-            abi::MPROTECT => Outcome::Complete(memory::mprotect(
-                &process.address_space,
-                arguments[0],
-                arguments[1],
-                arguments[2],
-            )),
-            abi::MSYNC => Outcome::Complete(memory::msync(
-                &process.address_space,
-                arguments[0],
-                arguments[1],
-                arguments[2],
-            )),
-            abi::SHMGET | abi::SHMAT | abi::SHMDT | abi::SHMCTL => {
-                Outcome::Complete(shm::dispatch(process, number, arguments))
-            }
-            _ => Outcome::Complete(Err(ENOSYS)),
+            Outcome::Complete(result)
         }
-    };
-    match outcome {
+        abi::MREMAP => {
+            let result = memory::mremap(&process.address_space, arguments);
+            if let Ok(destination) = result {
+                if destination != arguments[0]
+                    && let Some(mut attach) = process.attaches.remove(&arguments[0])
+                {
+                    attach.mapped_length = arguments[2]
+                        .checked_next_multiple_of(crate::elf::PAGE_SIZE)
+                        .unwrap_or(attach.mapped_length);
+                    process.attaches.insert(destination, attach);
+                }
+                process
+                    .detach_shared_range(arguments[0], arguments[0].saturating_add(arguments[1]));
+            }
+            Outcome::Complete(result)
+        }
+        abi::MPROTECT => Outcome::Complete(memory::mprotect(
+            &process.address_space,
+            arguments[0],
+            arguments[1],
+            arguments[2],
+        )),
+        abi::MSYNC => Outcome::Complete(memory::msync(
+            &process.address_space,
+            arguments[0],
+            arguments[1],
+            arguments[2],
+        )),
+        abi::SHMGET | abi::SHMAT | abi::SHMDT | abi::SHMCTL => {
+            Outcome::Complete(shm::dispatch(process, number, arguments))
+        }
+        _ => Outcome::Complete(Err(ENOSYS)),
+    })
+}
+
+fn finish<'a>(
+    process: &mut Process<'a>,
+    index: usize,
+    context: Context,
+    outcome: Outcome<'a>,
+) -> Result<bool, Error> {
+    let result = match outcome {
         Outcome::Complete(result) => context.complete(process, index, result),
         Outcome::Restored => crate::process::signal::delivery::resume(process, index, context),
         Outcome::Restart => {
@@ -234,8 +249,7 @@ pub(crate) fn dispatch<'a>(
         Outcome::Pending(operation) => {
             process.waits_dirty = true;
             process.threads[index].pending = Some(Pending { context, operation });
-            let _ = poll(process, index, files, services)?;
-            Ok(())
+            return Ok(true);
         }
         Outcome::Vfork { wait } => {
             process.waits_dirty = true;
@@ -245,7 +259,8 @@ pub(crate) fn dispatch<'a>(
             Ok(())
         }
         Outcome::Terminated => Ok(()),
-    }
+    };
+    result.map(|()| false)
 }
 
 pub(crate) fn poll<'a>(

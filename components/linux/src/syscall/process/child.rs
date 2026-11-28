@@ -71,7 +71,7 @@ fn spawn<'a>(
         // clone(2) starts the child on the caller-supplied stack top.
         process.machine.thread_state(&mut state, stack, None);
     }
-    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+
     let (native, native_id) = start(
         process,
         index,
@@ -83,6 +83,24 @@ fn spawn<'a>(
             (flags & CHILD_SETTID != 0).then_some(child_tid),
         ],
     )?;
+    Ok(publish(
+        process,
+        index,
+        address_space,
+        (native, native_id),
+        [pid, group, session, flags, child_tid],
+    ))
+}
+
+fn publish<'a>(
+    process: &mut Process<'a>,
+    index: usize,
+    address_space: crate::memory::AddressSpace,
+    (native, native_id): (runtime::Handle<runtime::Thread>, u64),
+    [pid, group, session, flags, child_tid]: [usize; 5],
+) -> (usize, Option<Rc<Vfork>>) {
+    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+    let vfork = flags & VFORK != 0;
     let native = Rc::new(native);
     let signals = Rc::new(core::cell::RefCell::new(process.signals.borrow().fork()));
     let thread_signals = Rc::new(core::cell::RefCell::new(
@@ -185,7 +203,7 @@ fn spawn<'a>(
     };
     child.refresh_record();
     process.children.push(child);
-    Ok((pid, waiting))
+    (pid, waiting)
 }
 
 /// Check the fork flags and report whether they request vfork.
