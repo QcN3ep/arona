@@ -662,6 +662,7 @@ pub(in crate::syscall) fn seek<'a>(
                 return Err(ESPIPE);
             }
             OpenFileDescription::Eventfd { .. }
+            | OpenFileDescription::Epoll { .. }
             | OpenFileDescription::Timerfd { .. }
             | OpenFileDescription::Signalfd { .. }
             | OpenFileDescription::Virtual { .. }

@@ -30,6 +30,7 @@ const EPOLL_CTL_DEL: u32 = 2;
 const EPOLL_CTL_MOD: u32 = 3;
 // On 64-bit RISC-V and LoongArch, `struct epoll_event` is 16 bytes (4-byte events + 4-byte pad + 8-byte data).
 const EVENT_SIZE: usize = 16;
+const POLL_PERIOD: u64 = 50_000_000;
 
 const EPOLLIN: u32 = 0x1;
 const EPOLLPRI: u32 = 0x2;
@@ -85,6 +86,7 @@ pub(in crate::syscall) struct Wait<'a> {
     description: Rc<OpenFileDescription<'a>>,
     address: usize,
     maxevents: usize,
+    infinite: bool,
     deadline: Deadline,
     revisions: Vec<(Rc<Epoll<'a>>, u64)>,
     watched: Vec<Watched<'a>>,
@@ -170,11 +172,22 @@ pub(super) fn wait<'a>(process: &Process<'a>, args: [usize; 6], timespec: bool) 
                 Some((timeout as u64).saturating_mul(1_000_000))
             }
         };
-        let deadline = Deadline::new(process.supervisor, duration)?;
+        // HACK: An infinite wait polls every 50 ms because pipes and eventfd do
+        // not yet produce a wakeup source for this wait.
+        let infinite = duration.is_none();
+        let deadline = Deadline::new(
+            process.supervisor,
+            if infinite {
+                Some(POLL_PERIOD)
+            } else {
+                duration
+            },
+        )?;
         Ok(Pending::Epoll(Wait {
             description,
             address: args[1],
             maxevents: maxevents as usize,
+            infinite,
             deadline,
             revisions: Vec::new(),
             watched: Vec::new(),
@@ -518,6 +531,15 @@ impl Wait<'_> {
             }
             return match self.deadline.expired() {
                 Ok(false) => None,
+                Ok(true) if self.infinite => {
+                    match Deadline::new(process.supervisor, Some(POLL_PERIOD)) {
+                        Ok(deadline) => {
+                            self.deadline = deadline;
+                            None
+                        }
+                        Err(error) => Some(Err(error)),
+                    }
+                }
                 Ok(true) => Some(Ok(0)),
                 Err(error) => Some(Err(error)),
             };
