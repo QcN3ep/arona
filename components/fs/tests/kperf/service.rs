@@ -3,7 +3,7 @@
 //! Exercise the file protocol through the actual service and a real block driver.
 
 use super::disk;
-use fs::{Client, Control, File};
+use fs::{Client, Control, File, ReadAt};
 use runtime::{Rights, process, thread};
 use testkit::perf::Perf;
 
@@ -129,8 +129,79 @@ pub fn write(perf: &mut Perf, kind: &str, sync: bool) {
     drop(file);
 }
 
+/// Traverse a working set larger than the original retained window coverage.
+pub fn scan(perf: &mut Perf, kind: &str, random: bool) {
+    let fixture = Fixture::new(kind);
+    let file = fixture.client().create("/data/scan", deadline()).unwrap();
+    let block = alloc::vec![0x6d; 65536];
+    let size = if random { 4 * 1024 * 1024 } else { 1024 * 1024 };
+    for offset in (0..size).step_by(block.len()) {
+        assert_eq!(
+            file.write_at(offset, &block, deadline()).unwrap(),
+            block.len()
+        );
+    }
+    file.fsync(deadline()).unwrap();
+    let mut bytes = [0; 1024];
+    perf.iter(|| {
+        let step = if random { 4096 } else { bytes.len() };
+        for index in 0..size / step {
+            let offset = if random {
+                index * 17 * step % size
+            } else {
+                index * step
+            };
+            assert_eq!(
+                file.read_at(offset, &mut bytes, deadline()).unwrap(),
+                bytes.len()
+            );
+        }
+    });
+    assert_eq!(bytes, [0x6d; 1024]);
+}
+
+pub fn grow_block(perf: &mut Perf, kind: &str) {
+    let fixture = Fixture::new(kind);
+    let file = fixture
+        .client()
+        .create("/data/grow-block", deadline())
+        .unwrap();
+    let bytes = [0x7c; 1024];
+    let mut end = 0;
+    perf.iter(|| {
+        for _ in 0..64 {
+            assert_eq!(file.write_at(end, &bytes, deadline()).unwrap(), bytes.len());
+            end += bytes.len();
+        }
+    });
+    file.fsync(deadline()).unwrap();
+    assert_eq!(file.size(deadline()).unwrap(), end);
+    let mut output = [0; 1024];
+    file.read_exact_at(end - output.len(), &mut output).unwrap();
+    assert_eq!(output, bytes);
+}
+
 macro_rules! service_cases {
     ($kind:literal) => {
+        #[testkit::kperf]
+        fn service_scan_1mib(perf: &mut Perf) {
+            service::scan(perf, $kind, false);
+        }
+        #[testkit::kperf]
+        fn service_random_4mib(perf: &mut Perf) {
+            service::scan(perf, $kind, true);
+        }
+        #[testkit::kperf]
+        fn service_grow_block_1kib(perf: &mut Perf) {
+            service::grow_block(perf, $kind);
+        }
+        #[testkit::kperf]
+        fn service_metadata_held(perf: &mut Perf) {
+            let fixture = service::Fixture::new($kind);
+            let file = fixture.sample();
+            let expected = file.metadata(service::deadline()).unwrap();
+            perf.iter(|| assert_eq!(file.metadata(service::deadline()).unwrap(), expected));
+        }
         #[testkit::kperf]
         fn service_read_1kib(perf: &mut Perf) {
             service::read(perf, $kind, 1024);

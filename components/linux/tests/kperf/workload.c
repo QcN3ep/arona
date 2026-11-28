@@ -1,14 +1,59 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-// A batch includes setup, 256 successful operations, and process teardown.
+// Every measured batch includes program setup, its fixed work, and teardown.
 extern long perf_syscall(long, const long *);
 static long call(long n, long a, long b, long c, long d) {
     const long args[6] = {a, b, c, d, 0, 0};
     return perf_syscall(n, args);
 }
 int perf_main(const char *operation) {
+    if (*operation == 'x') return 42;
     const long alarm[4] = {0, 0, 1800, 0};
     if (call(103, 0, (long)alarm, 0, 0) != 0) return 1;
+    if (*operation == 'm') {
+        long addresses[256];
+        for (int i = 0; i < 256; ++i) {
+            addresses[i] = call(222, 0, 65536, 3, 0x22);
+            if (addresses[i] < 0) return 5;
+            *(volatile long *)addresses[i] = i;
+        }
+        for (int i = 0; i < 256; ++i) {
+            if (*(volatile long *)addresses[i] != i || call(215, addresses[i], 65536, 0, 0)) return 6;
+        }
+        return 42;
+    }
+    if (*operation == 'h') {
+        long base = call(214, 0, 0, 0, 0);
+        if (base <= 0) return 7;
+        for (int i = 1; i <= 256; ++i) {
+            long end = base + i * 4096;
+            if (call(214, end, 0, 0, 0) != end) return 8;
+            *(volatile char *)(end - 1) = 0x6a;
+        }
+        return call(214, base, 0, 0, 0) == base ? 42 : 9;
+    }
+    if (*operation == 'f' || *operation == 'e') {
+        const char *arguments[65];
+        const char *environment[17];
+        arguments[0] = "/bin/linux-perf";
+        arguments[1] = "x";
+        for (int i = 2; i < 64; ++i) arguments[i] = "a-complete-executable-argument";
+        arguments[64] = 0;
+        for (int i = 0; i < 16; ++i) environment[i] = "PERF_ENVIRONMENT=argument-access";
+        environment[16] = 0;
+        for (int i = 0; i < 16; ++i) {
+            long child = call(220, 17, 0, 0, 0);
+            if (child < 0) return 10;
+            if (!child) {
+                if (*operation == 'e') call(221, (long)arguments[0], (long)arguments, (long)environment, 0);
+                call(93, *operation == 'e' ? 11 : 42, 0, 0, 0);
+                return 12;
+            }
+            int status = 0;
+            if (call(260, child, (long)&status, 0, 0) != child || status != (42 << 8)) return 13;
+        }
+        return 42;
+    }
     long fd = -1;
     if (*operation == 'r' || *operation == 'w') {
         fd = call(56, -100, (long)(*operation == 'r' ? "/dev/zero" : "/dev/null"), *operation == 'r' ? 0 : 1, 0);

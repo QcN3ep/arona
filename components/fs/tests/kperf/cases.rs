@@ -99,6 +99,22 @@ macro_rules! cases {
             finish(filesystem, driver);
         }
 
+        /// Change an occupied directory without a persistence boundary per entry.
+        #[kperf]
+        fn directory_create_remove_128(perf: &mut Perf) {
+            let (filesystem, driver) = setup();
+            filesystem.mkdir(b"/work").unwrap();
+            for index in 0..128 {
+                drop(filesystem.create(alloc::format!("/work/file-{index:03}").as_bytes()).unwrap());
+            }
+            perf.iter(|| {
+                drop(filesystem.create(b"/work/new-entry").unwrap());
+                filesystem.unlink(b"/work/new-entry").unwrap();
+            });
+            assert_eq!(filesystem.read_dir(b"/work").unwrap().len(), 128);
+            finish(filesystem, driver);
+        }
+
         #[kperf]
         fn directory_32(perf: &mut Perf) {
             let (filesystem, driver) = setup();

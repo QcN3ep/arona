@@ -15,7 +15,7 @@ use linux::{Control, ExitStatus, Program, elf::Machine};
 use runtime::{ipc::WaitMode, process};
 use testkit::{kperf, perf::Perf};
 
-/// Launch one program that performs 256 operations with an active interval timer.
+/// Launch a fixed workload with an active interval timer.
 fn measure(perf: &mut Perf, operation: &[u8]) {
     let task = process::task();
     let (frames, length) = testkit::user::take_archive();
@@ -84,6 +84,23 @@ fn zero_read_alarm_256(perf: &mut Perf) {
 #[kperf]
 fn null_write_alarm_256(perf: &mut Perf) {
     measure(perf, b"write");
+}
+
+#[kperf]
+fn anonymous_sparse_256(perf: &mut Perf) {
+    measure(perf, b"mmap");
+}
+#[kperf]
+fn heap_step_256(perf: &mut Perf) {
+    measure(perf, b"heap");
+}
+#[kperf]
+fn fork_exit_16(perf: &mut Perf) {
+    measure(perf, b"fork");
+}
+#[kperf]
+fn fork_exec_arguments_16(perf: &mut Perf) {
+    measure(perf, b"exec");
 }
 
 fn run(cases: &[&testkit::Case]) {
