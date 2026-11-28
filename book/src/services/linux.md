@@ -133,14 +133,15 @@ Regular-file `SEEK_SET` and `SEEK_CUR` complete during dispatch when the shared 
 Adjacent bitmap accesses within one guest page are combined, while writes across a page boundary retain their original partial-output ordering.
 Larger descriptor sets retain the general dynamically sized path.
 
-`mount` accepts `tmpfs` and `hugetlbfs` and resolves the target directory through the file service before adding a mount table entry.
-The source name is ignored, read-only and bind-style flags are rejected, and nonzero data options currently report `EINVAL`.
+`mount` accepts `tmpfs`, `hugetlbfs`, `ext4`, `vfat`, `fat32`, and `msdos`, resolving the target directory through the file service before adding a mount table entry.
+For `tmpfs` and `hugetlbfs`, the source name is ignored; for `ext4`, `vfat`, `fat32`, and `msdos`, the source must name a `/dev/vd*` block device or MBR partition (`ENOTBLK` for non-block paths, `ENOENT` for missing devices, and `EINVAL` when the on-disk superblock does not match the requested filesystem type).
+Read-only and bind-style flags are rejected, and nonzero data options currently report `EINVAL`.
 `MS_NOSUID`, `MS_NODEV`, and `MS_NOEXEC` are rejected because the namespace does not store or enforce them; the accepted silent and atime flags do not change behavior for an in-memory volume.
 The flag word is checked as a 32-bit value, so set bits above bit 31 are rejected rather than truncated.
 Mount targets must lie below `/tmp` or `/var`; other targets, including the boot archive system directories, are resolved through the file service and then report `EPERM` before the mount request is sent to the mount-control channel.
 The file service also rejects mounting on the read-only boot archive, so the namespace boundary does not depend on the compatibility layer alone.
-`umount2` removes in-memory mounts created through `mount` and reports `ENOENT` for a missing target, `EINVAL` for a path that is not one of those mounts, and `EBUSY` for a mount with nested entries or open file and directory sessions.
-The startup `/tmp` mount and disk mounts are not removable through `umount2`.
+`umount2` removes client-owned in-memory and block mounts created through `mount` and reports `ENOENT` for a missing target, `EINVAL` for a path that is not one of those mounts, and `EBUSY` for a mount with nested entries or open file and directory sessions.
+The startup `/tmp` mount and administrative `/var` disk mount are not removable through `umount2`.
 `/proc/mounts` combines native volume information with the local VFS mounts. `statfs` and `fstatfs` report the filesystem that contains the selected node.
 Both calls are dispatched as pending operations, so waiting for the file service does not stall other guests or timer handling.
 In-memory volumes share a 256 MiB capacity budget. User mounts reserve 64 MiB each, while administrative mounts can select a capacity. Mounting beyond the total returns `ENOSPC`, and unmounting releases the reservation.

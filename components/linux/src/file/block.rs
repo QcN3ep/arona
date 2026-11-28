@@ -143,6 +143,19 @@ pub(crate) fn disk_name(mut disk: usize) -> Vec<u8> {
     name
 }
 
+pub(crate) fn open_mount_session(
+    task: &runtime::Handle<runtime::Task>,
+    blocks: &crate::client::BlockDevices,
+    path: &[u8],
+) -> Result<(devmgr::block::Session, u64, u64), Errno> {
+    let (disk, partition) = parse(path).ok_or(crate::syscall::abi::ENOTBLK)?;
+    let id = *blocks.disks().get(disk).ok_or(ENOENT)?;
+    let session = devmgr::block::Session::open_partition(task, blocks.control(), id, partition)
+        .map_err(open_error)?;
+    let info = session.info().map_err(open_error)?;
+    Ok((session, 0, info.capacity))
+}
+
 pub(crate) fn open<'a>(
     process: &Process<'a>,
     services: &Services<'_>,

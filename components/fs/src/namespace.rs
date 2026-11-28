@@ -179,7 +179,22 @@ impl Namespace {
     }
 
     pub fn mount(&self, path: &[u8], disk: Rc<Disk>, start: u64, length: u64) -> Result<(), Error> {
-        let path = normalize(path)?;
+        self.mount_block(path, disk, start, length, MountOwner::Service, None)
+    }
+
+    pub(crate) fn mount_block(
+        &self,
+        path: &[u8],
+        disk: Rc<Disk>,
+        start: u64,
+        length: u64,
+        owner: MountOwner,
+        expected_kind: Option<crate::BlockFsType>,
+    ) -> Result<(), Error> {
+        let path = match owner {
+            MountOwner::User(_) => self.check_user_mount_target(self.check_mount_point(path)?)?,
+            MountOwner::Service => normalize(path)?,
+        };
         self.check_install(&path)?;
         if length < 4096
             || start
@@ -190,12 +205,29 @@ impl Namespace {
         }
         let mut header = [0; 4096];
         disk.read(start, &mut header)?;
-        let filesystem: Mounted = if header[1080..1082] == [0x53, 0xef] {
-            Box::new(Ext4::mount(disk, start, length)?)
-        } else {
-            Box::new(Fat32::mount(disk, start, length)?)
+        let is_ext4 = header[1080..1082] == [0x53, 0xef];
+        let filesystem: Mounted = match expected_kind {
+            Some(crate::BlockFsType::Ext4) => {
+                if !is_ext4 {
+                    return Err(Error::InvalidRequest);
+                }
+                Box::new(Ext4::mount(disk, start, length)?)
+            }
+            Some(crate::BlockFsType::Fat32) => {
+                if is_ext4 {
+                    return Err(Error::InvalidRequest);
+                }
+                Box::new(Fat32::mount(disk, start, length)?)
+            }
+            None => {
+                if is_ext4 {
+                    Box::new(Ext4::mount(disk, start, length)?)
+                } else {
+                    Box::new(Fat32::mount(disk, start, length)?)
+                }
+            }
         };
-        self.install(&path, filesystem, MountOwner::Service)
+        self.install(&path, filesystem, owner)
     }
 
     pub fn mount_tmpfs(&self, path: &[u8], capacity: usize) -> Result<(), Error> {
@@ -296,6 +328,7 @@ impl Namespace {
                 if let Ok(metadata) = entry.filesystem.metadata(b"/") {
                     self.cache.forget_device(metadata.device);
                 }
+                let _ = entry.filesystem.unmount();
                 self.memory_mount_bytes.set(
                     self.memory_mount_bytes
                         .get()

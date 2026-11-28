@@ -612,7 +612,68 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     drop(file);
     client.sync(deadline()).unwrap();
     control.unmount(b"/var", deadline()).unwrap();
+    mount_control_block(&control, &client, device, id);
     drop(client);
     drop(control);
     worker.join().unwrap();
+}
+
+fn mount_control_block(
+    control: &fs::Control<'_>,
+    client: &fs::Client<'_>,
+    device: &runtime::Handle<runtime::Channel>,
+    id: u32,
+) {
+    let until = deadline();
+    control.mount_tmpfs(b"/tmp", 0, until).unwrap();
+    client.mkdir("/tmp/fat32", until).unwrap();
+    let mounts = control.mount_control(until).unwrap();
+    assert_eq!(
+        mounts.mount_block(
+            b"/tmp/fat32",
+            Session::open(process::task(), device, id).unwrap(),
+            0,
+            SIZE,
+            Some(fs::BlockFsType::Ext4),
+            until,
+        ),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        mounts.mount_block(
+            b"/bin",
+            Session::open(process::task(), device, id).unwrap(),
+            0,
+            SIZE,
+            Some(fs::BlockFsType::Fat32),
+            until,
+        ),
+        Err(Error::InvalidRequest)
+    );
+    mounts
+        .mount_block(
+            b"/tmp/fat32",
+            Session::open(process::task(), device, id).unwrap(),
+            0,
+            SIZE,
+            Some(fs::BlockFsType::Fat32),
+            until,
+        )
+        .unwrap();
+    let file = client
+        .create("/tmp/fat32/mount-control.txt", until)
+        .unwrap();
+    file.write_at(0, b"mount-control", until).unwrap();
+    drop(file);
+    let check = client.open("/tmp/fat32/mount-control.txt", until).unwrap();
+    let mut data = [0; 13];
+    assert_eq!(check.read_at(0, &mut data, until).unwrap(), 13);
+    assert_eq!(&data, b"mount-control");
+    drop(check);
+    mounts.unmount(b"/tmp/fat32", until).unwrap();
+    assert_eq!(
+        client.open("/tmp/fat32/mount-control.txt", until).err(),
+        Some(Error::NotFound)
+    );
+    control.unmount(b"/tmp", until).unwrap();
 }

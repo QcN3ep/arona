@@ -491,6 +491,22 @@ fn mount_admin(
             let path = decode_path(&mut request, *length, inline, 0)?;
             namespace.mount_tmpfs_user(&path, channel)?;
         }
+        (protocol::MOUNT_BLOCK, [length, start, size, kind, inline @ ..])
+            if request.handles().len() == 2 =>
+        {
+            let path = decode_path(&mut request, *length, inline, 1)?;
+            let device_channel = take_channel(&mut request, protocol::CHANNEL_RIGHTS)?;
+            let session = devmgr::block::Session::from_channel(device_channel)?;
+            let disk = Rc::new(Disk::new(task, session)?);
+            namespace.mount_block(
+                &path,
+                disk,
+                *start,
+                *size,
+                MountOwner::User(channel),
+                protocol::decode_block_fs_type(*kind)?,
+            )?;
+        }
         (protocol::UNMOUNT_MEMORY, [length, inline @ ..]) => {
             let path = decode_path(&mut request, *length, inline, 0)?;
             namespace.unmount_user_memory(&path, channel)?;

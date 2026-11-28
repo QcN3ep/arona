@@ -36,9 +36,8 @@ enum Request {
     Unmount,
 }
 
-#[derive(Clone, Copy)]
 enum Operation {
-    Mount(MountKind),
+    Mount { kind: MountKind, source: Vec<u8> },
     Unmount,
 }
 
@@ -46,6 +45,8 @@ enum Operation {
 enum MountKind {
     Tmpfs,
     Hugepages,
+    Ext4,
+    Fat32,
 }
 
 impl MountKind {
@@ -53,6 +54,8 @@ impl MountKind {
         match name {
             b"tmpfs" => Some(Self::Tmpfs),
             b"hugetlbfs" => Some(Self::Hugepages),
+            b"ext4" => Some(Self::Ext4),
+            b"vfat" | b"fat32" | b"msdos" => Some(Self::Fat32),
             _ => None,
         }
     }
@@ -104,13 +107,19 @@ fn start<'a>(
         check_privileged(process)?;
         let (_target, operation) = match request {
             Request::Mount => {
-                let _source = optional_string(process, arguments[0])?;
                 let target = open::path_bytes(process, arguments[1])?;
                 if target.is_empty() {
                     return Err(ENOENT);
                 }
                 let filesystem = optional_string(process, arguments[2])?;
                 let kind = MountKind::from_name(&filesystem).ok_or(ENODEV)?;
+                let source = match kind {
+                    MountKind::Ext4 | MountKind::Fat32 => open::path_bytes(process, arguments[0])?,
+                    MountKind::Tmpfs | MountKind::Hugepages => {
+                        let _ = optional_string(process, arguments[0])?;
+                        Vec::new()
+                    }
+                };
                 let flags = u32::try_from(arguments[3]).map_err(|_| EINVAL)?;
                 if flags & !SUPPORTED_FLAGS != 0 {
                     return Err(EINVAL);
@@ -118,7 +127,7 @@ fn start<'a>(
                 if !optional_string(process, arguments[4])?.is_empty() {
                     return Err(EINVAL);
                 }
-                (target, Operation::Mount(kind))
+                (target, Operation::Mount { kind, source })
             }
             Request::Unmount => {
                 let target = open::path_bytes(process, arguments[0])?;
@@ -187,7 +196,11 @@ impl<'a> Mount<'a> {
         }
     }
 
-    pub fn poll(&mut self) -> Option<SyscallResult> {
+    pub fn poll(
+        &mut self,
+        process: &Process<'_>,
+        services: &crate::Services<'_>,
+    ) -> Option<SyscallResult> {
         match &mut self.stage {
             Stage::Open(request) => {
                 let directory = match completion(request.try_complete())? {
@@ -209,17 +222,9 @@ impl<'a> Mount<'a> {
                 };
                 // Retaining the directory session would make its own unmount busy.
                 self._directory = None;
-                let request = match self.operation {
-                    Operation::Mount(_) if !mount_target_allowed(&path) => return Some(Err(EPERM)),
-                    Operation::Mount(MountKind::Tmpfs) => self.mounts.start_mount_tmpfs(&path),
-                    Operation::Mount(MountKind::Hugepages) => {
-                        self.mounts.start_mount_hugepages(&path)
-                    }
-                    Operation::Unmount => self.mounts.start_unmount_memory(&path),
-                };
-                match request {
+                match submit_mount(&self.mounts, &self.operation, &path, process, services) {
                     Ok(request) => self.stage = Stage::Request(request),
-                    Err(error) => return Some(Err(filesystem_error(error))),
+                    Err(error) => return Some(Err(error)),
                 }
             }
             Stage::Request(request) => {
@@ -228,6 +233,43 @@ impl<'a> Mount<'a> {
             }
         }
         None
+    }
+}
+
+fn submit_mount<'a>(
+    mounts: &fs::MountControl<'a>,
+    operation: &Operation,
+    path: &[u8],
+    process: &Process<'_>,
+    services: &crate::Services<'_>,
+) -> Result<fs::client::Pending<()>, Errno> {
+    match operation {
+        Operation::Mount { .. } if !mount_target_allowed(path) => Err(EPERM),
+        Operation::Mount {
+            kind: MountKind::Tmpfs,
+            ..
+        } => mounts.start_mount_tmpfs(path).map_err(filesystem_error),
+        Operation::Mount {
+            kind: MountKind::Hugepages,
+            ..
+        } => mounts.start_mount_hugepages(path).map_err(filesystem_error),
+        Operation::Mount {
+            kind: kind @ (MountKind::Ext4 | MountKind::Fat32),
+            source,
+        } => {
+            let blocks = services.blocks.as_ref().ok_or(ENODEV)?;
+            let (session, start, length) =
+                crate::file::block::open_mount_session(process.supervisor, blocks, source)?;
+            let fs_type = match kind {
+                MountKind::Ext4 => fs::BlockFsType::Ext4,
+                MountKind::Fat32 => fs::BlockFsType::Fat32,
+                MountKind::Tmpfs | MountKind::Hugepages => unreachable!(),
+            };
+            mounts
+                .start_mount_block(path, session, start, length, Some(fs_type))
+                .map_err(filesystem_error)
+        }
+        Operation::Unmount => mounts.start_unmount_memory(path).map_err(filesystem_error),
     }
 }
 

@@ -54,6 +54,29 @@ pub const RESOLVE: u64 = 38;
 pub const CLOSE: u64 = 39;
 pub const EXPORT: u64 = 40;
 
+pub const MOUNT_BLOCK: u64 = 41;
+
+pub const BLOCK_FS_AUTO: u64 = 0;
+pub const BLOCK_FS_EXT4: u64 = 1;
+pub const BLOCK_FS_FAT32: u64 = 2;
+
+pub(crate) fn encode_block_fs_type(fs_type: Option<crate::BlockFsType>) -> u64 {
+    match fs_type {
+        None => BLOCK_FS_AUTO,
+        Some(crate::BlockFsType::Ext4) => BLOCK_FS_EXT4,
+        Some(crate::BlockFsType::Fat32) => BLOCK_FS_FAT32,
+    }
+}
+
+pub(crate) fn decode_block_fs_type(raw: u64) -> Result<Option<crate::BlockFsType>, Error> {
+    match raw {
+        BLOCK_FS_AUTO => Ok(None),
+        BLOCK_FS_EXT4 => Ok(Some(crate::BlockFsType::Ext4)),
+        BLOCK_FS_FAT32 => Ok(Some(crate::BlockFsType::Fat32)),
+        _ => Err(Error::InvalidRequest),
+    }
+}
+
 pub const SUCCESS: u64 = 0;
 macro_rules! statuses {
     ($($name:ident = $value:literal => $error:ident),* $(,)?) => {
@@ -92,6 +115,7 @@ statuses! {
     TOO_MANY_LINKS = 14 => TooManyLinks,
     NAME_TOO_LONG = 15 => NameTooLong,
     UNSUPPORTED = 16 => Unsupported,
+    INVALID_DATA = 17 => InvalidData,
 }
 
 pub const CHANNEL_RIGHTS: Rights = Rights::READ_WRITE.union(Rights::WAIT);

@@ -34,7 +34,7 @@ pub use volume::Volume;
 pub mod tmpfs;
 
 pub use client::{Client, Directory, File};
-pub use control::{Control, MountControl};
+pub use control::{BlockFsType, Control, MountControl};
 pub use metadata::{Attributes, Metadata, Timestamp};
 pub use open::OpenOptions;
 pub use path::{ResolveOptions, ResolveOutcome};

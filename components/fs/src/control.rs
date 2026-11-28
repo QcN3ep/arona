@@ -76,11 +76,11 @@ impl<'a> Control<'a> {
         empty(call(&self.channel, &mut request, deadline)?)
     }
 
-    /// Opens a dedicated mount-control channel for in-memory volumes.
+    /// Opens a dedicated mount-control channel for client-owned volumes.
     ///
-    /// The service accepts only tmpfs and huge page mount creation and in-memory
-    /// unmounting on this channel. It cannot mount or unmount disk volumes or the
-    /// service-owned startup mounts.
+    /// The service accepts tmpfs, huge page, and block mount creation and client
+    /// unmounting on this channel. It cannot unmount service-owned startup or
+    /// administrative disk mounts.
     pub fn mount_control(&self, deadline: u64) -> Result<MountControl<'a>, Error> {
         let (channel, server) = self.task.channel(
             CHANNEL_RIGHTS | Rights::DUPLICATE | Rights::TRANSFER,
@@ -100,7 +100,14 @@ impl<'a> Control<'a> {
     }
 }
 
-/// Mount and unmount requests for in-memory volumes issued by a client such as the
+/// Filesystem format expected when mounting a block device via [`MountControl`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockFsType {
+    Ext4,
+    Fat32,
+}
+
+/// Mount and unmount requests for client-owned volumes issued by a client such as the
 /// Linux compatibility layer.
 ///
 /// The service creates the dedicated channel for [`Control::mount_control`] and
@@ -124,6 +131,31 @@ impl<'a> MountControl<'a> {
         Ok(Self { task, channel })
     }
 
+    pub fn mount_block(
+        &self,
+        path: &[u8],
+        device: devmgr::block::Session,
+        start: u64,
+        length: u64,
+        fs_type: Option<BlockFsType>,
+        deadline: u64,
+    ) -> Result<(), Error> {
+        let mut request = block_mount_request(self.task, path, device, start, length, fs_type)?;
+        empty(call(&self.channel, &mut request, deadline)?)
+    }
+
+    pub fn start_mount_block(
+        &self,
+        path: &[u8],
+        device: devmgr::block::Session,
+        start: u64,
+        length: u64,
+        fs_type: Option<BlockFsType>,
+    ) -> Result<Pending<()>, Error> {
+        let request = block_mount_request(self.task, path, device, start, length, fs_type)?;
+        empty_call(&self.channel, request)
+    }
+
     pub fn start_mount_tmpfs(&self, path: &[u8]) -> Result<Pending<()>, Error> {
         let mut request = Message::new(protocol::MOUNT_TMPFS, &[path.len() as u64])?;
         transfer(&mut request, path_frames(self.task, path)?, Rights::READ)?;
@@ -134,6 +166,12 @@ impl<'a> MountControl<'a> {
         let mut request = Message::new(protocol::MOUNT_HUGEPAGES, &[path.len() as u64])?;
         transfer(&mut request, path_frames(self.task, path)?, Rights::READ)?;
         empty_call(&self.channel, request)
+    }
+
+    pub fn unmount(&self, path: &[u8], deadline: u64) -> Result<(), Error> {
+        let mut request = Message::new(protocol::UNMOUNT_MEMORY, &[path.len() as u64])?;
+        transfer(&mut request, path_frames(self.task, path)?, Rights::READ)?;
+        empty(call(&self.channel, &mut request, deadline)?)
     }
 
     pub fn start_unmount_memory(&self, path: &[u8]) -> Result<Pending<()>, Error> {
@@ -155,6 +193,28 @@ impl<'a> MountControl<'a> {
     pub fn into_channel(self) -> Handle<Channel> {
         self.channel
     }
+}
+
+fn block_mount_request(
+    task: &Handle<Task>,
+    path: &[u8],
+    device: devmgr::block::Session,
+    start: u64,
+    length: u64,
+    fs_type: Option<BlockFsType>,
+) -> Result<Message, Error> {
+    let mut request = Message::new(
+        protocol::MOUNT_BLOCK,
+        &[
+            path.len() as u64,
+            start,
+            length,
+            protocol::encode_block_fs_type(fs_type),
+        ],
+    )?;
+    transfer(&mut request, path_frames(task, path)?, Rights::READ)?;
+    transfer(&mut request, device.into_channel(), CHANNEL_RIGHTS)?;
+    Ok(request)
 }
 
 fn path_frames(task: &Handle<Task>, path: &[u8]) -> Result<Handle<FrameAllocation>, Error> {

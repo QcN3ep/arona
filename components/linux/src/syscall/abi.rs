@@ -192,6 +192,7 @@ pub(super) const EAGAIN: Errno = Errno(11);
 pub(crate) const ENOMEM: Errno = Errno(12);
 pub(crate) const EACCES: Errno = Errno(13);
 pub(crate) const EFAULT: Errno = Errno(14);
+pub(crate) const ENOTBLK: Errno = Errno(15);
 pub(crate) const EBUSY: Errno = Errno(16);
 pub(crate) const EEXIST: Errno = Errno(17);
 pub(super) const EXDEV: Errno = Errno(18);

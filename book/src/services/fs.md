@@ -8,7 +8,7 @@ Both paths return a File session, and clients read and write through the same IP
 ## Interface and Sessions
 
 `Control` manages the file service and is responsible for establishing clients, mounting disk and startup volumes, and unmounting file systems.
-`MountControl` is a dedicated mount-control channel that `Control::mount_control` creates for the Linux compatibility layer; it can mount and unmount in-memory volumes without exposing disk or startup mounts.
+`MountControl` is a dedicated mount-control channel that `Control::mount_control` creates for the Linux compatibility layer; it mounts and unmounts client-owned in-memory and block volumes without exposing startup or administrative mounts.
 `Client` provides path operations, and `File` and `Directory` represent opened sessions.
 
 | Interface | Operations |
@@ -17,7 +17,7 @@ Both paths return a File session, and clients read and write through the same IP
 | File | shared data windows, write by offset, append, truncate, size, metadata, attribute modification, fsync, page size, page mapping and mapping state |
 | Directory | metadata, attributes, directory entry reading, and directory anchor for relative path operations |
 | Control | connect client, mount ext4, FAT32, tmpfs, or hugetlbfs, unmount |
-| MountControl | mount and unmount client-owned tmpfs and hugetlbfs volumes |
+| MountControl | mount and unmount client-owned tmpfs, hugetlbfs, ext4, and FAT32 volumes |
 
 A synchronous client specifies an absolute deadline for a request.
 The asynchronous `start_*` interfaces return a Pending object, and the caller can wait for and decode the result in an event loop.
@@ -50,13 +50,12 @@ When listing a directory, mount points are merged into the parent directory's en
 A tmpfs mount creates an empty directory hierarchy in memory, while an ext4 mount also checks the disk range occupancy.
 Mounting at an existing mount point or above a nested mount reports a busy mount, while mounting below an existing mount is allowed.
 Unmounting a path through the mount-control channel reports the corresponding error when it is not a mount, has nested mounts, or still has open file or directory sessions; an administrative unmount instead releases user mounts nested below its target.
-The file service exposes tmpfs and hugetlbfs mounting through `MountControl` so the Linux compatibility layer can implement `mount` and `umount2` without exposing disk mounts.
-When a mount-control channel closes, the file service removes the user mounts that channel created; open sessions keep their volumes alive.
-The mount-control channel accepts only in-memory mount and unmount requests.
+The file service exposes tmpfs, hugetlbfs, and typed block mounting (`ext4` and `FAT32`) through `MountControl` so the Linux compatibility layer can implement `mount` and `umount2` without exposing administrative or startup mounts.
+When a mount-control channel closes, the file service removes the user mounts that channel created; open sessions keep their volumes alive until closed.
 Mount ownership follows the channel that created the mount.
-A user mount must sit at or below an existing mount: a target in the read-only boot archive is rejected, so a client cannot shadow system files in the global namespace.
+A user mount must sit below an existing mount: a target in the read-only boot archive is rejected, so a client cannot shadow system files in the global namespace.
 Only mounts created through that interface can be unmounted through it.
-Startup and disk mounts report an invalid request.
+Startup and administrative disk mounts report an invalid request.
 In-memory volumes share a 256 MiB capacity budget, including startup volumes.
 User mounts reserve 64 MiB each, while administrative tmpfs mounts can select a capacity.
 A mount that would exceed the budget reports `NoSpace` (`ENOSPC` to Linux callers), and unmounting releases its reservation.

@@ -17,6 +17,7 @@ extern void pty_limits(void);
 #define EPERM 1
 #define ENOENT 2
 #define EACCES 13
+#define ENOTBLK 15
 #define EOPNOTSUPP 95
 #define ENOSPC 28
 #define ENOMEM 12
@@ -172,7 +173,10 @@ static void errors(void) {
     CHECK(SC(40, P("hugetlbfs"), P("/etc"), P("hugetlbfs"), 0, 0) == -EPERM);
     CHECK(SC(34, AT_FDCWD, P("/tmp/arona-plain"), 0755) == 0);
     CHECK(SC(40, P("tmpfs"), P("/tmp/arona-missing"), P("tmpfs"), 0, 0) == -ENOENT);
-    CHECK(SC(40, P("ext4"), P("/tmp/arona-plain"), P("ext4"), 0, 0) == -ENODEV);
+    CHECK(SC(40, P("/dev/vda1"), P("/tmp/arona-plain"), P("unknownfs"), 0, 0) == -ENODEV);
+    CHECK(SC(40, P("/var"), P("/tmp/arona-plain"), P("ext4"), 0, 0) == -ENOTBLK);
+    CHECK(SC(40, P("/dev/vdz"), P("/tmp/arona-plain"), P("ext4"), 0, 0) == -ENOENT);
+    CHECK(SC(40, P("/dev/vda1"), P("/tmp/arona-plain"), P("vfat"), 0, 0) == -EINVAL);
     // Read-only and bind-style flags are not implemented for memory mounts.
     CHECK(SC(40, P("tmpfs"), P("/tmp/arona-plain"), P("tmpfs"), 1, 0) == -EINVAL);
     // MS_NOSUID, MS_NODEV, and MS_NOEXEC are rejected until the namespace
