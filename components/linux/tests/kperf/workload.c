@@ -15,6 +15,29 @@ int perf_main(const char *operation) {
     if (*operation == 'x') return 42;
     const long alarm[4] = {0, 0, 1800, 0};
     if (call(103, 0, (long)alarm, 0, 0) != 0) return 1;
+    if (*operation == 'd' || *operation == 'o' || *operation == 's') {
+        static char data[65536];
+        long fd = call(56, -100, (long)"/tmp/perf-file", 0x242, 0600);
+        if (fd < 0) return 14;
+        long size = *operation == 's' ? 4096 : 1024 * 1024;
+        for (long offset = 0; offset < size; offset += 65536) {
+            long length = size - offset < 65536 ? size - offset : 65536;
+            if (call(68, fd, (long)data, length, offset) != length) return 15;
+        }
+        if (call(82, fd, 0, 0, 0)) return 16;
+        for (long index = 0; index < (*operation == 's' ? 256 : 1024); ++index) {
+            if (*operation == 's') {
+                long metadata[32];
+                if (call(80, fd, (long)metadata, 0, 0) || metadata[6] != size) return 17;
+            } else {
+                if (*operation == 'd') data[0] = 1;
+                long value = call(*operation == 'd' ? 67 : 68, fd, (long)data, 1024, index * 1024);
+                if (value != 1024 || data[0] != 0 || data[1023] != 0) return 18;
+            }
+        }
+        if (call(82, fd, 0, 0, 0) || call(57, fd, 0, 0, 0)) return 19;
+        return 42;
+    }
     if (*operation == 'm') {
         long addresses[256];
         for (int i = 0; i < 256; ++i) {

@@ -107,6 +107,19 @@ fn fork_exec_arguments_16(perf: &mut Perf) {
     measure(perf, b"exec");
 }
 
+#[kperf]
+fn file_read_1mib(perf: &mut Perf) {
+    measure(perf, b"data");
+}
+#[kperf]
+fn file_write_1mib(perf: &mut Perf) {
+    measure(perf, b"overwrite");
+}
+#[kperf]
+fn file_stat_256(perf: &mut Perf) {
+    measure(perf, b"stat");
+}
+
 fn run(cases: &[&testkit::Case]) {
     testkit::user::run(cases, process::bootstrap().unwrap());
 }
