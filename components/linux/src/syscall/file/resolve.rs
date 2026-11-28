@@ -100,9 +100,9 @@ pub(super) fn start<'a>(
                 number,
                 abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
             ) {
-                Walk::new_trimmed(lookup, follow, missing, walk_credentials(&identity))?
+                Walk::new_trimmed(lookup, follow, missing, walk_credentials(&credentials))?
             } else {
-                Walk::new(lookup, follow, missing, walk_credentials(&identity))?
+                Walk::new(lookup, follow, missing, walk_credentials(&credentials))?
             };
             if number == abi::UNLINKAT {
                 if args[2] as u32 & !0x200 != 0 {
@@ -135,7 +135,9 @@ pub(super) fn start<'a>(
     })
 }
 
-fn walk_credentials(identity: &crate::process::AccessIdentity) -> Option<crate::process::AccessIdentity> {
+fn walk_credentials(
+    identity: &crate::process::AccessIdentity,
+) -> Option<crate::process::AccessIdentity> {
     (identity.uid != 0).then(|| identity.clone())
 }
 

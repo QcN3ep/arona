@@ -231,7 +231,25 @@ fn start<'a>(
         }
     }
     let mut anchors = Vec::new();
-    let request = build_request(process, files, number, args, &lookup, paths, &mut anchors)?;
+    if matches!(number, abi::RENAMEAT | abi::RENAMEAT2 | abi::LINKAT) {
+        let (pending, anchor) = pair(
+            files,
+            number,
+            args,
+            (&lookup, &raw_name, source_info),
+            paths,
+        )?;
+        let mut anchors = alloc::vec![lookup.anchor]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        anchors.extend(anchor);
+        return Ok(Pending::Path(PathOperation {
+            request: Request::Mutation(pending),
+            _anchors: anchors,
+        }));
+    }
+    let request = build_request(process, files, number, args, &lookup)?;
     anchors.extend(lookup.anchor);
     Ok(Pending::Path(PathOperation {
         request,
@@ -245,8 +263,6 @@ fn build_request<'a>(
     number: usize,
     args: [usize; 6],
     lookup: &Lookup<'a>,
-    paths: &mut super::resolve::Prepared<'a>,
-    anchors: &mut Vec<Rc<OpenFileDescription<'a>>>,
 ) -> Result<Request<'a>, Errno> {
     Ok(match number {
         abi::CHDIR => Request::ChangeDirectory(
@@ -298,17 +314,6 @@ fn build_request<'a>(
                     .map_err(filesystem_error)?,
             )
         }
-        abi::RENAMEAT | abi::RENAMEAT2 | abi::LINKAT => {
-            let (pending, anchor) = pair(
-                files,
-                number,
-                args,
-                (&lookup, &raw_name, source_info),
-                paths,
-            )?;
-            anchors.extend(anchor);
-            Request::Mutation(pending)
-        }
         _ => unreachable!(),
     })
 }
@@ -344,12 +349,14 @@ fn getcwd<'a>(process: &Process<'a>, address: usize, length: usize) -> Outcome<'
 }
 
 impl<'a> PathOperation<'a> {
-    pub fn call(&self) -> &Handle<Call> {
+    pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.request {
-            Request::Mutation(request) => request.call(),
-            Request::ChangeDirectory(request) => request.call(),
             Request::CheckChangeDirectory { request, .. } => request.call(),
-            Request::ReadLink { request, .. } | Request::GetCwd { request, .. } => request.call(),
+            Request::Mutation(request) => Some(request.call()),
+            Request::ChangeDirectory(request) => Some(request.call()),
+            Request::ReadLink { request, .. } | Request::GetCwd { request, .. } => {
+                Some(request.call())
+            }
         }
     }
 

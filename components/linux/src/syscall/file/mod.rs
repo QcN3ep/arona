@@ -401,7 +401,7 @@ impl<'a> Pending<'a> {
             Self::Open(open) => Some(open.call()),
             Self::Mount(mount) => Some(mount.call()),
             Self::MountTable(read) => Some(read.call()),
-            Self::Path(path) => Some(path.call()),
+            Self::Path(path) => path.call(),
             Self::Read(read) => read.call(),
             Self::Write(write) => write.call(),
             Self::Seek(seek) => seek.call(),
