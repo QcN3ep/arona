@@ -91,7 +91,10 @@ pub(super) fn start<'a>(
                     count + process.namespace.futexes.requeue(key, target, timeout)
                 )))
             }
-            5 => Ok(Outcome::Complete(wake_op(process, key, private, args)?)),
+            5 => {
+                let count = wake_op(process, key, private, args)?;
+                Ok(Outcome::Complete(Ok(count)))
+            }
             _ => Err(EOPNOTSUPP),
         }
     })();
