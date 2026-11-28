@@ -19,8 +19,7 @@ use crate::{
     Services,
     elf::PAGE_SIZE,
     file::{
-        Descriptor, O_APPEND, O_ASYNC, O_DSYNC, O_NONBLOCK, O_PATH, OpenFileDescription,
-        Virtual,
+        Descriptor, O_APPEND, O_ASYNC, O_DSYNC, O_NONBLOCK, O_PATH, OpenFileDescription, Virtual,
         terminal::{Side, Terminal},
     },
     process::Process,
@@ -54,7 +53,7 @@ enum OpenPhase<'a> {
     },
     Unlinking {
         file: Option<fs::File<'a>>,
-        request: fs::client::Pending<()>,
+        request: fs::client::PendingOp,
     },
 }
 
@@ -430,7 +429,7 @@ fn open_virtual(process: &mut Process<'_>, flags: u32, kind: Virtual) -> Result<
         .insert(
             Descriptor::virtual_file(
                 kind,
-                status_flags(flags, 3 | O_NONBLOCK),
+                status_flags(flags, 3 | O_NONBLOCK | O_ASYNC),
                 flags & O_CLOEXEC != 0,
             ),
             0,
@@ -445,7 +444,7 @@ fn open_rtc(process: &mut Process<'_>, flags: u32) -> Result<usize, Errno> {
     process
         .files
         .insert(
-            Descriptor::rtc(flags & (3 | O_NONBLOCK), flags & O_CLOEXEC != 0),
+            Descriptor::rtc(flags & (3 | O_NONBLOCK | O_ASYNC), flags & O_CLOEXEC != 0),
             0,
         )
         .ok_or(EMFILE)
@@ -471,7 +470,7 @@ fn open_terminal(process: &mut Process<'_>, flags: u32, console: bool) -> Result
         .insert(
             Descriptor::terminal(
                 terminal,
-                status_flags(flags, 3 | O_NONBLOCK),
+                status_flags(flags, 3 | O_NONBLOCK | O_ASYNC),
                 flags & O_CLOEXEC != 0,
             ),
             0,
@@ -499,7 +498,11 @@ fn open_pty(process: &mut Process<'_>, slave: Option<u32>, flags: u32) -> Result
     process
         .files
         .insert(
-            Descriptor::terminal(terminal, flags & (3 | O_NONBLOCK), flags & O_CLOEXEC != 0),
+            Descriptor::terminal(
+                terminal,
+                flags & (3 | O_NONBLOCK | O_ASYNC),
+                flags & O_CLOEXEC != 0,
+            ),
             0,
         )
         .ok_or(EMFILE)
@@ -565,7 +568,12 @@ impl<'a> Open<'a> {
                                 };
                                 continue;
                             }
-                            return Some(install_file(process, file, self.flags, self.path.clone()));
+                            return Some(install_file(
+                                process,
+                                file,
+                                self.flags,
+                                self.path.clone(),
+                            ));
                         }
                         fs::client::OpenedNode::Directory(session) => {
                             if temporary.is_some() || self.flags & (3 | O_CREAT | O_TRUNC) != 0 {
