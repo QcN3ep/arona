@@ -84,8 +84,7 @@ pub(super) fn start<'a>(
                         Source::Local(crate::vfs::mount::statistics(b"/dev/mqueue"))
                     }
                     OpenFileDescription::Pipe { .. } => Source::Local(pseudo(PIPEFS_MAGIC)),
-                    OpenFileDescription::Socket { .. }
-                    | OpenFileDescription::SocketPair { .. } => {
+                    OpenFileDescription::Socket { .. } | OpenFileDescription::SocketPair { .. } => {
                         Source::Local(pseudo(SOCKFS_MAGIC))
                     }
                     OpenFileDescription::Signalfd { .. }

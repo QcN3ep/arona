@@ -96,8 +96,14 @@ fn method_rights_and_argument_counts() {
         None
     );
 
-    assert_eq!(method::argument_count(ObjectType::Task, method::INFO), Some(5));
-    assert_eq!(method::argument_count(ObjectType::Task, method::CLOSE), Some(0));
+    assert_eq!(
+        method::argument_count(ObjectType::Task, method::INFO),
+        Some(5)
+    );
+    assert_eq!(
+        method::argument_count(ObjectType::Task, method::CLOSE),
+        Some(0)
+    );
     assert_eq!(
         method::argument_count(ObjectType::Task, method::DUPLICATE),
         Some(1)
@@ -149,7 +155,10 @@ fn ipc_message_and_wait_item_wire_roundtrip() {
 
     let mut corrupt = encoded;
     corrupt[24..32].copy_from_slice(&2u64.to_le_bytes());
-    assert!(matches!(Message::decode(&corrupt), Err(Error::InvalidArgument)));
+    assert!(matches!(
+        Message::decode(&corrupt),
+        Err(Error::InvalidArgument)
+    ));
 
     let mut bad_rights = encoded;
     bad_rights[112..120].copy_from_slice(&(1u64 << 30).to_le_bytes());
@@ -164,7 +173,10 @@ fn ipc_message_and_wait_item_wire_roundtrip() {
     };
     let decoded_item = WaitItem::decode(&item.encode());
     assert_eq!(decoded_item.handle, Handle::from_raw(123));
-    assert_eq!(decoded_item.conditions, abi::ipc::READABLE | abi::ipc::PEER_CLOSED);
+    assert_eq!(
+        decoded_item.conditions,
+        abi::ipc::READABLE | abi::ipc::PEER_CLOSED
+    );
 }
 
 #[test]

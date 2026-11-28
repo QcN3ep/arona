@@ -60,10 +60,14 @@ pub(in crate::syscall) fn fchmod<'a>(
     raw: usize,
     mode: usize,
 ) -> Outcome<'a> {
-    outcome(
-        descriptor(process, raw, false)
-            .and_then(|target| start(process, files, target, Operation::Mode(mode as u32 & 0o7777))),
-    )
+    outcome(descriptor(process, raw, false).and_then(|target| {
+        start(
+            process,
+            files,
+            target,
+            Operation::Mode(mode as u32 & 0o7777),
+        )
+    }))
 }
 
 pub(in crate::syscall) fn fchmodat<'a>(

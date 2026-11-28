@@ -164,11 +164,7 @@ fn check_chdir(process: &Process<'_>, info: Option<fs::Metadata>) -> Result<fs::
     if info.mode & 0o170000 != 0o040000 {
         return Err(ENOTDIR);
     }
-    super::access::permit(
-        &info,
-        super::access::X_OK,
-        &process.credentials.effective(),
-    )?;
+    super::access::permit(&info, super::access::X_OK, &process.credentials.effective())?;
     Ok(info)
 }
 

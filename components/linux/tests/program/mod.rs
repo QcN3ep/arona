@@ -713,7 +713,14 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         .unwrap()
         .set_attributes(dir_attrs, service::deadline())
         .unwrap();
-    copy_executable(files, b"/bin/linux-fs-misc", b"/var/misc-exec-root", 0o700, 0, 0);
+    copy_executable(
+        files,
+        b"/bin/linux-fs-misc",
+        b"/var/misc-exec-root",
+        0o700,
+        0,
+        0,
+    );
     copy_executable(
         files,
         b"/bin/linux-fs-misc",
