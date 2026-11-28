@@ -37,6 +37,8 @@ pub(crate) struct Walk<'a> {
     credentials: Option<AccessIdentity>,
     checks: VecDeque<Vec<u8>>,
     resolved: Option<Resolved<'a>>,
+    attempted: Option<Vec<u8>>,
+    deny_error: Option<Errno>,
     phase: Phase<'a>,
     pub operation: Option<fs::client::ResolveAction>,
 }
@@ -102,6 +104,8 @@ impl<'a> Walk<'a> {
             credentials,
             checks: VecDeque::new(),
             resolved: None,
+            attempted: None,
+            deny_error: None,
             phase: Phase::Local,
             operation: None,
         })
@@ -120,7 +124,7 @@ impl<'a> Walk<'a> {
             Phase::Local => None,
             Phase::Remote(request) => Some(request.call()),
             Phase::Operation(request) => Some(request.call()),
-            Phase::Permit(request) => Some(request.call()),
+            Phase::Permit(request) => request.call(),
         }
     }
 
@@ -173,14 +177,10 @@ impl<'a> Walk<'a> {
             let Some(result) = completion(request.try_complete()) else {
                 return Ok(None);
             };
-            return self.complete_remote(
-                process,
-                files,
-                services,
-                result.map_err(filesystem_error)?,
-                None,
-                false,
-            );
+            return match result {
+                Ok(result) => self.complete_remote(process, files, services, result, None, false),
+                Err(error) => self.deny(process, files, services, filesystem_error(error)),
+            };
         }
 
         if self.anchor.is_some() {
@@ -202,6 +202,7 @@ impl<'a> Walk<'a> {
             return Ok(None);
         }
         let query = build_query(candidate, &mut self.pending)?;
+        self.attempted = Some(query.clone());
         self.start_remote(files, None, &query)?;
         Ok(None)
     }
@@ -353,6 +354,31 @@ impl<'a> Walk<'a> {
         Ok(None)
     }
 
+    /// Re-checks the ancestors of a failed lookup: a missing entry below a
+    /// directory without search permission reports `EACCES`, not `ENOENT`.
+    fn deny(
+        &mut self,
+        process: &Process<'a>,
+        files: &fs::Client<'a>,
+        services: &Services<'_>,
+        error: Errno,
+    ) -> Result<Option<Resolved<'a>>, Errno> {
+        if self.credentials.is_none() {
+            return Err(error);
+        }
+        let Some(path) = self.attempted.take() else {
+            return Err(error);
+        };
+        let checks = search_directories(&path, self.directory);
+        if checks.is_empty() {
+            return Err(error);
+        }
+        self.checks = checks;
+        self.resolved = None;
+        self.deny_error = Some(error);
+        self.advance_checks(process, files, services)
+    }
+
     /// Starts the directory search checks that apply to `resolved` before the
     /// walk hands it back to the syscall implementation.
     fn finish(
@@ -383,6 +409,9 @@ impl<'a> Walk<'a> {
         loop {
             let Some(next) = self.checks.pop_front() else {
                 self.phase = Phase::Local;
+                if let Some(error) = self.deny_error.take() {
+                    return Err(error);
+                }
                 return Ok(self.resolved.take());
             };
             if local::contains(&next) {
@@ -478,12 +507,8 @@ fn permit_directory(info: &fs::Metadata, identity: &AccessIdentity) -> Result<()
     if info.mode & 0o170000 != 0o040000 {
         return Err(ENOTDIR);
     }
-    crate::syscall::file::access::permit(
-        info,
-        crate::syscall::file::access::X_OK,
-        identity,
-    )
-    .map(|_| ())
+    crate::syscall::file::access::permit(info, crate::syscall::file::access::X_OK, identity)
+        .map(|_| ())
 }
 
 /// Lists the directories a path traversal must search: every ancestor, plus the
