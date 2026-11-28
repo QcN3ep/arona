@@ -181,8 +181,45 @@ pub fn grow_block(perf: &mut Perf, kind: &str) {
     assert_eq!(output, bytes);
 }
 
+/// Create a batch of short-lived files before any explicit durability boundary.
+pub fn temporary_files(perf: &mut Perf, kind: &str, size: usize) {
+    let fixture = Fixture::new(kind);
+    let bytes = alloc::vec![0x5c; size];
+    perf.iter(|| {
+        for index in 0..32 {
+            let path = alloc::format!("/data/temporary-{index}");
+            let file = fixture.client().create(&path, deadline()).unwrap();
+            if size != 0 {
+                assert_eq!(file.write_at(0, &bytes, deadline()).unwrap(), size);
+            }
+            assert_eq!(file.size(deadline()).unwrap(), size);
+        }
+        for index in 0..32 {
+            let path = alloc::format!("/data/temporary-{index}");
+            fixture.client().unlink(&path, deadline()).unwrap();
+        }
+    });
+    fixture.client().sync(deadline()).unwrap();
+}
+
 macro_rules! service_cases {
     ($kind:literal) => {
+        #[testkit::kperf]
+        fn service_temporary_32_empty(perf: &mut Perf) {
+            service::temporary_files(perf, $kind, 0);
+        }
+        #[testkit::kperf]
+        fn service_temporary_32_1kib(perf: &mut Perf) {
+            service::temporary_files(perf, $kind, 1024);
+        }
+        #[testkit::kperf]
+        fn service_temporary_32_4kib(perf: &mut Perf) {
+            service::temporary_files(perf, $kind, 4096);
+        }
+        #[testkit::kperf]
+        fn service_temporary_32_10kib(perf: &mut Perf) {
+            service::temporary_files(perf, $kind, 10240);
+        }
         #[testkit::kperf]
         fn service_scan_1mib(perf: &mut Perf) {
             service::scan(perf, $kind, false);

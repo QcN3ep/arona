@@ -5,7 +5,7 @@ use alloc::{
     rc::Rc,
     vec::Vec,
 };
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use super::{Node, cache::Cache, directory::Entry, half, word};
 use crate::{
@@ -39,6 +39,9 @@ pub(super) struct Volume {
     pub pending: BTreeMap<u64, Rc<Vec<u8>>>,
     pub(super) cache: RefCell<Cache>,
     pub next_free: u32,
+    pub free_scan: Cell<(u32, u64)>,
+    pub reservations: BTreeMap<u64, (usize, usize)>,
+    pub reserved_capacity: usize,
     pub info: Vec<u32>,
 }
 
@@ -120,6 +123,9 @@ impl Volume {
             pending: BTreeMap::new(),
             cache: RefCell::new(Cache::new()),
             next_free: 2,
+            free_scan: Cell::new((2, 0)),
+            reservations: BTreeMap::new(),
+            reserved_capacity: 0,
             info: Vec::new(),
         };
         volume.node(Entry::root(volume.root))?;
@@ -264,21 +270,34 @@ impl Volume {
         Ok(node)
     }
 
-    pub fn statistics(&self) -> Result<crate::Statistics, Error> {
+    /// Extends the verified free-capacity lower bound only as far as this request needs.
+    pub fn scan_free(&self, required: u64) -> Result<u64, Error> {
         self.check()?;
-        let mut free = 0;
+        let (mut next, mut free) = self.free_scan.get();
+        let entries = self.sector_size as u32 / 4;
+        let fat = self.fat_start + u32::from(self.active_fat) * self.fat_sectors;
         let mut sector = [0; MAX_BLOCK_SIZE];
-        let entries = self.sector_size / 4;
-        for first in (0..self.clusters + 2).step_by(entries) {
-            let fat = self.fat_start + u32::from(self.active_fat) * self.fat_sectors;
+        while free < required && next < self.clusters + 2 {
+            let first = next / entries * entries;
             self.read_bytes(
                 u64::from(fat) * self.sector_size as u64 + u64::from(first) * 4,
                 &mut sector[..self.sector_size],
             )?;
-            for index in first.max(2)..(first + entries as u32).min(self.clusters + 2) {
+            let end = (first + entries).min(self.clusters + 2);
+            for index in next..end {
                 free += u64::from(word(&sector, (index - first) as usize * 4) & END == 0);
             }
+            next = end;
+            self.free_scan.set((next, free));
         }
+        Ok(free)
+    }
+
+    pub fn statistics(&self) -> Result<crate::Statistics, Error> {
+        self.check()?;
+        let free = self
+            .scan_free(u64::MAX)?
+            .saturating_sub(self.reserved_capacity as u64);
         Ok(crate::Statistics {
             kind: 0x4d44,
             device: self.device,

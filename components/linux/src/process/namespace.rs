@@ -22,7 +22,7 @@ pub(crate) struct PidNamespace {
     next: Cell<usize>,
     pub processes: RefCell<BTreeMap<usize, ProcessRecord>>,
     pub(super) threads: RefCell<BTreeMap<usize, ThreadRecord>>,
-    native_threads: RefCell<BTreeMap<u64, usize>>,
+    native_threads: RefCell<BTreeMap<u64, (usize, usize)>>,
     event_port: Option<Rc<Handle<Port>>>,
     pub woken: Rc<RefCell<Vec<usize>>>,
     pub futexes: Rc<super::futex::Futexes>,
@@ -113,8 +113,14 @@ impl PidNamespace {
         core::mem::take(&mut *self.woken.borrow_mut())
     }
 
-    pub fn owner_of_native(&self, native_id: u64) -> Option<usize> {
+    pub fn native_thread(&self, native_id: u64) -> Option<(usize, usize)> {
         self.native_threads.borrow().get(&native_id).copied()
+    }
+
+    pub fn update_thread_index(&self, native_id: u64, index: usize) {
+        if let Some((_, current)) = self.native_threads.borrow_mut().get_mut(&native_id) {
+            *current = index;
+        }
     }
 
     pub fn live_cpu_ns(&self, pid: usize) -> u64 {
@@ -218,10 +224,13 @@ impl PidNamespace {
         pid: usize,
         tid: usize,
         native_id: u64,
+        index: usize,
         native: &Rc<Handle<runtime::Thread>>,
         signals: &Rc<RefCell<ThreadSignals>>,
     ) {
-        self.native_threads.borrow_mut().insert(native_id, pid);
+        self.native_threads
+            .borrow_mut()
+            .insert(native_id, (pid, index));
         self.threads.borrow_mut().insert(
             tid,
             ThreadRecord {
@@ -236,7 +245,6 @@ impl PidNamespace {
     pub fn remove_thread(&self, tid: usize) {
         if let Some(record) = self.threads.borrow_mut().remove(&tid) {
             self.native_threads.borrow_mut().remove(&record.native_id);
-            self.unwatch_thread(record.native_id);
         }
     }
     /// Resolve a process or thread identifier to an existing process identifier.

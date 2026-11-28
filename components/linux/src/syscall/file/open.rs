@@ -50,7 +50,15 @@ pub(in crate::syscall) fn openat<'a>(
 ) -> Outcome<'a> {
     let operation = (|| {
         let flags = validate_flags(flags)?;
-        let resolved = paths.take()?;
+        let mut resolved = paths.take()?;
+        if let Some(node) = resolved.opened.take() {
+            return Ok(Outcome::Complete(install_opened(
+                process,
+                node,
+                flags,
+                Rc::new(resolved.path),
+            )));
+        }
         let lookup = resolved.lookup;
         let name = lookup.name.clone();
         if resolved.local
@@ -191,6 +199,20 @@ pub(in crate::syscall) fn openat<'a>(
         }))))
     })();
     operation.unwrap_or_else(|error| Outcome::Complete(Err(error)))
+}
+
+pub(super) fn native_options(flags: u32, mode: usize, umask: u16) -> fs::client::ResolveAction {
+    fs::client::ResolveAction::Open {
+        options: fs::OpenOptions {
+            path_only: flags & O_PATH != 0,
+            write: flags & 3 != 0,
+            create: flags & O_CREAT != 0,
+            exclusive: flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL,
+            truncate: flags & O_TRUNC != 0,
+            permissions: mode as u16 & 0o7777 & !umask,
+        },
+        directory: flags & O_DIRECTORY != 0,
+    }
 }
 
 pub(super) fn validate_flags(flags: usize) -> Result<u32, Errno> {
@@ -380,25 +402,39 @@ impl<'a> Open<'a> {
         process: &mut Process<'a>,
         _files: &fs::Client<'a>,
     ) -> Option<SyscallResult> {
-        let flags = status_flags(self.flags, !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
-        let close_on_exec = self.flags & O_CLOEXEC != 0;
-        let descriptor = match completion(self.request.try_complete())? {
-            Ok(fs::client::OpenedNode::File(file)) => {
-                if file.len() > i64::MAX as usize {
-                    return Some(Err(EOVERFLOW));
-                }
-                Descriptor::regular(file, flags, close_on_exec, Some(Rc::clone(&self.path)))
-            }
-            Ok(fs::client::OpenedNode::Directory(session)) => {
-                if self.flags & (3 | O_CREAT | O_TRUNC) != 0 {
-                    return Some(Err(EISDIR));
-                }
-                super::path::directory_descriptor(session, flags, close_on_exec)
-            }
+        let flags = self.flags;
+        let node = match completion(self.request.try_complete())? {
+            Ok(node) => node,
             Err(error) => return Some(Err(filesystem_error(error))),
         };
-        Some(process.files.insert(descriptor, 0).ok_or(EMFILE))
+        Some(install_opened(process, node, flags, Rc::clone(&self.path)))
     }
+}
+
+fn install_opened<'a>(
+    process: &mut Process<'a>,
+    node: fs::client::OpenedNode<'a>,
+    flags: u32,
+    path: Rc<Vec<u8>>,
+) -> SyscallResult {
+    let close_on_exec = flags & O_CLOEXEC != 0;
+    let open_flags = flags;
+    let flags = status_flags(flags, !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
+    let descriptor = match node {
+        fs::client::OpenedNode::File(file) => {
+            if file.len() > i64::MAX as usize {
+                return Err(EOVERFLOW);
+            }
+            Descriptor::regular(file, flags, close_on_exec, Some(path))
+        }
+        fs::client::OpenedNode::Directory(session) => {
+            if open_flags & (3 | O_CREAT | O_TRUNC) != 0 {
+                return Err(EISDIR);
+            }
+            super::path::directory_descriptor(session, flags, close_on_exec)
+        }
+    };
+    process.files.insert(descriptor, 0).ok_or(EMFILE)
 }
 
 pub(crate) fn path(process: &Process<'_>, address: usize) -> Result<Vec<u8>, Errno> {

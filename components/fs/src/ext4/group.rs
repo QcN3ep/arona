@@ -5,6 +5,7 @@
 use super::{
     half,
     journal::crc32c,
+    seal::Seal,
     volume::{Group, Volume},
     word,
 };
@@ -18,6 +19,7 @@ impl Volume {
         let bytes = self.block(number)?;
         let descriptor = &bytes[slot..slot + self.descriptor_size];
         if self.checksum.enabled
+            && !self.seals.contains_key(&(number, slot))
             && self.checksum.group(index as u32, descriptor) != half(descriptor, 30)
         {
             return Err(Error::InvalidData);
@@ -33,14 +35,10 @@ impl Volume {
         let (_, slot) = self.descriptor(index)?;
         let number = self.first_data_block + 1 + index as u32 / self.descriptors_per_block;
         let size = self.descriptor_size;
-        let checksum = self.checksum;
+        self.mark_seal(number, slot, Seal::Group(index as u32));
         self.edit(number, |bytes| {
             let descriptor = &mut bytes[slot..slot + size];
             operation(descriptor)?;
-            if checksum.enabled {
-                let sum = checksum.group(index as u32, descriptor);
-                descriptor[30..32].copy_from_slice(&sum.to_le_bytes());
-            }
             Ok(())
         })
     }
@@ -159,6 +157,7 @@ impl Volume {
         };
         let bitmap = self.block(number)?;
         if self.checksum.enabled
+            && !self.seals.contains_key(&(number, 0))
             && !self
                 .verified_bitmaps
                 .get(&number)
@@ -185,7 +184,7 @@ impl Volume {
         &mut self,
         index: usize,
         inode: bool,
-        bit: usize,
+        bits: core::ops::Range<usize>,
         allocated: bool,
     ) -> Result<(), Error> {
         let bitmap = self.group_bitmap(index, inode)?;
@@ -207,36 +206,27 @@ impl Volume {
         } else {
             self.blocks_per_group
         };
-        let seed = self.checksum.seed;
-        let mut sum = 0;
         self.edit(number, |bytes| {
-            let mask = 1 << (bit % 8);
-            if (bytes[bit / 8] & mask != 0) == allocated {
-                return Err(Error::InvalidData);
+            for bit in bits.clone() {
+                let mask = 1 << (bit % 8);
+                if (bytes[bit / 8] & mask != 0) == allocated {
+                    return Err(Error::InvalidData);
+                }
+                if allocated {
+                    bytes[bit / 8] |= mask;
+                } else {
+                    bytes[bit / 8] &= !mask;
+                }
             }
-            if allocated {
-                bytes[bit / 8] |= mask;
-            } else {
-                bytes[bit / 8] &= !mask;
-            }
-            sum = crc32c(seed, &bytes[..count as usize / 8]);
             Ok(())
         })?;
-        let enabled = self.checksum.enabled;
+        self.mark_seal(number, 0, Seal::Bitmap(index, inode));
         self.edit_group(index, |bytes| {
             let flags = half(bytes, 18) & !if inode { 1 } else { 2 };
             bytes[18..20].copy_from_slice(&flags.to_le_bytes());
-            if enabled {
-                let low = if inode { 26 } else { 24 };
-                let high = if inode { 58 } else { 56 };
-                bytes[low..low + 2].copy_from_slice(&(sum as u16).to_le_bytes());
-                if bytes.len() == 64 {
-                    bytes[high..high + 2].copy_from_slice(&((sum >> 16) as u16).to_le_bytes());
-                }
-                if inode && allocated {
-                    let unused = u32::from(half(bytes, 28)).min(count - bit as u32 - 1);
-                    bytes[28..30].copy_from_slice(&(unused as u16).to_le_bytes());
-                }
+            if inode && allocated {
+                let unused = u32::from(half(bytes, 28)).min(count - bits.end as u32);
+                bytes[28..30].copy_from_slice(&(unused as u16).to_le_bytes());
             }
             Ok(())
         })

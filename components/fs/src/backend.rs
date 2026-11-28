@@ -107,7 +107,7 @@ pub trait File: crate::ReadAt {
 
     fn truncate(&self, size: usize) -> Result<(), Error>;
 
-    /// Reserves backing storage without changing the visible file length.
+    /// Reserves volume capacity for accepted writes without changing the visible file length.
     fn prepare_write(&self, _offset: usize, _length: usize) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
@@ -122,33 +122,29 @@ pub trait File: crate::ReadAt {
 
     fn mapping_state(
         &self,
-        _task: &'static runtime::Handle<runtime::Task>,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+        _pool: &crate::records::RecordPool,
+    ) -> Result<crate::records::RecordGrant, Error> {
         Err(Error::Unsupported)
     }
 
     /// Shares completed byte-window EOF separately from authoritative mapping state.
-    fn completion_state(&self, _writable: bool) -> Result<Handle<FrameAllocation>, Error> {
+    fn completion_state(
+        &self,
+        _pool: &crate::records::RecordPool,
+        _writable: bool,
+    ) -> Result<crate::records::RecordGrant, Error> {
         Err(Error::Unsupported)
     }
 
-    /// Grants a contiguous cache block, or requests individual page grants with `None`.
-    fn map_block(
+    /// Grants a bounded contiguous slice, retaining shared mmap backing when requested.
+    fn map_pages(
         &self,
         _task: &'static runtime::Handle<runtime::Task>,
         _offset: usize,
         _pages: usize,
         _writable: bool,
-    ) -> Result<Option<Handle<FrameAllocation>>, Error> {
-        Ok(None)
-    }
-
-    fn map_page(
-        &self,
-        _task: &'static runtime::Handle<runtime::Task>,
-        _offset: usize,
-        _writable: bool,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+        _persistent: bool,
+    ) -> Result<crate::FrameSlice, Error> {
         Err(Error::Unsupported)
     }
 

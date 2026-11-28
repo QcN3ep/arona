@@ -38,6 +38,9 @@ Cross-page input and output are performed per backing page frame.
 
 For example, when reading a user slice that spans two pages, `MemoryBuffer` resolves the mappings of both pages and obtains access references, then reads their backing page frames separately.
 During access, these references keep the page frames alive.
+Synchronous copies also retain the address-space guards while resolving each backing page once.
+The validated frame and direct-map identities are stored inline for up to sixteen pages, with fallible spill storage for larger ranges.
+Physical alias checks use those cached identities; overlapping copies snapshot the complete source before changing the destination.
 `query` and `translate` query according to user address space boundaries; the processor enforces access control based on the user attribute and the read/write/execute bits of page table entries.
 
 ## Capabilities and Authorization

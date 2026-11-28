@@ -33,7 +33,9 @@ impl Volume {
                     return Err(Error::InvalidData);
                 }
                 let child = self.block(number)?;
-                self.checksum.extent(seed, &child[..self.block_size])?;
+                if !self.seals.contains_key(&(number, 0)) {
+                    self.checksum.extent(seed, &child[..self.block_size])?;
+                }
                 pending.push((child[..self.block_size].to_vec(), depth - 1));
                 result.push(number);
             }
@@ -42,6 +44,11 @@ impl Volume {
     }
 
     pub fn extents(&mut self, inode: &Inode) -> Result<Vec<Extent>, Error> {
+        if let Some((root, extents)) = self.extent_cache.get(&inode.number)
+            && root == &inode.root
+        {
+            return Ok(extents.clone());
+        }
         let root = &inode.root;
         let mut result = Vec::new();
         let mut visited = BTreeSet::new();
@@ -66,6 +73,11 @@ impl Volume {
         }) {
             return Err(Error::InvalidData);
         }
+        if self.extent_cache.len() >= 256 {
+            self.extent_cache.pop_first();
+        }
+        self.extent_cache
+            .insert(inode.number, (inode.root, result.clone()));
         Ok(result)
     }
 
@@ -139,7 +151,9 @@ impl Volume {
                     return Err(Error::InvalidData);
                 }
                 let child = self.block(block)?;
-                self.checksum.extent(seed, &child[..self.block_size])?;
+                if !self.seals.contains_key(&(block, 0)) {
+                    self.checksum.extent(seed, &child[..self.block_size])?;
+                }
                 self.extent_node(
                     &child[..self.block_size],
                     depth - 1,

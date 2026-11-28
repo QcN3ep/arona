@@ -52,7 +52,13 @@ pub(super) struct Volume {
     pub(super) pending: BTreeMap<u32, Rc<[u8; MAX_BLOCK_SIZE]>>,
     pub(super) failure: Option<Error>,
     pub(super) open: BTreeMap<u32, Weak<FileIdentity>>,
-    pub(super) last_inode: Option<(Inode, Weak<[u8; MAX_BLOCK_SIZE]>)>,
+    pub(super) inode_cache: BTreeMap<u32, Inode>,
+    pub(super) extent_cache: BTreeMap<u32, ([u8; 60], Vec<super::extent::Extent>)>,
+    pub(super) seals: super::seal::Seals,
+    pub(super) seal_undo: super::seal::Undo,
+    pub(super) inode_hint: u32,
+    pub(super) reservations: BTreeMap<u32, super::reservation::Reservation>,
+    pub(super) reserved_capacity: u32,
     pub(super) undo: Option<BTreeMap<u32, Option<Rc<[u8; MAX_BLOCK_SIZE]>>>>,
     pub(super) directories: super::directory::Directories,
 }
@@ -204,7 +210,13 @@ impl Volume {
             pending: BTreeMap::new(),
             failure: None,
             open: BTreeMap::new(),
-            last_inode: None,
+            inode_cache: BTreeMap::new(),
+            extent_cache: BTreeMap::new(),
+            seals: BTreeMap::new(),
+            seal_undo: BTreeMap::new(),
+            inode_hint: 11,
+            reservations: BTreeMap::new(),
+            reserved_capacity: 0,
             undo: None,
             directories: super::directory::Directories::default(),
         };
@@ -237,11 +249,10 @@ impl Volume {
         operation: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let base = self.superblock_offset();
-        let checksum = self.checksum;
+        self.mark_seal(self.first_data_block, base, super::seal::Seal::Super);
         self.edit(self.first_data_block, |bytes| {
             let sb = &mut bytes[base..base + SUPERBLOCK_SIZE];
             operation(sb)?;
-            checksum.superblock(sb);
             Ok(())
         })
     }
@@ -280,8 +291,10 @@ impl Volume {
             device: self.device,
             block_size: self.block_size as u64,
             blocks: u64::from(self.blocks),
-            free_blocks,
-            available_blocks: free_blocks.saturating_sub(u64::from(self.reserved_blocks)),
+            free_blocks: free_blocks.saturating_sub(u64::from(self.reserved_capacity)),
+            available_blocks: free_blocks.saturating_sub(
+                u64::from(self.reserved_blocks) + u64::from(self.reserved_capacity),
+            ),
             files: u64::from(self.inodes),
             free_files,
             name_length: 255,
@@ -303,7 +316,6 @@ impl Volume {
             return Ok(Rc::clone(bytes));
         }
         if let Some(bytes) = self.cache.get(&number).cloned() {
-            self.touch_block(number);
             return Ok(bytes);
         }
         let mut bytes = [0; MAX_BLOCK_SIZE];
@@ -318,27 +330,22 @@ impl Volume {
 
     pub(super) fn cache_block(&mut self, number: u32, bytes: Rc<[u8; MAX_BLOCK_SIZE]>) {
         if !self.cache.contains_key(&number)
-            && self.cache.len() == 64
+            && self.cache.len() == 256
             && let Some(oldest) = self.recent.pop_front()
         {
             self.cache.remove(&oldest);
         }
-        self.cache.insert(number, bytes);
-        self.touch_block(number);
-    }
-
-    fn touch_block(&mut self, number: u32) {
-        if let Some(position) = self.recent.iter().position(|cached| *cached == number) {
-            self.recent.remove(position);
+        if self.cache.insert(number, bytes).is_none() {
+            self.recent.push_back(number);
         }
-        self.recent.push_back(number);
     }
 
     pub(super) fn clear_cache(&mut self) {
         self.cache.clear();
         self.recent.clear();
         self.verified_bitmaps.clear();
-        self.last_inode = None;
+        self.inode_cache.clear();
+        self.extent_cache.clear();
         self.directories.clear();
     }
 
@@ -386,6 +393,15 @@ impl Volume {
         if number == 0 || number > self.inodes {
             return Err(Error::InvalidData);
         }
+        if self.closed {
+            return Err(Error::Unavailable);
+        }
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        if let Some(inode) = self.inode_cache.get(&number) {
+            return Ok(inode.clone());
+        }
         let group = (number - 1) / self.inodes_per_group;
         let bit = (number - 1) % self.inodes_per_group;
         let bitmap = self.group_bitmap(group as usize, true)?;
@@ -395,20 +411,21 @@ impl Volume {
         let offset = bit as usize * self.inode_size;
         let bytes = self
             .block(self.groups[group as usize].inode_table + (offset / self.block_size) as u32)?;
-        if let Some((inode, backing)) = &self.last_inode
-            && inode.number == number
-            && backing.ptr_eq(&Rc::downgrade(&bytes))
-        {
-            return Ok(inode.clone());
-        }
-        let backing = Rc::downgrade(&bytes);
         let bytes = &bytes[offset % self.block_size..offset % self.block_size + self.inode_size];
-        self.checksum.verify_inode(number, bytes)?;
+        if !self.seals.contains_key(&(
+            self.groups[group as usize].inode_table + (offset / self.block_size) as u32,
+            offset % self.block_size,
+        )) {
+            self.checksum.verify_inode(number, bytes)?;
+        }
         let mut inode = Inode::parse(number, bytes)?;
         if inode.flags & 0x40000 != 0 {
             inode.sectors *= self.block_size as u64 / 512;
         }
-        self.last_inode = Some((inode.clone(), backing));
+        if self.inode_cache.len() >= 256 {
+            self.inode_cache.pop_first();
+        }
+        self.inode_cache.insert(number, inode.clone());
         Ok(inode)
     }
 }

@@ -8,7 +8,8 @@ use crate::hardware::mmu::{MemoryType, PAGE_SIZE, PageAttributes, PageMapping, P
 const NIL: u64 = u64::MAX;
 const HEADER_WORDS: usize = 4;
 const TREE_WORDS: usize = 9;
-const RECORD_WORDS: usize = 9;
+const DIRECT_WORDS: usize = PAGE_SIZE / (64 * size_of::<u64>());
+const RECORD_WORDS: usize = 9 + DIRECT_WORDS;
 const NODE_WORDS: usize = TREE_WORDS + RECORD_WORDS;
 const SLOTS: usize = (PAGE_SIZE / 8 - HEADER_WORDS) / NODE_WORDS;
 const FULL: u64 = (1 << SLOTS) - 1;
@@ -123,7 +124,7 @@ impl MappingKind {
         }
     }
 
-    fn mapped(self) -> bool {
+    pub(super) fn mapped(self) -> bool {
         !matches!(self, Self::Reserved | Self::Guard)
     }
 }
@@ -140,12 +141,21 @@ pub(super) struct MappingJournal {
     pub mapping: Option<PageMapping>,
     pub detached: u64,
     pub written: bool,
-    pub referenced: bool,
-    pub direct_was_writable: bool,
+    pub direct_was_writable: [u64; DIRECT_WORDS],
     pub reserved: u64,
 }
 
 impl MappingJournal {
+    pub fn previous_writable(&self, index: usize) -> bool {
+        self.direct_was_writable[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    pub fn set_previous_writable(&mut self, index: usize, writable: bool) {
+        if writable {
+            self.direct_was_writable[index / 64] |= 1 << (index % 64);
+        }
+    }
+
     pub fn permissions(self) -> PagePermissions {
         self.mapping
             .expect("missing staged mapping")
@@ -187,7 +197,6 @@ impl MappingRecord {
 }
 
 pub(super) struct MappingIndex {
-    count: usize,
     root: u64,
     free: u64,
     backing: Option<FrameAllocation>,
@@ -208,15 +217,10 @@ struct MappingNode {
 impl MappingIndex {
     pub fn new() -> Self {
         Self {
-            count: 0,
             root: NIL,
             free: NIL,
             backing: None,
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.count
     }
 
     pub fn any(&self, predicate: impl Fn(&MappingRecord) -> bool) -> bool {
@@ -251,7 +255,7 @@ impl MappingIndex {
         Some(result)
     }
 
-    pub fn query(&self, address: usize, next: bool) -> Option<(MappingInfo, bool)> {
+    pub fn query(&self, address: usize, next: bool) -> Option<(MappingInfo, MappingKind)> {
         let mut current = self.root;
         let mut candidate = None;
         while current != NIL {
@@ -283,7 +287,7 @@ impl MappingIndex {
                 generation: words[0],
                 leaf_level: usize::from(kind == MappingKind::Huge),
             },
-            kind.mapped(),
+            kind,
         ))
     }
 
@@ -308,6 +312,64 @@ impl MappingIndex {
             .expect("missing mapping record");
         assert_eq!(range, record.range, "mapping extent changed");
         record.write(address);
+    }
+
+    /// Splits only the operation boundaries, reserving storage before changing the index.
+    pub fn split_boundaries(
+        &mut self,
+        range: VirtRange,
+    ) -> Result<[Option<usize>; 2], MemoryError> {
+        let mut storage = [None; 2];
+        for (slot, at) in storage.iter_mut().zip([range.start, range.end]) {
+            if let Some(record) = self.get(at)
+                && record.range.start < at
+            {
+                if !matches!(record.kind, MappingKind::Mapped | MappingKind::Owned) {
+                    for address in storage.into_iter().flatten() {
+                        self.free_node(address);
+                    }
+                    return Err(MemoryError::InvalidRequest);
+                }
+                match self.allocate_node() {
+                    Ok(address) => *slot = Some(address),
+                    Err(error) => {
+                        for address in storage.into_iter().flatten() {
+                            self.free_node(address);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let mut split = [None; 2];
+        for ((slot, address), at) in split.iter_mut().zip(storage).zip([range.start, range.end]) {
+            if let Some(address) = address {
+                let mut right = self.get(at).unwrap();
+                let start = right.range.start;
+                self.resize_end(start, at);
+                right.range.start = at;
+                self.insert_allocated(right, address)
+                    .expect("reserved extent split failed");
+                *slot = Some(at);
+            }
+        }
+        Ok(split)
+    }
+
+    pub fn undo_splits(&mut self, split: [Option<usize>; 2]) {
+        for at in split.into_iter().rev().flatten() {
+            let right = self.remove(at);
+            let left = self.get(at - 1).expect("missing split predecessor");
+            self.resize_end(left.range.start, right.range.end);
+        }
+    }
+
+    fn resize_end(&mut self, start: usize, end: usize) {
+        let (address, _) = self.find(start).expect("missing mapping extent");
+        let mut node = MappingNode::read(address);
+        node.range.end = end;
+        node.write(address);
+        self.rebalance(address);
     }
 
     pub fn overlaps(&self, range: VirtRange) -> bool {
@@ -378,6 +440,15 @@ impl MappingIndex {
     }
 
     fn insert_node(&mut self, record: MappingRecord) -> Result<u64, MemoryError> {
+        let address = self.allocate_node()?;
+        if let Err(error) = self.insert_allocated(record, address) {
+            self.free_node(address);
+            return Err(error);
+        }
+        Ok(address)
+    }
+
+    fn insert_allocated(&mut self, record: MappingRecord, address: u64) -> Result<(), MemoryError> {
         let mut parent = NIL;
         let mut current = self.root;
         while current != NIL {
@@ -392,7 +463,6 @@ impl MappingIndex {
                 right
             };
         }
-        let address = self.allocate_node()?;
         MappingNode {
             range: record.range,
             parent,
@@ -417,8 +487,7 @@ impl MappingIndex {
             write(parent + field * size_of::<u64>() as u64, &[address]);
             self.rebalance(parent);
         }
-        self.count += 1;
-        Ok(address)
+        Ok(())
     }
 
     pub fn remove(&mut self, start: usize) -> MappingRecord {
@@ -465,7 +534,6 @@ impl MappingIndex {
             node.parent
         };
         self.rebalance(rebalance);
-        self.count -= 1;
         if self.root == NIL {
             self.free = NIL;
             self.backing = None;
@@ -773,7 +841,14 @@ impl MappingNode {
 impl MappingRecord {
     fn read(address: u64, range: VirtRange) -> Self {
         let mut words = [0; RECORD_WORDS];
-        read(address + (TREE_WORDS * size_of::<u64>()) as u64, &mut words);
+        let length = 9
+            + ((range.end - range.start) / PAGE_SIZE)
+                .div_ceil(64)
+                .min(DIRECT_WORDS);
+        read(
+            address + (TREE_WORDS * size_of::<u64>()) as u64,
+            &mut words[..length],
+        );
         let mapping = (words[8] & 64 != 0).then(|| PageMapping {
             physical_address: words[6],
             attributes: PageAttributes {
@@ -807,8 +882,7 @@ impl MappingRecord {
                 reserved: words[8] >> 8,
                 detached: words[8] & 15,
                 written: words[8] & 16 != 0,
-                referenced: words[8] & 32 != 0,
-                direct_was_writable: words[8] & 128 != 0,
+                direct_was_writable: words[9..].try_into().unwrap(),
             },
         }
     }
@@ -833,24 +907,29 @@ impl MappingRecord {
             )
         });
         let kind = record.kind.encode(&mut physical);
+        let mut words = [0; RECORD_WORDS];
+        words[..9].copy_from_slice(&[
+            record.generation,
+            record.maximum.0 as u64 | kind << 8,
+            journal.tables[0].map_or(NIL, Frame::address),
+            journal.tables[1].map_or(NIL, Frame::address),
+            journal.tables[2].map_or(NIL, Frame::address),
+            journal.tables[3].map_or(NIL, Frame::address),
+            physical,
+            attributes,
+            journal.detached
+                | u64::from(journal.written) << 4
+                | u64::from(journal.mapping.is_some()) << 6
+                | journal.reserved << 8,
+        ]);
+        words[9..].copy_from_slice(&journal.direct_was_writable);
+        let length = 9
+            + ((record.range.end - record.range.start) / PAGE_SIZE)
+                .div_ceil(64)
+                .min(DIRECT_WORDS);
         write(
             address + (TREE_WORDS * size_of::<u64>()) as u64,
-            &[
-                record.generation,
-                record.maximum.0 as u64 | kind << 8,
-                journal.tables[0].map_or(NIL, Frame::address),
-                journal.tables[1].map_or(NIL, Frame::address),
-                journal.tables[2].map_or(NIL, Frame::address),
-                journal.tables[3].map_or(NIL, Frame::address),
-                physical,
-                attributes,
-                journal.detached
-                    | u64::from(journal.written) << 4
-                    | u64::from(journal.referenced) << 5
-                    | u64::from(journal.mapping.is_some()) << 6
-                    | u64::from(journal.direct_was_writable) << 7
-                    | journal.reserved << 8,
-            ],
+            &words[..length],
         );
     }
 }

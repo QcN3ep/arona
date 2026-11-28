@@ -8,11 +8,11 @@ use crate::{
     process::Process,
     syscall::{
         Outcome,
-        abi::{EBADF, EINTR, EINVAL, Errno, SyscallResult},
+        abi::{EBADF, EFAULT, EINTR, EINVAL, Errno, SyscallResult},
         wait::{self, Deadline},
     },
 };
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use runtime::ipc::WaitItem;
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/select.c?h=v6.12
@@ -48,6 +48,11 @@ enum Output {
         bytes: usize,
         requested: [Vec<u8>; 3],
     },
+    SmallSelect {
+        addresses: [usize; 3],
+        bytes: usize,
+        requested: Box<[[u8; 128]; 3]>,
+    },
 }
 
 pub(super) fn start<'a>(
@@ -56,6 +61,13 @@ pub(super) fn start<'a>(
     args: [usize; 6],
     select: bool,
 ) -> Outcome<'a> {
+    if select && args[0] <= 1024 {
+        match small_select(process, index, args) {
+            Ok(Some(result)) => return Outcome::Complete(result),
+            Err(error) => return Outcome::Complete(Err(error)),
+            Ok(None) => {}
+        }
+    }
     let setup = (|| {
         let (entries, output, timeout) = if select {
             let (entries, output) = select_entries(process, args)?;
@@ -103,6 +115,122 @@ pub(super) fn start<'a>(
     }
 }
 
+fn small_select(
+    process: &Process<'_>,
+    index: usize,
+    args: [usize; 6],
+) -> Result<Option<SyscallResult>, Errno> {
+    let length = args[0].div_ceil(64) * 8;
+    let addresses: [usize; 3] = args[1..4].try_into().unwrap();
+    let mut requested = [[0u8; 128]; 3];
+    select_sets(process, addresses, &mut requested, length, false)?;
+    let mut ready = [[0u8; 128]; 3];
+    let mut count = 0;
+    let mut unresolved = false;
+    for fd in 0..args[0] {
+        let masks = [INPUT | ERROR | HANGUP, OUTPUT | ERROR, 2];
+        let mut events = 0;
+        for (set, mask) in requested.iter().zip(masks) {
+            if set[fd / 8] & (1 << (fd % 8)) != 0 {
+                events |= mask;
+            }
+        }
+        if events == 0 {
+            continue;
+        }
+        let descriptor = process
+            .files
+            .get(fd)
+            .filter(|fd| !fd.description.path_only())
+            .ok_or(EBADF)?;
+        if matches!(
+            descriptor.description.as_ref(),
+            OpenFileDescription::Socket { .. }
+        ) {
+            unresolved = true;
+            continue;
+        }
+        let state = readiness(&descriptor.description, process, index) & events;
+        for ((requested, ready), mask) in requested.iter().zip(&mut ready).zip(masks) {
+            if requested[fd / 8] & (1 << (fd % 8)) != 0 && state & mask != 0 {
+                ready[fd / 8] |= 1 << (fd % 8);
+                count += 1;
+            }
+        }
+    }
+    let duration = wait::duration(process, args[4])?;
+    if crate::process::signal::delivery::next(process, index).is_some() {
+        if args[4] != 0
+            && let Some(duration) = duration
+        {
+            wait::write_duration(process, args[4], duration)?;
+        }
+        return Ok(Some(Err(EINTR)));
+    }
+    if unresolved || count == 0 && duration != Some(0) {
+        return Ok(None);
+    }
+    select_sets(process, addresses, &mut ready, length, true)?;
+    if args[4] != 0
+        && let Some(duration) = duration
+    {
+        wait::write_duration(process, args[4], duration)?;
+    }
+    Ok(Some(Ok(count)))
+}
+
+fn select_sets(
+    process: &Process<'_>,
+    addresses: [usize; 3],
+    sets: &mut [[u8; 128]; 3],
+    length: usize,
+    write: bool,
+) -> Result<(), Errno> {
+    if length == 0 {
+        return Ok(());
+    }
+    let mut index = 0;
+    while index < sets.len() {
+        if addresses[index] == 0 {
+            index += 1;
+            continue;
+        }
+        let start = addresses[index];
+        let mut end = index + 1;
+        while end < sets.len()
+            && start.checked_add((end - index) * length) == Some(addresses[end])
+            && start / crate::elf::PAGE_SIZE
+                == start
+                    .checked_add((end - index + 1) * length - 1)
+                    .ok_or(EFAULT)?
+                    / crate::elf::PAGE_SIZE
+        {
+            end += 1;
+        }
+        let mut bytes = [0; 384];
+        let bytes = &mut bytes[..(end - index) * length];
+        if write {
+            for (set, chunk) in sets[index..end].iter().zip(bytes.chunks_mut(length)) {
+                chunk.copy_from_slice(&set[..length]);
+            }
+            process
+                .address_space
+                .write(start, bytes)
+                .map_err(|_| EFAULT)?;
+        } else {
+            process
+                .address_space
+                .read(start, bytes)
+                .map_err(|_| EFAULT)?;
+            for (set, chunk) in sets[index..end].iter_mut().zip(bytes.chunks(length)) {
+                set[..length].copy_from_slice(chunk);
+            }
+        }
+        index = end;
+    }
+    Ok(())
+}
+
 fn poll_entries<'a>(
     process: &Process<'a>,
     address: usize,
@@ -143,14 +271,51 @@ fn select_entries<'a>(
     }
     let length = (count as usize).div_ceil(64) * 8;
     let addresses: [usize; 3] = args[1..4].try_into().unwrap();
+    if count <= 1024 {
+        let mut requested = Box::new([[0; 128]; 3]);
+        select_sets(process, addresses, &mut requested, length, false)?;
+        let entries = select_watches(
+            process,
+            count as usize,
+            core::array::from_fn(|index| &requested[index][..]),
+        )?;
+        return Ok((
+            entries,
+            Output::SmallSelect {
+                addresses,
+                bytes: length,
+                requested,
+            },
+        ));
+    }
     let mut requested = [Vec::new(), Vec::new(), Vec::new()];
     for (set, address) in requested.iter_mut().zip(addresses) {
         if address != 0 {
             *set = wait::read_bytes(process, address, length)?;
         }
     }
+    let entries = select_watches(
+        process,
+        count as usize,
+        core::array::from_fn(|index| &requested[index][..]),
+    )?;
+    Ok((
+        entries,
+        Output::Select {
+            addresses,
+            bytes: length,
+            requested,
+        },
+    ))
+}
+
+fn select_watches<'a>(
+    process: &Process<'a>,
+    count: usize,
+    requested: [&[u8]; 3],
+) -> Result<Vec<Entry<'a>>, Errno> {
     let mut entries = Vec::new();
-    for fd in 0..count as usize {
+    for fd in 0..count {
         let mut events = 0;
         for (set, mask) in requested
             .iter()
@@ -181,14 +346,7 @@ fn select_entries<'a>(
             });
         }
     }
-    Ok((
-        entries,
-        Output::Select {
-            addresses,
-            bytes: length,
-            requested,
-        },
-    ))
+    Ok(entries)
 }
 
 fn readiness(description: &OpenFileDescription<'_>, process: &Process<'_>, index: usize) -> u16 {
@@ -377,6 +535,30 @@ fn finish(
                 }
                 wait::write_bytes(process, *address, &mask_bytes)?;
             }
+            count
+        }
+        Output::SmallSelect {
+            addresses,
+            bytes,
+            requested,
+        } => {
+            let mut sets = [[0; 128]; 3];
+            let mut count = 0;
+            for ((set, requested), mask) in sets.iter_mut().zip(requested.iter()).zip([
+                INPUT | ERROR | HANGUP,
+                OUTPUT | ERROR,
+                2,
+            ]) {
+                for entry in entries {
+                    if requested[entry.index / 8] & (1 << (entry.index % 8)) != 0
+                        && entry.revents & mask != 0
+                    {
+                        set[entry.index / 8] |= 1 << (entry.index % 8);
+                        count += 1;
+                    }
+                }
+            }
+            select_sets(process, *addresses, &mut sets, *bytes, true)?;
             count
         }
     };

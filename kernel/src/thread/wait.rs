@@ -5,7 +5,7 @@ use arrayvec::ArrayVec;
 
 use super::{
     ExitWait, Thread, ThreadError, ThreadState, WaitState,
-    scheduler::{self, Scheduler, SuspendReason},
+    scheduler::{self, Scheduler},
 };
 use crate::{
     hardware,
@@ -33,8 +33,28 @@ pub struct Wait {
 
 #[derive(Clone)]
 pub struct Waker {
-    thread: Thread,
-    generation: u64,
+    pub(super) thread: Thread,
+    pub(super) generation: u64,
+}
+
+pub(crate) enum Handoff {
+    Waiting(Waker),
+    Interrupted(Thread),
+}
+
+impl Handoff {
+    pub(super) fn thread(&self) -> &Thread {
+        match self {
+            Self::Waiting(waker) => &waker.thread,
+            Self::Interrupted(thread) => thread,
+        }
+    }
+
+    pub(crate) fn wake(self) {
+        scheduler::with_scheduler(|scheduler| {
+            scheduler.finish_handoff(&self, true);
+        });
+    }
 }
 
 pub fn prepare_wait() -> Result<Wait, ThreadError> {
@@ -185,6 +205,26 @@ impl Wait {
     }
 
     pub(crate) fn block(self, deadline: Option<u64>) -> Result<WaitOutcome, ThreadError> {
+        self.block_notifying(deadline, None)
+    }
+
+    pub(crate) fn block_notifying(
+        self,
+        deadline: Option<u64>,
+        mut notify: Option<Handoff>,
+    ) -> Result<WaitOutcome, ThreadError> {
+        let result = self.block_inner(deadline, &mut notify);
+        if let Some(waker) = notify {
+            waker.wake();
+        }
+        result
+    }
+
+    fn block_inner(
+        &self,
+        deadline: Option<u64>,
+        notify: &mut Option<Handoff>,
+    ) -> Result<WaitOutcome, ThreadError> {
         let completed = scheduler::with_scheduler(|scheduler| {
             if !scheduler
                 .current
@@ -209,19 +249,18 @@ impl Wait {
             if let Some(outcome) = outcome {
                 return Ok(Some(outcome));
             }
-            if let Some(deadline) = deadline {
-                if deadline <= hardware::timer().now_ns()? {
-                    scheduler.finish_wait(&self.thread, self.generation, WaitOutcome::TimedOut);
-                    return Ok(Some(WaitOutcome::TimedOut));
-                }
-                scheduler.deadlines.insert(self.thread.clone(), deadline);
+            if let Some(deadline) = deadline
+                && deadline <= hardware::timer().now_ns()?
+            {
+                scheduler.finish_wait(&self.thread, self.generation, WaitOutcome::TimedOut);
+                return Ok(Some(WaitOutcome::TimedOut));
             }
             Ok(None)
         })?;
         if let Some(outcome) = completed {
             return Ok(outcome);
         }
-        scheduler::suspend(SuspendReason::Block)?;
+        scheduler::suspend_notifying(deadline, notify.take())?;
         scheduler::with_scheduler(|_| {
             let data = self.thread.0.data.lock();
             if matches!(data.state, ThreadState::Dying(_)) {
@@ -255,6 +294,16 @@ impl Drop for Wait {
 }
 
 impl Waker {
+    fn pending(&self) -> bool {
+        self.thread
+            .0
+            .data
+            .lock()
+            .wait
+            .as_ref()
+            .is_some_and(|wait| wait.generation == self.generation && wait.outcome.is_none())
+    }
+
     pub fn wake(&self) -> bool {
         scheduler::with_scheduler(|scheduler| {
             scheduler.finish_wait(&self.thread, self.generation, WaitOutcome::Notified)
@@ -263,6 +312,30 @@ impl Waker {
 }
 
 impl Scheduler {
+    pub(super) fn finish_handoff(&mut self, handoff: &Handoff, enqueue: bool) -> bool {
+        match handoff {
+            Handoff::Waiting(waker) => self.finish_wait_ready(
+                &waker.thread,
+                waker.generation,
+                WaitOutcome::Notified,
+                enqueue,
+            ),
+            Handoff::Interrupted(thread) => {
+                let mut data = thread.0.data.lock();
+                if data.state != ThreadState::Blocked || data.trapped.is_some() {
+                    return false;
+                }
+                data.state = ThreadState::Ready;
+                drop(data);
+                self.change_runnable(true);
+                if enqueue {
+                    self.enqueue(thread.clone(), super::scheduler::Placement::Wake);
+                }
+                true
+            }
+        }
+    }
+
     pub fn cancel_wait(&mut self, thread: &Thread) {
         let data = thread.0.data.lock();
         let Some(wait) = &data.wait else {
@@ -278,6 +351,16 @@ impl Scheduler {
     }
 
     pub fn finish_wait(&mut self, thread: &Thread, generation: u64, outcome: WaitOutcome) -> bool {
+        self.finish_wait_ready(thread, generation, outcome, true)
+    }
+
+    pub(super) fn finish_wait_ready(
+        &mut self,
+        thread: &Thread,
+        generation: u64,
+        outcome: WaitOutcome,
+        enqueue: bool,
+    ) -> bool {
         let index = {
             let mut data = thread.0.data.lock();
             let Some(wait) = data.wait.as_mut() else {
@@ -298,7 +381,9 @@ impl Scheduler {
             data.state = ThreadState::Ready;
             drop(data);
             self.change_runnable(true);
-            self.enqueue(thread.clone(), super::scheduler::Placement::Wake);
+            if enqueue {
+                self.enqueue(thread.clone(), super::scheduler::Placement::Wake);
+            }
         }
         true
     }
@@ -429,12 +514,11 @@ impl<T> WaiterQueue<T> {
 }
 
 impl<T> WaiterQueue<Option<T>> {
-    /// Reserves one live waiter's slot before it can retry the receive path.
-    pub(crate) fn handoff(&mut self, value: T) -> Result<(), T> {
+    pub(crate) fn handoff_deferred(&mut self, value: T) -> Result<Waker, T> {
         for (_, waker, slot) in self.entries() {
-            if slot.is_none() && waker.wake() {
+            if slot.is_none() && waker.pending() {
                 *slot = Some(value);
-                return Ok(());
+                return Ok(waker.clone());
             }
         }
         Err(value)

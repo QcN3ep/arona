@@ -4,6 +4,7 @@
 
 use super::error::CallError;
 use crate::{
+    memory::MemoryBuffer,
     task::{Object, ObjectReference, Task},
     trap::port::TrapPortReference,
 };
@@ -54,9 +55,9 @@ pub(super) fn invoke(
 ) -> Result<Return, CallError> {
     match method {
         method::trap_port::RECEIVE => {
-            caller.check_user_memory(args[0] as usize, TrapFrame::SIZE, true)?;
+            let output = Output::new(caller, port, args[0])?;
             let delivery = port.receive(super::ipc::mode(args[1]))?;
-            caller.write_user(args[0] as usize, &delivery.frame().encode())?;
+            output.write(port, &delivery.frame().encode())?;
             delivery.commit();
             Ok(Return::success([TrapFrame::SIZE as u64, 0]))
         }
@@ -83,12 +84,24 @@ pub(super) fn invoke(
             Ok(Return::success([0; 2]))
         }
         method::trap_port::REPLY_WAIT => {
-            caller.check_user_memory(args[2] as usize, TrapFrame::SIZE, true)?;
-            port.reply(args[0], args[1])?;
-            receive_after_resume(caller, port, args[2], args[3])
+            let output = Output::new(caller, port, args[2])?;
+            let notify = port.reply_for_receive(args[0], args[1])?;
+            receive_after_resume(port, output, args[3], notify)
         }
         method::trap_port::DROP => {
             port.cancel(args[0])?;
+            Ok(Return::success([0; 2]))
+        }
+        method::trap_port::BUFFER => {
+            let buffer = if args[0] == 0 && args[1] == 0 {
+                None
+            } else {
+                if args[0] == 0 || args[1] != TrapFrame::SIZE as u64 {
+                    return Err(Error::InvalidArgument.into());
+                }
+                Some(caller.pin_user_memory(args[0] as usize, TrapFrame::SIZE, true)?)
+            };
+            port.bind_buffer(caller, buffer)?;
             Ok(Return::success([0; 2]))
         }
         _ => Err(Error::Unsupported.into()),
@@ -100,25 +113,43 @@ fn resume_wait(
     port: &TrapPortReference,
     args: [u64; 5],
 ) -> Result<Return, CallError> {
-    caller.check_user_memory(args[2] as usize, TrapFrame::SIZE, true)?;
-    if args[1] != 0 {
-        resume_general(caller, port, args[0], args[1])?;
+    let output = Output::new(caller, port, args[2])?;
+    let mut notify = None;
+    if args[4] != 0 {
+        super::register::apply(
+            caller,
+            [args[1], args[4], 0, 0, 0],
+            |group| port.register_size(args[0], group),
+            |groups| {
+                notify = port.resume_for_receive(args[0], groups)?;
+                Ok(())
+            },
+        )?;
+    } else if args[1] != 0 {
+        let mut bytes = [0; General::SIZE];
+        caller.read_user(args[1] as usize, &mut bytes)?;
+        notify = port.resume_for_receive(
+            args[0],
+            &[Write {
+                group: abi::register::GENERAL,
+                bytes: &bytes,
+            }],
+        )?;
     } else {
-        port.resume_registers(args[0], &[])?;
+        notify = port.resume_for_receive(args[0], &[])?;
     }
-    receive_after_resume(caller, port, args[2], args[3])
+    receive_after_resume(port, output, args[3], notify)
 }
 
 fn receive_after_resume(
-    caller: &Task,
     port: &TrapPortReference,
-    address: u64,
+    output: Output,
     deadline: u64,
+    notify: Option<crate::thread::Handoff>,
 ) -> Result<Return, CallError> {
-    match port.receive(super::ipc::mode(deadline)) {
+    match port.receive_notifying(super::ipc::mode(deadline), notify) {
         Ok(delivery) => {
-            if let Err(error) = caller.write_user(address as usize, &delivery.frame().encode()) {
-                let failure = CallError::from(error);
+            if let Err(failure) = output.write(port, &delivery.frame().encode()) {
                 return Ok(Return::failure(failure.code, [0, 1]));
             }
             delivery.commit();
@@ -127,6 +158,33 @@ fn receive_after_resume(
         Err(error) => {
             let failure = CallError::from(error);
             Ok(Return::failure(failure.code, [0, 1]))
+        }
+    }
+}
+
+enum Output {
+    Retained,
+    Local(MemoryBuffer),
+}
+
+impl Output {
+    fn new(caller: &Task, port: &TrapPortReference, address: u64) -> Result<Self, CallError> {
+        if address == 0 {
+            port.bound_output(None)?;
+            Ok(Self::Retained)
+        } else {
+            Ok(Self::Local(caller.pin_user_memory(
+                address as usize,
+                TrapFrame::SIZE,
+                true,
+            )?))
+        }
+    }
+
+    fn write(&self, port: &TrapPortReference, bytes: &[u8]) -> Result<(), CallError> {
+        match self {
+            Self::Retained => Ok(port.bound_output(Some(bytes))?),
+            Self::Local(buffer) => Ok(buffer.write(0, bytes)?),
         }
     }
 }

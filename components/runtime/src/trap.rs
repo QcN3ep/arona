@@ -195,32 +195,48 @@ impl Trap {
     }
 
     pub fn resume_and_wait(&mut self, state: &UserState, mode: WaitMode) -> Result<Self, Error> {
+        let mut output = [0; TrapFrame::SIZE];
+        let result = self.resume_wait_raw(state, mode.raw()?, output.as_mut_ptr() as u64)?;
+        self.finish_wait(result, &output)
+    }
+
+    fn resume_wait_raw(
+        &self,
+        state: &UserState,
+        deadline: u64,
+        output: u64,
+    ) -> Result<abi::Return, Error> {
         if self.token == 0 {
             return Err(Error::Kernel(abi::Error::InvalidState));
         }
-        let deadline = mode.raw()?;
         if state.floating.is_some() {
-            let port = self.port;
-            self.resume(state)?;
-            return receive_raw(port, mode);
+            return state.with_groups(crate::register::float_size()?, |groups| {
+                let records = crate::register::requests(groups)?;
+                // SAFETY: Input records and their contents remain borrowed. The caller retains exclusive output storage.
+                Ok(unsafe {
+                    call::invoke_return(
+                        self.port,
+                        method::trap_port::RESUME_WAIT,
+                        [
+                            self.token,
+                            records.as_ptr() as u64,
+                            output,
+                            deadline,
+                            records.len() as u64,
+                        ],
+                    )
+                })
+            })?;
         }
         let general = state.general().encode();
-        let mut output = [0; TrapFrame::SIZE];
-        // SAFETY: The input general buffer remains borrowed and output remains exclusively borrowed for the call.
-        let result = unsafe {
+        // SAFETY: General remains borrowed, and the caller retains exclusive output storage.
+        Ok(unsafe {
             call::invoke_return(
                 self.port,
                 method::trap_port::RESUME_WAIT,
-                [
-                    self.token,
-                    general.as_ptr() as u64,
-                    output.as_mut_ptr() as u64,
-                    deadline,
-                    0,
-                ],
+                [self.token, general.as_ptr() as u64, output, deadline, 0],
             )
-        };
-        self.finish_wait(result, &output)
+        })
     }
 
     fn finish_wait(
@@ -286,6 +302,94 @@ impl Drop for Trap {
             let _ = unsafe {
                 call::invoke(self.port, method::trap_port::DROP, [self.token, 0, 0, 0, 0])
             };
+        }
+    }
+}
+
+/// Retained TrapFrame backing, exclusively written by the registering native thread.
+/// The receiver owns its stable storage until unbinding and cannot move between threads.
+pub struct Receiver {
+    port: Handle<TrapPort>,
+    output: Option<alloc::boxed::Box<[u8; TrapFrame::SIZE]>>,
+    _local: core::marker::PhantomData<*mut ()>,
+}
+
+impl Receiver {
+    pub fn new(port: &Handle<TrapPort>) -> Result<Self, Error> {
+        let port = port.try_clone(Rights::READ_SET_STATE)?;
+        let mut output = alloc::boxed::Box::new([0; TrapFrame::SIZE]);
+        // SAFETY: The heap allocation has a stable address and remains owned until BUFFER unbinds it.
+        unsafe {
+            port.borrow().invoke(
+                method::trap_port::BUFFER,
+                [output.as_mut_ptr() as u64, TrapFrame::SIZE as u64, 0, 0, 0],
+            )
+        }?;
+        Ok(Self {
+            port,
+            output: Some(output),
+            _local: core::marker::PhantomData,
+        })
+    }
+
+    pub fn receive(&mut self, mode: WaitMode) -> Result<Trap, Error> {
+        // SAFETY: Zero output selects this thread's registered exclusive heap storage.
+        let [length, _] = unsafe {
+            self.port
+                .borrow()
+                .invoke(method::trap_port::RECEIVE, [0, mode.raw()?, 0, 0, 0])
+        }?;
+        decode_trap(
+            self.port.borrow().raw(),
+            length,
+            self.output.as_ref().unwrap(),
+        )
+    }
+
+    pub fn reply_and_wait(
+        &mut self,
+        trap: &mut Trap,
+        value: u64,
+        mode: WaitMode,
+    ) -> Result<Trap, Error> {
+        self.validate(trap)?;
+        // SAFETY: This thread owns the registered output, and all other arguments are scalars.
+        let result = unsafe {
+            call::invoke_return(
+                self.port.borrow().raw(),
+                method::trap_port::REPLY_WAIT,
+                [trap.token, value, 0, mode.raw()?, 0],
+            )
+        };
+        trap.finish_wait(result, self.output.as_ref().unwrap())
+    }
+
+    pub fn resume_and_wait(
+        &mut self,
+        trap: &mut Trap,
+        state: &UserState,
+        mode: WaitMode,
+    ) -> Result<Trap, Error> {
+        self.validate(trap)?;
+        let result = trap.resume_wait_raw(state, mode.raw()?, 0)?;
+        trap.finish_wait(result, self.output.as_ref().unwrap())
+    }
+
+    fn validate(&self, trap: &Trap) -> Result<(), Error> {
+        if !trap.is_pending() || trap.port != self.port.borrow().raw() {
+            return Err(Error::Kernel(abi::Error::InvalidState));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        // SAFETY: Unbind completes synchronously before the backing allocation is released.
+        let result = unsafe { self.port.borrow().invoke(method::trap_port::BUFFER, [0; 5]) };
+        if result.is_err() {
+            // Retain storage if an unexpected capability failure prevented revoking kernel access.
+            core::mem::forget(self.output.take());
         }
     }
 }

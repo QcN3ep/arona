@@ -339,12 +339,15 @@ impl Thread {
             data.trapped = Some(generation);
             data.interrupted = false;
         }
-        if let Err(error) = port.publish(self.clone(), generation, info, Completion::Waiting(waker))
+        let notify = match port.publish(self.clone(), generation, info, Completion::Waiting(waker))
         {
-            self.0.data.lock().trapped = None;
-            return Err(error);
-        }
-        let result = wait.wait();
+            Ok(notify) => notify,
+            Err(error) => {
+                self.0.data.lock().trapped = None;
+                return Err(error);
+            }
+        };
+        let result = wait.block_notifying(None, notify).map(|_| ());
         self.0.data.lock().trapped = None;
         result.map_err(|error: ThreadError| error.into())
     }

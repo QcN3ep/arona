@@ -93,12 +93,21 @@ impl Scheduler {
         self.period(count) * u64::from(weight) / total_weight
     }
 
+    pub(super) fn place_woken(&self, thread: &Thread) {
+        let floor = self.min_vruntime.saturating_sub(i128::from(LATENCY_NS / 2));
+        let mut data = thread.0.data.lock();
+        data.fair.vruntime = data.fair.vruntime.max(floor);
+    }
+
     // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/sched/fair.c?h=v6.5
     pub(in crate::thread) fn enqueue(&mut self, thread: Thread, placement: Placement) {
         let current_weight = self
             .current
             .as_ref()
             .map_or(0, |current| u64::from(current.0.data.lock().fair.weight()));
+        if matches!(placement, Placement::Wake) {
+            self.place_woken(&thread);
+        }
         let mut data = thread.0.data.lock();
         let count = self.ready.count + 1 + usize::from(self.current.is_some());
         match placement {
@@ -112,10 +121,7 @@ impl Scheduler {
                 };
                 data.fair.vruntime = self.min_vruntime.saturating_add(i128::from(debit));
             }
-            Placement::Wake => {
-                let floor = self.min_vruntime.saturating_sub(i128::from(LATENCY_NS / 2));
-                data.fair.vruntime = data.fair.vruntime.max(floor);
-            }
+            Placement::Wake => {}
             Placement::Requeue => {}
         }
         let vruntime = data.fair.vruntime;

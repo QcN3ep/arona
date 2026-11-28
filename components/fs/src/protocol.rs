@@ -10,13 +10,13 @@ use crate::Error;
 pub const START: u64 = 0;
 pub const OPEN: u64 = 1;
 pub const WINDOW: u64 = 2;
-pub const WINDOW_SHARED: u64 = 0;
 pub const WINDOW_IMMUTABLE: u64 = 1;
 pub const WINDOW_CONTIGUOUS: u64 = 2;
 pub const MAX_WINDOW_PAGES: usize = 16;
 pub(crate) const STATUS_METADATA_POLICY: usize = 5;
 pub(crate) const STATUS_METADATA: usize = 6;
 pub(crate) const STATUS_METADATA_VALID: u64 = 1;
+pub(crate) const STATUS_LOCAL_GROWTH: u64 = 2;
 pub const CONNECT: u64 = 3;
 pub const MOUNT: u64 = 4;
 pub const UNMOUNT: u64 = 5;
@@ -51,6 +51,8 @@ pub const MAP_PAGE: u64 = 35;
 pub const VOLUME_INFO: u64 = 36;
 pub const SET_FOREIGN_MOUNTS: u64 = 37;
 pub const RESOLVE: u64 = 38;
+pub const CLOSE: u64 = 39;
+pub const EXPORT: u64 = 40;
 
 pub const SUCCESS: u64 = 0;
 macro_rules! statuses {
@@ -152,7 +154,7 @@ pub(crate) fn unpack_inline(words: &[u64], length: usize) -> Result<alloc::vec::
 ///
 /// The caller validates the status, payload, and transferred handles.
 pub(crate) fn call_with_reply(
-    channel: &Handle<Channel>,
+    channel: &impl RequestChannel,
     message: &mut Message,
     deadline: u64,
 ) -> Result<ReceivedMessage, Error> {
@@ -163,7 +165,7 @@ pub(crate) fn call_with_reply(
 }
 
 pub fn call(
-    channel: &Handle<Channel>,
+    channel: &impl RequestChannel,
     message: &mut Message,
     deadline: u64,
 ) -> Result<ReceivedMessage, Error> {
@@ -196,5 +198,41 @@ pub fn respond(reply: Handle<Reply>, result: Result<Message, Error>) -> Result<(
     match reply.send(&mut message) {
         Ok(()) | Err(runtime::Error::Kernel(runtime::KernelError::InvalidState)) => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// A native connection or one multiplexed file identity on that connection.
+pub trait RequestChannel {
+    fn start_call(&self, message: &mut Message) -> Result<Handle<runtime::Call>, runtime::Error>;
+    fn call(
+        &self,
+        message: &mut Message,
+        deadline: Option<u64>,
+    ) -> Result<ReceivedMessage, runtime::ipc::CallError>;
+}
+
+impl RequestChannel for Handle<Channel> {
+    fn start_call(&self, message: &mut Message) -> Result<Handle<runtime::Call>, runtime::Error> {
+        self.start_call(message)
+    }
+    fn call(
+        &self,
+        message: &mut Message,
+        deadline: Option<u64>,
+    ) -> Result<ReceivedMessage, runtime::ipc::CallError> {
+        self.call(message, deadline)
+    }
+}
+
+impl<T: RequestChannel> RequestChannel for alloc::rc::Rc<T> {
+    fn start_call(&self, message: &mut Message) -> Result<Handle<runtime::Call>, runtime::Error> {
+        (**self).start_call(message)
+    }
+    fn call(
+        &self,
+        message: &mut Message,
+        deadline: Option<u64>,
+    ) -> Result<ReceivedMessage, runtime::ipc::CallError> {
+        (**self).call(message, deadline)
     }
 }

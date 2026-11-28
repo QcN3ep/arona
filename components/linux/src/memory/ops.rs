@@ -18,6 +18,11 @@ use super::{
 };
 use crate::elf::PAGE_SIZE;
 
+const DISCARD_ZERO_BYTES: usize = 64 * 1024;
+#[repr(align(4096))]
+struct ZeroPages([u8; DISCARD_ZERO_BYTES]);
+static DISCARD_ZERO: ZeroPages = ZeroPages([0; DISCARD_ZERO_BYTES]);
+
 pub(crate) struct AnonymousOptions {
     pub exact: bool,
     pub replace: bool,
@@ -481,10 +486,35 @@ impl AddressSpace {
             anon
         };
         for sub in anon_ranges {
-            self.tasks.unmap_range(&self.state, sub.clone())?;
-            self.state.borrow_mut().remove_spans(sub);
+            if sub.len() <= DISCARD_ZERO_BYTES && self.unique_writable(&sub) {
+                self.native
+                    .task()
+                    .write_memory(sub.start, &DISCARD_ZERO.0[..sub.len()])?;
+            } else {
+                self.tasks.unmap_range(&self.state, sub.clone())?;
+                self.state.borrow_mut().remove_spans(sub);
+            }
         }
         Ok(())
+    }
+
+    fn unique_writable(&self, range: &Range<usize>) -> bool {
+        let state = self.state.borrow();
+        (range.start..range.end).step_by(PAGE_SIZE).all(|page| {
+            let Some(vma) = state.find_vma(page) else {
+                return false;
+            };
+            let Some(span) = state.find_span(page) else {
+                return false;
+            };
+            vma.kind == VmaKind::Anonymous
+                && vma.file.is_none()
+                && vma.permissions.writable()
+                && !span.cow
+                && !span.huge
+                && span.mapped_permissions.writable()
+                && span.frames.is_unique((page - span.start) / PAGE_SIZE)
+        })
     }
 
     pub fn msync(&self, range: Range<usize>, invalidate: bool) -> Result<(), runtime::Error> {

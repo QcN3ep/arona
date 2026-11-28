@@ -11,23 +11,20 @@ use crate::{
     protocol::{self, message_with_inline, transfer},
 };
 use alloc::rc::Rc;
-use runtime::{Channel, Handle, Rights, Task, ipc::Message};
+use runtime::{Handle, Rights, Task, ipc::Message};
 
 impl Client<'_> {
     pub(super) fn open_message(
         &self,
         method: u64,
         path: &[u8],
-        rights: Rights,
-    ) -> Result<(Message, Handle<Channel>, ScratchHold), Error> {
+        _rights: Rights,
+    ) -> Result<(Message, Rc<super::FileConnection>, ScratchHold), Error> {
         crate::path::components(path)?;
-        let (channel, server) = self.task.channel(
-            rights | Rights::DUPLICATE,
-            Rights::READ | Rights::WAIT | Rights::TRANSFER,
-        )?;
+        let channel = self.file_connection()?;
         let (mut request, hold) =
             encode_path_request(&self.scratch, self.task, method, &[path.len() as u64], path)?;
-        transfer(&mut request, server, Rights::READ | Rights::WAIT)?;
+        channel.address(&mut request);
         Ok((request, channel, hold))
     }
 

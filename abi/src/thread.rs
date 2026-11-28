@@ -1,5 +1,50 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+/// Additional authority required by TERMINATE when requesting a final Snapshot.
+pub const TERMINATE_SNAPSHOT_RIGHTS: crate::Rights = crate::Rights::READ_WAIT;
+
+pub const MAX_SPAWN_WORDS: usize = 2;
+
+/// A little-endian u32 store made before thread execution, restored if spawning fails.
+#[derive(Clone, Copy, Debug)]
+pub struct SpawnWord {
+    pub task: crate::Handle,
+    pub address: u64,
+    pub value: u32,
+    pub required: bool,
+}
+
+impl SpawnWord {
+    pub const SIZE: usize = 32;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
+            self.task.raw(),
+            self.address,
+            u64::from(self.value),
+            u64::from(self.required),
+        ]) {
+            *chunk = word.to_le_bytes();
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Result<Self, crate::Error> {
+        let words: [u64; 4] =
+            core::array::from_fn(|index| u64::from_le_bytes(bytes.as_chunks::<8>().0[index]));
+        if words[3] > 1 {
+            return Err(crate::Error::InvalidArgument);
+        }
+        Ok(Self {
+            task: crate::Handle::from_raw(words[0]),
+            address: words[1],
+            value: u32::try_from(words[2]).map_err(|_| crate::Error::InvalidArgument)?,
+            required: words[3] != 0,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UserEntry {
     pub pc: u64,

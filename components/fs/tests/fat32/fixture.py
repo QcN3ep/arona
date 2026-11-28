@@ -58,6 +58,11 @@ def prepare(directory):
     active = bytearray(good)
     active[40:42] = (0x81).to_bytes(2, "little")
     active[fat + root * 4:fat + root * 4 + 4] = root.to_bytes(4, "little")
+    info = int.from_bytes(good[48:50], "little")
+    backup = int.from_bytes(good[50:52], "little")
+    for sector in [info, backup + info]:
+        active[sector * 512 + 488:sector * 512 + 492] = (0).to_bytes(4, "little")
+        active[sector * 512 + 492:sector * 512 + 496] = (clusters - 16).to_bytes(4, "little")
     with image.open("ab") as output:
         output.write(invalid)
         output.write(cycle)

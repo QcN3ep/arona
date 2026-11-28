@@ -460,6 +460,63 @@ struct MappedInner {
 enum MappedInner {}
 
 impl MappedPages {
+    /// Changes permissions through this mapping's retained authority.
+    pub fn protect(&mut self, permissions: Permissions) -> Result<(), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            self.inner.mapping.protect(permissions)?;
+            self.inner.writable = permissions == Permissions::ReadWrite;
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = permissions;
+            match self.inner {}
+        }
+    }
+
+    /// Atomically compares and exchanges an aligned u32 within a writable mapping.
+    pub fn compare_exchange_u32(
+        &self,
+        offset: usize,
+        expected: u32,
+        value: u32,
+    ) -> Result<u32, Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if !self.inner.writable
+                || !offset.is_multiple_of(4)
+                || offset.checked_add(4).is_none_or(|end| end > self.len())
+            {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            let start = self
+                .inner
+                .mapping
+                .range
+                .as_ref()
+                .ok_or(Error::Protocol)?
+                .start;
+            let word = (start + offset) as *const core::sync::atomic::AtomicU32;
+            // SAFETY: The live writable mapping retains this aligned, bounds-checked word; shared accesses are atomic.
+            Ok(unsafe {
+                (*word)
+                    .compare_exchange(
+                        expected,
+                        value,
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Acquire,
+                    )
+                    .unwrap_or_else(|previous| previous)
+            })
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, expected, value);
+            match self.inner {}
+        }
+    }
+
     /// Maps `count` pages starting at `offset` of `frames` into the current Task.
     pub fn map(
         frames: &Handle<FrameAllocation>,

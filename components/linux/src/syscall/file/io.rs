@@ -675,15 +675,21 @@ pub(in crate::syscall) fn seek<'a>(
         if whence as u32 > 2 {
             return Err(EINVAL);
         }
-        Ok(Pending::Seek(Seek {
+        Ok(Seek {
             description: Rc::clone(&descriptor.description),
             displacement: offset as i64,
             whence: whence as u32,
             position: None,
             request: None,
-        }))
+        })
     })();
-    outcome(operation)
+    match operation {
+        Ok(mut seek) => match seek.poll() {
+            Some(result) => Outcome::Complete(result),
+            None => outcome(Ok(Pending::Seek(seek))),
+        },
+        Err(error) => Outcome::Complete(Err(error)),
+    }
 }
 
 impl Read<'_> {
@@ -1000,6 +1006,13 @@ impl Seek<'_> {
                     unreachable!()
                 };
                 if self.request.is_none() {
+                    match file.cached_size() {
+                        Ok(Some(size)) => return Some(self.finish(size)),
+                        Ok(None) => {}
+                        Err(error) => return Some(Err(filesystem_error(error))),
+                    }
+                }
+                if self.request.is_none() {
                     match file.start_size() {
                         Ok(request) => self.request = Some(request),
                         Err(error) => return Some(Err(filesystem_error(error))),
@@ -1011,14 +1024,18 @@ impl Seek<'_> {
                 }
             }
         };
+        Some(self.finish(base))
+    }
+
+    fn finish(&self, base: usize) -> SyscallResult {
         let offset = base as i128 + i128::from(self.displacement);
         if offset < 0 {
-            return Some(Err(EINVAL));
+            return Err(EINVAL);
         }
         if offset > i128::from(i64::MAX) {
-            return Some(Err(EOVERFLOW));
+            return Err(EOVERFLOW);
         }
-        position.set(offset as usize);
-        Some(Ok(offset as usize))
+        self.position.as_ref().unwrap().set(offset as usize);
+        Ok(offset as usize)
     }
 }

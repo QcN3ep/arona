@@ -215,48 +215,66 @@ impl AddressSpace {
         page: usize,
         permissions: Permissions,
     ) -> Result<(), runtime::Error> {
-        self.map_file_page(page, offset + (page - window.start), file, permissions)?;
-        for address in (window.start..window.end).step_by(PAGE_SIZE) {
-            if address != page
-                && self
-                    .map_file_page(
-                        address,
-                        offset + (address - window.start),
-                        file,
-                        permissions,
-                    )
+        let at = offset + (page - window.start);
+        let slice = file
+            .source
+            .map_block(at, file.writable)
+            .map_err(files::fs_error)?;
+        let begin = offset.max(slice.base);
+        let end = (offset + window.len()).min(slice.base + slice.pages as usize * PAGE_SIZE);
+        let range = window.start + begin - offset..window.start + end - offset;
+        let mapped = match self.map_file_slice(range.clone(), begin, &slice, file, permissions) {
+            Ok(()) => range,
+            Err(runtime::Error::Kernel(KernelError::NoMemory)) if range.len() > PAGE_SIZE => {
+                self.map_file_slice(page..page + PAGE_SIZE, at, &slice, file, permissions)?;
+                page..page + PAGE_SIZE
+            }
+            Err(error) => return Err(error),
+        };
+        for range in [window.start..mapped.start, mapped.end..window.end] {
+            let mut start = range.start;
+            while start < range.end {
+                let at = offset + start - window.start;
+                let Ok(slice) = file.source.map_block(at, file.writable) else {
+                    break;
+                };
+                let end = range
+                    .end
+                    .min(start + slice.base + slice.pages as usize * PAGE_SIZE - at);
+                if self
+                    .map_file_slice(start..end, at, &slice, file, permissions)
                     .is_err()
-            {
-                // Adjacent pages are optional; a later fault retries their acquisition.
-                break;
+                {
+                    break;
+                }
+                start = end;
             }
         }
         Ok(())
     }
 
-    fn map_file_page(
+    fn map_file_slice(
         &self,
-        address: usize,
+        range: Range<usize>,
         offset: usize,
+        slice: &fs::FrameSlice,
         file: &files::File,
         permissions: Permissions,
     ) -> Result<(), runtime::Error> {
-        let frames = Rc::new(
-            file.source
-                .map(offset, file.writable)
-                .map_err(files::fs_error)?,
-        );
         let cow = !file.shared;
         let mapped_permissions = if cow {
             strip_write(permissions)
         } else {
             permissions
         };
-        self.tasks.map(&frames, 0, 1, address, mapped_permissions)?;
+        let first = slice.first + ((offset - slice.base) / PAGE_SIZE) as u64;
+        let count = (range.len() / PAGE_SIZE) as u64;
+        self.tasks
+            .map(&slice.frames, first, count, range.start, mapped_permissions)?;
         self.state.borrow_mut().insert_span(Span {
-            start: address,
-            end: address + PAGE_SIZE,
-            frames: SpanFrames::external(frames, 0, 1),
+            start: range.start,
+            end: range.end,
+            frames: SpanFrames::external(Rc::clone(&slice.frames), first, count),
             mapped_permissions,
             cow,
             huge: false,

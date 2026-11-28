@@ -145,13 +145,10 @@ pub fn resume(process: &mut Process<'_>, index: usize, mut context: Context) -> 
         }
     } else {
         restore_mask(process, index);
-        if process.allow_deferred_resume
-            && process.deferred_resume.is_none()
-            && context.state.floating.is_none()
-        {
-            process.deferred_resume = Some(context);
-            return Ok(());
-        }
+    }
+    if process.allow_deferred_resume && process.deferred_resume.is_none() {
+        process.deferred_resume = Some(context);
+        return Ok(());
     }
     resume_trap(process, context)
 }
@@ -181,6 +178,7 @@ fn install(
     action: Action,
 ) -> Result<(), runtime::Error> {
     context.dirty_full_regs = true;
+    let loaded_floating = context.state.floating.is_none();
     context.trap.load_floating(&mut context.state)?;
     let trampoline = if let Some(address) = process.signal_return {
         address
@@ -206,6 +204,10 @@ fn install(
         },
     )
     .map_err(|_| runtime::Error::Kernel(runtime::KernelError::BadAddress))?;
+    // Installation only changes general registers; freshly queried FLOAT still matches the native state.
+    if loaded_floating {
+        context.state.floating = None;
+    }
     let frame = frame::stack_pointer(process.machine, &context.state);
     thread
         .restart_frames

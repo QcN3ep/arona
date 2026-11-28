@@ -46,6 +46,7 @@ pub(crate) struct Thread<'a> {
     pub vfork: Option<Rc<Vfork>>,
     pub interrupt_requested: bool,
     pub exited: bool,
+    pub final_snapshot: Option<runtime::thread::Snapshot>,
 }
 
 /// Completion state shared by a vfork parent and the child that owns its suspended context.
@@ -195,26 +196,22 @@ impl<'a> Process<'a> {
                 registry: Rc::clone(&shared.mappings),
             },
         )?;
-        let native = Rc::new(address_space.create_thread(
+        let (native, id) = address_space.spawn_thread(
             UserEntry {
                 pc: entry as u64,
                 stack_pointer: stack as u64,
                 thread_pointer: 0,
                 argument: 0,
             },
-            Rights::WAIT
-                | Rights::START
-                | Rights::SET_STATE
-                | Rights::READ
-                | Rights::TERMINATE
-                | Rights::INTERRUPT,
-        )?);
-        native.set_user_state(&machine.initial(entry, stack))?;
-        let id = native.id()?;
+            &machine.initial(entry, stack),
+            1024,
+            Rights::WAIT | Rights::SET_STATE | Rights::READ | Rights::TERMINATE | Rights::INTERRUPT,
+            &[],
+        )?;
+        let native = Rc::new(native);
         let files = FileTable::new(alloc::rc::Rc::clone(&terminal));
-        namespace.watch_thread(id, &native)?;
-        if let Err(error) = native.start() {
-            namespace.unwatch_thread(id);
+        if let Err(error) = namespace.watch_thread(id, &native) {
+            native.terminate_with_snapshot(0)?;
             return Err(error.into());
         }
         let signals = Rc::default();
@@ -229,7 +226,7 @@ impl<'a> Process<'a> {
             &arguments.argv,
             start_ns,
         );
-        namespace.register_thread(pid, pid, id, &native, &thread_signals);
+        namespace.register_thread(pid, pid, id, 0, &native, &thread_signals);
         if terminal.has_input() {
             namespace
                 .attach_terminal(pid, &terminal)
@@ -260,6 +257,7 @@ impl<'a> Process<'a> {
                 vfork: None,
                 interrupt_requested: false,
                 exited: false,
+                final_snapshot: None,
             }],
             deferred_resume: None,
             allow_deferred_resume: false,
@@ -291,17 +289,11 @@ impl<'a> Process<'a> {
 
     pub fn trap(
         &mut self,
+        index: usize,
         trap: Trap,
         files: &fs::Client<'a>,
         services: &crate::Services<'a>,
     ) -> Result<(), Error> {
-        let Some(index) = self
-            .threads
-            .iter()
-            .position(|thread| thread.native_id == trap.info.thread)
-        else {
-            return Ok(());
-        };
         if self.threads[index].exited {
             return Ok(());
         }
@@ -324,6 +316,7 @@ impl<'a> Process<'a> {
             _ => self.fault_trap(index, trap),
         };
         result?;
+        self.reap_exited_threads()?;
         let after = (
             self.resident_bytes(),
             self.address_space.mapped(),
@@ -373,7 +366,6 @@ impl<'a> Process<'a> {
         self.waits_dirty = true;
         let mut progress = timer::poll(self)?;
         progress |= self.enforce_cpu_limit();
-        let mut still_exited = false;
         let mut index = 0;
         while index < self.threads.len() {
             if self.threads[index].exited {
@@ -389,13 +381,15 @@ impl<'a> Process<'a> {
             }
             if !self.signals.borrow().stopped {
                 progress |= syscall::poll(self, index, files, services)?;
-                if self.has_exited_threads && index < self.threads.len() {
-                    still_exited = true;
-                }
+            }
+            if self.threads[index].exited {
+                self.reap_thread(index)?;
+                progress = true;
+                continue;
             }
             index += 1;
         }
-        self.has_exited_threads = still_exited;
+        self.reap_exited_threads()?;
         if self.timers.needs_cpu() {
             progress |= timer::poll(self)?;
         }
@@ -408,7 +402,10 @@ impl<'a> Process<'a> {
     }
 
     fn reap_thread(&mut self, index: usize) -> Result<(), Error> {
-        let snapshot = self.threads[index].native.snapshot()?;
+        let snapshot = match self.threads[index].final_snapshot.take() {
+            Some(snapshot) => snapshot,
+            None => self.threads[index].native.snapshot()?,
+        };
         if snapshot.lifecycle != Lifecycle::Exited {
             return Err(runtime::Error::Kernel(runtime::KernelError::InvalidState).into());
         }
@@ -426,6 +423,24 @@ impl<'a> Process<'a> {
         };
         self.namespace.remove_thread(self.threads[index].tid);
         self.threads.swap_remove(index);
+        if let Some(moved) = self.threads.get(index) {
+            self.namespace.update_thread_index(moved.native_id, index);
+        }
+        Ok(())
+    }
+
+    fn reap_exited_threads(&mut self) -> Result<(), Error> {
+        if self.has_exited_threads {
+            let mut index = 0;
+            while index < self.threads.len() {
+                if self.threads[index].exited {
+                    self.reap_thread(index)?;
+                } else {
+                    index += 1;
+                }
+            }
+            self.has_exited_threads = false;
+        }
         Ok(())
     }
 
@@ -516,7 +531,11 @@ impl<'a> Process<'a> {
     pub(crate) fn terminate_thread(&mut self, index: usize, status: usize) -> Result<(), Error> {
         let address = self.threads[index].clear_tid;
         let clear = self.address_space.prepare_clear_tid(address);
-        self.threads[index].native.terminate(status)?;
+        let snapshot = self.threads[index].native.terminate_with_snapshot(status)?;
+        self.threads[index].final_snapshot = Some(snapshot);
+        self.threads[index].exited = true;
+        self.robust_list_cleanup(index);
+        self.threads[index].robust_list = 0;
         self.threads[index].clear_tid = 0;
         self.has_exited_threads = true;
         self.namespace.wake(self.pid);
@@ -527,22 +546,8 @@ impl<'a> Process<'a> {
     }
 
     pub(crate) fn terminate_threads(&mut self, status: usize) -> Result<(), Error> {
-        let targets: Vec<_> = self
-            .threads
-            .iter()
-            .map(|thread| self.address_space.prepare_clear_tid(thread.clear_tid))
-            .collect();
-        for thread in &self.threads {
-            thread.native.terminate(status)?;
-            self.has_exited_threads = true;
-        }
-        for thread in &mut self.threads {
-            thread.clear_tid = 0;
-        }
-        self.has_exited_threads = true;
-        self.namespace.wake(self.pid);
-        for clear in targets.into_iter().flatten() {
-            clear.complete(&self.namespace.futexes);
+        for index in 0..self.threads.len() {
+            self.terminate_thread(index, status)?;
         }
         Ok(())
     }
@@ -562,7 +567,7 @@ impl<'a> Process<'a> {
             return;
         }
         let mut header = [0; futex::ROBUST_LIST_HEAD_SIZE];
-        if self.address_space.read(head, &mut header).is_err() {
+        if self.address_space.cleanup_read(head, &mut header).is_err() {
             return;
         }
         let mut entry = (u64::from_le_bytes(header[0..8].try_into().unwrap()) as usize) & !1;
@@ -573,7 +578,7 @@ impl<'a> Process<'a> {
                 break;
             }
             let mut next = [0; 8];
-            let fetched = self.address_space.read(entry, &mut next);
+            let fetched = self.address_space.cleanup_read(entry, &mut next);
             if entry != pending {
                 self.robust_futex_cleanup(entry, offset, tid, false);
             }
@@ -606,7 +611,7 @@ impl<'a> Process<'a> {
         // bounded number of times instead of overwriting another owner's bits.
         for _ in 0..16 {
             let mut word = [0; 4];
-            if self.address_space.read(address, &mut word).is_err() {
+            if self.address_space.cleanup_read(address, &mut word).is_err() {
                 return;
             }
             let value = u32::from_le_bytes(word);
@@ -618,7 +623,10 @@ impl<'a> Process<'a> {
                 return;
             }
             let updated = (value & futex::FUTEX_WAITERS) | futex::FUTEX_OWNER_DIED;
-            match self.address_space.compare_exchange(address, value, updated) {
+            match self
+                .address_space
+                .cleanup_compare_exchange(address, value, updated)
+            {
                 Ok(Some(_)) => {
                     self.robust_wake(address);
                     return;
@@ -631,7 +639,7 @@ impl<'a> Process<'a> {
 
     /// Wake one waiter on a robust futex without changing its word.
     fn robust_wake(&self, address: usize) {
-        let Ok((shared, _)) = self.address_space.futex_key(address, false) else {
+        let Ok(shared) = self.address_space.futex_identity(address, false) else {
             return;
         };
         if self.namespace.futexes.wake(shared, 1, u32::MAX) != 0 {

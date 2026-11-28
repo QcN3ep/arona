@@ -3,8 +3,8 @@
 //! Path operations anchored to directory sessions.
 
 use super::{
-    FileSession, Node, PAGE_SIZE, ServiceState, decode_path, metadata_response, node_request,
-    session_response, take_channel, take_frames,
+    Node, PAGE_SIZE, ServiceState, decode_path, metadata_response, node_request, session_response,
+    take_frames,
 };
 use crate::{
     Error, Metadata, ResolveOptions, ResolveOutcome,
@@ -44,10 +44,11 @@ pub(super) fn directory(
     task: &'static Handle<runtime::Task>,
     _namespace: &Namespace,
     directory: &Rc<Directory>,
+    pool: &crate::records::RecordPool,
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
     if request.tag != protocol::DIRECTORY_PATH {
-        return node_request(task, &Node::Directory(Rc::clone(directory)), request);
+        return node_request(task, &Node::Directory(Rc::clone(directory)), pool, request);
     }
     if !request.words().is_empty() || request.handles().len() != 1 {
         return Err(Error::InvalidRequest);
@@ -66,12 +67,22 @@ pub(super) fn relative(
     namespace: &Namespace,
     state: &mut ServiceState,
     client_key: u64,
+    id: u64,
     request: ReceivedMessage,
 ) -> Result<Message, Error> {
     let words = request.words().to_vec();
     let [op, anchor, rest @ ..] = words.as_slice() else {
         return Err(Error::InvalidRequest);
     };
+    for candidate in core::iter::once(*anchor).chain(
+        (matches!(*op & 0xff, protocol::RENAME | protocol::HARD_LINK))
+            .then(|| rest.get(2).copied())
+            .flatten(),
+    ) {
+        if candidate != 0 && !state.sessions.range((client_key, 0)..=(client_key, u64::MAX)).any(|(_, node)| matches!(node.as_ref(), Node::Directory(directory) if directory.id == candidate)) {
+            return Err(Error::InvalidRequest);
+        }
+    }
     let method = *op & 0xff;
     let flags = *op >> 8;
     match method {
@@ -79,7 +90,7 @@ pub(super) fn relative(
             task,
             namespace,
             state,
-            client_key,
+            (client_key, id),
             (*anchor, flags),
             rest,
             request,
@@ -96,6 +107,7 @@ pub(super) fn relative(
             task,
             namespace,
             state,
+            (client_key, id),
             (method, *anchor, flags),
             rest,
             request,
@@ -125,27 +137,82 @@ pub(super) fn relative(
 fn resolve_at(
     task: &'static Handle<runtime::Task>,
     namespace: &Namespace,
-    state: &ServiceState,
-    client_key: u64,
+    state: &mut ServiceState,
+    (client_key, id): (u64, u64),
     (anchor, flags): (u64, u64),
     words: &[u64],
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
-    if flags & !0x1_ff07 != 0 {
+    if flags & !0x301_ff07 != 0 {
         return Err(Error::InvalidRequest);
     }
     let has_output = flags & 0x1_0000 != 0;
     let options = ResolveOptions::decode(flags & 0xffff)?;
-    let [length, inline @ ..] = words else {
+    let action = flags >> 24;
+    let [length, rest @ ..] = words else {
         return Err(Error::InvalidRequest);
     };
+    let (arguments, inline) = match action {
+        0 => (&[][..], rest),
+        1 if rest.len() >= 2 => rest.split_at(2),
+        2 if !rest.is_empty() => rest.split_at(1),
+        _ => return Err(Error::InvalidRequest),
+    };
     let input_path = decode_path(&mut request, *length, inline, usize::from(has_output))?;
+    if action == 2 {
+        entry_name(&input_path)?;
+    }
     let base = base_path(&state.directories, anchor, &input_path)?;
     let foreign = state
         .clients
         .get(&client_key)
         .map_or(&[][..], |session| session.foreign_mounts.as_slice());
     let outcome = namespace.resolve_client(&base, &input_path, options, foreign)?;
+    if action != 0
+        && let ResolveOutcome::Complete { path, info } = &outcome
+    {
+        if !has_output {
+            return Err(Error::InvalidRequest);
+        }
+        let mut output = take_frames(&mut request, Rights::WRITE)?;
+        output.write(0, path)?;
+        if action == 1 {
+            let options = crate::OpenOptions::decode(arguments[0] & 0xff, arguments[1])?;
+            if arguments[0] & !0x1ff != 0 {
+                return Err(Error::InvalidRequest);
+            }
+            let node = open_node(namespace, path, options, arguments[0] & 0x100 != 0)?;
+            let response = session_response(
+                &state
+                    .clients
+                    .get(&client_key)
+                    .ok_or(Error::InvalidRequest)?
+                    .pool,
+                &node,
+                Some(path.len()),
+            )?;
+            state.add_session(client_key, id, node)?;
+            return Ok(response);
+        }
+        if arguments[0] > 3 {
+            return Err(Error::InvalidRequest);
+        }
+        let directory = info.is_some_and(|info| {
+            crate::FileType::from_mode(info.mode) == crate::FileType::Directory
+        });
+        if arguments[0] & 2 != 0 && !directory {
+            return Err(Error::NotDirectory);
+        }
+        if directory != (arguments[0] & 1 != 0) {
+            return Err(if directory {
+                Error::IsDirectory
+            } else {
+                Error::NotDirectory
+            });
+        }
+        namespace.unlink(path)?;
+        return Ok(Message::new(protocol::SUCCESS, &[5, path.len() as u64])?);
+    }
     if !has_output {
         if let ResolveOutcome::Complete { ref path, info } = outcome
             && anchor == 0
@@ -356,9 +423,10 @@ fn link_at(
 }
 
 fn open_at(
-    task: &'static Handle<runtime::Task>,
+    _task: &'static Handle<runtime::Task>,
     namespace: &Namespace,
     state: &mut ServiceState,
+    (owner, id): (u64, u64),
     (method, anchor, flags): (u64, u64, u64),
     words: &[u64],
     mut request: ReceivedMessage,
@@ -368,7 +436,7 @@ fn open_at(
     }
     let node = match (method, words) {
         (protocol::OPEN_DIRECTORY, [length, inline @ ..]) => {
-            let path = decode_path(&mut request, *length, inline, 1)?;
+            let path = decode_path(&mut request, *length, inline, 0)?;
             let path = resolve(
                 namespace,
                 &state.directories,
@@ -383,7 +451,7 @@ fn open_at(
             let length = *length_and_perms & 0xffff_ffff;
             let permissions = *length_and_perms >> 32;
             let options = crate::OpenOptions::decode(*open_flags, permissions)?;
-            let path = decode_path(&mut request, length, inline, 1)?;
+            let path = decode_path(&mut request, length, inline, 0)?;
             let follow = flags == 1 && !(options.create && options.exclusive);
             let path = resolve(
                 namespace,
@@ -393,33 +461,16 @@ fn open_at(
                 follow,
                 options.create,
             )?;
-            if !options.path_only
-                && namespace.metadata(&path).is_ok_and(|info| {
-                    crate::FileType::from_mode(info.mode) == crate::FileType::SymbolicLink
-                })
-            {
-                return Err(if options.create && options.exclusive {
-                    Error::AlreadyExists
-                } else {
-                    Error::TooManyLinks
-                });
-            }
-            match namespace.open_with(&path, options) {
-                Ok(file) if options.path_only => Node::Path(file),
-                Ok(file) => Node::File(file),
-                Err(Error::IsDirectory)
-                    if !options.write && !options.create && !options.truncate =>
-                {
-                    Node::Directory(Rc::new(namespace.open_directory(&path)?))
-                }
-                Err(error) => return Err(error),
-            }
+            open_node(namespace, &path, options, false)?
         }
         _ => return Err(Error::InvalidRequest),
     };
-    let channel = take_channel(&mut request, Rights::READ | Rights::WAIT)?;
-    let response = session_response(task, &node)?;
-    state.add_file(FileSession { channel, node })?;
+    let response = session_response(
+        &state.clients.get(&owner).ok_or(Error::InvalidRequest)?.pool,
+        &node,
+        None,
+    )?;
+    state.add_session(owner, id, node)?;
     Ok(response)
 }
 
@@ -467,4 +518,36 @@ fn remove(
     }
     namespace.unlink(&path)?;
     Ok(Message::new(protocol::SUCCESS, &[])?)
+}
+
+fn open_node(
+    namespace: &Namespace,
+    path: &[u8],
+    options: crate::OpenOptions,
+    directory: bool,
+) -> Result<Node, Error> {
+    if directory {
+        return Ok(Node::Directory(Rc::new(namespace.open_directory(path)?)));
+    }
+    Ok({
+        if !options.path_only
+            && namespace.metadata(path).is_ok_and(|info| {
+                crate::FileType::from_mode(info.mode) == crate::FileType::SymbolicLink
+            })
+        {
+            return Err(if options.create && options.exclusive {
+                Error::AlreadyExists
+            } else {
+                Error::TooManyLinks
+            });
+        }
+        match namespace.open_with(path, options) {
+            Ok(file) if options.path_only => Node::Path(file),
+            Ok(file) => Node::File(file, options.write || options.truncate),
+            Err(Error::IsDirectory) if !options.write && !options.create && !options.truncate => {
+                Node::Directory(Rc::new(namespace.open_directory(path)?))
+            }
+            Err(error) => return Err(error),
+        }
+    })
 }

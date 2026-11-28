@@ -97,7 +97,7 @@ fn invoke(handle: Handle, arguments: [u64; 6]) -> Result<Return, CallError> {
                     task::invoke(&caller, &target, rights, arguments[0], args)?
                 }
                 ObjectReference::Thread(target) => {
-                    thread::invoke(&caller, &target, arguments[0], args)?
+                    thread::invoke(&caller, &target, rights, arguments[0], args)?
                 }
                 ObjectReference::TrapPort(target) => {
                     return trap::invoke(&caller, &target, arguments[0], args);

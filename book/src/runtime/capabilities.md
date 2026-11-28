@@ -70,6 +70,7 @@ The Task handle provides creating child Tasks, installing handles, termination, 
 `install` consumes the transferred Handle; on failure it returns the error together with the original Handle.
 
 The Thread handle provides operations such as start, state, terminate, wait, and id.
+`terminate_with_snapshot` waits for completed native cleanup and returns final status and CPU time in the same call, requiring `TERMINATE | READ | WAIT`.
 `snapshot` reads lifecycle, exit status, and CPU nanoseconds together through `LIFECYCLE`, requiring `READ | WAIT`.
 The `state`, `cpu_time_ns`, and `wait` convenience methods use this same snapshot and require both rights.
 `weight` reads a thread's relative CPU share, and `set_weight` changes it.
@@ -92,6 +93,10 @@ The VirtIO driver in devmgr uses this layer to establish device queues and data 
 Receiving from a `TrapPort` yields a `Trap` holding `TrapInfo`, the inline general-register snapshot, and a port token; floating-point registers are queried on demand when `TrapInfo::active_groups` reports `FLOAT_ACTIVE`.
 `general_state` returns only the inline general registers; `state` and `load_floating` preserve initialized floating registers and leave never-used floating state absent.
 Resumption methods (`resume`, `resume_registers`, `resume_and_wait`, requiring `SET_STATE`) take `&mut Trap` and retain the pending trap on failure; dropping an unresumed `Trap` cancels it on the port.
+`resume_and_wait` carries supplied floating-point state through the same combined native exchange.
+`trap::Receiver` duplicates a port with `READ | SET_STATE`, owns stable heap output storage, and binds it once for repeated receives and combined exchanges.
+It requires `DUPLICATE` on the source handle and remains on its registering thread.
+Returned traps own independent snapshots. Dropping the receiver unbinds its storage before freeing it; an unexpected unbind failure retains that storage.
 
 KernelLog's `read` accepts a cursor and an output slice and returns an optional borrowed record.
 The record text borrows the output slice; after the reader has processed this record, it reuses this storage and obtains the next record with a new cursor.

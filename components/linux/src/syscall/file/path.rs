@@ -141,6 +141,9 @@ fn start<'a>(
         return read_link_fd(process, directory, args[2], args[3]);
     }
     let resolved = paths.take()?;
+    if resolved.removed {
+        return Ok(Pending::Completed(Ok(0)));
+    }
     if matches!(number, abi::MKDIRAT | abi::SYMLINKAT) && resolved.info.is_some() {
         return Err(abi::EEXIST);
     }
@@ -423,7 +426,7 @@ fn check_rename_entry(name: &[u8]) -> Result<(), Errno> {
     }
 }
 
-fn check_remove(name: &[u8], flags: usize) -> Result<(), Errno> {
+pub(super) fn check_remove(name: &[u8], flags: usize) -> Result<(), Errno> {
     match name
         .rsplit(|byte| *byte == b'/')
         .find(|part| !part.is_empty())

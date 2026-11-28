@@ -11,7 +11,7 @@ pub(super) use fair::Placement;
 use spin::{Mutex, Once};
 
 use super::{
-    Thread, ThreadError, ThreadKind, ThreadState, WaitOutcome, deadline::DeadlineQueue,
+    Handoff, Thread, ThreadError, ThreadKind, ThreadState, WaitOutcome, deadline::DeadlineQueue,
     ready::ReadyQueue,
 };
 use crate::hardware::{
@@ -216,6 +216,25 @@ pub(super) fn preempt_if_requested() -> Result<(), ThreadError> {
 }
 
 pub(super) fn suspend(reason: SuspendReason) -> Result<(), ThreadError> {
+    suspend_inner(reason, None, &mut None)
+}
+
+pub(super) fn suspend_notifying(
+    deadline: Option<u64>,
+    mut notify: Option<Handoff>,
+) -> Result<(), ThreadError> {
+    let result = suspend_inner(SuspendReason::Block, deadline, &mut notify);
+    if let Some(waker) = notify {
+        waker.wake();
+    }
+    result
+}
+
+fn suspend_inner(
+    reason: SuspendReason,
+    deadline: Option<u64>,
+    notify: &mut Option<Handoff>,
+) -> Result<(), ThreadError> {
     let _interrupts = InterruptGuard::new();
     let dispatcher = dispatcher()?;
     let action = {
@@ -229,9 +248,9 @@ pub(super) fn suspend(reason: SuspendReason) -> Result<(), ThreadError> {
             // Open a brief interrupt window between kernel thread slices so pending interrupts can fire.
             hardware::cpu().restore_interrupts(InterruptState::Enabled);
             hardware::cpu().disable_interrupts();
-            STATE.lock().plan_suspend(reason)?
+            STATE.lock().plan_suspend(reason, deadline, notify)?
         } else {
-            scheduler.plan_suspend(reason)?
+            scheduler.plan_suspend(reason, deadline, notify)?
         }
     };
     match action {
@@ -531,14 +550,6 @@ pub(crate) fn suspend_interrupted(thread: &Thread, generation: u64) -> Result<()
     })
 }
 
-pub(crate) fn resume_interrupted(thread: &Thread) {
-    with_scheduler(|scheduler| {
-        thread.0.data.lock().state = ThreadState::Ready;
-        scheduler.change_runnable(true);
-        scheduler.enqueue(thread.clone(), Placement::Wake);
-    });
-}
-
 pub(crate) fn reap_terminated() {
     loop {
         let next = with_scheduler(|scheduler| {
@@ -598,15 +609,68 @@ impl Scheduler {
         Ok((kernel_window, arm_timer))
     }
 
-    fn plan_suspend(&mut self, reason: SuspendReason) -> Result<SuspendAction, ThreadError> {
+    fn plan_suspend(
+        &mut self,
+        reason: SuspendReason,
+        deadline: Option<u64>,
+        notify: &mut Option<Handoff>,
+    ) -> Result<SuspendAction, ThreadError> {
         let now = hardware::timer().now_ns()?;
         self.account_current(now);
+        if let Some(deadline) = deadline {
+            let thread = self
+                .current
+                .as_ref()
+                .expect("missing current thread")
+                .clone();
+            let data = thread.0.data.lock();
+            let generation = data
+                .wait
+                .as_ref()
+                .filter(|wait| data.state == ThreadState::Running && wait.outcome.is_none())
+                .map(|wait| wait.generation);
+            drop(data);
+            if let Some(generation) = generation {
+                if deadline <= now {
+                    self.finish_wait(&thread, generation, WaitOutcome::TimedOut);
+                } else {
+                    // Register only when committing an actual block, under the same scheduler lock.
+                    self.deadlines.insert(thread, deadline);
+                }
+            }
+        }
         let thread = self.current.take().expect("missing current thread");
         let departing_id = thread.id();
         let Some((ready, was_runnable)) = self.commit_suspend(thread, reason) else {
+            if let Some(waker) = notify.take() {
+                self.finish_handoff(&waker, true);
+            }
             return Ok(SuspendAction::Exited);
         };
-        let Some(next) = self.pop_next() else {
+        let preferred = notify.take().and_then(|waker| {
+            let thread = waker.thread().clone();
+            let blocked = thread.0.data.lock().state == ThreadState::Blocked;
+            if self.finish_handoff(&waker, false) && blocked {
+                self.place_woken(&thread);
+                Some(thread)
+            } else {
+                None
+            }
+        });
+        let next = if let Some(preferred) = preferred {
+            let first = self.ready.first();
+            if first.is_none_or(|first| {
+                preferred.0.data.lock().fair.vruntime <= first.0.data.lock().fair.vruntime
+            }) {
+                Some(preferred)
+            } else {
+                self.ready.push(preferred);
+                self.pop_next()
+            }
+        } else {
+            self.pop_next()
+        };
+        let Some(next) = next else {
             if let Err(error) = self.arm_timer_at(now) {
                 self.current = Some(self.restore_departing(departing_id, ready, was_runnable, now));
                 return Err(error);

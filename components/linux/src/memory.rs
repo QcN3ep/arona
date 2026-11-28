@@ -676,24 +676,34 @@ impl AddressSpace {
         Ok(())
     }
 
-    pub fn create_thread(
-        &self,
-        entry: UserEntry,
-        rights: Rights,
-    ) -> Result<Handle<runtime::Thread>, runtime::Error> {
-        self.prepare_entry(entry)?;
-        self.native.create_thread(entry, rights)
-    }
-
     pub fn spawn_thread(
         &self,
         entry: UserEntry,
         state: &runtime::trap::UserState,
         weight: u32,
         rights: Rights,
+        words: &[runtime::thread::SpawnWord],
     ) -> Result<(Handle<runtime::Thread>, u64), runtime::Error> {
         self.prepare_entry(entry)?;
-        self.native.spawn_thread(entry, state, weight, rights)
+        self.native
+            .spawn_thread_initialized(entry, state, weight, rights, words)
+    }
+
+    pub fn spawn_word(
+        &self,
+        address: usize,
+        value: u32,
+        required: bool,
+    ) -> Result<Option<runtime::thread::SpawnWord>, runtime::Error> {
+        if let Err(error) = self.ensure_range(address, 4, true) {
+            return if required { Err(error) } else { Ok(None) };
+        }
+        Ok(Some(runtime::thread::SpawnWord {
+            task: self.native.task().borrow().raw(),
+            address: address as u64,
+            value,
+            required,
+        }))
     }
 
     fn prepare_entry(&self, entry: UserEntry) -> Result<(), runtime::Error> {
@@ -716,6 +726,62 @@ impl AddressSpace {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Reads resident backing retained by Linux after native exit reclaimed the Task.
+    pub fn cleanup_read(
+        &self,
+        mut address: usize,
+        mut output: &mut [u8],
+    ) -> Result<(), runtime::Error> {
+        if self.native.task().state()?.0 == runtime::thread::Lifecycle::Live {
+            return self.read(address, output);
+        }
+        let state = self.state.borrow();
+        while !output.is_empty() {
+            let span = state
+                .find_span(address)
+                .filter(|span| {
+                    !matches!(
+                        span.mapped_permissions,
+                        Permissions::NoAccess | Permissions::ExecuteOnly
+                    )
+                })
+                .ok_or(runtime::Error::Kernel(KernelError::BadAddress))?;
+            let length = output.len().min(span.end - address);
+            let offset = span.frames.offset() as usize * PAGE_SIZE + address - span.start;
+            span.frames.handle().read(offset, &mut output[..length])?;
+            output = &mut output[length..];
+            address += length;
+        }
+        Ok(())
+    }
+
+    /// Changes a resident futex atomically after the native Task has completed exit.
+    pub fn cleanup_compare_exchange(
+        &self,
+        address: usize,
+        expected: u32,
+        value: u32,
+    ) -> Result<Option<u32>, runtime::Error> {
+        if self.native.task().state()?.0 == runtime::thread::Lifecycle::Live {
+            return self.compare_exchange(address, expected, value);
+        }
+        let (frames, page, offset) = {
+            let state = self.state.borrow();
+            let span = state
+                .find_span(address)
+                .filter(|span| span.mapped_permissions.writable() && !span.cow)
+                .ok_or(runtime::Error::Kernel(KernelError::BadAddress))?;
+            (
+                Rc::clone(span.frames.handle()),
+                span.frames.offset() + ((address - span.start) / PAGE_SIZE) as u64,
+                address % PAGE_SIZE,
+            )
+        };
+        let mapping = runtime::memory::MappedPages::map(&frames, page, 1, Permissions::ReadWrite)?;
+        let previous = mapping.compare_exchange_u32(offset, expected, value)?;
+        Ok((previous == expected).then_some(previous))
     }
 
     pub fn write(&self, address: usize, input: &[u8]) -> Result<(), runtime::Error> {
@@ -1013,18 +1079,24 @@ impl AddressSpace {
         address: usize,
         private: bool,
     ) -> Result<(crate::process::futex::Key, u32), crate::syscall::abi::Errno> {
-        use crate::{
-            process::futex::Key,
-            syscall::abi::{EFAULT, EINVAL},
-        };
+        use crate::syscall::abi::{EFAULT, EINVAL};
         if address & 3 != 0 {
             return Err(EINVAL);
         }
         let mut value = [0; 4];
         self.read(address, &mut value).map_err(|_| EFAULT)?;
         let word = u32::from_le_bytes(value);
+        Ok((self.futex_identity(address, private)?, word))
+    }
+
+    pub fn futex_identity(
+        &self,
+        address: usize,
+        private: bool,
+    ) -> Result<crate::process::futex::Key, crate::syscall::abi::Errno> {
+        use crate::{process::futex::Key, syscall::abi::EFAULT};
         if private {
-            return Ok((Key::Private(self.id, address), word));
+            return Ok(Key::Private(self.id, address));
         }
         let state = self.state.borrow();
         let vma = state.find_vma(address).ok_or(EFAULT)?;
@@ -1047,7 +1119,7 @@ impl AddressSpace {
         } else {
             Key::Private(self.id, address)
         };
-        Ok((key, word))
+        Ok(key)
     }
 
     pub fn prepare_clear_tid(&self, address: usize) -> Option<crate::process::futex::ClearTid> {

@@ -11,6 +11,8 @@ mod inode;
 mod journal;
 mod metadata;
 mod recovery;
+mod reservation;
+mod seal;
 mod transaction;
 mod volume;
 mod write;

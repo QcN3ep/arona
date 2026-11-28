@@ -31,13 +31,17 @@ impl Volume {
         if self.undo.is_some() {
             return Err(Error::InvalidRequest);
         }
+        let hints = (self.allocation_hint, self.inode_hint);
         self.undo = Some(alloc::collections::BTreeMap::new());
         let result = operation(self);
         let undo = self.undo.take().unwrap();
+        let seal_undo = core::mem::take(&mut self.seal_undo);
         let value = match result {
             Ok(value) => value,
             Err(error) => {
                 self.restore(undo);
+                self.restore_seals(seal_undo);
+                (self.allocation_hint, self.inode_hint) = hints;
                 return Err(error);
             }
         };
@@ -52,13 +56,23 @@ impl Volume {
                 .keys()
                 .map(|number| (*number, self.pending.remove(number).unwrap()))
                 .collect::<alloc::collections::BTreeMap<_, _>>();
+            let seals = self
+                .seals
+                .iter()
+                .filter(|((block, _), seal)| {
+                    changed.contains_key(block) || matches!(seal, super::seal::Seal::Bitmap(index, _) if changed.contains_key(&(self.first_data_block + 1 + *index as u32 / self.descriptors_per_block)))
+                })
+                .map(|(key, seal)| (*key, *seal))
+                .collect::<super::seal::Seals>();
             self.restore(undo);
+            self.restore_seals(seal_undo);
             self.journal
                 .as_ref()
                 .unwrap()
                 .check_capacity(changed.len())?;
             self.commit_pending()?;
             self.pending.extend(changed);
+            self.seals.extend(seals);
         }
         Ok(value)
     }
@@ -68,6 +82,7 @@ impl Volume {
             return Ok(());
         }
         self.begin_update()?;
+        self.seal_pending()?;
         let pending = core::mem::take(&mut self.pending);
         if let Err(error) = self
             .journal
@@ -79,6 +94,7 @@ impl Volume {
             self.clear_cache();
             return Err(error);
         }
+        self.seals.clear();
         for (number, bytes) in pending {
             self.cache_block(number, bytes);
         }
@@ -189,13 +205,12 @@ impl Volume {
             undo.entry(number)
                 .or_insert_with(|| self.pending.get(&number).cloned());
         }
-        // The inode cache uses backing identity, which stays unchanged for unique edits.
-        self.last_inode = None;
         self.verified_bitmaps.remove(&number);
     }
 
     pub fn stage(&mut self, number: u32, bytes: Rc<[u8; MAX_BLOCK_SIZE]>) {
         self.remember(number);
+        self.clear_seals(number);
         self.pending.insert(number, bytes);
     }
 
@@ -222,11 +237,16 @@ impl Volume {
         let table = self.groups[group as usize].inode_table;
         let size = self.inode_size;
         let block_size = self.block_size;
-        let checksum = self.checksum;
+        self.inode_cache.remove(&number);
+        self.extent_cache.remove(&number);
+        self.mark_seal(
+            table + (offset / block_size) as u32,
+            offset % block_size,
+            super::seal::Seal::Inode(number),
+        );
         self.edit(table + (offset / block_size) as u32, |bytes| {
             let inode = &mut bytes[offset % block_size..offset % block_size + size];
             operation(inode)?;
-            checksum.seal_inode(number, inode);
             Ok(())
         })
     }
@@ -240,6 +260,7 @@ impl Volume {
 
     pub fn close(&mut self, number: u32) {
         self.open.remove(&number);
+        self.take_reservation(number);
         if self.failure.is_some() {
             return;
         }

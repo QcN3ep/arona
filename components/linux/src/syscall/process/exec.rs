@@ -269,38 +269,25 @@ fn replace(
         },
     )
     .map_err(error)?;
-    let native = Rc::new(
-        space
-            .create_thread(
-                UserEntry {
-                    pc: entry as u64,
-                    stack_pointer: stack as u64,
-                    thread_pointer: 0,
-                    argument: 0,
-                },
-                Rights::WAIT
-                    | Rights::START
-                    | Rights::SET_STATE
-                    | Rights::READ
-                    | Rights::TERMINATE
-                    | Rights::INTERRUPT,
-            )
-            .map_err(super::error)?,
-    );
     // execve keeps the scheduling policy and nice value of the replaced thread.
-    let (policy, nice) = process.threads[index]
-        .inherit_scheduling(&native)
+    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+    let (native, native_id) = space
+        .spawn_thread(
+            UserEntry {
+                pc: entry as u64,
+                stack_pointer: stack as u64,
+                thread_pointer: 0,
+                argument: 0,
+            },
+            &process.machine.initial(entry, stack),
+            process.threads[index].scheduling_weight(),
+            Rights::WAIT | Rights::SET_STATE | Rights::READ | Rights::TERMINATE | Rights::INTERRUPT,
+            &[],
+        )
         .map_err(super::error)?;
-    native
-        .set_user_state(&process.machine.initial(entry, stack))
-        .map_err(super::error)?;
-    let native_id = native.id().map_err(super::error)?;
-    process
-        .namespace
-        .watch_thread(native_id, &native)
-        .map_err(super::error)?;
-    if let Err(error) = native.start() {
-        process.namespace.unwatch_thread(native_id);
+    let native = Rc::new(native);
+    if let Err(error) = process.namespace.watch_thread(native_id, &native) {
+        native.terminate_with_snapshot(0).map_err(super::error)?;
         return Err(super::error(error));
     }
     let thread_signals = Rc::clone(&process.threads[index].signals);
@@ -317,7 +304,7 @@ fn replace(
     for thread in &process.threads {
         process.cpu_ns = process
             .cpu_ns
-            .saturating_add(thread.native.cpu_time_ns().unwrap_or(0));
+            .saturating_add(thread.final_snapshot.map_or(0, |snapshot| snapshot.cpu_ns));
         process.namespace.remove_thread(thread.tid);
     }
     if let Some(record) = process
@@ -343,6 +330,7 @@ fn replace(
         process.pid,
         process.pid,
         native_id,
+        0,
         &native,
         &thread_signals,
     );
@@ -362,6 +350,7 @@ fn replace(
         vfork: None,
         interrupt_requested: false,
         exited: false,
+        final_snapshot: None,
     });
     process.files.close_on_exec();
     // Interval timers survive exec, but previous threads' CPU time is not carried over.

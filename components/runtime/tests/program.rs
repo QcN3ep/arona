@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![feature(thread_local)]
 
 extern crate alloc;
@@ -15,6 +15,8 @@ use runtime::{Channel, Handle, ipc::Message, thread};
 
 mod ipc;
 mod logger;
+#[allow(unsafe_code)]
+mod native;
 mod process;
 #[path = "sync/mod.rs"]
 mod sync;
@@ -282,7 +284,11 @@ fn run_thread_exits() {
     })
     .unwrap();
     wait_for(|| address.load(Ordering::SeqCst) != 0);
-    canceled.thread().terminate(53).unwrap();
+    let final_snapshot = canceled.thread().terminate_with_snapshot(53).unwrap();
+    assert_eq!(final_snapshot.lifecycle, thread::Lifecycle::Exited);
+    assert_eq!(final_snapshot.status, 53);
+    assert!(final_snapshot.cpu_ns > 0);
+    assert_eq!(canceled.thread().snapshot().unwrap(), final_snapshot);
     assert!(matches!(
         canceled.join(),
         Err(thread::JoinError::Exited(53))

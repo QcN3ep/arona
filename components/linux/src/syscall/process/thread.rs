@@ -78,9 +78,14 @@ pub(super) fn clone(
             ..Default::default()
         },
     ));
-    process
-        .namespace
-        .register_thread(process.pid, tid, native_id, &native, &signals);
+    process.namespace.register_thread(
+        process.pid,
+        tid,
+        native_id,
+        process.threads.len(),
+        &native,
+        &signals,
+    );
     process.threads.push(Thread {
         native,
         native_id,
@@ -99,33 +104,10 @@ pub(super) fn clone(
         vfork: None,
         interrupt_requested: false,
         exited: false,
+        final_snapshot: None,
     });
     process.refresh_record();
     Ok(tid)
-}
-
-fn tid_writes(
-    process: &Process<'_>,
-    flags: usize,
-    parent_tid: usize,
-    child_tid: usize,
-) -> Result<alloc::vec::Vec<(usize, [u8; 4])>, crate::syscall::abi::Errno> {
-    let mut writes = alloc::vec::Vec::new();
-    for address in [
-        (flags & PARENT_SETTID != 0).then_some(parent_tid),
-        (flags & CHILD_SETTID != 0).then_some(child_tid),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let mut previous = [0; 4];
-        process
-            .address_space
-            .read(address, &mut previous)
-            .map_err(|_| EFAULT)?;
-        writes.push((address, previous));
-    }
-    Ok(writes)
 }
 
 pub(super) fn arguments(machine: crate::elf::Machine, args: [usize; 6]) -> [usize; 5] {
@@ -147,41 +129,47 @@ fn start(
     ids: [usize; 3],
 ) -> Result<(runtime::Handle<runtime::Thread>, u64), crate::syscall::abi::Errno> {
     let [tid, parent_tid, child_tid] = ids;
-    let writes = tid_writes(process, flags, parent_tid, child_tid)?;
-    for (index, (address, _)) in writes.iter().enumerate() {
-        if process
+    let mut words = arrayvec::ArrayVec::<_, 2>::new();
+    let mut previous = arrayvec::ArrayVec::<_, 2>::new();
+    for address in [
+        (flags & PARENT_SETTID != 0).then_some(parent_tid),
+        (flags & CHILD_SETTID != 0).then_some(child_tid),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut bytes = [0; 4];
+        process
             .address_space
-            .write(*address, &(tid as u32).to_le_bytes())
-            .is_err()
+            .read(address, &mut bytes)
+            .map_err(|_| EFAULT)?;
+        previous.push((address, bytes));
+        if let Some(word) = process
+            .address_space
+            .spawn_word(address, tid as u32, true)
+            .map_err(|_| EFAULT)?
         {
-            for (address, previous) in &writes[..index] {
-                let _ = process.address_space.write(*address, previous);
-            }
-            return Err(EFAULT);
+            words.push(word);
         }
     }
-    let spawned = process
+    process
         .address_space
         .spawn_thread(
             entry,
             state,
             process.threads[index].scheduling_weight(),
             Rights::WAIT | Rights::READ | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
+            &words,
         )
         .and_then(|(native, id)| {
             if let Err(error) = process.namespace.watch_thread(id, &native) {
-                let _ = native.terminate(0);
+                native.terminate_with_snapshot(0)?;
+                for (address, bytes) in &previous {
+                    let _ = process.address_space.write(*address, bytes);
+                }
                 return Err(error);
             }
             Ok((native, id))
-        });
-    match spawned {
-        Ok(thread) => Ok(thread),
-        Err(error) => {
-            for (address, previous) in writes {
-                let _ = process.address_space.write(address, &previous);
-            }
-            Err(super::error(error))
-        }
-    }
+        })
+        .map_err(super::error)
 }

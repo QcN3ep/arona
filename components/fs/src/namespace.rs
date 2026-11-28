@@ -386,6 +386,7 @@ impl Namespace {
 
     pub fn open_with(&self, path: &[u8], options: crate::OpenOptions) -> Result<File, Error> {
         options.validate()?;
+        let mut created = false;
         let file = match if options.path_only {
             self.open_path(path)
         } else {
@@ -396,17 +397,20 @@ impl Namespace {
                 return Err(Error::AlreadyExists);
             }
             Ok(file) => file,
-            Err(Error::NotFound) if options.create => self.mounted(path, |filesystem, path| {
-                filesystem
-                    .create_with_permissions(path, options.permissions)
-                    .and_then(|file| self.cache.wrap(file).map(File::Mounted))
-            })?,
+            Err(Error::NotFound) if options.create => {
+                created = true;
+                self.mounted(path, |filesystem, path| {
+                    filesystem
+                        .create_with_permissions(path, options.permissions)
+                        .and_then(|file| self.cache.wrap(file).map(File::Mounted))
+                })?
+            }
             Err(error) => return Err(error),
         };
         if options.write || options.truncate {
             file.check_writable()?;
         }
-        if options.truncate {
+        if options.truncate && !created {
             file.truncate(0)?;
         }
         Ok(file)
@@ -745,48 +749,39 @@ impl File {
     }
     pub(crate) fn window_epoch(&self) -> u64 {
         match self {
-            Self::Archive(_) => 0,
-            Self::Mounted(file) => file.window_epoch(),
+            Self::Archive(file) | Self::Mounted(file) => file.window_epoch(),
         }
     }
 
     pub(crate) fn mapping_state(
         &self,
-        task: &'static Handle<runtime::Task>,
-    ) -> Result<Handle<runtime::FrameAllocation>, Error> {
+        pool: &crate::records::RecordPool,
+    ) -> Result<crate::records::RecordGrant, Error> {
         match self {
-            Self::Archive(file) | Self::Mounted(file) => file.mapping_state(task),
+            Self::Archive(file) | Self::Mounted(file) => file.mapping_state(pool),
         }
     }
     pub(crate) fn completion_state(
         &self,
+        pool: &crate::records::RecordPool,
         writable: bool,
-    ) -> Result<Handle<runtime::FrameAllocation>, Error> {
+    ) -> Result<crate::records::RecordGrant, Error> {
         match self {
-            Self::Archive(file) | Self::Mounted(file) => file.completion_state(writable),
+            Self::Archive(file) | Self::Mounted(file) => file.completion_state(pool, writable),
         }
     }
-    pub(crate) fn map_block(
+    pub(crate) fn map_pages(
         &self,
         task: &'static Handle<runtime::Task>,
         offset: usize,
         pages: usize,
         writable: bool,
-    ) -> Result<Option<Handle<runtime::FrameAllocation>>, Error> {
+        persistent: bool,
+    ) -> Result<crate::FrameSlice, Error> {
         match self {
             Self::Archive(file) | Self::Mounted(file) => {
-                file.map_block(task, offset, pages, writable)
+                file.map_pages(task, offset, pages, writable, persistent)
             }
-        }
-    }
-    pub(crate) fn map_page(
-        &self,
-        task: &'static Handle<runtime::Task>,
-        offset: usize,
-        writable: bool,
-    ) -> Result<Handle<runtime::FrameAllocation>, Error> {
-        match self {
-            Self::Archive(file) | Self::Mounted(file) => file.map_page(task, offset, writable),
         }
     }
     pub(crate) fn content_revision(&self) -> u64 {

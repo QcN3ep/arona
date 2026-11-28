@@ -739,14 +739,6 @@ impl Task {
         self.user_address_space()?.read_user(address, bytes)
     }
 
-    pub(crate) fn write_user(
-        &self,
-        address: usize,
-        bytes: &[u8],
-    ) -> Result<(), crate::memory::UserMemoryError> {
-        self.user_address_space()?.write_user(address, bytes)
-    }
-
     pub(crate) fn check_user_memory(
         &self,
         address: usize,

@@ -2,7 +2,10 @@
 
 //! Client mappings of file-service cache pages.
 
-use crate::{Error, protocol};
+use crate::{
+    Error, protocol,
+    records::{COMPLETION_WORDS, STATUS_WORDS},
+};
 use alloc::{collections::BTreeMap, rc::Rc, sync::Arc, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
@@ -20,9 +23,9 @@ pub(super) const MAX_TRANSFER: usize = protocol::MAX_WINDOW_PAGES * PAGE_SIZE;
 
 pub(super) struct DataCache {
     length: Arc<AtomicUsize>,
-    status: RefCell<Option<AtomicPageReader>>,
-    completion: RefCell<Option<AtomicPageReader>>,
-    publisher: RefCell<Option<AtomicPageWriter>>,
+    status: RefCell<Option<(AtomicPageReader, usize)>>,
+    completion: RefCell<Option<(AtomicPageReader, usize)>>,
+    publisher: RefCell<Option<(AtomicPageWriter, usize)>>,
     immutable: Cell<bool>,
     windows: RefCell<BTreeMap<usize, Rc<Window>>>,
     clock: Cell<u64>,
@@ -34,6 +37,8 @@ struct Window {
     epoch: u64,
     writable: bool,
     mappings: Vec<MappedPages>,
+    slices: Vec<crate::FrameSlice>,
+    persistent: bool,
     used: Cell<u64>,
 }
 
@@ -41,6 +46,7 @@ struct Window {
 struct State {
     size: usize,
     epoch: u64,
+    can_grow: bool,
 }
 
 impl DataCache {
@@ -60,21 +66,27 @@ impl DataCache {
     pub fn install_status(
         &self,
         status: &runtime::Handle<FrameAllocation>,
+        status_offset: usize,
         completion: &runtime::Handle<FrameAllocation>,
+        completion_offset: usize,
     ) -> Result<(), Error> {
-        *self.status.borrow_mut() = Some(AtomicPageReader::new(status)?);
-        *self.completion.borrow_mut() = Some(AtomicPageReader::new(completion)?);
+        record_code(1 | ((status_offset as u64) << 8), 1, STATUS_WORDS)?;
+        record_code(1 | ((completion_offset as u64) << 8), 1, COMPLETION_WORDS)?;
+        let status = AtomicPageReader::new(status)?;
+        let completion = AtomicPageReader::new(completion)?;
+        *self.status.borrow_mut() = Some((status, status_offset));
+        *self.completion.borrow_mut() = Some((completion, completion_offset));
         Ok(())
     }
 
     pub fn metadata(&self) -> Result<Option<crate::Metadata>, Error> {
         let status = self.status.borrow();
-        let Some(status) = status.as_ref() else {
+        let Some((status, offset)) = status.as_ref() else {
             return Ok(None);
         };
-        let sequence = status.load_u64(0).ok_or(Error::InvalidData)?;
+        let sequence = status.load_u64(*offset).ok_or(Error::InvalidData)?;
         let policy = status
-            .load_u64(protocol::STATUS_METADATA_POLICY)
+            .load_u64(*offset + protocol::STATUS_METADATA_POLICY)
             .ok_or(Error::InvalidData)?;
         if sequence & 1 != 0 || policy & protocol::STATUS_METADATA_VALID == 0 {
             return Ok(None);
@@ -85,12 +97,12 @@ impl DataCache {
         let mut bytes = [0; crate::Metadata::SIZE];
         for (index, bytes) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             *bytes = status
-                .load_u64(protocol::STATUS_METADATA + index)
+                .load_u64(*offset + protocol::STATUS_METADATA + index)
                 .ok_or(Error::InvalidData)?
                 .to_le_bytes();
         }
-        if status.load_u64(0) != Some(sequence)
-            || status.load_u64(protocol::STATUS_METADATA_POLICY) != Some(policy)
+        if status.load_u64(*offset) != Some(sequence)
+            || status.load_u64(*offset + protocol::STATUS_METADATA_POLICY) != Some(policy)
         {
             return Ok(None);
         }
@@ -108,33 +120,58 @@ impl DataCache {
 
     fn state(&self) -> Result<Option<State>, Error> {
         let status = self.status.borrow();
-        let Some(status) = status.as_ref() else {
+        let Some((status, offset)) = status.as_ref() else {
             return Ok(self.immutable.get().then(|| State {
                 size: self.length.load(Ordering::Relaxed),
                 epoch: 0,
+                can_grow: false,
             }));
         };
-        let sequence = status.load_u64(0).ok_or(Error::InvalidData)?;
+        let sequence = status.load_u64(*offset).ok_or(Error::InvalidData)?;
         if sequence & 1 != 0 {
             return Ok(None);
         }
-        let mut size = usize::try_from(status.load_u64(1).ok_or(Error::InvalidData)?)
+        let mut size = usize::try_from(status.load_u64(*offset + 1).ok_or(Error::InvalidData)?)
             .map_err(|_| Error::InvalidData)?;
-        let epoch = status.load_u64(3).ok_or(Error::InvalidData)?;
-        let limit = status.load_u64(4).ok_or(Error::InvalidData)? as usize;
-        if let Some(completion) = self.completion.borrow().as_ref() {
-            let word = completion.load_u64(0).ok_or(Error::InvalidData)?;
+        let epoch = status.load_u64(*offset + 3).ok_or(Error::InvalidData)?;
+        let limit = status.load_u64(*offset + 4).ok_or(Error::InvalidData)? as usize;
+        let policy = status
+            .load_u64(*offset + protocol::STATUS_METADATA_POLICY)
+            .ok_or(Error::InvalidData)?;
+        if let Some((completion, offset)) = self.completion.borrow().as_ref() {
+            let word = completion.load_u64(*offset).ok_or(Error::InvalidData)?;
             if word >> 32 != epoch {
                 return Ok(None);
             }
             size = size.max((word as u32 as usize).min(limit));
         }
-        if status.load_u64(0) != Some(sequence) {
+        if status.load_u64(*offset) != Some(sequence) {
             return Ok(None);
         }
         self.length.store(size, Ordering::Relaxed);
         self.observe_epoch(epoch);
-        Ok(Some(State { size, epoch }))
+        Ok(Some(State {
+            size,
+            epoch,
+            can_grow: policy & protocol::STATUS_LOCAL_GROWTH != 0,
+        }))
+    }
+
+    pub fn mapping_state(&self) -> Result<(usize, u64), Error> {
+        loop {
+            let status = self.status.borrow();
+            let (status, offset) = status.as_ref().ok_or(Error::InvalidData)?;
+            let first = status.load_u64(*offset).ok_or(Error::InvalidData)?;
+            if first & 1 == 0
+                && let Some(state) = self.state()?
+            {
+                let generation = status.load_u64(*offset + 2).ok_or(Error::InvalidData)?;
+                if status.load_u64(*offset) == Some(first) {
+                    return Ok((state.size, generation));
+                }
+            }
+            core::hint::spin_loop();
+        }
     }
 
     fn observe_epoch(&self, epoch: u64) {
@@ -147,7 +184,13 @@ impl DataCache {
         }
     }
 
-    fn find(&self, offset: usize, epoch: u64, writable: bool) -> Option<Rc<Window>> {
+    fn find(
+        &self,
+        offset: usize,
+        epoch: u64,
+        writable: bool,
+        persistent: bool,
+    ) -> Option<Rc<Window>> {
         let window = self
             .windows
             .borrow()
@@ -155,7 +198,10 @@ impl DataCache {
             .rev()
             .map(|(_, window)| window)
             .find(|window| {
-                window.epoch == epoch && (!writable || window.writable) && offset < window.end()
+                window.epoch == epoch
+                    && (!writable || window.writable)
+                    && (!persistent || window.persistent)
+                    && offset < window.end()
             })?
             .clone();
         let clock = self.clock.get().wrapping_add(1);
@@ -173,7 +219,7 @@ impl DataCache {
             };
         let mut next = offset;
         while next < end {
-            match self.find(next, state.epoch, writable) {
+            match self.find(next, state.epoch, writable, false) {
                 Some(window) => next = window.end().min(end),
                 None => return Some(next),
             }
@@ -197,6 +243,10 @@ impl DataCache {
 
     pub fn size(&self) -> Result<Option<usize>, Error> {
         Ok(self.state()?.map(|state| state.size))
+    }
+
+    pub fn can_grow(&self) -> Result<bool, Error> {
+        Ok(self.state()?.is_some_and(|state| state.can_grow))
     }
 
     pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<Option<usize>, Error> {
@@ -252,17 +302,17 @@ impl DataCache {
 
     fn commit(&self, epoch: u64, end: usize) -> Result<bool, Error> {
         let publisher = self.publisher.borrow();
-        let Some(publisher) = publisher.as_ref() else {
+        let Some((publisher, offset)) = publisher.as_ref() else {
             return Ok(false);
         };
-        let mut old = publisher.load_u64(0).ok_or(Error::InvalidData)?;
+        let mut old = publisher.load_u64(*offset).ok_or(Error::InvalidData)?;
         loop {
             if old >> 32 != epoch {
                 return Ok(false);
             }
             let size = (old as u32 as usize).max(end);
             let observed = publisher
-                .compare_exchange_u64(0, old, (epoch << 32) | size as u64)
+                .compare_exchange_u64(*offset, old, (epoch << 32) | size as u64)
                 .ok_or(Error::InvalidData)?;
             if observed == old {
                 self.length.store(size, Ordering::Relaxed);
@@ -308,6 +358,9 @@ impl DataCache {
             .checked_add(length)
             .filter(|end| !writable || *end <= 2 * 1024 * 1024 * 1024)
             .ok_or(Error::FileTooLarge)?;
+        if writable && !state.can_grow && offset + length > state.size {
+            return Ok(None);
+        }
         let count = if writable {
             length
         } else {
@@ -319,7 +372,7 @@ impl DataCache {
         let mut done = 0;
         while done < count {
             let window = self
-                .find(offset + done, state.epoch, writable)
+                .find(offset + done, state.epoch, writable, false)
                 .ok_or(Error::InvalidData)?;
             let mut skip = offset + done - window.base;
             for mapping in &window.mappings {
@@ -352,16 +405,90 @@ impl DataCache {
         }
     }
 
+    pub fn mapped_slice(
+        &self,
+        offset: usize,
+        writable: bool,
+    ) -> Result<Option<crate::FrameSlice>, Error> {
+        self.prepare_mapping(writable);
+        let Some(state) = self.state()? else {
+            return Ok(None);
+        };
+        let Some(window) = self.find(offset, state.epoch, writable, true) else {
+            return Ok(None);
+        };
+        let mut base = window.base;
+        for slice in &window.slices {
+            if (base..base + slice.pages as usize * PAGE_SIZE).contains(&offset) {
+                let mut slice = slice.clone();
+                slice.base = base;
+                return Ok(Some(slice));
+            }
+            base += slice.pages as usize * PAGE_SIZE;
+        }
+        Ok(None)
+    }
+
+    pub fn mapping_request(
+        &self,
+        offset: usize,
+        writable: bool,
+    ) -> Result<runtime::ipc::Message, Error> {
+        self.prepare_mapping(writable);
+        let mut message = self.request(offset, MAX_TRANSFER, writable)?;
+        let words = message.words().to_vec();
+        message = runtime::ipc::Message::new(
+            protocol::WINDOW,
+            &[
+                words[0],
+                words[1].min((2 * 1024 * 1024 * 1024 - offset) as u64),
+                words[2] | 2,
+                words[3],
+                words[4],
+            ],
+        )?;
+        Ok(message)
+    }
+
+    fn prepare_mapping(&self, writable: bool) {
+        if !writable {
+            self.windows
+                .borrow_mut()
+                .retain(|_, window| window.persistent || !window.writable);
+        }
+    }
+
     pub fn receive(
         &self,
         response: ReceivedMessage,
         requested: usize,
         writable: bool,
     ) -> Result<(), Error> {
+        self.receive_mode(response, requested, writable, false)
+    }
+
+    pub fn receive_mapping(
+        &self,
+        response: ReceivedMessage,
+        requested: usize,
+        writable: bool,
+    ) -> Result<(), Error> {
+        self.receive_mode(response, requested, writable, true)
+    }
+
+    fn receive_mode(
+        &self,
+        response: ReceivedMessage,
+        requested: usize,
+        writable: bool,
+        persistent: bool,
+    ) -> Result<(), Error> {
         let mut response = protocol::response_status(response)?;
         let [size, base, epoch, kind, pages, first, status, completion] = *response.words() else {
             return Err(Error::InvalidData);
         };
+        let (status, status_offset) = record_code(status, 1, STATUS_WORDS)?;
+        let (completion, completion_offset) = record_code(completion, 2, COMPLETION_WORDS)?;
         let (size, base, pages) = (
             usize::try_from(size).map_err(|_| Error::InvalidData)?,
             usize::try_from(base).map_err(|_| Error::InvalidData)?,
@@ -378,15 +505,11 @@ impl DataCache {
         {
             return Err(Error::InvalidData);
         }
-        let shared = kind == protocol::WINDOW_SHARED || kind == protocol::WINDOW_CONTIGUOUS;
-        let handles = match kind {
-            protocol::WINDOW_SHARED => pages + status as usize + usize::from(completion != 0),
-            protocol::WINDOW_IMMUTABLE if status == 0 && completion == 0 => usize::from(pages != 0),
-            protocol::WINDOW_CONTIGUOUS => {
-                status as usize + usize::from(completion != 0) + usize::from(pages != 0)
-            }
-            _ => return Err(Error::InvalidData),
-        };
+        let shared = kind == protocol::WINDOW_CONTIGUOUS;
+        if !(shared || kind == protocol::WINDOW_IMMUTABLE && status == 0 && completion == 0) {
+            return Err(Error::InvalidData);
+        }
+        let handles = status as usize + usize::from(completion != 0) + usize::from(pages != 0);
         if response.handles().len() != handles
             || (kind != protocol::WINDOW_CONTIGUOUS && first != 0)
             || (writable && kind == protocol::WINDOW_IMMUTABLE)
@@ -398,30 +521,18 @@ impl DataCache {
         } else {
             Permissions::ReadOnly
         };
-        let mut mappings = Vec::with_capacity(if kind == protocol::WINDOW_SHARED {
-            pages
-        } else {
-            1
-        });
+        let mut mappings = Vec::new();
+        let mut slices = Vec::new();
         if pages != 0 {
-            let segments = if kind == protocol::WINDOW_SHARED {
-                pages
-            } else {
-                1
-            };
-            for _ in 0..segments {
-                let frames = response
-                    .take_handle(0)
-                    .ok_or(Error::InvalidData)?
-                    .downcast::<FrameAllocation>()
-                    .map_err(|_| Error::InvalidData)?;
-                let mapped = if kind == protocol::WINDOW_SHARED {
-                    1
-                } else {
-                    pages as u64
-                };
-                mappings.push(MappedPages::map(&frames, first, mapped, permissions)?);
-            }
+            let frames = response
+                .take_handle(0)
+                .ok_or(Error::InvalidData)?
+                .downcast::<FrameAllocation>()
+                .map_err(|_| Error::InvalidData)?;
+            mappings.push(MappedPages::map(&frames, first, pages as u64, permissions)?);
+            let mut slice = crate::FrameSlice::new(frames, first, pages as u64)?;
+            slice.base = base;
+            slices.push(slice);
         }
         if status != 0 {
             let frames = response
@@ -429,7 +540,7 @@ impl DataCache {
                 .ok_or(Error::InvalidData)?
                 .downcast::<FrameAllocation>()
                 .map_err(|_| Error::InvalidData)?;
-            *self.status.borrow_mut() = Some(AtomicPageReader::new(&frames)?);
+            *self.status.borrow_mut() = Some((AtomicPageReader::new(&frames)?, status_offset));
         }
         if completion != 0 {
             let frames = response
@@ -438,9 +549,11 @@ impl DataCache {
                 .downcast::<FrameAllocation>()
                 .map_err(|_| Error::InvalidData)?;
             if completion == 2 {
-                *self.publisher.borrow_mut() = Some(AtomicPageWriter::map(&frames)?);
+                *self.publisher.borrow_mut() =
+                    Some((AtomicPageWriter::map(&frames)?, completion_offset));
             }
-            *self.completion.borrow_mut() = Some(AtomicPageReader::new(&frames)?);
+            *self.completion.borrow_mut() =
+                Some((AtomicPageReader::new(&frames)?, completion_offset));
         }
         if !shared {
             self.immutable.set(true);
@@ -466,12 +579,27 @@ impl DataCache {
                     epoch,
                     writable,
                     mappings,
+                    slices,
+                    persistent,
                     used: Cell::new(used),
                 }),
             );
         }
         Ok(())
     }
+}
+
+fn record_code(code: u64, maximum: u64, words: usize) -> Result<(u64, usize), Error> {
+    let kind = code & 255;
+    let offset = usize::try_from(code >> 8).map_err(|_| Error::InvalidData)?;
+    if kind > maximum
+        || kind == 0 && code != 0
+        || !offset.is_multiple_of(words)
+        || offset > 512 - words
+    {
+        return Err(Error::InvalidData);
+    }
+    Ok((kind, offset))
 }
 
 impl Window {

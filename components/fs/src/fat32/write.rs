@@ -31,6 +31,7 @@ impl Volume {
         }
         let before = self.pending.clone();
         let next_free = self.next_free;
+        let free = self.free_scan.get();
         let result = operation(self).and_then(|result| {
             if self.pending.keys().any(|offset| {
                 *offset >= u64::from(self.fat_start) * self.sector_size as u64
@@ -47,6 +48,7 @@ impl Volume {
         if result.is_err() {
             self.pending = before;
             self.next_free = next_free;
+            self.free_scan.set(free);
             if matches!(
                 result,
                 Err(Error::Io
@@ -87,6 +89,12 @@ impl Volume {
 
     pub fn set_fat(&mut self, cluster: u32, value: u32) -> Result<(), Error> {
         self.cluster_offset(cluster)?;
+        let (scanned, free) = self.free_scan.get();
+        if cluster < scanned {
+            let old = self.fat(cluster)?;
+            self.free_scan
+                .set((scanned, free + u64::from(value == 0) - u64::from(old == 0)));
+        }
         for fat in 0..self.fats {
             if !self.mirrored && fat != self.active_fat {
                 continue;
@@ -105,6 +113,13 @@ impl Volume {
     }
 
     pub fn allocate(&mut self, count: usize) -> Result<Vec<u32>, Error> {
+        if count as u64
+            > self
+                .scan_free(count as u64 + self.reserved_capacity as u64)?
+                .saturating_sub(self.reserved_capacity as u64)
+        {
+            return Err(Error::NoSpace);
+        }
         let mut found = Vec::new();
         for range in [self.next_free..self.clusters + 2, 2..self.next_free] {
             let mut cluster = range.start;
@@ -199,20 +214,40 @@ impl Volume {
         if end > u32::MAX as usize {
             return Err(Error::FileTooLarge);
         }
-        let mut entry = node.borrow().entry.clone();
-        let count = end.div_ceil(self.cluster_size());
-        if self.chain(entry.first())?.len() >= count {
-            return Ok(());
+        let node = node.borrow();
+        let (allocated, old) = match self.reservations.get(&node.inode) {
+            Some(reservation) => *reservation,
+            None => (self.chain(node.entry.first())?.len(), 0),
+        };
+        let required = end
+            .div_ceil(self.cluster_size())
+            .saturating_sub(allocated)
+            .max(old);
+        if (required - old) as u64
+            > self
+                .scan_free((required - old) as u64 + self.reserved_capacity as u64)?
+                .saturating_sub(self.reserved_capacity as u64)
+        {
+            return Err(Error::NoSpace);
         }
-        self.transaction(|volume| {
-            volume.resize_chain(&mut entry, count)?;
-            if node.borrow().linked {
-                volume.store_entry(&entry)?;
-            }
-            Ok(())
-        })?;
-        node.borrow_mut().entry = entry;
+        if required != 0 {
+            self.reserved_capacity += required - old;
+            self.reservations.insert(node.inode, (allocated, required));
+        }
         Ok(())
+    }
+
+    pub fn take_reservation(&mut self, inode: u64) -> (usize, usize) {
+        let reservation = self.reservations.remove(&inode).unwrap_or_default();
+        self.reserved_capacity -= reservation.1;
+        reservation
+    }
+
+    fn put_reservation(&mut self, inode: u64, reservation: (usize, usize)) {
+        if reservation.1 != 0 {
+            self.reserved_capacity += reservation.1;
+            self.reservations.insert(inode, reservation);
+        }
     }
 
     pub fn write(
@@ -244,13 +279,17 @@ impl Volume {
             .ok_or(Error::FileTooLarge)?;
         let mut entry = node.borrow().entry.clone();
         let linked = node.borrow().linked;
-        self.transaction(|volume| {
+        let identity = node.borrow().inode;
+        let reservation = self.take_reservation(identity);
+        let mut allocated = 0;
+        let result = self.transaction(|volume| {
             let size = volume.cluster_size();
             let count = end
                 .max(entry.size())
                 .div_ceil(size)
                 .max(volume.chain(entry.first())?.len());
             let chain = volume.resize_chain(&mut entry, count)?;
+            allocated = chain.len();
             volume.zero_range(&chain, entry.size(), offset)?;
             let mut done = 0;
             while done < input.len() {
@@ -268,7 +307,19 @@ impl Volume {
                 volume.store_entry(&entry)?;
             }
             Ok(())
-        })?;
+        });
+        if result.is_err() {
+            self.put_reservation(identity, reservation);
+        } else {
+            self.put_reservation(
+                identity,
+                (
+                    allocated,
+                    (reservation.0 + reservation.1).saturating_sub(allocated),
+                ),
+            );
+        }
+        result?;
         node.borrow_mut().entry = entry;
         Ok(input.len())
     }
@@ -280,7 +331,9 @@ impl Volume {
         }
         let mut entry = node.borrow().entry.clone();
         let linked = node.borrow().linked;
-        self.transaction(|volume| {
+        let identity = node.borrow().inode;
+        let reservation = self.take_reservation(identity);
+        let result = self.transaction(|volume| {
             let chain = volume.resize_chain(&mut entry, size.div_ceil(volume.cluster_size()))?;
             volume.zero_range(&chain, entry.size(), size)?;
             entry.set_size(size);
@@ -289,7 +342,11 @@ impl Volume {
                 volume.store_entry(&entry)?;
             }
             Ok(())
-        })?;
+        });
+        if result.is_err() {
+            self.put_reservation(identity, reservation);
+        }
+        result?;
         node.borrow_mut().entry = entry;
         Ok(())
     }

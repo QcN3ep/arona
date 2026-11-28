@@ -125,6 +125,43 @@ fn clone_exit_64(perf: &mut Perf) {
     measure(perf, b"thread");
 }
 
+#[kperf]
+fn file_seek_read_256(perf: &mut Perf) {
+    measure(perf, b"Lseek");
+}
+#[kperf]
+fn file_copy_64kib_16(perf: &mut Perf) {
+    measure(perf, b"Copy");
+}
+#[kperf]
+fn file_mmap_512kib_16(perf: &mut Perf) {
+    measure(perf, b"Mmap");
+}
+#[kperf]
+fn file_open_close_128(perf: &mut Perf) {
+    measure(perf, b"Open");
+}
+#[kperf]
+fn anonymous_dense_1mib_16(perf: &mut Perf) {
+    measure(perf, b"Allocate");
+}
+#[kperf]
+fn anonymous_discard_64kib_256(perf: &mut Perf) {
+    measure(perf, b"Discard");
+}
+#[kperf]
+fn signal_return_128(perf: &mut Perf) {
+    measure(perf, b"Signal");
+}
+#[kperf]
+fn select_100_256(perf: &mut Perf) {
+    measure(perf, b"Poll");
+}
+#[kperf]
+fn pipe_pingpong_128(perf: &mut Perf) {
+    measure(perf, b"Relay");
+}
+
 fn run(cases: &[&testkit::Case]) {
     testkit::user::run(cases, process::bootstrap().unwrap());
 }

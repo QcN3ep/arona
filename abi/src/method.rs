@@ -3,7 +3,8 @@
 //! Object call numbers, parameter counts, and handle rights.
 //!
 //! Methods execute synchronously. Only Channel SEND/RECEIVE/CALL, TrapPort
-//! RECEIVE/RESUME_WAIT/REPLY_WAIT, Port WAIT, and WAIT_MANY may block. A deadline is
+//! RECEIVE/RESUME_WAIT/REPLY_WAIT, Port WAIT, WAIT_MANY, and Thread TERMINATE with
+//! a completion output may block. A deadline is
 //! absolute monotonic nanoseconds: zero polls and u64::MAX waits indefinitely. Waiting thread
 //! termination abandons the call. Unknown methods return Unsupported. Invalid
 //! inputs return InvalidArgument, missing rights return Denied, and invalid
@@ -103,8 +104,11 @@ methods!(task {
     PROTECT_BATCH = 42 => MAP_MEMORY (requests_address, request_count);
     /// Creates, initializes registers and scheduling, and starts a thread from
     /// one thread::SpawnThread record. Returns [handle, thread_id]. Failure
-    /// publishes no handle and leaves no runnable or registered thread.
-    SPAWN_THREAD = 43 => CREATE_THREAD (request_address);
+    /// publishes no handle, thread, or initialization writes. Up to
+    /// thread::MAX_SPAWN_WORDS SpawnWord records initialize foreign Tasks before
+    /// execution; each Task capability requires WRITE_MEMORY. Optional bad
+    /// addresses are skipped; capability errors always fail.
+    SPAWN_THREAD = 43 => CREATE_THREAD (request_address, words_address, words_count);
 });
 methods!(memory {
     /// Copies bytes from the allocation to caller memory without changing ownership.
@@ -116,9 +120,12 @@ methods!(memory {
 methods!(thread {
     /// Makes an unstarted thread runnable. Repeated starts return InvalidState.
     START = 17 => START ();
-    /// Requests thread termination with exit_status. Lifecycle queries retain the
-    /// final status after execution resources have been reclaimed.
-    TERMINATE = 18 => TERMINATE (exit_status);
+    /// Requests termination. A nonzero snapshot_address additionally requires
+    /// thread::TERMINATE_SNAPSHOT_RIGHTS and waits for completed resource cleanup,
+    /// then writes thread::Snapshot and returns its size. That form rejects the
+    /// calling thread and validates output before requesting termination.
+    /// Zero output preserves request-only behavior. Final status remains queryable.
+    TERMINATE = 18 => TERMINATE (exit_status, snapshot_address);
     /// Yields the calling thread to other runnable threads. Other targets return Denied.
     YIELD = 21 => NONE ();
     /// Waits on distinct sources until one is ready or the deadline expires.
@@ -141,7 +148,8 @@ methods!(thread {
 });
 
 methods!(trap_port {
-    /// Receives one TrapFrame, waiting up to deadline, and returns `[320, 0]`.
+    /// Receives one TrapFrame, waiting up to deadline, and returns its byte size.
+    /// Zero output_address selects the calling thread's retained buffer.
     /// Polling or timing out leaves queued events intact.
     RECEIVE = 16 => READ (output_address, deadline);
     /// Updates registers and resumes the delivered trap identified by token.
@@ -149,18 +157,26 @@ methods!(trap_port {
     /// otherwise groups_address and groups_count supply register::WriteRequest records.
     /// Failure preserves the delivered trap.
     RESUME = 17 => SET_STATE (token, general_address, groups_address, groups_count);
-    /// Resumes token (updating General when general_address is nonzero) and waits up
-    /// to deadline for the next TrapFrame, returning `[320, 1]`. Errors report
-    /// whether token was resumed in the second return value.
-    RESUME_WAIT = 18 => READ_SET_STATE (token, general_address, output_address, deadline);
+    /// Resumes token and receives the next TrapFrame, returning `[TrapFrame::SIZE, 1]`.
+    /// With zero groups_count, registers_address is an optional General record;
+    /// otherwise it addresses register::WriteRequest records, applied atomically.
+    /// Zero output_address selects the calling thread's retained buffer.
+    /// Errors report whether token was resumed in the second return value.
+    RESUME_WAIT = 18 => READ_SET_STATE (token, registers_address, output_address, deadline, groups_count);
     /// Cancels an unresumed delivered trap identified by token and terminates its thread.
     DROP = 19 => READ (token);
     /// Sets only a delivered syscall's return register and PC to its recorded successor,
     /// then resumes its thread. Other registers are preserved. Failure preserves token.
     REPLY = 20 => SET_STATE (token, value);
     /// Replies to a delivered syscall and waits for the next TrapFrame, returning
-    /// `[320, 1]`. Errors report whether token was consumed in the second return value.
+    /// `[TrapFrame::SIZE, 1]`. Zero output_address selects the retained buffer.
+    /// Errors report whether token was consumed in the second return value.
     REPLY_WAIT = 21 => READ_SET_STATE (token, value, output_address, deadline);
+    /// Binds resolved writable backing for one TrapFrame to the registering thread.
+    /// Only the owning Task can bind. Backing remains retained across virtual unmap
+    /// or replacement, until explicit unbind or port closure. An existing binding
+    /// must be removed first. Zero address and length unbind idempotently.
+    BUFFER = 22 => READ (address, length);
 });
 
 methods!(channel {

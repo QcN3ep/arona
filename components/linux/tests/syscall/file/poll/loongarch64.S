@@ -123,6 +123,60 @@ files_poll:
     li.d $a5, 0
     invoke 72
     expect 2
+    # Fixed 1024-descriptor bitmaps and ordered writes across a protection boundary.
+    li.d $a0, 0
+    li.d $a1, 8192
+    li.d $a2, 3
+    li.d $a3, 0x22
+    li.d $a4, -1
+    li.d $a5, 0
+    invoke 222
+    bltz $a0, poll_failure
+    move $s2, $a0
+    li.d $t0, 1
+    sll.d $t0, $t0, $s0
+    st.d $t0, $s2, 0
+    li.d $t0, 1
+    sll.d $t0, $t0, $s1
+    st.d $t0, $s2, 128
+    li.d $a0, 1024
+    move $a1, $s2
+    addi.d $a2, $s2, 128
+    li.d $a3, 0
+    addi.d $a4, $sp, 64
+    li.d $a5, 0
+    invoke 72
+    expect 2
+    li.d $t0, 4096
+    add.d $s3, $s2, $t0
+    li.d $t0, 1
+    sll.d $t0, $t0, $s0
+    li.d $t1, 1
+    sll.d $t1, $t1, $s1
+    or $t0, $t0, $t1
+    st.d $t0, $s3, -8
+    st.d $t1, $s3, 0
+    move $a0, $s3
+    li.d $a1, 4096
+    li.d $a2, 1
+    invoke 226
+    expect 0
+    addi.d $a0, $s1, 1
+    addi.d $a1, $s3, -8
+    move $a2, $s3
+    li.d $a3, 0
+    addi.d $a4, $sp, 64
+    li.d $a5, 0
+    invoke 72
+    expect -14
+    ld.d $t0, $s3, -8
+    li.d $t1, 1
+    sll.d $t1, $t1, $s0
+    bne $t0, $t1, poll_failure
+    move $a0, $s2
+    li.d $a1, 8192
+    invoke 215
+    expect 0
     move $a0, $s0
     addi.d $a1, $sp, 100
     li.d $a2, 1
@@ -292,6 +346,17 @@ event_write_child:
     li.d $a0, 42
     invoke 94
 event_read_child:
+    li.d $t0, 1
+    sll.d $t0, $t0, $s0
+    st.d $t0, $sp, 320
+    addi.d $a0, $s0, 1
+    addi.d $a1, $sp, 320
+    li.d $a2, 0
+    li.d $a3, 0
+    li.d $a4, 0
+    li.d $a5, 0
+    invoke 72
+    expect 1
     event_io 63
     expect 8
     ld.d $t0, $sp, 96

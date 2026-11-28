@@ -3,7 +3,6 @@
 //! Linux policy and nice translation into native CPU shares.
 
 use super::Thread;
-use runtime::Handle;
 
 pub(crate) const SCHED_OTHER: i32 = 0;
 pub(crate) const SCHED_BATCH: i32 = 3;
@@ -27,14 +26,6 @@ fn weight(policy: i32, nice: i8) -> u32 {
 impl Thread<'_> {
     pub(crate) fn scheduling_weight(&self) -> u32 {
         weight(self.policy, self.nice)
-    }
-
-    pub(crate) fn inherit_scheduling(
-        &self,
-        native: &Handle<runtime::Thread>,
-    ) -> Result<(i32, i8), runtime::Error> {
-        native.set_weight(weight(self.policy, self.nice))?;
-        Ok((self.policy, self.nice))
     }
 
     pub(crate) fn set_scheduling(&mut self, policy: i32, nice: i8) -> Result<(), runtime::Error> {

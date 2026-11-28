@@ -3,7 +3,7 @@
 //! Register group access and convenience state for supported native ISAs.
 
 use crate::Error;
-pub use abi::register::{ScalarFloat, Write};
+pub use abi::register::{FLOAT_ACTIVE, ScalarFloat, Write};
 use arrayvec::ArrayVec;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

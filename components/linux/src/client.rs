@@ -233,7 +233,11 @@ impl<'a> Control<'a> {
             | (u64::from(services.devices.is_some()) << 5);
         let reserved = services.reserved.map_or(0, |id| u64::from(id) + 1);
         let mut request = Message::new(protocol::START, &[flags, reserved])?;
-        transfer(&mut request, files.into_channel(), CHANNEL_RIGHTS)?;
+        transfer(
+            &mut request,
+            files.into_channel().map_err(|_| Error::InvalidRequest)?,
+            CHANNEL_RIGHTS,
+        )?;
         if let Some(clock) = services.clock {
             transfer(&mut request, clock.into_channel(), CHANNEL_RIGHTS)?;
         }

@@ -12,12 +12,12 @@ use crate::{
 };
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use runtime::{Channel, FrameAllocation, Handle, Task, ipc::ReceivedMessage};
+use runtime::{FrameAllocation, Handle, Task, ipc::ReceivedMessage};
 
 pub(super) fn complete_open<'a>(
     (task, channel, scratch, hold): (
         &'a Handle<Task>,
-        Handle<Channel>,
+        Rc<super::FileConnection>,
         Rc<ScratchPool>,
         ScratchHold,
     ),
@@ -25,22 +25,34 @@ pub(super) fn complete_open<'a>(
 ) -> Result<File<'a>, Error> {
     hold.recycle();
     let mut response = protocol::response_status(response)?;
-    let (size, revision, shared) = match *response.words() {
-        [size] => (size, 0, false),
-        [size, 0, revision] => (size, revision, false),
-        [size, 0, revision, 1] => (size, revision, true),
+    let words = response.words();
+    let words = if words.last() == Some(&4) && words.len() >= 5 {
+        &words[..words.len() - 2]
+    } else {
+        words
+    };
+    let (size, revision, offsets) = match *words {
+        [size] => (size, 0, None),
+        [size, 0, revision] => (size, revision, None),
+        [size, 0, revision, status, completion] if status & 0xff == 1 && completion & 0xff == 1 => {
+            (
+                size,
+                revision,
+                Some(((status >> 8) as usize, (completion >> 8) as usize)),
+            )
+        }
         _ => return Err(Error::InvalidData),
     };
     let length = usize::try_from(size).map_err(|_| Error::InvalidData)?;
-    if response.handles().len() != if shared { 2 } else { 0 } {
+    if response.handles().len() != if offsets.is_some() { 2 } else { 0 } {
         return Err(Error::InvalidData);
     }
     let length = Arc::new(AtomicUsize::new(length));
-    let data = if shared {
+    let data = if let Some((status_offset, completion_offset)) = offsets {
         let status = complete_frame(&mut response)?;
         let completion = complete_frame(&mut response)?;
         let data = Rc::new(super::window::DataCache::new(Arc::clone(&length)));
-        data.install_status(&status, &completion)?;
+        data.install_status(&status, status_offset, &completion, completion_offset)?;
         Some(data)
     } else {
         None
@@ -98,18 +110,20 @@ pub(super) fn complete_read_held(
 }
 
 /// Decodes a page mapping reply carrying exactly one frame allocation.
-pub(super) fn complete_page_map(
-    response: ReceivedMessage,
-) -> Result<Handle<FrameAllocation>, Error> {
+pub(super) fn complete_page_map(response: ReceivedMessage) -> Result<crate::FrameSlice, Error> {
     let mut response = protocol::response_status(response)?;
-    if !response.words().is_empty() || response.handles().len() != 1 {
+    let [first, pages] = *response.words() else {
+        return Err(Error::InvalidData);
+    };
+    if response.handles().len() != 1 {
         return Err(Error::InvalidData);
     }
-    response
+    let frames = response
         .take_handle(0)
-        .ok_or(Error::InvalidData)?
+        .unwrap()
         .downcast::<FrameAllocation>()
-        .map_err(|_| Error::InvalidData)
+        .map_err(|_| Error::InvalidData)?;
+    crate::FrameSlice::new(frames, first, pages)
 }
 
 pub(super) fn complete_metadata(response: ReceivedMessage) -> Result<Metadata, Error> {
@@ -231,7 +245,7 @@ pub(super) fn directory_entries(bytes: &[u8], count: usize) -> Result<Vec<crate:
 pub(super) fn complete_directory<'a>(
     (task, channel, owner, scratch, hold): (
         &'a Handle<Task>,
-        Handle<Channel>,
+        Rc<super::FileConnection>,
         Arc<()>,
         Rc<ScratchPool>,
         ScratchHold,
@@ -240,7 +254,13 @@ pub(super) fn complete_directory<'a>(
 ) -> Result<Directory<'a>, Error> {
     hold.recycle();
     let response = response_result(response)?;
-    let [0, id] = *response.words() else {
+    let words = response.words();
+    let words = if words.len() == 4 && words[3] == 4 {
+        &words[..2]
+    } else {
+        words
+    };
+    let [0, id] = *words else {
         return Err(Error::InvalidData);
     };
     if id == 0 {

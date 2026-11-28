@@ -120,7 +120,7 @@ pub(super) fn start<'a>(
                 continue;
             }
             let lookup = Lookup::from_name(process, directory, name)?;
-            let walk = if matches!(
+            let mut walk = if matches!(
                 number,
                 abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
             ) {
@@ -128,6 +128,18 @@ pub(super) fn start<'a>(
             } else {
                 Walk::new(lookup, follow, missing)?
             };
+            if number == abi::OPENAT {
+                walk.operation = Some(open::native_options(flags, args[3], process.umask));
+            } else if number == abi::UNLINKAT {
+                if args[2] as u32 & !0x200 != 0 {
+                    return Err(EINVAL);
+                }
+                super::path::check_remove(walk.raw_name(), args[2])?;
+                walk.operation = Some(fs::client::ResolveAction::Unlink {
+                    directory: args[2] & 0x200 != 0,
+                    trailing: walk.raw_name().ends_with(b"/"),
+                });
+            }
             walks.push_back(walk);
         }
         Ok(Resolve {

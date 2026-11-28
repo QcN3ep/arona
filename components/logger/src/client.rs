@@ -120,7 +120,7 @@ impl<'a> Control<'a> {
         if let Some(file) = persistent_log {
             transfer(
                 &mut startup,
-                file.into_channel(),
+                file.into_channel().map_err(|_| Error::InvalidRequest)?,
                 Rights::READ_WRITE | Rights::WAIT | Rights::DUPLICATE,
             )?;
         }

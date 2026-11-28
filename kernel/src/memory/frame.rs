@@ -122,7 +122,6 @@ pub struct FrameAccessReference {
     allocation: FrameAllocationReference,
     frame: Frame,
     access: FrameAccess,
-    pub(super) direct_was_writable: bool,
 }
 
 pub struct Frames<'frame> {
@@ -245,13 +244,11 @@ impl FrameAccessReference {
         allocation: FrameAllocationReference,
         frame: Frame,
         access: FrameAccess,
-        direct_was_writable: bool,
     ) -> Self {
         Self {
             allocation,
             frame,
             access,
-            direct_was_writable,
         }
     }
 

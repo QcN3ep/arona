@@ -13,9 +13,9 @@ use crate::{
         execution::{ExecutionError, RegisterWrite},
     },
     ipc::wait::{Observer, Observers, READABLE, WaitMode, notify_observers},
-    memory::{self, HeapArc, MemoryError},
+    memory::{self, HeapArc, MemoryBuffer, MemoryError},
     task::Task,
-    thread::{Thread, ThreadError, WaitOutcome, WaiterQueue, Waker, prepare_wait},
+    thread::{Handoff, Thread, ThreadError, WaitOutcome, WaiterQueue, Waker, prepare_wait},
 };
 use abi::trap::{TrapFrame, TrapInfo};
 
@@ -56,19 +56,26 @@ pub struct TrapPortReference(HeapArc<Mutex<PortState>>);
 struct PortState {
     credits: usize,
     closed: bool,
-    next_token: u64,
     observers: Observers,
     waiters: WaiterQueue<Option<TrapEntry>>,
     owner: Task,
     bindings: Vec<Task>,
     queue: VecDeque<TrapEntry>,
-    delivered: Vec<TrapEntry>,
+    delivered: Vec<DeliveredSlot>,
+    free_slot: Option<usize>,
     delivering: usize,
+    buffer: Option<(u64, MemoryBuffer)>,
 }
 
 pub(crate) enum Completion {
     Waiting(Waker),
     Interrupted,
+}
+
+struct DeliveredSlot {
+    generation: u32,
+    next: Option<usize>,
+    entry: Option<TrapEntry>,
 }
 
 struct TrapEntry {
@@ -98,14 +105,15 @@ impl TrapPort {
                 PortState {
                     credits: 1,
                     closed: false,
-                    next_token: 0,
                     observers: Observers::new(),
                     waiters: WaiterQueue::new(),
                     owner,
                     bindings: Vec::new(),
                     queue: VecDeque::new(),
                     delivered: Vec::new(),
+                    free_slot: None,
                     delivering: 0,
+                    buffer: None,
                 },
             ))?),
         })
@@ -147,6 +155,45 @@ impl Drop for TrapPort {
 }
 
 impl TrapPortReference {
+    pub(crate) fn bind_buffer(
+        &self,
+        caller: &Task,
+        buffer: Option<MemoryBuffer>,
+    ) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let thread = crate::thread::current()
+            .ok_or(ForwardError::InvalidState)?
+            .id();
+        let mut state = self.0.lock();
+        if !state.owner.same(caller)
+            || state
+                .buffer
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner != thread)
+        {
+            return Err(ForwardError::InvalidState);
+        }
+        if buffer.is_some() && (state.closed || state.buffer.is_some()) {
+            return Err(ForwardError::InvalidState);
+        }
+        state.buffer = buffer.map(|buffer| (thread, buffer));
+        Ok(())
+    }
+
+    pub(crate) fn bound_output(&self, bytes: Option<&[u8]>) -> Result<(), ForwardError> {
+        let thread = crate::thread::current()
+            .ok_or(ForwardError::InvalidState)?
+            .id();
+        let state = self.0.lock();
+        let (owner, buffer) = state.buffer.as_ref().ok_or(ForwardError::InvalidState)?;
+        if *owner != thread || state.closed {
+            return Err(ForwardError::InvalidState);
+        }
+        if let Some(bytes) = bytes {
+            buffer.write(0, bytes)?;
+        }
+        Ok(())
+    }
     pub(crate) fn same(&self, other: &Self) -> bool {
         HeapArc::ptr_eq(&self.0, &other.0)
     }
@@ -207,9 +254,20 @@ impl TrapPortReference {
                 entry.thread = None;
             }
         }
-        state.queue.retain(|entry| entry.thread.is_some());
-        for entry in &mut state.delivered {
-            if entry.matches_thread(thread) {
+        let mut index = 0;
+        while index < state.queue.len() {
+            if state.queue[index].thread.is_none() {
+                let entry = state.queue.remove(index).unwrap();
+                state.release_token(entry.token);
+            } else {
+                index += 1;
+            }
+        }
+        for slot in &mut state.delivered {
+            if let Some(entry) = slot.entry.as_mut()
+                && entry.matches_thread(thread)
+            {
+                // Keep the delivered token cancellable after its thread has stopped.
                 entry.completion = None;
                 entry.thread = None;
             }
@@ -222,18 +280,14 @@ impl TrapPortReference {
         generation: u64,
         mut info: TrapInfo,
         completion: Completion,
-    ) -> Result<(), ForwardError> {
+    ) -> Result<Option<Handoff>, ForwardError> {
         let _interrupts = InterruptGuard::new();
         info.active_groups = thread.active_register_groups()?;
-        let queued = {
+        let (queued, notify) = {
             let mut state = self.0.lock();
             if state.closed {
                 return Err(ForwardError::Closed);
             }
-            let token = state
-                .next_token
-                .checked_add(1)
-                .ok_or(MemoryError::NoMemory)?;
             let queue_needed = state
                 .delivering
                 .checked_add(1)
@@ -242,17 +296,7 @@ impl TrapPortReference {
                 .queue
                 .try_reserve(queue_needed)
                 .map_err(|_| MemoryError::NoMemory)?;
-            let delivered_needed = state
-                .queue
-                .len()
-                .checked_add(queue_needed)
-                .ok_or(MemoryError::NoMemory)?;
-            state.reclaim_dead_delivered(delivered_needed);
-            state
-                .delivered
-                .try_reserve(delivered_needed)
-                .map_err(|_| MemoryError::NoMemory)?;
-            state.next_token = token;
+            let token = state.reserve_token()?;
             let entry = TrapEntry {
                 thread: Some(thread),
                 generation,
@@ -260,19 +304,25 @@ impl TrapPortReference {
                 info,
                 completion: Some(completion),
             };
+            let deferred = matches!(entry.completion, Some(Completion::Waiting(_)));
             let handoff = if state.queue.is_empty() {
-                state.waiters.handoff(entry)
+                state.waiters.handoff_deferred(entry)
             } else {
                 Err(entry)
             };
             match handoff {
-                Ok(()) => {
+                Ok(waker) => {
                     state.delivering += 1;
-                    false
+                    if deferred {
+                        (false, Some(Handoff::Waiting(waker)))
+                    } else {
+                        waker.wake();
+                        (false, None)
+                    }
                 }
                 Err(entry) => {
                     state.queue.push_back(entry);
-                    true
+                    (true, None)
                 }
             }
         };
@@ -280,7 +330,7 @@ impl TrapPortReference {
             self.wake_one();
             self.notify_observers();
         }
-        Ok(())
+        Ok(notify)
     }
 
     pub fn try_receive(&self) -> Result<TrapDelivery, ForwardError> {
@@ -306,12 +356,36 @@ impl TrapPortReference {
                     frame,
                 });
             }
-            self.0.lock().delivering -= 1;
+            {
+                let mut state = self.0.lock();
+                state.delivering -= 1;
+                state.release_token(entry.token);
+            }
             drop(entry);
         }
     }
 
     pub(crate) fn receive(&self, mode: WaitMode) -> Result<TrapDelivery, ForwardError> {
+        self.receive_notifying(mode, None)
+    }
+
+    pub(crate) fn receive_notifying(
+        &self,
+        mode: WaitMode,
+        mut notify: Option<Handoff>,
+    ) -> Result<TrapDelivery, ForwardError> {
+        let result = self.receive_inner(mode, &mut notify);
+        if let Some(waker) = notify {
+            waker.wake();
+        }
+        result
+    }
+
+    fn receive_inner(
+        &self,
+        mode: WaitMode,
+        notify: &mut Option<Handoff>,
+    ) -> Result<TrapDelivery, ForwardError> {
         loop {
             match self.try_receive() {
                 Ok(delivery) => return Ok(delivery),
@@ -344,7 +418,7 @@ impl TrapPortReference {
                 id,
                 notified: false,
             };
-            match wait.block(mode.deadline())? {
+            match wait.block_notifying(mode.deadline(), notify.take())? {
                 WaitOutcome::Notified => guard.notified = true,
                 WaitOutcome::TimedOut => return Err(ForwardError::TimedOut),
             }
@@ -358,7 +432,9 @@ impl TrapPortReference {
                         frame,
                     });
                 }
-                self.0.lock().delivering -= 1;
+                let mut state = self.0.lock();
+                state.delivering -= 1;
+                state.release_token(entry.token);
             }
         }
     }
@@ -385,6 +461,18 @@ impl TrapPortReference {
         token: u64,
         groups: &[RegisterWrite<'_>],
     ) -> Result<(), ForwardError> {
+        self.resume_for_receive(token, groups).map(|notify| {
+            if let Some(waker) = notify {
+                waker.wake();
+            }
+        })
+    }
+
+    pub(crate) fn resume_for_receive(
+        &self,
+        token: u64,
+        groups: &[RegisterWrite<'_>],
+    ) -> Result<Option<Handoff>, ForwardError> {
         self.complete(token, |entry| {
             entry
                 .thread
@@ -395,6 +483,18 @@ impl TrapPortReference {
     }
 
     pub fn reply(&self, token: u64, value: u64) -> Result<(), ForwardError> {
+        self.reply_for_receive(token, value).map(|notify| {
+            if let Some(waker) = notify {
+                waker.wake();
+            }
+        })
+    }
+
+    pub(crate) fn reply_for_receive(
+        &self,
+        token: u64,
+        value: u64,
+    ) -> Result<Option<Handoff>, ForwardError> {
         self.complete(token, |entry| {
             if entry.info.kind != TrapInfo::SYSCALL {
                 return Err(ForwardError::InvalidState);
@@ -411,31 +511,33 @@ impl TrapPortReference {
         &self,
         token: u64,
         apply: impl FnOnce(&TrapEntry) -> Result<(), ForwardError>,
-    ) -> Result<(), ForwardError> {
+    ) -> Result<Option<Handoff>, ForwardError> {
         let _interrupts = InterruptGuard::new();
         let (thread, completion) = {
             let mut state = self.0.lock();
             if state.closed {
                 return Err(ForwardError::Closed);
             }
-            let index = state
-                .delivered
-                .iter()
-                .rposition(|entry| entry.token == token)
+            let index = state.token_index(token)?;
+            apply(
+                state.delivered[index]
+                    .entry
+                    .as_ref()
+                    .ok_or(ForwardError::InvalidState)?,
+            )?;
+            let mut entry = state.delivered[index]
+                .entry
+                .take()
                 .ok_or(ForwardError::InvalidState)?;
-            apply(&state.delivered[index])?;
-            let mut entry = state.delivered.swap_remove(index);
+            state.release_token(token);
             let thread = entry.thread.take().unwrap();
             let completion = entry.completion.take().unwrap();
             (thread, completion)
         };
         match completion {
-            Completion::Waiting(waker) => {
-                waker.wake();
-            }
-            Completion::Interrupted => crate::thread::scheduler::resume_interrupted(&thread),
+            Completion::Waiting(waker) => Ok(Some(Handoff::Waiting(waker))),
+            Completion::Interrupted => Ok(Some(Handoff::Interrupted(thread))),
         }
-        Ok(())
     }
 
     pub fn cancel(&self, token: u64) -> Result<(), ForwardError> {
@@ -445,12 +547,13 @@ impl TrapPortReference {
             if state.closed {
                 return Err(ForwardError::Closed);
             }
-            let index = state
-                .delivered
-                .iter()
-                .rposition(|entry| entry.token == token)
+            let index = state.token_index(token)?;
+            let entry = state.delivered[index]
+                .entry
+                .take()
                 .ok_or(ForwardError::InvalidState)?;
-            state.delivered.swap_remove(index)
+            state.release_token(token);
+            entry
         };
         drop(entry);
         Ok(())
@@ -461,11 +564,10 @@ impl TrapPortReference {
         if state.closed {
             return Err(ForwardError::Closed);
         }
-        let entry = state
-            .delivered
-            .iter()
-            .rev()
-            .find(|entry| entry.token == token)
+        let index = state.token_index(token)?;
+        let entry = state.delivered[index]
+            .entry
+            .as_ref()
             .ok_or(ForwardError::InvalidState)?;
         if entry.completion.is_none() {
             return Err(ForwardError::InvalidState);
@@ -484,6 +586,7 @@ impl TrapPortReference {
                 return;
             }
             state.closed = true;
+            state.buffer = None;
             state.delivering -= state.waiters.pending_deliveries();
             (
                 state.owner.clone(),
@@ -505,16 +608,48 @@ impl TrapPortReference {
 }
 
 impl PortState {
-    fn reclaim_dead_delivered(&mut self, needed: usize) {
-        if self.delivered.capacity() - self.delivered.len() < needed {
-            for entry in &mut self.delivered {
-                if !entry.is_pending() {
-                    entry.completion = None;
-                    entry.thread = None;
-                }
-            }
-            self.delivered.retain(|entry| entry.completion.is_some());
+    fn token_index(&self, token: u64) -> Result<usize, ForwardError> {
+        let index = (token as u32)
+            .checked_sub(1)
+            .ok_or(ForwardError::InvalidState)? as usize;
+        let slot = self
+            .delivered
+            .get(index)
+            .ok_or(ForwardError::InvalidState)?;
+        if u64::from(slot.generation) != token >> 32 {
+            return Err(ForwardError::InvalidState);
         }
+        Ok(index)
+    }
+
+    fn reserve_token(&mut self) -> Result<u64, ForwardError> {
+        while let Some(index) = self.free_slot {
+            let slot = &mut self.delivered[index];
+            self.free_slot = slot.next.take();
+            if let Some(generation) = slot.generation.checked_add(1) {
+                slot.generation = generation;
+                return Ok((u64::from(generation) << 32) | (index as u64 + 1));
+            }
+        }
+        let index = u32::try_from(self.delivered.len())
+            .ok()
+            .filter(|index| *index != u32::MAX)
+            .ok_or(MemoryError::NoMemory)?;
+        self.delivered
+            .try_reserve(1)
+            .map_err(|_| MemoryError::NoMemory)?;
+        self.delivered.push(DeliveredSlot {
+            generation: 1,
+            next: None,
+            entry: None,
+        });
+        Ok((1u64 << 32) | (u64::from(index) + 1))
+    }
+
+    fn release_token(&mut self, token: u64) {
+        let index = self.token_index(token).expect("invalid pending trap slot");
+        self.delivered[index].next = self.free_slot;
+        self.free_slot = Some(index);
     }
 }
 
@@ -530,6 +665,10 @@ impl Drop for WaiterGuard<'_> {
             let requeued = !state.closed && entry.as_ref().is_some_and(TrapEntry::is_pending);
             if requeued {
                 state.queue.push_front(entry.take().unwrap());
+            } else if !state.closed
+                && let Some(entry) = &entry
+            {
+                state.release_token(entry.token);
             }
             (!self.notified || requeued) && !state.closed && !state.queue.is_empty()
         };
@@ -563,7 +702,10 @@ impl TrapDelivery {
                 drop(entry);
                 return token;
             }
-            state.delivered.push(entry);
+            let index = state
+                .token_index(token)
+                .expect("missing trap delivery slot");
+            state.delivered[index].entry = Some(entry);
             !state.queue.is_empty() && !state.observers.is_empty()
         };
         if notify {
@@ -585,6 +727,9 @@ impl Drop for TrapDelivery {
                 self.port.wake_one();
                 self.port.notify_observers();
             } else {
+                if !state.closed {
+                    state.release_token(entry.token);
+                }
                 drop(state);
                 drop(entry);
             }

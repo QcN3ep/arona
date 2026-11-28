@@ -130,6 +130,18 @@ fn exercise(disk: &Rc<Disk>) {
             .iter()
             .any(|entry| entry.name == "Long filename café.txt".as_bytes())
     );
+    if !disk.read_only() {
+        let cold = filesystem.create(b"/initial-capacity").unwrap();
+        let bytes = alloc::vec![0x72; 65536 + 4096];
+        assert_eq!(cold.write_at(0, &bytes).unwrap(), bytes.len());
+        cold.truncate(512).unwrap();
+        cold.write_at(65536, b"tail").unwrap();
+        let mut hole = alloc::vec![1; 65536 - 512];
+        cold.read_exact_at(512, &mut hole).unwrap();
+        assert!(hole.iter().all(|byte| *byte == 0));
+        drop(cold);
+        filesystem.unlink(b"/initial-capacity").unwrap();
+    }
     let stats = filesystem.statistics().unwrap();
     assert_eq!(stats.kind, 0x4d44);
     assert!(stats.free_blocks > 0 && stats.free_blocks < stats.blocks);
@@ -177,7 +189,7 @@ fn exercise(disk: &Rc<Disk>) {
     drop(filesystem);
     if !disk.read_only() {
         no_space(disk);
-        active_fat(disk);
+        active_fat(disk, stats.free_blocks);
         wide_sectors(disk);
     }
 }
@@ -344,8 +356,7 @@ fn write_volume(filesystem: &Fat32) {
 
 fn no_space(disk: &Rc<Disk>) {
     let filesystem = Fat32::mount(Rc::clone(disk), 3 * SIZE, SIZE).unwrap();
-    let free = filesystem.statistics().unwrap().free_blocks;
-    assert_eq!(free, 4);
+    let free = 4;
     let file = filesystem.create(b"/small").unwrap();
     assert_eq!(file.write_at(0, &[0; 4096]), Err(Error::NoSpace));
     assert_eq!(file.len(), 0);
@@ -358,9 +369,13 @@ fn no_space(disk: &Rc<Disk>) {
     filesystem.unmount().unwrap();
 }
 
-fn active_fat(disk: &Rc<Disk>) {
+fn active_fat(disk: &Rc<Disk>, free: u64) {
     let filesystem = Fat32::mount(Rc::clone(disk), 4 * SIZE, SIZE).unwrap();
     let file = filesystem.create(b"/active.bin").unwrap();
+    file.write_at(0, b"active FAT").unwrap();
+    assert_eq!(filesystem.statistics().unwrap().free_blocks, free - 1);
+    file.truncate(0).unwrap();
+    assert_eq!(filesystem.statistics().unwrap().free_blocks, free);
     file.write_at(0, b"active FAT").unwrap();
     drop(file);
     filesystem.unmount().unwrap();
@@ -457,7 +472,20 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
             deadline(),
         )
         .unwrap();
-    assert_eq!(client.statfs(b"/var", deadline()).unwrap().kind, 0x4d44);
+    let temporary = client
+        .create("/var/temporary-reserved", deadline())
+        .unwrap();
+    temporary.write_at(0, b"delayed", deadline()).unwrap();
+    let reserved = client.statfs(b"/var", deadline()).unwrap();
+    assert_eq!(reserved.kind, 0x4d44);
+    client
+        .unlink("/var/temporary-reserved", deadline())
+        .unwrap();
+    drop(temporary);
+    assert_eq!(
+        client.statfs(b"/var", deadline()).unwrap().free_blocks,
+        reserved.free_blocks + 4096u64.div_ceil(reserved.block_size)
+    );
     let file = client.open("/var/persist.bin", deadline()).unwrap();
     let mut bytes = [0; 33];
     assert_eq!(file.read_at(11983, &mut bytes, deadline()).unwrap(), 17);

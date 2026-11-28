@@ -84,6 +84,8 @@ The receiver still commits delivery only after copying the frame to user memory;
 `READABLE` describes queued events, excluding traps reserved for a receiver.
 
 Each delivered token corresponds to one suspension of a specific thread and carries its trap generation.
+Its slot index and reuse generation provide direct lookup; completed slots are recycled without a delivered-token scan or another allocation.
+Generation exhaustion retires a slot, and stale tokens cannot address its next occupant.
 Additional register groups such as `FLOAT` are read on demand through `INFO` on the TrapPort using `{token, group_id}`, and updates are submitted via `RESUME` or combined with the next receive via `RESUME_WAIT`.
 GENERAL and FLOAT use the layouts of the running ISA.
 `TrapInfo::active_groups` uses the independent `GENERAL_ACTIVE` and `FLOAT_ACTIVE` flag bits.
@@ -96,6 +98,8 @@ It preserves every other general register and floating-point state, without copy
 `REPLY_WAIT(token, value, output_address, deadline)` combines this reply with the next receive.
 Both reply methods require a delivered syscall token; exceptions and interrupt notifications use `RESUME` or `RESUME_WAIT`.
 Like `RESUME_WAIT`, `REPLY_WAIT` checks the output range before resuming and returns whether the old token was consumed in the second result word, including on receive failure.
+Both combined operations can select the resumed waiting thread directly under the scheduler lock when its fair scheduling position allows, avoiding ready-tree insertion and removal.
+Queued traps, expired deadlines, and polling still complete through their normal paths, waking any deferred recipient before returning.
 When a delivered trap is dropped through `DROP` or its port closes, the kernel cancels the corresponding suspension and terminates the faulting thread.
 
 One Linux system call can span multiple rounds of the service event loop.

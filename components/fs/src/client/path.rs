@@ -11,11 +11,11 @@ use super::{
 };
 use crate::{
     Error, Metadata, OpenOptions, ResolveOptions, ResolveOutcome,
-    protocol::{self, CHANNEL_RIGHTS, transfer},
+    protocol::{self, transfer},
 };
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use runtime::{
-    Channel, FrameAllocation, Handle, Rights, Task,
+    FrameAllocation, Handle, Rights, Task,
     ipc::{Message, ReceivedMessage},
 };
 
@@ -28,7 +28,7 @@ pub type PendingNode<'a> = Pending<
     OpenedNode<'a>,
     (
         &'a Handle<Task>,
-        Handle<Channel>,
+        Rc<super::FileConnection>,
         Arc<()>,
         Rc<ScratchPool>,
         ScratchHold,
@@ -37,9 +37,9 @@ pub type PendingNode<'a> = Pending<
 
 /// Retained buffers and canonical fast-path state for an in-flight [`Client::start_resolve_at`] call.
 pub struct ResolveState {
-    canonical: Option<Vec<u8>>,
-    hold: ScratchHold,
-    output: Option<ScratchBuffer>,
+    pub(super) canonical: Option<Vec<u8>>,
+    pub(super) hold: ScratchHold,
+    pub(super) output: Option<ScratchBuffer>,
 }
 
 pub type PendingResolve = Pending<ResolveOutcome, ResolveState>;
@@ -98,10 +98,7 @@ impl<'a> Client<'a> {
         options.validate()?;
         check_path(path)?;
         let anchor = self.anchor_id(directory)?;
-        let (channel, server) = self.task.channel(
-            CHANNEL_RIGHTS | Rights::TRANSFER | Rights::DUPLICATE,
-            Rights::READ | Rights::WAIT | Rights::TRANSFER,
-        )?;
+        let channel = self.file_connection()?;
         let [open_flags, permissions] = options.encode();
         let (mut request, hold) = if require_directory {
             let header = [
@@ -119,7 +116,7 @@ impl<'a> Client<'a> {
             ];
             encode_path_request(&self.scratch, self.task, protocol::RELATIVE, &header, path)?
         };
-        transfer(&mut request, server, Rights::READ | Rights::WAIT)?;
+        channel.address(&mut request);
         Ok(Pending::new(
             self.channel.start_call(&mut request)?,
             (
@@ -289,7 +286,7 @@ impl<'a> Client<'a> {
         ))
     }
 
-    fn anchor_id(&self, directory: Option<&Directory<'_>>) -> Result<u64, Error> {
+    pub(super) fn anchor_id(&self, directory: Option<&Directory<'_>>) -> Result<u64, Error> {
         let Some(directory) = directory else {
             return Ok(0);
         };
@@ -332,31 +329,31 @@ impl Directory<'_> {
     }
 }
 
-fn check_path(path: &[u8]) -> Result<(), Error> {
+pub(super) fn check_path(path: &[u8]) -> Result<(), Error> {
     if path.is_empty() || path.len() >= PAGE_SIZE || path.contains(&0) {
         return Err(Error::InvalidRequest);
     }
     Ok(())
 }
 
-fn complete_node<'a>(
+pub(super) fn complete_node<'a>(
     state: (
         &'a Handle<Task>,
-        Handle<Channel>,
+        Rc<super::FileConnection>,
         Arc<()>,
         Rc<ScratchPool>,
         ScratchHold,
     ),
     response: ReceivedMessage,
 ) -> Result<OpenedNode<'a>, Error> {
-    if response.words().len() == 2 {
+    if response.words().len() == 2 || matches!(response.words(), [0, _, _, 4]) {
         complete_directory(state, response).map(OpenedNode::Directory)
     } else {
         complete_open((state.0, state.1, state.3, state.4), response).map(OpenedNode::File)
     }
 }
 
-fn complete_resolve(
+pub(super) fn complete_resolve(
     state: ResolveState,
     response: ReceivedMessage,
 ) -> Result<ResolveOutcome, Error> {

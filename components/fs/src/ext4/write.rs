@@ -7,53 +7,6 @@ use crate::{Error, block::MAX_BLOCK_SIZE};
 use alloc::{rc::Rc, vec::Vec};
 
 impl Volume {
-    pub fn prepare_write(
-        &mut self,
-        number: u32,
-        offset: usize,
-        length: usize,
-    ) -> Result<(), Error> {
-        let end = offset
-            .checked_add(length)
-            .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
-            .ok_or(Error::FileTooLarge)?;
-        let mut inode = self.inode(number)?;
-        if inode.directory() {
-            return Err(Error::IsDirectory);
-        }
-        if inode.symlink() {
-            return Err(Error::InvalidRequest);
-        }
-        let mut extents = self.extents(&inode)?;
-        let first = (offset / self.block_size) as u32;
-        let last = end.div_ceil(self.block_size) as u32;
-        let covered = |logical| {
-            extents
-                .iter()
-                .any(|extent| (extent.logical..extent.logical + extent.length).contains(&logical))
-        };
-        if (first..last).all(covered) {
-            return Ok(());
-        }
-        self.check_space(&extents, offset, end)?;
-        self.transaction(|volume| {
-            for logical in first..last {
-                if !extents.iter().any(|extent| {
-                    (extent.logical..extent.logical + extent.length).contains(&logical)
-                }) {
-                    extents.push(Extent {
-                        logical,
-                        physical: volume.allocate_block()?,
-                        length: 1,
-                        unwritten: true,
-                    });
-                }
-            }
-            volume.replace_extents(&mut inode, extents)?;
-            volume.store_inode(&inode)
-        })
-    }
-
     pub fn write(&mut self, number: u32, offset: usize, input: &[u8]) -> Result<usize, Error> {
         let end = offset
             .checked_add(input.len())
@@ -70,14 +23,24 @@ impl Volume {
             return Ok(0);
         }
         let extents = self.extents(&inode)?;
-        self.check_space(&extents, offset, end)?;
+        let reservation = self.take_reservation(number);
+        if let Err(error) = self.check_space(&extents, offset, end) {
+            self.put_reservation(number, reservation);
+            return Err(error);
+        }
         let mut length = input.len();
-        loop {
+        let result = loop {
             match self.write_blocks(&inode, offset, &input[..length], &extents) {
                 Err(Error::NoSpace) if length > self.block_size => length /= 2,
-                result => return result,
+                result => break result,
             }
+        };
+        if result.is_ok() {
+            self.reconcile_reservation(number, reservation, None)?;
+        } else {
+            self.put_reservation(number, reservation);
         }
+        result
     }
 
     fn write_blocks(
@@ -90,6 +53,11 @@ impl Volume {
         self.transaction(|volume| {
             let mut inode = inode.clone();
             let mut extents = extents.to_vec();
+            volume.allocate_holes(
+                &mut extents,
+                (offset / volume.block_size) as u32,
+                (offset + input.len()).div_ceil(volume.block_size) as u32,
+            )?;
             if offset as u64 > inode.size {
                 volume.zero_tail(&inode, offset)?;
             }
@@ -99,48 +67,39 @@ impl Volume {
                 let logical = (position / volume.block_size) as u32;
                 let inside = position % volume.block_size;
                 let length = (volume.block_size - inside).min(input.len() - done);
-                let existing = extents.iter().position(|extent| {
-                    (extent.logical..extent.logical + extent.length).contains(&logical)
-                });
-                let physical = if let Some(index) = existing {
-                    let extent = extents[index].clone();
-                    let physical = extent.physical + logical - extent.logical;
-                    if extent.unwritten {
-                        extents.remove(index);
-                        if logical > extent.logical {
-                            extents.push(Extent {
-                                length: logical - extent.logical,
-                                ..extent.clone()
-                            });
-                        }
-                        let remaining = extent.logical + extent.length - logical - 1;
-                        if remaining != 0 {
-                            extents.push(Extent {
-                                logical: logical + 1,
-                                physical: physical + 1,
-                                length: remaining,
-                                ..extent
-                            });
-                        }
+                let index = extents
+                    .iter()
+                    .position(|extent| {
+                        (extent.logical..extent.logical + extent.length).contains(&logical)
+                    })
+                    .ok_or(Error::InvalidData)?;
+                let extent = extents[index].clone();
+                let physical = extent.physical + logical - extent.logical;
+                if extent.unwritten {
+                    extents.remove(index);
+                    if logical > extent.logical {
                         extents.push(Extent {
-                            logical,
-                            physical,
-                            length: 1,
-                            unwritten: false,
+                            length: logical - extent.logical,
+                            ..extent.clone()
                         });
-                        volume.stage(physical, volume.empty_block());
                     }
-                    physical
-                } else {
-                    let physical = volume.allocate_block()?;
+                    let remaining = extent.logical + extent.length - logical - 1;
+                    if remaining != 0 {
+                        extents.push(Extent {
+                            logical: logical + 1,
+                            physical: physical + 1,
+                            length: remaining,
+                            ..extent
+                        });
+                    }
                     extents.push(Extent {
                         logical,
                         physical,
                         length: 1,
                         unwritten: false,
                     });
-                    physical
-                };
+                    volume.stage(physical, volume.empty_block());
+                }
                 volume.edit(physical, |bytes| {
                     bytes[inside..inside + length].copy_from_slice(&input[done..done + length]);
                     Ok(())
@@ -154,6 +113,40 @@ impl Volume {
         })
     }
 
+    fn allocate_holes(
+        &mut self,
+        extents: &mut Vec<Extent>,
+        mut logical: u32,
+        last: u32,
+    ) -> Result<(), Error> {
+        while logical < last {
+            if let Some(extent) = extents
+                .iter()
+                .find(|extent| (extent.logical..extent.logical + extent.length).contains(&logical))
+            {
+                logical = (extent.logical + extent.length).min(last);
+                continue;
+            }
+            let end = extents
+                .iter()
+                .filter(|extent| extent.logical > logical)
+                .map(|extent| extent.logical)
+                .min()
+                .unwrap_or(last)
+                .min(last);
+            let run = self.allocate_run(end - logical)?;
+            let length = run.end - run.start;
+            extents.push(Extent {
+                logical,
+                physical: run.start,
+                length,
+                unwritten: true,
+            });
+            logical += length;
+        }
+        Ok(())
+    }
+
     fn check_space(&mut self, extents: &[Extent], offset: usize, end: usize) -> Result<(), Error> {
         let first = (offset / self.block_size) as u32;
         let last = end.div_ceil(self.block_size) as u32;
@@ -165,7 +158,9 @@ impl Volume {
                     .saturating_sub(extent.logical.max(first))
             })
             .sum();
-        let free = self.superblock_word(12)?;
+        let free = self
+            .superblock_word(12)?
+            .saturating_sub(self.reserved_capacity);
         if last - first - allocated > free {
             return Err(Error::NoSpace);
         }
@@ -202,7 +197,14 @@ impl Volume {
         if inode.symlink() {
             return Err(Error::InvalidRequest);
         }
-        self.transaction(|volume| volume.resize(&mut inode, size))
+        let reservation = self.take_reservation(number);
+        let result = self.transaction(|volume| volume.resize(&mut inode, size));
+        if result.is_ok() {
+            self.reconcile_reservation(number, reservation, Some(size))?;
+        } else {
+            self.put_reservation(number, reservation);
+        }
+        result
     }
 
     pub fn resize(&mut self, inode: &mut Inode, size: usize) -> Result<(), Error> {
@@ -216,9 +218,7 @@ impl Volume {
         {
             for extent in &mut extents {
                 let remaining = keep.saturating_sub(extent.logical).min(extent.length);
-                for block in extent.physical + remaining..extent.physical + extent.length {
-                    self.free_block(block)?;
-                }
+                self.free_run(extent.physical + remaining..extent.physical + extent.length)?;
                 extent.length = remaining;
             }
             extents.retain(|extent| extent.length != 0);
@@ -279,9 +279,8 @@ impl Volume {
                 for (index, extent) in chunk.iter().enumerate() {
                     extent_entry(&mut Rc::make_mut(&mut bytes)[..], 12 + index * 12, extent);
                 }
-                self.checksum
-                    .seal_extent(seed, &mut Rc::make_mut(&mut bytes)[..self.block_size]);
                 self.stage(number, bytes);
+                self.mark_seal(number, 0, super::seal::Seal::Extent(seed));
                 leaves.push((chunk[0].logical, number));
                 tree_blocks += 1;
             }
@@ -305,9 +304,8 @@ impl Volume {
                             child,
                         );
                     }
-                    self.checksum
-                        .seal_extent(seed, &mut Rc::make_mut(&mut bytes)[..self.block_size]);
                     self.stage(number, bytes);
+                    self.mark_seal(number, 0, super::seal::Seal::Extent(seed));
                     parents.push((chunk[0].0, number));
                     tree_blocks += 1;
                 }
@@ -356,7 +354,12 @@ impl Volume {
             bytes[40..100].copy_from_slice(&inode.root);
             bytes[108..112].copy_from_slice(&((inode.size >> 32) as u32).to_le_bytes());
             Ok(())
-        })
+        })?;
+        if self.inode_cache.len() >= 256 {
+            self.inode_cache.pop_first();
+        }
+        self.inode_cache.insert(inode.number, inode.clone());
+        Ok(())
     }
 }
 

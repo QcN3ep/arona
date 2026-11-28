@@ -11,6 +11,7 @@ use crate::{
     block::Disk,
     namespace::{Directory, File, MountOwner, Namespace},
     protocol,
+    records::RecordPool,
 };
 use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 use runtime::{
@@ -29,6 +30,7 @@ const KEY_MASK: u64 = (1 << 62) - 1;
 pub const REQUIRED_RIGHTS: Rights = runtime::process::REQUIRED_RIGHTS.union(Rights::CREATE_EVENT);
 
 struct ClientSession {
+    pool: RecordPool,
     channel: Handle<Channel>,
     foreign_mounts: Vec<Vec<u8>>,
 }
@@ -39,12 +41,13 @@ struct MountChannel {
 }
 
 struct FileSession {
+    pool: RecordPool,
     channel: Handle<Channel>,
-    node: Node,
+    node: Rc<Node>,
 }
 
 enum Node {
-    File(File),
+    File(File, bool),
     Path(File),
     Directory(Rc<Directory>),
 }
@@ -56,6 +59,7 @@ struct ServiceState {
     mounts: BTreeMap<u64, MountChannel>,
     next_mount: u64,
     files: BTreeMap<u64, FileSession>,
+    sessions: BTreeMap<(u64, u64), Rc<Node>>,
     directories: BTreeMap<u64, Rc<Directory>>,
 }
 
@@ -70,6 +74,7 @@ impl ServiceState {
             mounts: BTreeMap::new(),
             next_mount: 0,
             files: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             directories: BTreeMap::new(),
         })
     }
@@ -90,6 +95,7 @@ impl ServiceState {
         self.clients.insert(
             key,
             ClientSession {
+                pool: RecordPool::default(),
                 channel,
                 foreign_mounts: Vec::new(),
             },
@@ -111,36 +117,77 @@ impl ServiceState {
         let key = self.alloc_key(TAG_FILE)?;
         self.port
             .bind(&session.channel, key, READABLE | PEER_CLOSED, false)?;
-        if let Node::Directory(directory) = &session.node {
+        if let Node::Directory(directory) = session.node.as_ref() {
             self.directories.insert(directory.id, Rc::clone(directory));
         }
         self.files.insert(key, session);
         Ok(())
     }
 
+    fn release_node(&mut self, node: Rc<Node>, namespace: &Namespace) -> Result<(), Error> {
+        if let Node::Directory(directory) = node.as_ref()
+            && Rc::strong_count(&node) == 1
+        {
+            self.directories.remove(&directory.id);
+        }
+        let identity = match node.as_ref() {
+            Node::File(file, _) | Node::Path(file) => {
+                file.metadata().ok().map(|m| (m.device, m.inode))
+            }
+            Node::Directory(_) => None,
+        };
+        drop(node);
+        if let Some(identity) = identity {
+            namespace.close_cached(identity);
+        }
+        namespace.reclaim_files()
+    }
+
     fn remove_file(&mut self, key: u64, namespace: &Namespace) -> Result<(), Error> {
         let _ = self.port.unbind(key);
         if let Some(session) = self.files.remove(&key) {
-            if let Node::Directory(directory) = &session.node {
-                self.directories.remove(&directory.id);
-            }
-            let identity = match &session.node {
-                Node::File(file) | Node::Path(file) => file
-                    .metadata()
-                    .ok()
-                    .map(|metadata| (metadata.device, metadata.inode)),
-                Node::Directory(_) => None,
-            };
-            drop(session);
-            if let Some(identity) = identity {
-                namespace.close_cached(identity);
-            }
-            namespace.reclaim_files()?;
+            self.release_node(session.node, namespace)?;
         }
         Ok(())
     }
 
-    fn reclaim_closed(&mut self, namespace: &Namespace) -> Result<(), Error> {
+    fn add_session(&mut self, owner: u64, id: u64, node: Node) -> Result<(), Error> {
+        if id == 0 || self.sessions.contains_key(&(owner, id)) {
+            return Err(Error::InvalidRequest);
+        }
+        if let Node::Directory(directory) = &node {
+            self.directories.insert(directory.id, Rc::clone(directory));
+        }
+        self.sessions.insert((owner, id), Rc::new(node));
+        Ok(())
+    }
+
+    fn close_session(&mut self, owner: u64, id: u64, namespace: &Namespace) -> Result<(), Error> {
+        if let Some(node) = self.sessions.remove(&(owner, id)) {
+            self.release_node(node, namespace)?;
+        }
+        Ok(())
+    }
+
+    fn remove_client(&mut self, key: u64, namespace: &Namespace) -> Result<(), Error> {
+        let _ = self.port.unbind(key);
+        self.clients.remove(&key);
+        let ids: Vec<_> = self
+            .sessions
+            .range((key, 0)..=(key, u64::MAX))
+            .map(|(key, _)| key.1)
+            .collect();
+        for id in ids {
+            self.close_session(key, id, namespace)?;
+        }
+        Ok(())
+    }
+
+    fn reclaim_closed(
+        &mut self,
+        task: &'static Handle<runtime::Task>,
+        namespace: &Namespace,
+    ) -> Result<(), Error> {
         // A client may close a file session just before sending an unmount request.
         let mut closed = Vec::new();
         for (&key, session) in &self.files {
@@ -153,6 +200,22 @@ impl ServiceState {
         }
         for key in closed {
             self.remove_file(key, namespace)?;
+        }
+        let closed: Vec<_> = self
+            .clients
+            .iter()
+            .filter_map(|(&key, session)| {
+                ipc::wait_many(
+                    &[WaitItem::new(&session.channel, READABLE | PEER_CLOSED)],
+                    WaitMode::Poll,
+                )
+                .ok()
+                .filter(|ready| ready.ready & PEER_CLOSED != 0)
+                .map(|_| key)
+            })
+            .collect();
+        for key in closed {
+            drain_client(task, namespace, self, key)?;
         }
         Ok(())
     }
@@ -225,7 +288,11 @@ fn drain_control(
             Ok(mut request) => {
                 if let Some(reply) = request.take_reply() {
                     if request.tag == protocol::UNMOUNT {
-                        state.reclaim_closed(namespace)?;
+                        let clients: Vec<_> = state.clients.keys().copied().collect();
+                        for key in clients {
+                            drain_client(task, namespace, state, key)?;
+                        }
+                        state.reclaim_closed(task, namespace)?;
                     }
                     let response = admin(task, namespace, state, request);
                     protocol::respond(reply, namespace.observe_error(response))?;
@@ -253,7 +320,7 @@ fn drain_mount(
             Ok(mut request) => {
                 if let Some(reply) = request.take_reply() {
                     if request.tag == protocol::UNMOUNT_MEMORY {
-                        state.reclaim_closed(namespace)?;
+                        state.reclaim_closed(task, namespace)?;
                     }
                     protocol::respond(
                         reply,
@@ -287,11 +354,11 @@ fn drain_file(
         match session.channel.receive(WaitMode::Poll) {
             Ok(mut request) => {
                 if let Some(reply) = request.take_reply() {
-                    let response = if let Node::Directory(directory) = &session.node {
+                    let response = if let Node::Directory(directory) = session.node.as_ref() {
                         let directory = Rc::clone(directory);
-                        path::directory(task, namespace, &directory, request)
+                        path::directory(task, namespace, &directory, &session.pool, request)
                     } else {
-                        node_request(task, &session.node, request)
+                        node_request(task, &session.node, &session.pool, request)
                     };
                     protocol::respond(reply, namespace.observe_error(response))?;
                 }
@@ -318,24 +385,47 @@ fn drain_client(
         };
         match received {
             Ok(mut request) => {
+                let id = request.tag >> 8;
+                request.tag &= 0xff;
+                if request.tag == protocol::CLOSE
+                    && request.words().is_empty()
+                    && request.handles().is_empty()
+                {
+                    state.close_session(key, id, namespace)?;
+                    continue;
+                }
                 if let Some(reply) = request.take_reply() {
-                    if request.tag == protocol::STATFS
-                        || (request.tag == protocol::RELATIVE
-                            && request
-                                .words()
-                                .first()
-                                .is_some_and(|word| word & 0xff == protocol::STATFS))
+                    let opens = matches!(
+                        request.tag,
+                        protocol::OPEN | protocol::CREATE | protocol::OPEN_DIRECTORY
+                    ) || request.tag == protocol::RELATIVE
+                        && request.words().first().is_some_and(|op| {
+                            matches!(*op & 0xff, protocol::OPEN | protocol::OPEN_DIRECTORY)
+                                || *op & 0xff == protocol::RESOLVE && *op >> 32 == 1
+                        });
+                    let response = if opens && (id == 0 || state.sessions.contains_key(&(key, id)))
                     {
-                        state.reclaim_closed(namespace)?;
-                    }
-                    let response = client_request(task, namespace, state, key, request);
+                        Err(Error::InvalidRequest)
+                    } else if id != 0 && !opens {
+                        session_request(task, namespace, state, key, id, request)
+                    } else {
+                        if request.tag == protocol::STATFS
+                            || request.tag == protocol::RELATIVE
+                                && request
+                                    .words()
+                                    .first()
+                                    .is_some_and(|op| *op & 0xff == protocol::STATFS)
+                        {
+                            state.reclaim_closed(task, namespace)?;
+                        }
+                        client_request(task, namespace, state, key, id, request)
+                    };
                     protocol::respond(reply, namespace.observe_error(response))?;
                 }
             }
             Err(runtime::Error::Kernel(KernelError::WouldBlock)) => return Ok(()),
             Err(runtime::Error::Kernel(KernelError::EndOfStream)) => {
-                let _ = state.port.unbind(key);
-                state.clients.remove(&key);
+                state.remove_client(key, namespace)?;
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -415,6 +505,7 @@ fn client_request(
     namespace: &Namespace,
     state: &mut ServiceState,
     client_key: u64,
+    id: u64,
     request: ReceivedMessage,
 ) -> Result<Message, Error> {
     if request.tag == protocol::SET_FOREIGN_MOUNTS {
@@ -445,15 +536,23 @@ fn client_request(
         return Ok(Message::new(protocol::SUCCESS, &[])?);
     }
     if request.tag == protocol::RELATIVE {
-        return path::relative(task, namespace, state, client_key, request);
+        return path::relative(task, namespace, state, client_key, id, request);
     }
     if matches!(
         request.tag,
         protocol::OPEN | protocol::CREATE | protocol::OPEN_DIRECTORY
     ) {
-        let session = open(namespace, request)?;
-        let response = session_response(task, &session.node)?;
-        state.add_file(session)?;
+        let node = open(namespace, request)?;
+        let response = session_response(
+            &state
+                .clients
+                .get(&client_key)
+                .ok_or(Error::InvalidRequest)?
+                .pool,
+            &node,
+            None,
+        )?;
+        state.add_session(client_key, id, node)?;
         return Ok(response);
     }
     directory(task, namespace, request)
@@ -586,6 +685,31 @@ fn list(
 fn node_request(
     task: &'static Handle<runtime::Task>,
     node: &Node,
+    pool: &RecordPool,
+    request: ReceivedMessage,
+) -> Result<Message, Error> {
+    if let Node::File(file, writable) = node
+        && matches!(
+            request.tag,
+            protocol::WINDOW
+                | protocol::WRITE
+                | protocol::APPEND
+                | protocol::TRUNCATE
+                | protocol::FILE_INFO
+                | protocol::MAPPING_INFO
+                | protocol::MAP_PAGE
+                | protocol::HUGEPAGE_INFO
+        )
+    {
+        return file_request(task, file, pool, *writable, request);
+    }
+    node_request_common(task, node, pool, request)
+}
+
+fn node_request_common(
+    task: &'static Handle<runtime::Task>,
+    node: &Node,
+    pool: &RecordPool,
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
     if matches!(node, Node::Path(_))
@@ -607,14 +731,14 @@ fn node_request(
         }
         (protocol::FSYNC, []) if request.handles().is_empty() => {
             match node {
-                Node::File(file) | Node::Path(file) => file.fsync()?,
+                Node::File(file, _) | Node::Path(file) => file.fsync()?,
                 Node::Directory(directory) => directory.fsync()?,
             }
             Ok(Message::new(protocol::SUCCESS, &[])?)
         }
         (protocol::METADATA, []) if request.handles().is_empty() => {
             let metadata = match node {
-                Node::File(file) | Node::Path(file) => file.metadata()?,
+                Node::File(file, _) | Node::Path(file) => file.metadata()?,
                 Node::Directory(directory) => directory.metadata()?,
             };
             metadata_response(task, metadata)
@@ -622,7 +746,7 @@ fn node_request(
         (protocol::STATFS, []) if request.handles().len() == 1 => {
             let mut output = take_frames(&mut request, Rights::WRITE)?;
             let statistics = match node {
-                Node::File(file) | Node::Path(file) => file.statistics()?,
+                Node::File(file, _) | Node::Path(file) => file.statistics()?,
                 Node::Directory(directory) => directory.statistics()?,
             };
             output.write(0, &statistics.encode())?;
@@ -647,7 +771,8 @@ fn node_request(
             list(directory.read_dir()?, start, &mut output)
         }
         _ => match node {
-            Node::File(file) | Node::Path(file) => file_request(task, file, request),
+            Node::File(file, writable) => file_request(task, file, pool, *writable, request),
+            Node::Path(file) => file_request(task, file, pool, false, request),
             Node::Directory(_) => Err(Error::IsDirectory),
         },
     }
@@ -667,7 +792,7 @@ fn set_node_attributes(node: &Node, mut request: ReceivedMessage) -> Result<Mess
     }
     let attributes = crate::Attributes::decode(&bytes)?;
     match node {
-        Node::File(file) | Node::Path(file) => file.set_attributes(attributes)?,
+        Node::File(file, _) | Node::Path(file) => file.set_attributes(attributes)?,
         Node::Directory(directory) => directory.set_attributes(attributes)?,
     }
     Ok(Message::new(protocol::SUCCESS, &[])?)
@@ -676,10 +801,34 @@ fn set_node_attributes(node: &Node, mut request: ReceivedMessage) -> Result<Mess
 fn file_request(
     task: &'static Handle<runtime::Task>,
     file: &File,
+    pool: &RecordPool,
+    authority: bool,
+    request: ReceivedMessage,
+) -> Result<Message, Error> {
+    if !authority
+        && (matches!(
+            request.tag,
+            protocol::WRITE | protocol::APPEND | protocol::TRUNCATE
+        ) || request.tag == protocol::WINDOW
+            && request.words().get(2).is_some_and(|mode| mode & 1 != 0)
+            || request.tag == protocol::MAP_PAGE && request.words().get(1) == Some(&1))
+    {
+        return Err(Error::ReadOnly);
+    }
+    let completion_authority = authority && file.check_writable().is_ok();
+    if request.tag == protocol::WINDOW {
+        return window::acquire(task, file, pool, completion_authority, request);
+    }
+    file_operation(file, pool, completion_authority, request)
+}
+
+fn file_operation(
+    file: &File,
+    pool: &RecordPool,
+    completion_authority: bool,
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
     match (request.tag, request.words()) {
-        (protocol::WINDOW, _) => window::acquire(task, file, request),
         (protocol::WRITE | protocol::APPEND, [offset, length]) if request.handles().len() == 1 => {
             let offset = usize::try_from(*offset).map_err(|_| Error::InvalidRequest)?;
             let length = usize::try_from(*length).map_err(|_| Error::InvalidRequest)?;
@@ -719,20 +868,20 @@ fn file_request(
         }
         (protocol::MAPPING_INFO, []) if request.handles().is_empty() => {
             let metadata = file.metadata()?;
+            let status = file.mapping_state(pool)?;
+            let completion = file.completion_state(pool, completion_authority)?;
             let mut response = Message::new(
                 protocol::SUCCESS,
-                &[file.hugepage_size(), metadata.device, metadata.inode],
+                &[
+                    file.hugepage_size(),
+                    metadata.device,
+                    metadata.inode,
+                    status.offset as u64,
+                    completion.offset as u64,
+                ],
             )?;
-            protocol::transfer(
-                &mut response,
-                file.mapping_state(task)?,
-                Rights::READ | Rights::MAP,
-            )?;
-            protocol::transfer(
-                &mut response,
-                file.completion_state(false)?,
-                Rights::READ | Rights::MAP,
-            )?;
+            protocol::transfer(&mut response, status.frames, Rights::READ | Rights::MAP)?;
+            protocol::transfer(&mut response, completion.frames, Rights::READ | Rights::MAP)?;
             Ok(response)
         }
         (protocol::MAP_PAGE, [offset, writable])
@@ -742,19 +891,26 @@ fn file_request(
             if offset >= file.len() {
                 return Err(Error::InvalidRequest);
             }
-            let frames = if file.hugepage_size() != 0 {
-                file.map_huge(offset)?
-            } else {
-                file.map_page(task, offset, *writable != 0)?
-            };
+            if file.hugepage_size() == 0 {
+                return Err(Error::InvalidRequest);
+            }
+            let slice = crate::FrameSlice::new(
+                file.map_huge(offset)?,
+                0,
+                (file.hugepage_size() / PAGE_SIZE as u64).max(1),
+            )?;
             let rights = (if *writable != 0 {
                 Rights::READ_WRITE
             } else {
                 Rights::READ
             }) | Rights::MAP
                 | Rights::EXECUTE;
-            let mut response = Message::new(protocol::SUCCESS, &[])?;
-            protocol::transfer(&mut response, frames, rights)?;
+            let mut response = Message::new(protocol::SUCCESS, &[slice.first, slice.pages])?;
+            protocol::transfer(
+                &mut response,
+                alloc::rc::Rc::try_unwrap(slice.frames).map_err(|_| Error::InvalidData)?,
+                rights,
+            )?;
             Ok(response)
         }
         (protocol::HUGEPAGE_INFO, []) if request.handles().is_empty() => {
@@ -764,27 +920,61 @@ fn file_request(
     }
 }
 
-fn open(namespace: &Namespace, mut request: ReceivedMessage) -> Result<FileSession, Error> {
-    if !matches!(
-        request.tag,
-        protocol::OPEN | protocol::CREATE | protocol::OPEN_DIRECTORY
-    ) {
-        return Err(Error::InvalidRequest);
-    }
+fn open(namespace: &Namespace, mut request: ReceivedMessage) -> Result<Node, Error> {
     let words = request.words().to_vec();
     let [length, inline @ ..] = words.as_slice() else {
         return Err(Error::InvalidRequest);
     };
-    let path = decode_path(&mut request, *length, inline, 1)?;
-    let channel = take_channel(&mut request, Rights::READ | Rights::WAIT)?;
-    Ok(FileSession {
-        channel,
-        node: match request.tag {
-            protocol::CREATE => Node::File(namespace.create(&path)?),
-            protocol::OPEN_DIRECTORY => Node::Directory(Rc::new(namespace.open_directory(&path)?)),
-            _ => Node::File(namespace.open_bytes(&path)?),
-        },
+    let path = decode_path(&mut request, *length, inline, 0)?;
+    Ok(match request.tag {
+        protocol::CREATE => Node::File(namespace.create(&path)?, true),
+        protocol::OPEN_DIRECTORY => Node::Directory(Rc::new(namespace.open_directory(&path)?)),
+        protocol::OPEN => Node::File(namespace.open_bytes(&path)?, true),
+        _ => return Err(Error::InvalidRequest),
     })
+}
+
+fn session_request(
+    task: &'static Handle<runtime::Task>,
+    namespace: &Namespace,
+    state: &mut ServiceState,
+    owner: u64,
+    id: u64,
+    mut request: ReceivedMessage,
+) -> Result<Message, Error> {
+    let node = Rc::clone(
+        state
+            .sessions
+            .get(&(owner, id))
+            .ok_or(Error::InvalidRequest)?,
+    );
+    if request.tag == protocol::EXPORT {
+        if !request.words().is_empty() || request.handles().len() != 1 {
+            return Err(Error::InvalidRequest);
+        }
+        let channel = take_channel(&mut request, Rights::READ | Rights::WAIT)?;
+        state.add_file(FileSession {
+            channel,
+            node,
+            pool: RecordPool::default(),
+        })?;
+        return Ok(Message::new(protocol::SUCCESS, &[])?);
+    }
+    match node.as_ref() {
+        Node::Directory(directory) => path::directory(
+            task,
+            namespace,
+            directory,
+            &state.clients.get(&owner).ok_or(Error::InvalidRequest)?.pool,
+            request,
+        ),
+        _ => node_request(
+            task,
+            &node,
+            &state.clients.get(&owner).ok_or(Error::InvalidRequest)?.pool,
+            request,
+        ),
+    }
 }
 
 pub(super) fn decode_path(
@@ -842,22 +1032,51 @@ fn take_channel(request: &mut ReceivedMessage, rights: Rights) -> Result<Handle<
     Ok(channel)
 }
 
-fn session_response(task: &'static Handle<runtime::Task>, node: &Node) -> Result<Message, Error> {
-    if let Node::File(file) | Node::Path(file) = node {
+fn session_response(pool: &RecordPool, node: &Node, path: Option<usize>) -> Result<Message, Error> {
+    if let Node::File(file, _) | Node::Path(file) = node {
         let size = file.len() as u64;
         let revision = file.content_revision();
-        if let Ok(status) = file.mapping_state(task)
-            && let Ok(completion) = file.completion_state(false)
+        if let Ok(status) = file.mapping_state(pool)
+            && let Ok(completion) = file.completion_state(
+                pool,
+                matches!(node, Node::File(_, true)) && file.check_writable().is_ok(),
+            )
         {
-            let mut response = Message::new(protocol::SUCCESS, &[size, 0, revision, 1])?;
-            protocol::transfer(&mut response, status, Rights::READ | Rights::MAP)?;
-            protocol::transfer(&mut response, completion, Rights::READ | Rights::MAP)?;
+            let mut response = Message::new(
+                protocol::SUCCESS,
+                &session_words(
+                    &[
+                        size,
+                        0,
+                        revision,
+                        1 | ((status.offset as u64) << 8),
+                        1 | ((completion.offset as u64) << 8),
+                    ],
+                    path,
+                ),
+            )?;
+            protocol::transfer(&mut response, status.frames, Rights::READ | Rights::MAP)?;
+            protocol::transfer(&mut response, completion.frames, Rights::READ | Rights::MAP)?;
             return Ok(response);
         }
-        return Ok(Message::new(protocol::SUCCESS, &[size, 0, revision])?);
+        return Ok(Message::new(
+            protocol::SUCCESS,
+            &session_words(&[size, 0, revision], path),
+        )?);
     }
     let Node::Directory(directory) = node else {
         unreachable!()
     };
-    Ok(Message::new(protocol::SUCCESS, &[0, directory.id])?)
+    Ok(Message::new(
+        protocol::SUCCESS,
+        &session_words(&[0, directory.id], path),
+    )?)
+}
+
+fn session_words(words: &[u64], path: Option<usize>) -> Vec<u64> {
+    let mut words = words.to_vec();
+    if let Some(length) = path {
+        words.extend([length as u64, 4]);
+    }
+    words
 }

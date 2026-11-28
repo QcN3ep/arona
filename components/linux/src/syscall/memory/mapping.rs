@@ -171,6 +171,9 @@ impl<'a> FileMapping<'a> {
             Some(Err(error)) => return self.fail(filesystem_error(error)),
             None => return self.wait(),
         };
+        if frames.first != 0 || frames.pages != (HUGE_PAGE_SIZE / PAGE_SIZE) as u64 {
+            return self.fail(EINVAL);
+        }
         let permissions = self.arguments.permissions;
         let private = self.arguments.flags & 3 == MAP_PRIVATE;
         let readonly_desc = self.description.flags() & 3 == super::O_RDONLY;
@@ -182,12 +185,15 @@ impl<'a> FileMapping<'a> {
             Err(error) => return self.fail(error),
         };
         let frames = if private {
-            match process.address_space.copy_frames(&frames, HUGE_PAGE_SIZE) {
+            match process
+                .address_space
+                .copy_frames(&frames.frames, HUGE_PAGE_SIZE)
+            {
                 Ok(frames) => frames,
                 Err(error) => return self.fail(mapping_error(error)),
             }
         } else {
-            Rc::new(frames)
+            frames.frames
         };
         huge.blocks.push(HugeBlock {
             address,

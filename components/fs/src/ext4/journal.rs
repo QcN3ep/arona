@@ -18,18 +18,28 @@ use alloc::{
 const MAGIC: u32 = 0xc03b3998;
 const CSUM_V3: u32 = 0x10;
 
-const CRC32C: [u32; 256] = {
-    let mut table = [0; 256];
+static CRC32C: [[u32; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
     let mut index = 0;
-    while index < table.len() {
+    while index < 256 {
         let mut crc = index as u32;
         let mut bit = 0;
         while bit < 8 {
             crc = (crc >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(crc & 1));
             bit += 1;
         }
-        table[index] = crc;
+        table[0][index] = crc;
         index += 1;
+    }
+    let mut slice = 1;
+    while slice < 8 {
+        let mut index = 0;
+        while index < 256 {
+            let crc = table[slice - 1][index];
+            table[slice][index] = (crc >> 8) ^ table[0][(crc & 255) as usize];
+            index += 1;
+        }
+        slice += 1;
     }
     table
 };
@@ -459,8 +469,20 @@ fn put(bytes: &mut [u8], offset: usize, value: u32) {
 }
 
 pub(super) fn crc32c(mut crc: u32, bytes: &[u8]) -> u32 {
-    for byte in bytes {
-        crc = (crc >> 8) ^ CRC32C[((crc ^ u32::from(*byte)) & 0xff) as usize];
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for bytes in chunks {
+        let low = u32::from_le_bytes(bytes[..4].try_into().unwrap()) ^ crc;
+        crc = CRC32C[7][low as u8 as usize]
+            ^ CRC32C[6][(low >> 8) as u8 as usize]
+            ^ CRC32C[5][(low >> 16) as u8 as usize]
+            ^ CRC32C[4][(low >> 24) as usize]
+            ^ CRC32C[3][bytes[4] as usize]
+            ^ CRC32C[2][bytes[5] as usize]
+            ^ CRC32C[1][bytes[6] as usize]
+            ^ CRC32C[0][bytes[7] as usize];
+    }
+    for byte in tail {
+        crc = (crc >> 8) ^ CRC32C[0][((crc ^ u32::from(*byte)) & 255) as usize];
     }
     crc
 }

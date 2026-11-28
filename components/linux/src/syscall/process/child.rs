@@ -122,7 +122,7 @@ fn publish<'a>(
     );
     process
         .namespace
-        .register_thread(pid, pid, native_id, &native, &thread_signals);
+        .register_thread(pid, pid, native_id, 0, &native, &thread_signals);
     let waiting = vfork.then(|| Vfork::new(process.pid, pid, &process.namespace.woken));
     let mut child = Process {
         namespace: Rc::clone(&process.namespace),
@@ -151,6 +151,7 @@ fn publish<'a>(
             vfork: None,
             interrupt_requested: false,
             exited: false,
+            final_snapshot: None,
         }],
         deferred_resume: None,
         allow_deferred_resume: false,
@@ -251,50 +252,54 @@ fn start(
             .ok()
             .map(|()| (address, bytes))
     });
-    let previous = if let Some(address) = parent_tid {
-        let mut bytes = [0; 4];
-        process
+    let parent_previous = parent_tid
+        .map(|address| {
+            let mut bytes = [0; 4];
+            process
+                .address_space
+                .read(address, &mut bytes)
+                .map_err(|_| EFAULT)?;
+            Ok((address, bytes))
+        })
+        .transpose()?;
+    let mut words = arrayvec::ArrayVec::<_, 2>::new();
+    if let Some(address) = parent_tid
+        && let Some(word) = process
             .address_space
-            .read(address, &mut bytes)
-            .map_err(|_| EFAULT)?;
-        process
-            .address_space
-            .write(address, &(pid as u32).to_le_bytes())
-            .map_err(|_| EFAULT)?;
-        Some((address, bytes))
-    } else {
-        None
-    };
-    // Linux writes the TID in the child before returning from clone. A failed
-    // child write does not turn successful process creation into an error.
-    // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/sched/core.c?h=v6.12
-    if let Some(address) = child_tid {
-        let _ = child.write(address, &(pid as u32).to_le_bytes());
+            .spawn_word(address, pid as u32, true)
+            .map_err(|_| EFAULT)?
+    {
+        words.push(word);
     }
-    let spawned = child
+    // A child TID store may fail without failing process creation.
+    // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/sched/core.c?h=v6.12
+    if let Some(address) = child_tid
+        && let Some(word) = child
+            .spawn_word(address, pid as u32, false)
+            .map_err(super::error)?
+    {
+        words.push(word);
+    }
+    child
         .spawn_thread(
             entry(process.machine, state),
             state,
             process.threads[index].scheduling_weight(),
             Rights::READ_WAIT | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
+            &words,
         )
         .and_then(|(native, id)| {
             if let Err(error) = process.namespace.watch_thread(id, &native) {
-                let _ = native.terminate(0);
+                native.terminate_with_snapshot(0)?;
+                if let Some((address, bytes)) = child_previous {
+                    let _ = child.write(address, &bytes);
+                }
+                if let Some((address, bytes)) = parent_previous {
+                    let _ = process.address_space.write(address, &bytes);
+                }
                 return Err(error);
             }
             Ok((native, id))
-        });
-    match spawned {
-        Ok(thread) => Ok(thread),
-        Err(error) => {
-            if let Some((address, bytes)) = child_previous {
-                let _ = child.write(address, &bytes);
-            }
-            if let Some((address, bytes)) = previous {
-                let _ = process.address_space.write(address, &bytes);
-            }
-            Err(super::error(error))
-        }
-    }
+        })
+        .map_err(super::error)
 }

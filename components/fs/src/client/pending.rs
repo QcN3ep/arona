@@ -2,7 +2,7 @@
 
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicUsize;
-use runtime::{Channel, FrameAllocation, Handle, Rights, Task, ipc::Message};
+use runtime::{Handle, Rights, Task, ipc::Message};
 
 use super::request::{attributes_request, output_request};
 use super::response::{
@@ -22,7 +22,7 @@ pub type PendingOpen<'a> = Pending<
     File<'a>,
     (
         &'a Handle<Task>,
-        Handle<Channel>,
+        Rc<super::FileConnection>,
         Rc<ScratchPool>,
         ScratchHold,
     ),
@@ -31,7 +31,7 @@ pub type PendingDirectory<'a> = Pending<
     Directory<'a>,
     (
         &'a Handle<Task>,
-        Handle<Channel>,
+        Rc<super::FileConnection>,
         Arc<()>,
         Rc<ScratchPool>,
         ScratchHold,
@@ -79,8 +79,12 @@ impl PendingMetadata {
 }
 pub type PendingStatistics = Pending<crate::Statistics, (ScratchBuffer, ScratchHold)>;
 pub type PendingHugepageInfo = Pending<usize>;
-pub type PendingPageMap = Pending<Handle<FrameAllocation>>;
-pub type PendingMapping = Pending<super::MappingSource, Handle<Channel>>;
+pub type PendingPageMap = Pending<crate::FrameSlice>;
+pub struct MappingState {
+    channel: Rc<super::FileConnection>,
+    data: Rc<super::window::DataCache>,
+}
+pub type PendingMapping = Pending<super::MappingSource, MappingState>;
 pub type PendingAppend = Pending<(usize, usize), (Arc<AtomicUsize>, usize, ScratchBuffer)>;
 pub type PendingSize = Pending<usize, Arc<AtomicUsize>>;
 pub struct TruncateState {
@@ -200,7 +204,14 @@ impl<'a> Client<'a> {
         &self,
         method: u64,
         path: &[u8],
-    ) -> Result<(Handle<runtime::Call>, Handle<Channel>, ScratchHold), Error> {
+    ) -> Result<
+        (
+            Handle<runtime::Call>,
+            Rc<super::FileConnection>,
+            ScratchHold,
+        ),
+        Error,
+    > {
         let (mut request, channel, hold) = self.open_message(
             method,
             path,
@@ -319,10 +330,14 @@ impl<'a> File<'a> {
         Ok(Pending::new(
             self.channel
                 .start_call(&mut Message::new(protocol::MAPPING_INFO, &[])?)?,
-            self.channel.try_clone(CHANNEL_RIGHTS)?,
-            |channel, response| {
+            MappingState {
+                channel: self.channel.try_clone(CHANNEL_RIGHTS)?,
+                data: self.data(),
+            },
+            |MappingState { channel, data }, response| {
                 let mut response = protocol::response_status(response)?;
-                let [granule, device, inode] = *response.words() else {
+                let [granule, device, inode, status_offset, completion_offset] = *response.words()
+                else {
                     return Err(Error::InvalidData);
                 };
                 if response.handles().len() != 2 || !matches!(granule, 0 | 2097152) {
@@ -338,10 +353,15 @@ impl<'a> File<'a> {
                     .unwrap()
                     .downcast()
                     .map_err(|_| Error::InvalidData)?;
+                data.install_status(
+                    &state,
+                    status_offset as usize,
+                    &completion,
+                    completion_offset as usize,
+                )?;
                 Ok(super::MappingSource {
                     channel,
-                    completion: runtime::memory::AtomicPageReader::new(&completion)?,
-                    state: runtime::memory::AtomicPageReader::new(&state)?,
+                    data,
                     granule: granule as usize,
                     device,
                     inode,
@@ -426,7 +446,7 @@ impl Directory<'_> {
 }
 
 pub(super) fn empty_call(
-    channel: &Handle<Channel>,
+    channel: &impl protocol::RequestChannel,
     mut request: Message,
 ) -> Result<Pending<()>, Error> {
     Ok(Pending::new(
@@ -437,7 +457,7 @@ pub(super) fn empty_call(
 }
 
 pub(super) fn op_call(
-    channel: &Handle<Channel>,
+    channel: &impl protocol::RequestChannel,
     mut request: Message,
     hold: ScratchHold,
 ) -> Result<PendingOp, Error> {
@@ -451,7 +471,7 @@ pub(super) fn op_call(
 pub(super) fn statistics_call(
     scratch: &Rc<ScratchPool>,
     task: &Handle<Task>,
-    channel: &Handle<Channel>,
+    channel: &impl protocol::RequestChannel,
     request: Message,
     hold: ScratchHold,
 ) -> Result<PendingStatistics, Error> {
@@ -475,7 +495,7 @@ pub(super) fn statistics_call(
 }
 
 pub(super) fn metadata_call(
-    channel: &Handle<Channel>,
+    channel: &impl protocol::RequestChannel,
     mut request: Message,
     hold: ScratchHold,
 ) -> Result<PendingMetadata, Error> {

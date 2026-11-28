@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+mod combined;
 mod data;
+pub use combined::{PendingResolvedOperation, ResolveAction, ResolvedOperation};
+mod session;
+pub use session::FileConnection;
 mod path;
 mod window;
 pub use data::{PendingRead, PendingWrite};
@@ -19,11 +23,11 @@ pub use scratch::{ScratchBuffer, ScratchHold, ScratchPool};
 
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use core::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use runtime::{
-    Channel, FrameAllocation, Handle, Rights, Task,
+    Channel, Handle, Rights, Task,
     ipc::{Message, WaitMode},
 };
 
@@ -37,14 +41,15 @@ const READ_TIMEOUT_NS: u64 = 10_000_000_000;
 
 pub struct Client<'a> {
     task: &'a Handle<Task>,
-    channel: Handle<Channel>,
+    channel: Rc<Handle<Channel>>,
+    next_file: Cell<u64>,
     identity: Arc<()>,
     scratch: Rc<ScratchPool>,
 }
 
 pub struct File<'a> {
     task: &'a Handle<Task>,
-    channel: Handle<Channel>,
+    channel: Rc<FileConnection>,
     length: Arc<AtomicUsize>,
     revision: u64,
     data: RefCell<Option<Rc<window::DataCache>>>,
@@ -66,7 +71,8 @@ impl<'a> Client<'a> {
     pub fn from_channel(task: &'a Handle<Task>, channel: Handle<Channel>) -> Self {
         Self {
             task,
-            channel,
+            channel: Rc::new(channel),
+            next_file: Cell::new(1),
             identity: Arc::new(()),
             scratch: ScratchPool::new(),
         }
@@ -103,8 +109,8 @@ impl<'a> Client<'a> {
         &self.channel
     }
 
-    pub fn into_channel(self) -> Handle<Channel> {
-        self.channel
+    pub fn into_channel(self) -> Result<Handle<Channel>, Error> {
+        Rc::try_unwrap(self.channel).map_err(|_| Error::Busy)
     }
 
     pub fn open(&self, path: &str, deadline: u64) -> Result<File<'a>, Error> {
@@ -247,7 +253,15 @@ impl File<'_> {
         }
     }
 
-    pub fn channel(&self) -> &Handle<Channel> {
+    /// Returns the current shared EOF when this session already holds its status mapping.
+    pub fn cached_size(&self) -> Result<Option<usize>, Error> {
+        self.data
+            .borrow()
+            .as_ref()
+            .map_or(Ok(None), |data| data.size())
+    }
+
+    pub fn channel(&self) -> &FileConnection {
         &self.channel
     }
 
@@ -305,7 +319,7 @@ impl File<'_> {
         }
         let file = File {
             task,
-            channel,
+            channel: Rc::new(FileConnection::restricted(channel)),
             length: Arc::new(AtomicUsize::new(0)),
             revision: 0,
             data: RefCell::new(None),
@@ -327,8 +341,8 @@ impl File<'_> {
         Ok(file)
     }
 
-    pub fn into_channel(self) -> Handle<Channel> {
-        self.channel
+    pub fn into_channel(self) -> Result<Handle<Channel>, Error> {
+        self.channel.export(self.task)
     }
 
     pub fn fsync(&self, deadline: u64) -> Result<(), Error> {
@@ -354,6 +368,9 @@ impl File<'_> {
         if length <= window::MAX_TRANSFER {
             let cache = self.data();
             loop {
+                if !cache.can_grow()? && cache.size()?.is_some_and(|size| offset + length > size) {
+                    break;
+                }
                 if let Some(count) = cache.write(offset, input)? {
                     return Ok(count);
                 }
@@ -448,7 +465,7 @@ impl crate::ReadAt for File<'_> {
 }
 
 impl Directory<'_> {
-    pub fn channel(&self) -> &Handle<Channel> {
+    pub fn channel(&self) -> &FileConnection {
         self.file.channel()
     }
 
@@ -478,9 +495,8 @@ impl Directory<'_> {
 
 /// An open file identity and the state shared with its mapped views.
 pub struct MappingSource {
-    channel: Handle<Channel>,
-    state: runtime::memory::AtomicPageReader,
-    completion: runtime::memory::AtomicPageReader,
+    channel: Rc<FileConnection>,
+    data: Rc<window::DataCache>,
     pub granule: usize,
     pub device: u64,
     pub inode: u64,
@@ -489,28 +505,7 @@ pub struct MappingSource {
 impl MappingSource {
     /// Returns the byte length and truncation generation of the file.
     pub fn state(&self) -> Result<(usize, u64), Error> {
-        loop {
-            let first = self.state.load_u64(0).ok_or(Error::InvalidData)?;
-            if first & 1 != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            let mut length = self.state.load_u64(1).ok_or(Error::InvalidData)?;
-            let epoch = self.state.load_u64(3).ok_or(Error::InvalidData)?;
-            let limit = self.state.load_u64(4).ok_or(Error::InvalidData)?;
-            let completed = self.completion.load_u64(0).ok_or(Error::InvalidData)?;
-            if completed >> 32 == epoch {
-                length = length.max((completed as u32 as u64).min(limit));
-            }
-            let generation = self.state.load_u64(2).ok_or(Error::InvalidData)?;
-            if self.state.load_u64(0) == Some(first) {
-                return Ok((
-                    usize::try_from(length).map_err(|_| Error::FileTooLarge)?,
-                    generation,
-                ));
-            }
-            core::hint::spin_loop();
-        }
+        self.data.mapping_state()
     }
 
     pub fn start_map(
@@ -528,12 +523,41 @@ impl MappingSource {
         ))
     }
 
-    pub fn map(&self, offset: usize, writable: bool) -> Result<Handle<FrameAllocation>, Error> {
+    pub fn map(&self, offset: usize, writable: bool) -> Result<crate::FrameSlice, Error> {
+        if self.granule == 0 {
+            let mut slice = self.map_block(offset, writable)?;
+            slice.first += ((offset - slice.base) / PAGE_SIZE) as u64;
+            slice.base = offset;
+            slice.pages = 1;
+            return Ok(slice);
+        }
         let deadline = runtime::thread::now_ns()?
             .checked_add(10_000_000_000)
             .ok_or(Error::Unavailable)?;
         self.start_map(offset, writable)?
             .wait(WaitMode::Until(deadline))
+    }
+
+    /// Returns a retained authorized block slice for ordinary file mmap.
+    pub fn map_block(&self, offset: usize, writable: bool) -> Result<crate::FrameSlice, Error> {
+        if offset >= self.state()?.0 {
+            return Err(Error::InvalidRequest);
+        }
+        if let Some(slice) = self.data.mapped_slice(offset, writable)? {
+            return Ok(slice);
+        }
+        let deadline = runtime::thread::now_ns()?
+            .checked_add(10_000_000_000)
+            .ok_or(Error::Unavailable)?;
+        let mut request = self.data.mapping_request(offset, writable)?;
+        self.data.receive_mapping(
+            call_with_reply(&self.channel, &mut request, deadline)?,
+            offset,
+            writable,
+        )?;
+        self.data
+            .mapped_slice(offset, writable)?
+            .ok_or(Error::InvalidData)
     }
 
     pub fn sync(&self) -> Result<(), Error> {

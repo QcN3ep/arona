@@ -338,7 +338,16 @@ impl Pending {
 fn restore<'a>(process: &mut Process<'a>, index: usize, context: &mut Context) -> Outcome<'a> {
     let frame_address = frame::stack_pointer(process.machine, &context.state);
     match frame::restore(&process.address_space, process.machine, frame_address) {
-        Ok(restored) => {
+        Ok(mut restored) => {
+            if context.trap.info.active_groups & runtime::register::FLOAT_ACTIVE == 0
+                && restored.state.floating.as_ref().is_some_and(|floating| {
+                    floating.control == 0
+                        && floating.conditions == [0; 8]
+                        && floating.registers.iter().all(|register| *register == 0)
+                })
+            {
+                restored.state.floating = None;
+            }
             let mut signals = process.threads[index].signals.borrow_mut();
             signals.restart = signals
                 .restart_frames

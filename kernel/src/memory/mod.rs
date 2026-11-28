@@ -15,7 +15,7 @@ mod stack;
 
 use core::alloc::Layout;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
 use crate::hardware::mmu::MmuError;
@@ -39,8 +39,6 @@ pub(crate) use mmio::UserDeviceMapping;
 pub use region::{MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionState, PhysRange, VirtRange};
 pub use stack::KernelStack;
 
-pub const MAX_USER_MAPPING_RECORDS: usize = 65536;
-
 pub use abi::memory::HUGE_PAGE_SIZE;
 
 pub const HUGE_PAGE_FRAMES: u64 = (HUGE_PAGE_SIZE / crate::hardware::mmu::PAGE_SIZE) as u64;
@@ -51,7 +49,6 @@ static MEMORY_MANAGER: MemoryManager = MemoryManager {
     allocator: Once::new(),
     kernel_space: Once::new(),
     active_root: AtomicU64::new(NO_ACTIVE_ROOT),
-    mapping_records: AtomicUsize::new(0),
     direct_map: DirectMap::new(),
     heap_allocator: HeapAllocator::new(),
 };
@@ -87,12 +84,9 @@ pub struct MemoryManager {
     allocator: Once<Mutex<FrameAllocator>>,
     kernel_space: Once<AddressSpace>,
     active_root: AtomicU64,
-    mapping_records: AtomicUsize,
     direct_map: DirectMap,
     heap_allocator: HeapAllocator,
 }
-
-struct MappingQuota(usize);
 
 impl MemoryManager {
     fn allocator(&self) -> &Mutex<FrameAllocator> {
@@ -138,21 +132,6 @@ impl MemoryManager {
 
     pub(super) fn set_active_root(&self, root: Frame) {
         self.active_root.store(root.address(), Ordering::Release);
-    }
-
-    fn reserve_mapping_records(&self, count: usize) -> Result<MappingQuota, MemoryError> {
-        self.mapping_records
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current
-                    .checked_add(count)
-                    .filter(|total| *total <= MAX_USER_MAPPING_RECORDS)
-            })
-            .map_err(|_| MemoryError::NoMemory)?;
-        Ok(MappingQuota(count))
-    }
-
-    fn release_mapping_records(&self, count: usize) {
-        self.mapping_records.fetch_sub(count, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> MemoryStats {
@@ -275,7 +254,6 @@ impl MemoryManager {
             FrameAllocationReference { head, kind },
             frame,
             access,
-            direct_was_writable,
         ))
     }
 
@@ -419,11 +397,5 @@ pub fn initialize(regions: &[MemoryRegion]) -> Result<(), MemoryError> {
         Ok(())
     } else {
         Err(MemoryError::AlreadyInitialized)
-    }
-}
-
-impl Drop for MappingQuota {
-    fn drop(&mut self) {
-        manager().release_mapping_records(self.0);
     }
 }

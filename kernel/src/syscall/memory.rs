@@ -213,9 +213,8 @@ pub(super) fn frames(
     let write = method == memory::WRITE;
     let space = caller.user_address_space()?;
     let length = args[2] as usize;
-    caller.check_user_memory(args[1] as usize, length, !write)?;
-    let data = MemoryBuffer::allocation(allocation, args[0] as usize, args[2] as usize, write)?;
     space.with_user_memory(args[1] as usize, length, !write, |user| {
+        let data = MemoryBuffer::allocation(allocation, args[0] as usize, length, write)?;
         data.copy_user(user, write)
     })?;
     Ok([args[2], 0])

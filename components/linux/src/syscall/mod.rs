@@ -367,12 +367,13 @@ impl Context {
 
     pub(crate) fn resume_and_wait(
         &mut self,
+        receiver: &mut runtime::trap::Receiver,
         mode: runtime::ipc::WaitMode,
     ) -> Result<Trap, runtime::Error> {
         if let Some(value) = self.syscall_reply() {
-            self.trap.reply_and_wait(value, mode)
+            receiver.reply_and_wait(&mut self.trap, value, mode)
         } else {
-            self.trap.resume_and_wait(&self.state, mode)
+            receiver.resume_and_wait(&mut self.trap, &self.state, mode)
         }
     }
 

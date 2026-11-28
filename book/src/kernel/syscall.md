@@ -86,6 +86,13 @@ TrapPort `REPLY` takes a delivered syscall token and a scalar return value, with
 `REPLY_WAIT` also takes a `TrapFrame` output address and deadline, with `READ | SET_STATE` rights.
 It returns `[TrapFrame::SIZE, 1]` on success; on failure, the second result word is zero before the reply commits and one afterwards.
 A receive timeout or failed output copy after commitment leaves the previous syscall resumed.
+`RESUME_WAIT` accepts either one General record or a complete `register::WriteRequest` array, including FLOAT, and applies the groups atomically before receiving.
+Both combined methods can hand the CPU directly to the resumed thread when its fair scheduling position precedes the other ready threads.
+Finite wait deadlines enter the deadline queue only when the scheduler commits an actual block.
+`BUFFER` (22, `READ`) binds one exact-size writable `TrapFrame` range to a port owned by the calling Task and native thread.
+An output address of zero in RECEIVE or either combined method uses this retained backing without another page-table walk.
+Unmapping or replacing the original virtual range does not revoke the backing; zero address and length explicitly unbind it, and closing the port also releases it.
+A different native thread cannot use or remove the binding. Binding again requires explicit unbinding first.
 See [Trap Forwarding and Resumption](trap.md#trap-forwarding-and-resumption) for direct waiter delivery and register preservation.
 
 The Linux compatibility service's `IoVectors` keeps single-buffer descriptors inline and uses a 4 KiB stack buffer for small vector imports and synchronous gathered I/O.
@@ -100,7 +107,7 @@ These Task methods use the normal register convention:
 |---|---|---|---|---|
 | `MAP_BATCH` | 41 | `MAP_MEMORY` | Records address, record count | Completed count, zero |
 | `PROTECT_BATCH` | 42 | `MAP_MEMORY` | Records address, record count | Completed count, zero |
-| `SPAWN_THREAD` | 43 | `CREATE_THREAD` | Request address | Thread handle, thread identity |
+| `SPAWN_THREAD` | 43 | `CREATE_THREAD` | Request address, initialization records address and count | Thread handle, thread identity |
 
 A batch accepts zero through 64 entries (`abi::memory::MAX_BATCH`).
 An empty batch requires a zero records address.
@@ -120,6 +127,16 @@ Weight must be in `1..=u32::MAX`.
 Register groups use the same `abi::register::WriteRequest` encoding and validation as `SET_REGISTERS`; zero groups require a zero address.
 The kernel validates the entry, initializes the registers and weight, and starts the thread before returning its handle and identity.
 Failure publishes no handle and leaves no runnable or registered thread.
+Up to two `SpawnWord` records can initialize little-endian u32 words before execution.
+Each 32-byte record contains a foreign Task handle, address, u32 value, and a zero-or-one required flag, all encoded as little-endian u64 words.
+Each Task handle requires `WRITE_MEMORY`; writes to the calling Task are denied.
+An optional inaccessible address is skipped, while invalid capabilities and all required failures abort creation.
+The kernel retains the resolved backing and original bytes, restoring initialization writes when spawning fails.
+
+Thread `TERMINATE` accepts an optional `Snapshot` output address.
+The completion form additionally requires `READ | WAIT`, rejects the calling thread, and validates output before requesting termination.
+It waits for resource reclamation and final CPU accounting, then writes the final snapshot and returns its size.
+Zero output retains request-only behavior; a successful termination request alone does not report completed exit.
 The Linux clone path writes requested TID outputs before spawning and restores them if spawning fails.
 
 Linux `mmap` accepts `MAP_NORESERVE` (`0x4000`).

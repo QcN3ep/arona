@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 use core::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
@@ -56,10 +57,51 @@ struct AddressSpaceState {
 
 /// A validated user range borrowed while its address-space lock is held.
 pub(crate) struct UserMemory<'a> {
-    space: &'a AddressSpace,
-    state: &'a AddressSpaceState,
+    _state: &'a AddressSpaceState,
+    pages: UserPages,
     range: VirtRange,
     write: bool,
+}
+
+#[derive(Clone, Copy)]
+struct UserPage {
+    frame: Frame,
+    mapped: usize,
+}
+
+struct UserPages {
+    inline: ArrayVec<UserPage, 16>,
+    heap: Vec<UserPage>,
+}
+
+impl UserPages {
+    fn new(count: usize) -> Result<Self, MemoryError> {
+        let mut heap = Vec::new();
+        if count > 16 {
+            heap.try_reserve_exact(count)
+                .map_err(|_| MemoryError::NoMemory)?;
+        }
+        Ok(Self {
+            inline: ArrayVec::new(),
+            heap,
+        })
+    }
+
+    fn push(&mut self, page: UserPage) {
+        if self.heap.capacity() == 0 {
+            self.inline.push(page);
+        } else {
+            self.heap.push(page);
+        }
+    }
+
+    fn as_slice(&self) -> &[UserPage] {
+        if self.heap.capacity() == 0 {
+            &self.inline
+        } else {
+            &self.heap
+        }
+    }
 }
 
 impl AddressSpace {
@@ -521,8 +563,8 @@ impl AddressSpace {
         )
     }
 
-    /// Installs one mapping record per leaf of `leaf_level`, so base-page and large
-    /// leaf mappings share preparation, reference accounting, rollback, and teardown.
+    /// A record covers physically contiguous leaves in one leaf-table page.
+    /// Every frame retains its own mapping access reference and rollback bit.
     fn map_leaves_locked(
         &self,
         state: &mut AddressSpaceState,
@@ -532,12 +574,10 @@ impl AddressSpace {
         options: MappingOptions,
         leaf: LeafLayout,
     ) -> Result<(), MemoryError> {
-        let leaf_level = leaf.level;
-        let leaf_size = leaf_size(leaf_level);
-        let frames_per_leaf = leaf_size / PAGE_SIZE;
+        let size = leaf_size(leaf.level);
         let length = range.end - range.start;
         if length == 0
-            || !length.is_multiple_of(leaf_size)
+            || !length.is_multiple_of(size)
             || frames.end - frames.start != (length / PAGE_SIZE) as u64
         {
             return Err(MemoryError::InvalidRequest);
@@ -545,108 +585,128 @@ impl AddressSpace {
         if state.mappings.overlaps(range) {
             return Err(MemoryError::AlreadyMapped);
         }
-        let user = self.table.is_user();
-        let records = length / leaf_size;
-        let mut quota = manager().reserve_mapping_records(if user { records } else { 0 })?;
         let generation = state.next_generation()?;
+        let user = self.table.is_user();
         let attributes = PageAttributes {
             permissions: options.permissions,
             memory_type: MemoryType::Normal,
             user_accessible: user,
             global: !user && options.permissions != PagePermissions::NoAccess,
         };
-        let access_kind = FrameAccess::from(options.permissions);
-        // Walk the allocation once. Rebuilding `frames()` and calling `nth` for
-        // every leaf made base-page mappings quadratic in the page count because
-        // each step locks the frame allocator.
         let start = usize::try_from(frames.start).map_err(|_| MemoryError::InvalidRequest)?;
-        let mut source = reference.frames().skip(start);
+        let mut source = reference
+            .frames()
+            .skip(start)
+            .take(length / PAGE_SIZE)
+            .peekable();
         let mut branched = false;
-        let result = (|| {
-            self.table.edit(|table| {
-                let index_bits = hardware::mmu().layout().index_bits;
-                let block_shift = PAGE_SIZE.trailing_zeros() + index_bits * (leaf_level as u32 + 1);
-                let mut cached_block: Option<(usize, [Option<Frame>; 4])> = None;
-                for address in (range.start..range.end).step_by(leaf_size) {
-                    let frame = if address == range.start {
-                        source.next()
-                    } else {
-                        source.nth(frames_per_leaf - 1)
+        let result = self.table.edit(|table| {
+            let table_size = PAGE_SIZE << hardware::mmu().layout().index_bits;
+            let mut cached: Option<(usize, [Option<Frame>; 4])> = None;
+            let mut address = range.start;
+            while address < range.end {
+                let frame = source.next().ok_or(MemoryError::InvalidFrame)?;
+                let mut end = address + size;
+                if leaf.level == 0 {
+                    while end < range.end
+                        && end % table_size != 0
+                        && source.peek().is_some_and(|next| {
+                            frame.address().checked_add((end - address) as u64)
+                                == Some(next.address())
+                        })
+                    {
+                        source.next();
+                        end += PAGE_SIZE;
                     }
-                    .ok_or(MemoryError::InvalidFrame)?;
-                    let record = MappingRecord {
-                        range: VirtRange {
-                            start: address,
-                            end: address + leaf_size,
-                        },
-                        maximum: options.maximum,
-                        generation,
-                        kind: MappingKind::Preparing,
-                        journal: MappingJournal {
-                            mapping: Some(PageMapping {
-                                physical_address: frame.address(),
-                                attributes,
-                            }),
-                            ..MappingJournal::default()
-                        },
-                    };
-                    state.mappings.insert_with(record, |record| {
-                        let block = address >> block_shift;
-                        record.journal.tables =
-                            match cached_block.filter(|(prev, _)| *prev == block) {
-                                Some((_, tables)) => {
-                                    table.verify_empty_leaf(
-                                        address,
-                                        leaf_level,
-                                        tables[leaf_level].unwrap(),
-                                    )?;
-                                    tables
-                                }
-                                None => {
-                                    let (walk, created_branch) =
-                                        table.prepare_leaf(address, leaf_level)?;
-                                    branched |= created_branch;
-                                    cached_block = Some((block, walk.tables));
-                                    walk.tables
-                                }
-                            };
-                        for index in 0..frames_per_leaf {
-                            let frame = record.frame_at(address + index * PAGE_SIZE);
-                            let access = reference
-                                .reference(ReferenceKind::Mapping)?
-                                .access(frame, access_kind)?;
-                            record.journal.direct_was_writable = access.direct_was_writable;
-                            core::mem::forget(access);
-                            record.journal.reserved += 1;
-                        }
-                        record.journal.referenced = true;
-                        PageTableState::write_leaf_at(
-                            address,
-                            leaf_level,
-                            record.journal.tables[leaf_level].ok_or(MemoryError::InvalidRequest)?,
-                            record.journal.mapping,
-                        )?;
-                        record.journal.written = true;
-                        Ok(())
-                    })?;
+                } else {
+                    source
+                        .nth(size / PAGE_SIZE - 2)
+                        .ok_or(MemoryError::InvalidFrame)?;
                 }
-                Ok::<_, MemoryError>(())
-            })?;
+                let record = MappingRecord {
+                    range: VirtRange {
+                        start: address,
+                        end,
+                    },
+                    maximum: options.maximum,
+                    generation,
+                    kind: MappingKind::Preparing,
+                    journal: MappingJournal {
+                        mapping: Some(PageMapping {
+                            physical_address: frame.address(),
+                            attributes,
+                        }),
+                        ..MappingJournal::default()
+                    },
+                };
+                state.mappings.insert_with(record, |record| {
+                    let block = address / (size << hardware::mmu().layout().index_bits);
+                    record.journal.tables =
+                        if let Some((_, tables)) = cached.filter(|(old, _)| *old == block) {
+                            table.verify_empty_leaf(
+                                address,
+                                leaf.level,
+                                tables[leaf.level].unwrap(),
+                            )?;
+                            tables
+                        } else {
+                            let (walk, created) = table.prepare_leaf(address, leaf.level)?;
+                            branched |= created;
+                            cached = Some((block, walk.tables));
+                            walk.tables
+                        };
+                    for page in (address + size..end).step_by(size) {
+                        table.verify_empty_leaf(
+                            page,
+                            leaf.level,
+                            record.journal.tables[leaf.level].unwrap(),
+                        )?;
+                    }
+                    let mut allocator = manager().allocator().lock();
+                    for page in pages(record.range) {
+                        let frame = record.frame_at(page);
+                        allocator.reference(reference.head, ReferenceKind::Mapping)?;
+                        let previous = match manager().reserve_access(
+                            &mut allocator,
+                            reference.head,
+                            frame,
+                            ReferenceKind::Mapping,
+                            options.permissions.into(),
+                        ) {
+                            Ok(previous) => previous,
+                            Err(error) => {
+                                allocator.release_reference(reference.head, ReferenceKind::Mapping);
+                                return Err(error);
+                            }
+                        };
+                        // The journal now owns this frame's reference and access until commit or rollback.
+                        record
+                            .journal
+                            .set_previous_writable(record.journal.reserved as usize, previous);
+                        record.journal.reserved += 1;
+                        if options.permissions.executable() {
+                            hardware::mmu().synchronize_frame(frame)?;
+                        }
+                    }
+                    drop(allocator);
+                    record.journal.written = true;
+                    write_record_leaves(record, record.journal.mapping)
+                })?;
+                address = end;
+            }
             Ok::<_, MemoryError>(())
-        })();
+        });
         if result.is_err() {
             self.table
-                .edit(|table| state.rollback_map(table, &self.table, range, leaf_level))?;
+                .edit(|table| state.rollback_map(table, &self.table, range, leaf.level))?;
             return result;
         }
-        self.table.invalidate_range(range, leaf_level, branched);
+        self.table.invalidate_range(range, leaf.level, branched);
         state.mappings.update_range(range, |record| {
             record.kind = leaf.kind;
             record.journal = MappingJournal::default();
             Ok(())
-        })?;
-        quota.0 = 0;
-        Ok(())
+        })
     }
 
     pub fn reserve(&self, length: usize, alignment: usize) -> Result<VirtRange, MemoryError> {
@@ -676,9 +736,7 @@ impl AddressSpace {
         if state.mappings.overlaps(range) {
             return Err(MemoryError::AlreadyMapped);
         }
-        let mut quota = manager().reserve_mapping_records(usize::from(self.table.is_user()))?;
         state.reserve(range)?;
-        quota.0 = 0;
         Ok(())
     }
 
@@ -693,9 +751,6 @@ impl AddressSpace {
             return Err(MemoryError::InUse);
         }
         state.mappings.remove(range.start);
-        if self.table.is_user() {
-            manager().release_mapping_records(1);
-        }
         Ok(())
     }
 
@@ -713,16 +768,20 @@ impl AddressSpace {
         let mut cursor = range.start;
         while cursor < range.end {
             let record = state.mappings.get(cursor).ok_or(MemoryError::NotMapped)?;
-            if record.range.start < range.start || record.range.end > range.end {
+            if record.kind == MappingKind::Huge
+                && (record.range.start < range.start || record.range.end > range.end)
+            {
                 return Err(MemoryError::InUse);
             }
             cursor = record.range.end;
         }
+        let split = state.mappings.split_boundaries(range)?;
         let staged = self
             .table
             .edit(|table| state.stage(table, range, None, owner));
         if let Err(error) = staged {
             state.clear_journals(range);
+            state.mappings.undo_splits(split);
             return Err(error);
         }
         let mut detached = false;
@@ -730,12 +789,13 @@ impl AddressSpace {
         let result = self.table.edit(|table| {
             let mut cursor = range.start;
             while cursor < range.end {
-                let mut record = state.record(cursor);
+                let record = state.record(cursor);
                 let end = record.range.end;
                 huge |= record.kind == MappingKind::Huge;
-                write_record_leaf(cursor, &record, None)?;
-                record.journal.written = true;
-                state.mappings.set(record);
+                state.update_record(cursor, |record| {
+                    record.journal.written = true;
+                    write_record_leaves(record, None)
+                })?;
                 cursor = end;
             }
             let index_bits = hardware::mmu().layout().index_bits;
@@ -764,6 +824,7 @@ impl AddressSpace {
         if let Err(error) = result {
             state.restore_entries(&self.table, range);
             state.clear_journals(range);
+            state.mappings.undo_splits(split);
             return Err(error);
         }
         self.table
@@ -773,28 +834,28 @@ impl AddressSpace {
             while cursor < range.end {
                 let record = state.record(cursor);
                 table.release_tables(&record.journal.tables, record.journal.detached);
-                for address in (record.range.start..record.range.end).step_by(PAGE_SIZE) {
-                    manager()
-                        .release_mapping(
-                            record.frame_at(address),
-                            record.journal.permissions().into(),
-                        )
+                let mut allocator = manager().allocator().lock();
+                for address in pages(record.range) {
+                    let frame = record.frame_at(address);
+                    let head = allocator
+                        .allocation_of(frame)
                         .expect("lost mapping allocation");
+                    allocator.release_access(
+                        frame,
+                        ReferenceKind::Mapping,
+                        record.journal.permissions().into(),
+                    );
+                    allocator.release_reference(head, ReferenceKind::Mapping);
                 }
                 cursor = record.range.end;
             }
         });
-        let mut records = 0;
         let mut cursor = range.start;
         while cursor < range.end {
             let record = state.record(cursor);
             let end = record.range.end;
             state.mappings.remove(record.range.start);
-            records += 1;
             cursor = end;
-        }
-        if self.table.is_user() {
-            manager().release_mapping_records(records);
         }
         Ok(())
     }
@@ -815,38 +876,47 @@ impl AddressSpace {
         let mut cursor = range.start;
         while cursor < range.end {
             let record = state.mappings.get(cursor).ok_or(MemoryError::NotMapped)?;
-            if record.range.start != cursor || record.range.end > range.end {
+            if record.kind == MappingKind::Huge
+                && (record.range.start != cursor || record.range.end > range.end)
+            {
                 return Err(MemoryError::InvalidRequest);
             }
             huge |= record.kind == MappingKind::Huge;
             cursor = record.range.end;
         }
         let generation = state.next_generation()?;
+        let split = state.mappings.split_boundaries(range)?;
         let staged = self
             .table
             .edit(|table| state.stage(table, range, Some(permissions), None));
         if let Err(error) = staged {
             state.clear_journals(range);
+            state.mappings.undo_splits(split);
             return Err(error);
         }
         if let Err(error) = state.withdraw_entries(&self.table, range, huge) {
             state.restore_entries(&self.table, range);
             state.clear_journals(range);
+            state.mappings.undo_splits(split);
             return Err(error);
         }
         let mut allocator = manager().allocator().lock();
         // Multiple aliases of the same page frame must revoke the old access counts together so that their permissions can be switched together.
-        for address in pages(range) {
-            let record = state.record(address);
-            allocator.release_access(
-                record.frame_at(address),
-                ReferenceKind::Mapping,
-                record.journal.permissions().into(),
-            );
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let record = state.record(cursor);
+            for address in pages(record.range) {
+                allocator.release_access(
+                    record.frame_at(address),
+                    ReferenceKind::Mapping,
+                    record.journal.permissions().into(),
+                );
+            }
+            cursor = record.range.end;
         }
         let result = (|| {
-            for address in pages(range) {
-                state.update_record(address, |record| {
+            state.mappings.update_range(range, |record| {
+                for address in pages(record.range) {
                     let frame = record.frame_at(address);
                     let head = allocator.allocation_of(frame)?;
                     manager().reserve_access(
@@ -857,9 +927,9 @@ impl AddressSpace {
                         permissions.into(),
                     )?;
                     record.journal.reserved += 1;
-                    Ok::<_, MemoryError>(())
-                })?;
-            }
+                }
+                Ok(())
+            })?;
             let mut cursor = range.start;
             while cursor < range.end {
                 let record = state.record(cursor);
@@ -872,7 +942,7 @@ impl AddressSpace {
                 mapping.attributes.permissions = permissions;
                 mapping.attributes.global =
                     !self.table.is_user() && permissions != PagePermissions::NoAccess;
-                write_record_leaf(cursor, &record, Some(mapping))?;
+                write_record_leaves(&record, Some(mapping))?;
                 cursor = record.range.end;
             }
             Ok(())
@@ -885,15 +955,15 @@ impl AddressSpace {
             state.restore_entries(&self.table, range);
         } else {
             self.table.invalidate_range(range, usize::from(huge), false);
-            let mut cursor = range.start;
-            while cursor < range.end {
-                cursor = state.update_record(cursor, |record| {
-                    record.generation = generation;
-                    record.range.end
-                });
-            }
+            state.mappings.update_range(range, |record| {
+                record.generation = generation;
+                Ok(())
+            })?;
         }
         state.clear_journals(range);
+        if result.is_err() {
+            state.mappings.undo_splits(split);
+        }
         result
     }
 
@@ -964,11 +1034,22 @@ impl AddressSpace {
         }
         super::paging::validate_address(address, false)?;
         let state = self.state.lock();
-        let Some((mut info, mapped)) = state.mappings.query(address, next) else {
+        let Some((mut info, kind)) = state.mappings.query(address, next) else {
             return Ok(None);
         };
-        if mapped {
-            info.mapping = self.table.query(address.max(info.range.start))?;
+        if kind.mapped() {
+            let page = address.max(info.range.start);
+            info.mapping = self.table.query(page)?;
+            if matches!(
+                kind,
+                MappingKind::Mapped | MappingKind::Huge | MappingKind::Owned
+            ) {
+                let size = leaf_size(info.leaf_level);
+                info.range = VirtRange {
+                    start: page & !(size - 1),
+                    end: (page & !(size - 1)) + size,
+                };
+            }
         }
         Ok(Some(info))
     }
@@ -998,7 +1079,6 @@ impl AddressSpace {
         let state = self.state.lock();
         let memory =
             UserMemory::new(self, &state, address, length, write).map_err(UserMemoryError)?;
-        memory.validate().map_err(UserMemoryError)?;
         operation(&memory).map_err(UserMemoryError)
     }
 
@@ -1014,9 +1094,7 @@ impl AddressSpace {
         let copy = |source_state: &AddressSpaceState, output_state: &AddressSpaceState| {
             let source = UserMemory::new(self, source_state, address, length, false)?;
             let destination = UserMemory::new(output, output_state, output_address, length, true)?;
-            let source_physical = source.validate()?;
-            let destination_physical = destination.validate()?;
-            source.copy_to(&destination, source_physical.overlaps(destination_physical))
+            source.copy_to(&destination)
         };
         // The same space needs one guard; distinct spaces always use address order.
         let result = if core::ptr::eq(self, output) {
@@ -1061,18 +1139,15 @@ impl AddressSpace {
             .edit(|table| {
                 let mut cached: Option<MappingRecord> = None;
                 for page in (address & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE) {
-                    let record = match cached.filter(|record| page < record.range.end) {
-                        Some(record) => record,
-                        None => {
-                            let record = state.mappings.get(page).ok_or(MemoryError::NotMapped)?;
-                            if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
-                                return Err(MemoryError::InvalidRequest);
-                            }
-                            cached = Some(record);
-                            record
+                    if cached.is_none_or(|record| page >= record.range.end) {
+                        let record = state.mappings.get(page).ok_or(MemoryError::NotMapped)?;
+                        if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
+                            return Err(MemoryError::InvalidRequest);
                         }
-                    };
-                    let mapping = match table.walk(page)?.entry {
+                        cached = Some(record);
+                    }
+                    let walk = table.walk(page)?;
+                    let mapping = match walk.entry {
                         PageTableEntry::Empty => return Err(MemoryError::NotMapped),
                         PageTableEntry::Mapping(mapping) => mapping,
                         PageTableEntry::Table(_) => return Err(MmuError::InvalidTable.into()),
@@ -1089,9 +1164,10 @@ impl AddressSpace {
                     {
                         return Err(MemoryError::AccessConflict);
                     }
-                    let frame =
-                        Frame::new(mapping.physical_address + (page - record.range.start) as u64)
-                            .ok_or(MemoryError::InvalidFrame)?;
+                    let leaf_size =
+                        PAGE_SIZE << (hardware::mmu().layout().index_bits * walk.level as u32);
+                    let frame = Frame::new(mapping.physical_address + (page % leaf_size) as u64)
+                        .ok_or(MemoryError::InvalidFrame)?;
                     buffer.push(manager().pin_temporary(frame, access)?);
                 }
                 Ok(())
@@ -1138,8 +1214,6 @@ impl AddressSpace {
             .gap(self.bounds, length, PAGE_SIZE)
             .ok_or(MemoryError::NoMemory)?;
         let generation = state.next_generation()?;
-        let user = self.table.is_user();
-        let mut quota = manager().reserve_mapping_records(usize::from(user))?;
         state.mappings.insert(MappingRecord {
             range,
             maximum: MappingRights::READ | MappingRights::WRITE,
@@ -1149,7 +1223,6 @@ impl AddressSpace {
             },
             journal: MappingJournal::default(),
         })?;
-        quota.0 = 0;
         self.table.edit(|table| {
             let mut attempted_end = range.start;
             let mut branched = false;
@@ -1184,7 +1257,6 @@ impl AddressSpace {
                     hardware::cpu().halt();
                 }
                 state.mappings.remove(range.start);
-                manager().release_mapping_records(usize::from(user));
             }
             result
         })?;
@@ -1210,7 +1282,6 @@ impl AddressSpace {
         self.table
             .edit(|table| clear_device_pages(table, &self.table, record.range))?;
         state.mappings.remove(record.range.start);
-        manager().release_mapping_records(usize::from(self.table.is_user()));
         Ok(())
     }
 
@@ -1295,12 +1366,12 @@ impl<'a> UserMemory<'a> {
         length: usize,
         write: bool,
     ) -> Result<Self, MemoryError> {
+        let end = address
+            .checked_add(length)
+            .ok_or(MemoryError::InvalidRequest)?;
         let range = if length == 0 {
             VirtRange { start: 0, end: 0 }
         } else {
-            let end = address
-                .checked_add(length)
-                .ok_or(MemoryError::InvalidRequest)?;
             if !space.table.is_user() || address < space.bounds.start || end > space.bounds.end {
                 return Err(MemoryError::InvalidRequest);
             }
@@ -1309,61 +1380,57 @@ impl<'a> UserMemory<'a> {
                 end,
             }
         };
+        let first = range.start & !(PAGE_SIZE - 1);
+        let mut pages = UserPages::new((range.end - first).div_ceil(PAGE_SIZE))?;
+        space.table.edit(|table| {
+            let mut cached: Option<MappingRecord> = None;
+            for page in (first..range.end).step_by(PAGE_SIZE) {
+                let record = match cached.filter(|record| page < record.range.end) {
+                    Some(record) => record,
+                    None => state.mappings.get(page).ok_or(MemoryError::NotMapped)?,
+                };
+                if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
+                    return Err(MemoryError::InvalidRequest);
+                }
+                cached = Some(record);
+                let walk = table.walk(page)?;
+                let PageTableEntry::Mapping(mapping) = walk.entry else {
+                    return Err(MemoryError::NotMapped);
+                };
+                let permissions = mapping.attributes.permissions;
+                if !mapping.attributes.user_accessible
+                    || mapping.attributes.memory_type != MemoryType::Normal
+                    || write && !permissions.writable()
+                    || !write
+                        && matches!(
+                            permissions,
+                            PagePermissions::NoAccess | PagePermissions::ExecuteOnly
+                        )
+                {
+                    return Err(MemoryError::AccessConflict);
+                }
+                let leaf_size =
+                    PAGE_SIZE << (hardware::mmu().layout().index_bits * walk.level as u32);
+                let frame = Frame::new(mapping.physical_address + (page % leaf_size) as u64)
+                    .ok_or(MemoryError::InvalidFrame)?;
+                let mapped = manager()
+                    .direct_map
+                    .active_address(frame)
+                    .ok_or(MemoryError::NotInitialized)?;
+                pages.push(UserPage { frame, mapped });
+            }
+            Ok::<_, MemoryError>(())
+        })?;
         Ok(Self {
-            space,
-            state,
+            _state: state,
+            pages,
             range,
             write,
         })
     }
 
-    fn validate(&self) -> Result<PhysRange, MemoryError> {
-        let mut physical = PhysRange {
-            start: u64::MAX,
-            end: 0,
-        };
-        for page in (self.range.start & !(PAGE_SIZE - 1)..self.range.end).step_by(PAGE_SIZE) {
-            let (frame, _) = self.page(page)?;
-            physical.start = physical.start.min(frame.address());
-            physical.end = physical.end.max(frame.address() + PAGE_SIZE as u64);
-        }
-        Ok(physical)
-    }
-
-    fn page(&self, address: usize) -> Result<(Frame, usize), MemoryError> {
-        let page = address & !(PAGE_SIZE - 1);
-        let record = self
-            .state
-            .mappings
-            .get(page)
-            .ok_or(MemoryError::NotMapped)?;
-        if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
-            return Err(MemoryError::InvalidRequest);
-        }
-        let mapping = self
-            .space
-            .table
-            .query(page)?
-            .ok_or(MemoryError::NotMapped)?;
-        let permissions = mapping.attributes.permissions;
-        if !mapping.attributes.user_accessible
-            || mapping.attributes.memory_type != MemoryType::Normal
-            || self.write && !permissions.writable()
-            || !self.write
-                && matches!(
-                    permissions,
-                    PagePermissions::NoAccess | PagePermissions::ExecuteOnly
-                )
-        {
-            return Err(MemoryError::AccessConflict);
-        }
-        let frame = Frame::new(mapping.physical_address + (page - record.range.start) as u64)
-            .ok_or(MemoryError::InvalidFrame)?;
-        let mapped = manager()
-            .direct_map
-            .active_address(frame)
-            .ok_or(MemoryError::NotInitialized)?;
-        Ok((frame, mapped))
+    fn page(&self, address: usize) -> UserPage {
+        self.pages.as_slice()[(address - (self.range.start & !(PAGE_SIZE - 1))) / PAGE_SIZE]
     }
 
     fn check(&self, offset: usize, length: usize) -> Result<(), MemoryError> {
@@ -1381,11 +1448,15 @@ impl<'a> UserMemory<'a> {
         let mut done = 0;
         while done < bytes.len() {
             let position = self.range.start + offset + done;
-            let (_, mapped) = self.page(position)?;
+            let page = self.page(position);
             let inside = position % PAGE_SIZE;
             let count = (bytes.len() - done).min(PAGE_SIZE - inside);
-            // SAFETY: The address-space lock retains the validated normal-memory mapping and its readable frame reference; the kernel output is disjoint.
-            hardware::mmu().read_mapped_bytes(mapped, inside, &mut bytes[done..done + count])?;
+            // SAFETY: The address-space guard retains the validated readable normal-memory frames; the kernel output is disjoint.
+            hardware::mmu().read_mapped_bytes(
+                page.mapped,
+                inside,
+                &mut bytes[done..done + count],
+            )?;
             done += count;
         }
         Ok(())
@@ -1399,20 +1470,32 @@ impl<'a> UserMemory<'a> {
         let mut done = 0;
         while done < bytes.len() {
             let position = self.range.start + offset + done;
-            let (frame, mapped) = self.page(position)?;
+            let page = self.page(position);
             let inside = position % PAGE_SIZE;
             let count = (bytes.len() - done).min(PAGE_SIZE - inside);
-            // SAFETY: The lock retains the validated writable mapping, keeping the direct-map page writable; the kernel input is disjoint.
-            hardware::mmu().write_mapped_bytes(mapped, inside, &bytes[done..done + count])?;
-            Self::synchronize(frame)?;
+            // SAFETY: The address-space guard retains writable normal-memory references; the kernel input is disjoint.
+            if let Err(error) =
+                hardware::mmu().write_mapped_bytes(page.mapped, inside, &bytes[done..done + count])
+            {
+                self.synchronize(offset, done + count)?;
+                return Err(error.into());
+            }
             done += count;
         }
-        Ok(())
+        self.synchronize(offset, bytes.len())
     }
 
-    fn synchronize(frame: Frame) -> Result<(), MemoryError> {
-        if manager().allocator().lock().has_executors(frame) {
-            hardware::mmu().synchronize_frame(frame)?;
+    fn synchronize(&self, offset: usize, length: usize) -> Result<(), MemoryError> {
+        if length == 0 {
+            return Ok(());
+        }
+        let start = (self.range.start % PAGE_SIZE + offset) / PAGE_SIZE;
+        let end = (self.range.start % PAGE_SIZE + offset + length).div_ceil(PAGE_SIZE);
+        let allocator = manager().allocator().lock();
+        for page in &self.pages.as_slice()[start..end] {
+            if allocator.has_executors(page.frame) {
+                hardware::mmu().synchronize_frame(page.frame)?;
+            }
         }
         Ok(())
     }
@@ -1426,52 +1509,60 @@ impl<'a> UserMemory<'a> {
         if !self.write || !self.range.start.is_multiple_of(4) {
             return Err(MemoryError::InvalidRequest);
         }
-        let (frame, mapped) = self.page(self.range.start)?;
-        // SAFETY: The lock retains writable normal memory, the word is aligned and lies within one page, and the architecture serializes memory accesses.
+        let page = self.page(self.range.start);
+        // SAFETY: The guard retains writable normal memory, the aligned word lies within one page, and the architecture serializes its accesses.
         let previous = hardware::mmu().compare_exchange_u32(
-            mapped,
+            page.mapped,
             self.range.start % PAGE_SIZE,
             expected,
             new,
         )?;
         if previous.is_some() {
-            Self::synchronize(frame)?;
+            self.synchronize(0, 4)?;
         }
         Ok(previous)
     }
 
-    fn overlaps(&self, output: &Self) -> Result<bool, MemoryError> {
-        for source in (self.range.start & !(PAGE_SIZE - 1)..self.range.end).step_by(PAGE_SIZE) {
-            let (frame, _) = self.page(source)?;
-            for destination in
-                (output.range.start & !(PAGE_SIZE - 1)..output.range.end).step_by(PAGE_SIZE)
-            {
-                if frame == output.page(destination)?.0 {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+    pub(super) fn overlaps_frames(
+        &self,
+        other: impl Iterator<Item = Frame>,
+    ) -> Result<bool, MemoryError> {
+        let mut inline = ArrayVec::<u64, 16>::new();
+        let mut heap = Vec::new();
+        let frames = if self.pages.as_slice().len() <= inline.capacity() {
+            inline.extend(
+                self.pages
+                    .as_slice()
+                    .iter()
+                    .map(|page| page.frame.address()),
+            );
+            inline.as_mut_slice()
+        } else {
+            heap.try_reserve_exact(self.pages.as_slice().len())
+                .map_err(|_| MemoryError::NoMemory)?;
+            heap.extend(
+                self.pages
+                    .as_slice()
+                    .iter()
+                    .map(|page| page.frame.address()),
+            );
+            heap.as_mut_slice()
+        };
+        frames.sort_unstable();
+        Ok(other
+            .into_iter()
+            .any(|frame| frames.binary_search(&frame.address()).is_ok()))
     }
 
-    pub(super) fn contains_frame(&self, frame: Frame) -> Result<bool, MemoryError> {
-        for page in (self.range.start & !(PAGE_SIZE - 1)..self.range.end).step_by(PAGE_SIZE) {
-            if self.page(page)?.0 == frame {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn copy_to(&self, output: &Self, may_overlap: bool) -> Result<(), MemoryError> {
+    fn copy_to(&self, output: &Self) -> Result<(), MemoryError> {
         let length = self.range.end - self.range.start;
         if length <= 256 {
             let mut scratch = [0; 256];
             self.read(0, &mut scratch[..length])?;
             return output.write(0, &scratch[..length]);
         }
-        if may_overlap && self.overlaps(output)? {
-            // Virtual ranges, including ranges in different tasks, can alias frames in any order.
+        if self.overlaps_frames(output.pages.as_slice().iter().map(|page| page.frame))? {
+            // Aliases can reorder frames across either task, so snapshot the complete source.
             let mut scratch = Vec::new();
             scratch
                 .try_reserve_exact(length)
@@ -1484,23 +1575,23 @@ impl<'a> UserMemory<'a> {
         while done < length {
             let source = self.range.start + done;
             let destination = output.range.start + done;
-            let (_, source_mapped) = self.page(source)?;
-            let (frame, destination_mapped) = output.page(destination)?;
             let count = (length - done)
                 .min(PAGE_SIZE - source % PAGE_SIZE)
                 .min(PAGE_SIZE - destination % PAGE_SIZE);
-            // SAFETY: Both locks retain the validated mappings and access permissions; distinct direct-map pages cannot alias physical frames.
-            hardware::mmu().copy_mapped_bytes(
-                source_mapped,
+            // SAFETY: Both guards retain the prevalidated permissions and frames; the physical frame sets are disjoint.
+            if let Err(error) = hardware::mmu().copy_mapped_bytes(
+                self.page(source).mapped,
                 source % PAGE_SIZE,
-                destination_mapped,
+                output.page(destination).mapped,
                 destination % PAGE_SIZE,
                 count,
-            )?;
-            Self::synchronize(frame)?;
+            ) {
+                output.synchronize(0, done + count)?;
+                return Err(error.into());
+            }
             done += count;
         }
-        Ok(())
+        output.synchronize(0, length)
     }
 }
 
@@ -1574,18 +1665,12 @@ impl AddressSpaceState {
     }
 
     fn clear_journals(&mut self, range: VirtRange) {
-        let mut cursor = range.start;
-        while cursor < range.end {
-            let Some(mut record) = self.mappings.get(cursor) else {
-                break;
-            };
-            if record.journal.mapping.is_none() {
-                break;
-            }
-            record.journal = MappingJournal::default();
-            self.mappings.set(record);
-            cursor = record.range.end;
-        }
+        self.mappings
+            .update_range(range, |record| {
+                record.journal = MappingJournal::default();
+                Ok(())
+            })
+            .expect("failed to clear extent journals");
     }
 
     fn withdraw_entries(
@@ -1597,10 +1682,11 @@ impl AddressSpaceState {
         table.edit(|_| {
             let mut cursor = range.start;
             while cursor < range.end {
-                let mut record = self.record(cursor);
-                write_record_leaf(cursor, &record, None)?;
-                record.journal.written = true;
-                self.mappings.set(record);
+                let record = self.record(cursor);
+                self.update_record(cursor, |record| {
+                    record.journal.written = true;
+                    write_record_leaves(record, None)
+                })?;
                 cursor = record.range.end;
             }
             table.invalidate_range(range, usize::from(huge), false);
@@ -1632,7 +1718,7 @@ impl AddressSpaceState {
                     break;
                 };
                 if record.journal.written {
-                    write_record_leaf(cursor, &record, record.journal.mapping)
+                    write_record_leaves(&record, record.journal.mapping)
                         .expect("failed to restore page mapping");
                 }
                 cursor = record.range.end;
@@ -1648,52 +1734,58 @@ impl AddressSpaceState {
         range: VirtRange,
         leaf_level: usize,
     ) -> Result<(), MemoryError> {
-        let leaf_size = leaf_size(leaf_level);
-        for address in (range.start..range.end).step_by(leaf_size) {
-            let Some(record) = self.mappings.get(address) else {
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let Some(record) = self.mappings.get(cursor) else {
                 break;
             };
             if record.journal.written {
-                write_record_leaf(address, &record, None)?;
+                write_record_leaves(&record, None)?;
             }
+            cursor = record.range.end;
         }
         page_table.invalidate_range(range, leaf_level, false);
-        for address in (range.start..range.end).step_by(leaf_size) {
-            let Some(record) = self.mappings.get(address) else {
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let Some(record) = self.mappings.get(cursor) else {
                 break;
             };
-            if record.journal.reserved != 0 {
-                let permissions = record.journal.permissions().into();
-                for index in 0..record.journal.reserved {
-                    manager().release_mapping(
-                        record.frame_at(address + index as usize * PAGE_SIZE),
-                        permissions,
-                    )?;
-                }
+            for index in 0..record.journal.reserved {
+                manager().release_mapping(
+                    record.frame_at(cursor + index as usize * PAGE_SIZE),
+                    record.journal.permissions().into(),
+                )?;
             }
+            cursor = record.range.end;
         }
         let allocator = manager().allocator().lock();
-        for address in (range.start..range.end).step_by(leaf_size).rev() {
-            if let Some(record) = self.mappings.get(address)
-                && record.journal.reserved != 0
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let Some(record) = self.mappings.get(cursor) else {
+                break;
+            };
+            if record.journal.mapping.is_some()
                 && FrameAccess::from(record.journal.permissions()) != FrameAccess::Read
             {
-                for index in 0..record.journal.reserved {
+                for index in 0..record.journal.reserved as usize {
                     manager().restore_direct_access(
                         &allocator,
-                        record.frame_at(address + index as usize * PAGE_SIZE),
-                        record.journal.direct_was_writable,
+                        record.frame_at(cursor + index * PAGE_SIZE),
+                        record.journal.previous_writable(index),
                     );
                 }
             }
+            cursor = record.range.end;
         }
         drop(allocator);
-        for address in (range.start..range.end).step_by(leaf_size) {
-            if self.mappings.get(address).is_none() {
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let Some(record) = self.mappings.get(cursor) else {
                 break;
-            }
-            table.prune_empty(address, page_table.tlb_tag())?;
-            self.mappings.remove(address);
+            };
+            table.prune_empty(cursor, page_table.tlb_tag())?;
+            self.mappings.remove(cursor);
+            cursor = record.range.end;
         }
         Ok(())
     }
@@ -1716,29 +1808,34 @@ impl AddressSpaceState {
             }
             cursor = record.range.end;
         }
-        for address in pages(range) {
-            let record = self.record(address);
-            let frame = record.frame_at(address);
-            let head = allocator
-                .allocation_of(frame)
-                .expect("lost mapping allocation");
-            manager()
-                .reserve_access(
-                    allocator,
-                    head,
-                    frame,
-                    ReferenceKind::Mapping,
-                    record.journal.permissions().into(),
-                )
-                .expect("failed to restore frame access");
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let record = self.record(cursor);
+            for address in pages(record.range) {
+                let frame = record.frame_at(address);
+                let head = allocator
+                    .allocation_of(frame)
+                    .expect("lost mapping allocation");
+                manager()
+                    .reserve_access(
+                        allocator,
+                        head,
+                        frame,
+                        ReferenceKind::Mapping,
+                        record.journal.permissions().into(),
+                    )
+                    .expect("failed to restore frame access");
+            }
+            cursor = record.range.end;
         }
         // Recompute direct-map permissions after all original aliases have been restored.
-        for address in pages(range) {
-            manager().restore_direct_access(
-                allocator,
-                self.record(address).frame_at(address),
-                true,
-            );
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let record = self.record(cursor);
+            for address in pages(record.range) {
+                manager().restore_direct_access(allocator, record.frame_at(address), true);
+            }
+            cursor = record.range.end;
         }
     }
 }
@@ -1752,9 +1849,6 @@ impl Drop for AddressSpace {
                 .expect("failed to restore kernel address space");
         }
         ADDRESS_SPACES.fetch_sub(1, Ordering::Relaxed);
-        if self.table.is_user() {
-            manager().release_mapping_records(self.state.lock().mappings.len());
-        }
     }
 }
 
@@ -1800,21 +1894,21 @@ fn pages(range: VirtRange) -> core::iter::StepBy<Range<usize>> {
     (range.start..range.end).step_by(PAGE_SIZE)
 }
 
-/// Writes or clears the leaf covering `address` at the staged page table level.
-fn write_record_leaf(
-    address: usize,
+/// Writes each actual leaf of an extent using its retained leaf table.
+fn write_record_leaves(
     record: &MappingRecord,
     mapping: Option<PageMapping>,
 ) -> Result<(), MemoryError> {
     let level = record.journal.level();
-    let table = record
-        .journal
-        .tables
-        .get(level)
-        .copied()
-        .flatten()
-        .ok_or(MemoryError::InvalidRequest)?;
-    PageTableState::write_leaf_at(address, level, table, mapping)
+    let table = record.journal.tables[level].ok_or(MemoryError::InvalidRequest)?;
+    for address in (record.range.start..record.range.end).step_by(leaf_size(level)) {
+        let mapping = mapping.map(|mut mapping| {
+            mapping.physical_address += (address - record.range.start) as u64;
+            mapping
+        });
+        PageTableState::write_leaf_at(address, level, table, mapping)?;
+    }
+    Ok(())
 }
 
 fn validate_alignment(alignment: usize) -> Result<(), MemoryError> {

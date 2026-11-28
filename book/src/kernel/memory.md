@@ -62,7 +62,7 @@ A mapping entry point accepts a `&FrameAllocation` or a `FrameAllocationReferenc
 `map` chooses a virtual address automatically; `map_at` uses a specified range.
 Options include access permissions, maximum permissions, and address alignment requirements.
 
-The mapping index uses an AVL tree, sorted by range start address.
+The mapping index uses an AVL tree, sorted by range start address. A base-page extent groups physically contiguous pages from one allocation with the same attributes, maximum rights, and generation, stopping at the hardware leaf-table boundary. Large mappings retain one record per huge leaf.
 The index is used to check for overlaps, find free ranges, query mappings, and handle range splitting. Mapping installation retains the new node location while preparing its leaf and access references, and completes a batch by traversing its records in address order.
 Mapping changes also carry a generation, by which internal owners identify the mappings they established.
 
@@ -76,9 +76,9 @@ Mapping changes also carry a generation, by which internal owners identify the m
 | `query`, `query_next` | Query the mapping containing a given address or following it |
 | `translate` | Query the virtual-to-physical translation in the current address space |
 
-The global limit on user mapping records is 65536; reserved, prepared, and mapped records are all counted.
+Mapping metadata grows with available kernel memory; there is no global limit measured in mapped base pages.
 For example, when unmapping only the pages in the middle of a range, the remaining mapped ranges on either side become independent records.
-The kernel reserves the records needed for splitting before modification and releases the reservation on failure.
+The kernel reserves the at most two boundary records needed for splitting before modification. A failed reservation changes no extents or mappings; a later failure restores the original boundaries without allocation.
 Page table edits are performed through the `PageTable` internal to the memory module; the public mapping entry points are maintained uniformly by `AddressSpace`.
 
 ### Address Space Tags and TLB Invalidation
@@ -109,7 +109,7 @@ Sv39 clears the valid bit while keeping the physical page number and sets the di
 LoongArch64 keeps the entry present and the huge bit set, but requests both no-read and no-execute access.
 Unmapping a no-access leaf releases its frame reference through the same path as an accessible mapping.
 
-A large mapping is represented as one mapping record per 2 MiB chunk instead of one record per base page.
+A large mapping is represented as one mapping record per 2 MiB leaf.
 Mapping and unmapping account for every backing page frame.
 `unmap` and `protect` require complete large leaves and validate the range before changing it.
 `query`, `translate`, and pinned user memory account for the offset inside a large leaf.
@@ -125,7 +125,7 @@ The memory manager prepares direct-map write permissions when acquiring a write 
 It synchronizes instruction access when enabling execution or writing executable frames through the kernel.
 
 `protect` establishes a modification record for the entire mapping, then commits the page table and access reference changes.
-Mapping establishment and permission modification save intermediate state and roll back on failure, returning a `MemoryError`.
+Mapping establishment and permission modification save intermediate state and roll back on failure, returning a `MemoryError`. Each extent retains the original page-table walk, contiguous backing description, completed access count, and per-frame direct-map permission bitmap. Physical frame references and W^X accounting remain per frame; extent boundaries do not imply that only one reference is held.
 User memory reads and writes use access objects with pinned backing page frames, so a system call retains the needed references during a cross-page access.
 
 ## RAM Direct Map and Device Mappings

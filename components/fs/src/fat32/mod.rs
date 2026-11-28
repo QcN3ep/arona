@@ -257,6 +257,11 @@ impl File {
 
 impl Drop for File {
     fn drop(&mut self) {
+        if Rc::strong_count(&self.node) == 1 + usize::from(self.node.borrow().linked) {
+            self.volume
+                .borrow_mut()
+                .take_reservation(self.node.borrow().inode);
+        }
         if !self.node.borrow().linked && Rc::strong_count(&self.node) == 1 {
             let first = self.node.borrow().entry.first();
             let mut volume = self.volume.borrow_mut();

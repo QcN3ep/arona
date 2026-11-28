@@ -21,6 +21,8 @@ pub(crate) struct Resolved<'a> {
     pub path: Vec<u8>,
     pub info: Option<fs::Metadata>,
     pub local: bool,
+    pub opened: Option<fs::client::OpenedNode<'a>>,
+    pub removed: bool,
 }
 
 pub(crate) struct Walk<'a> {
@@ -32,15 +34,20 @@ pub(crate) struct Walk<'a> {
     missing: bool,
     directory: bool,
     links: usize,
-    phase: Phase,
+    phase: Phase<'a>,
+    pub operation: Option<fs::client::ResolveAction>,
 }
 
-enum Phase {
+enum Phase<'a> {
     Local,
     Remote(fs::client::PendingResolve),
+    Operation(fs::client::PendingResolvedOperation<'a>),
 }
 
 impl<'a> Walk<'a> {
+    pub fn raw_name(&self) -> &[u8] {
+        &self.raw_name
+    }
     pub fn new(lookup: Lookup<'a>, follow: bool, missing: bool) -> Result<Self, Errno> {
         Self::with_options(lookup, follow, missing, false)
     }
@@ -78,6 +85,7 @@ impl<'a> Walk<'a> {
             directory,
             links: 0,
             phase: Phase::Local,
+            operation: None,
         })
     }
 
@@ -93,6 +101,7 @@ impl<'a> Walk<'a> {
         match &self.phase {
             Phase::Local => None,
             Phase::Remote(request) => Some(request.call()),
+            Phase::Operation(request) => Some(request.call()),
         }
     }
 
@@ -118,36 +127,32 @@ impl<'a> Walk<'a> {
         files: &fs::Client<'a>,
         services: &Services<'_>,
     ) -> Result<Option<Resolved<'a>>, Errno> {
+        if let Phase::Operation(request) = &mut self.phase {
+            let Some(result) = completion(request.try_complete()) else {
+                return Ok(None);
+            };
+            let result = result.map_err(filesystem_error)?;
+            return self.complete_remote(
+                process,
+                services,
+                result.outcome,
+                result.opened,
+                result.removed,
+            );
+        }
         if let Phase::Remote(request) = &mut self.phase {
             let Some(result) = completion(request.try_complete()) else {
                 return Ok(None);
             };
-            return match result.map_err(filesystem_error)? {
-                fs::ResolveOutcome::Complete { path, info } => Ok(Some(Resolved {
-                    lookup: Lookup {
-                        name: path.clone(),
-                        anchor: None,
-                    },
-                    raw_name: core::mem::take(&mut self.raw_name),
-                    path,
-                    info,
-                    local: false,
-                })),
-                fs::ResolveOutcome::Partial {
-                    path,
-                    remaining,
-                    directory,
-                    links,
-                } => {
-                    self.anchor = None;
-                    self.directory = directory;
-                    self.links = links;
-                    self.pending = split_components(&remaining);
-                    self.phase = Phase::Local;
-                    self.eval_local(process, services, path)
-                }
-            };
+            return self.complete_remote(
+                process,
+                services,
+                result.map_err(filesystem_error)?,
+                None,
+                false,
+            );
         }
+
         if self.anchor.is_some() {
             return self.start_anchored_remote(files);
         }
@@ -167,19 +172,7 @@ impl<'a> Walk<'a> {
             return Ok(None);
         }
         let query = build_query(candidate, &mut self.pending)?;
-        let request = files
-            .start_resolve_at(
-                None,
-                &query,
-                fs::ResolveOptions {
-                    follow: self.follow,
-                    missing: self.missing,
-                    directory: self.directory,
-                    links: self.links,
-                },
-            )
-            .map_err(filesystem_error)?;
-        self.phase = Phase::Remote(request);
+        self.start_remote(files, None, &query)?;
         Ok(None)
     }
 
@@ -196,20 +189,89 @@ impl<'a> Walk<'a> {
             Some(OpenFileDescription::Directory { session, .. }) => Some(session),
             _ => None,
         };
-        let request = files
-            .start_resolve_at(
-                session,
-                &query,
-                fs::ResolveOptions {
-                    follow: self.follow,
-                    missing: self.missing,
-                    directory: self.directory,
-                    links: self.links,
-                },
-            )
-            .map_err(filesystem_error)?;
-        self.phase = Phase::Remote(request);
+        let options = fs::ResolveOptions {
+            follow: self.follow,
+            missing: self.missing,
+            directory: self.directory,
+            links: self.links,
+        };
+        self.phase = match self.operation {
+            Some(action) => Phase::Operation(
+                files
+                    .start_resolved_operation(session, &query, options, action)
+                    .map_err(filesystem_error)?,
+            ),
+            None => Phase::Remote(
+                files
+                    .start_resolve_at(session, &query, options)
+                    .map_err(filesystem_error)?,
+            ),
+        };
         Ok(None)
+    }
+
+    fn complete_remote(
+        &mut self,
+        process: &Process<'a>,
+        services: &Services<'_>,
+        outcome: fs::ResolveOutcome,
+        opened: Option<fs::client::OpenedNode<'a>>,
+        removed: bool,
+    ) -> Result<Option<Resolved<'a>>, Errno> {
+        match outcome {
+            fs::ResolveOutcome::Complete { path, info } => Ok(Some(Resolved {
+                lookup: Lookup {
+                    name: path.clone(),
+                    anchor: None,
+                },
+                raw_name: core::mem::take(&mut self.raw_name),
+                path,
+                info,
+                local: false,
+                opened,
+                removed,
+            })),
+            fs::ResolveOutcome::Partial {
+                path,
+                remaining,
+                directory,
+                links,
+            } => {
+                self.anchor = None;
+                self.directory = directory;
+                self.links = links;
+                self.pending = split_components(&remaining);
+                self.phase = Phase::Local;
+                self.eval_local(process, services, path)
+            }
+        }
+    }
+
+    fn start_remote(
+        &mut self,
+        files: &fs::Client<'a>,
+        session: Option<&fs::Directory<'a>>,
+        query: &[u8],
+    ) -> Result<(), Errno> {
+        let options = fs::ResolveOptions {
+            follow: self.follow,
+            missing: self.missing,
+            directory: self.directory,
+            links: self.links,
+        };
+        self.phase = match self.operation {
+            Some(action) => Phase::Operation(
+                files
+                    .start_resolved_operation(session, query, options, action)
+                    .map_err(filesystem_error)?,
+            ),
+            None => Phase::Remote(
+                files
+                    .start_resolve_at(session, query, options)
+                    .map_err(filesystem_error)?,
+            ),
+        };
+        Ok(())
     }
 
     fn eval_local(
@@ -246,6 +308,8 @@ impl<'a> Walk<'a> {
                 path: candidate,
                 info,
                 local: true,
+                opened: None,
+                removed: false,
             }));
         }
         self.path = candidate;

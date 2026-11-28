@@ -208,18 +208,24 @@ fn refresh_unit(
     let Some(primary) = tasks.primary() else {
         return Ok(());
     };
+    let first = if file.shared { source.first } else { 0 };
     let frames = if file.shared {
-        Rc::new(source)
+        source.frames
     } else {
-        copy(&primary, &source, range.len())?
+        copy_at(
+            &primary,
+            &source.frames,
+            source.first as usize * PAGE_SIZE,
+            range.len(),
+        )?
     };
     tasks.unmap_range(state, range.clone())?;
     let old_spans = state.borrow_mut().remove_spans(range.clone());
     let count = (range.len() / PAGE_SIZE) as u64;
     let mapped = if huge {
-        tasks.map_huge(&frames, 0, HUGE_FRAMES, range.start, permissions)
+        tasks.map_huge(&frames, first, HUGE_FRAMES, range.start, permissions)
     } else {
-        tasks.map(&frames, 0, count, range.start, permissions)
+        tasks.map(&frames, first, count, range.start, permissions)
     };
     if let Err(failure) = mapped {
         for old in old_spans {
@@ -249,7 +255,11 @@ fn refresh_unit(
     state.borrow_mut().insert_span(Span {
         start: range.start,
         end: range.end,
-        frames: SpanFrames::new(frames, 0, count),
+        frames: if file.shared {
+            SpanFrames::external(frames, first, count)
+        } else {
+            SpanFrames::new(frames, first, count)
+        },
         mapped_permissions: permissions,
         cow: false,
         huge,
@@ -260,6 +270,15 @@ fn refresh_unit(
 pub(crate) fn copy(
     native: &SupervisedTask,
     source: &Handle<FrameAllocation>,
+    length: usize,
+) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
+    copy_at(native, source, 0, length)
+}
+
+fn copy_at(
+    native: &SupervisedTask,
+    source: &Handle<FrameAllocation>,
+    first: usize,
     length: usize,
 ) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
     let mut frames = if length == HUGE_PAGE_SIZE {
@@ -276,7 +295,7 @@ pub(crate) fn copy(
     };
     let mut bytes = [0; PAGE_SIZE];
     for offset in (0..length).step_by(PAGE_SIZE) {
-        source.read(offset, &mut bytes)?;
+        source.read(first + offset, &mut bytes)?;
         frames.write(offset, &bytes)?;
     }
     Ok(Rc::new(frames))

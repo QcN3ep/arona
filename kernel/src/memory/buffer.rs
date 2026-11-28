@@ -149,17 +149,15 @@ impl MemoryBuffer {
                 user.write(offset, scratch)
             }
         };
-        if self.length > 256 {
-            for frame in self.frames.as_slice() {
-                if user.contains_frame(frame.frame())? {
-                    let mut scratch = Vec::new();
-                    scratch
-                        .try_reserve_exact(self.length)
-                        .map_err(|_| MemoryError::NoMemory)?;
-                    scratch.resize(self.length, 0);
-                    return transfer(0, &mut scratch);
-                }
-            }
+        if self.length > 256
+            && user.overlaps_frames(self.frames.as_slice().iter().map(|frame| frame.frame()))?
+        {
+            let mut scratch = Vec::new();
+            scratch
+                .try_reserve_exact(self.length)
+                .map_err(|_| MemoryError::NoMemory)?;
+            scratch.resize(self.length, 0);
+            return transfer(0, &mut scratch);
         }
         let mut scratch = [0; 256];
         let mut done = 0;

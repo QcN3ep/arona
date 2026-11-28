@@ -181,6 +181,24 @@ mod address_space {
     }
 
     #[testkit::kperf]
+    fn map_unmap_512_pages(perf: &mut Perf) {
+        initialize();
+        cases::address_space::perf_map_unmap(perf, 512);
+    }
+
+    #[testkit::kperf]
+    fn map_unmap_fragmented_64_pages(perf: &mut Perf) {
+        initialize();
+        cases::address_space::perf_fragmented_map(perf);
+    }
+
+    #[testkit::kperf]
+    fn protect_partial_512_pages(perf: &mut Perf) {
+        initialize();
+        cases::address_space::perf_partial_protect(perf);
+    }
+
+    #[testkit::kperf]
     fn protect_rw_ro_rw(perf: &mut Perf) {
         initialize();
         cases::address_space::perf_protect(perf, PagePermissions::ReadOnly);

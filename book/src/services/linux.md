@@ -42,6 +42,11 @@ The main loop continues to handle control requests, Traps from other programs, a
 Calls, timer events, terminal input, native thread exits, control requests, and the TrapPort report readiness through one Port.
 Subscriptions remain installed until their owner's wait sources change; one-shot subscriptions are rearmed after processing their notification.
 Completed calls use `resume_and_wait` to resume the guest and receive its next trap, including while another process has an active timer or asynchronous request.
+The service retains one native trap output buffer and indexes native identities directly to their process and thread-vector position.
+When a pipe completion makes a different process runnable, one ready context can carry that process into the combined exchange.
+Signal installation and return also use deferred exchange.
+Installation omits a floating-state write when it only saved an unchanged native snapshot into the signal frame; an explicit state restored before nested delivery remains supplied.
+Signal return omits an all-zero floating group only when the native trap reports that the FPU is still unused. Active state and nonzero signal-frame edits are restored.
 The service returns to external event handling after at most 256 traps or a five-millisecond slice, and polls local dependency changes at these boundaries.
 When there is no progress, it waits on the Port; memory-operation deadlines and finite CPU limits share a native deadline timer.
 
@@ -121,6 +126,12 @@ Missing disks and partitions return `ENOENT` or `ENXIO`.
 | Directory and paths | `getdents64`, `chdir`, `fchdir`, `getcwd`, `mkdirat`, `unlinkat`, `readlinkat`, `symlinkat`, `linkat`, `renameat`, `renameat2` |
 | Mounting | `mount`, `umount2` |
 | Waiting and pipes | `pipe2`, `eventfd2`, `ppoll`, `pselect6` |
+
+Regular-file `SEEK_SET` and `SEEK_CUR` complete during dispatch when the shared file position is available.
+`SEEK_END` also completes there when the shared local file status supplies the current size; a busy position or missing status uses the pending path.
+`pselect6` with at most 1024 descriptors uses fixed bitmaps, borrows file descriptions for immediate probes, and retains fixed bitmap storage when waiting.
+Adjacent bitmap accesses within one guest page are combined, while writes across a page boundary retain their original partial-output ordering.
+Larger descriptor sets retain the general dynamically sized path.
 
 `mount` accepts `tmpfs` and `hugetlbfs` and resolves the target directory through the file service before adding a mount table entry.
 The source name is ignored, read-only and bind-style flags are rejected, and nonzero data options currently report `EINVAL`.
@@ -330,7 +341,7 @@ Unnamed endpoints do not participate in the pathname namespace.
 The compatibility layer's `AddressSpace` tracks virtual memory areas (VMAs) alongside materialized frame spans and operates the native address space through the supervised Task.
 `brk` lazily reserves and merges compatible heap areas after the data segment. Unhinted `mmap` allocations start above a reserved heap window so dynamic loader mappings do not block `brk` growth; a shared allocation cursor advances through free space and retreats when ranges are released.
 `mmap` establishes anonymous and file-backed mappings and handles address hints, page alignment, `MAP_FIXED` replacement, and `MAP_FIXED_NOREPLACE`.
-Large private anonymous mappings, the heap, large `.bss` tails, `PROT_NONE` reservations, and the lower initial stack allowance materialize on demand. Anonymous demand faults start with one page and grow forward to 4, 16, and 64 pages only when faults continue at the previous window end; unrelated faults restart at one page. `madvise` with `MADV_DONTNEED` releases materialized private anonymous spans back to zero-on-demand state.
+Large private anonymous mappings, the heap, large `.bss` tails, `PROT_NONE` reservations, and the lower initial stack allowance materialize on demand. Anonymous demand faults start with one page and grow forward to 4, 16, and 64 pages only when faults continue at the previous window end; unrelated faults restart at one page. `madvise` with `MADV_DONTNEED` releases materialized private anonymous spans back to zero-on-demand state. A fully resident private anonymous range of at most 64 KiB with unique writable pages can instead be zeroed in place, retaining its mappings and resident count. Shared, copy-on-write, file-backed, missing, or non-writable pages do not use this path.
 Advisory flags such as `MAP_DENYWRITE` and `MAP_STACK` are accepted without changing the mapping behavior.
 Anonymous shared mappings retain a shared backing relationship between the relevant processes.
 ELF segments and memory mappings may be writable and executable, including code and mutable data stored in the same page.
@@ -411,11 +422,13 @@ The PID namespace records PIDs, TIDs, parent-child relationships, process groups
 `clone` distinguishes process duplication from thread creation by flags and establishes the corresponding resource relationships respectively.
 A process clone with a nonzero `child_stack` starts the child on that stack top, while a zero value keeps the copied parent stack.
 Both process and thread clones initialize and start the native thread with one `SPAWN_THREAD` operation, inheriting the Linux scheduling weight and any used floating state.
-Requested TID writes happen before the child can run; native spawn failure restores completed writes.
-Creation also requires a native exit notification binding. If binding fails after a combined spawn, the service terminates that native thread and restores the TID writes before publishing any Linux thread record.
+Requested TID writes use bounded initialization records in the same native spawn operation and happen before the child can run; native spawn failure restores completed writes.
+Creation also requires a native exit notification binding. If binding fails after a combined spawn, the service waits for that native thread's completed termination and restores the TID writes before publishing any Linux thread record.
 A process clone with `CLONE_VM | CLONE_VFORK` shares the parent's virtual address space and suspends the calling parent thread until the child executes a new image or exits.
 `wait4` and `waitid` observe child process changes, and thread exits and process group exits are handled along their respective paths.
-Native exit notifications identify completed threads. Reaping reads the final status and CPU time together from one thread snapshot, and adds that thread's CPU total once before removing it.
+Native exit notifications identify independently completed threads. Service-requested termination instead obtains a final native snapshot synchronously and performs cleanup during the current dispatch or poll, without awaiting the exit packet.
+Reaping consumes the cached final snapshot or reads one snapshot after an exit notification, and adds that thread's CPU total once before removing it.
+The one-shot native exit binding detaches automatically; stale queued exit packets are ignored after the identity is removed.
 When requested, wait calls return the child's recorded thread execution time in the user-time fields of `rusage`.
 The peak resident set size is reported in KiB.
 The remaining resource counters are zero.
@@ -427,6 +440,8 @@ futex combines user word validation, wait registration, wakeup, and timeout into
 `set_robust_list` records the 24-byte `struct robust_list_head`, and `get_robust_list` reports that head and length for the calling thread or another thread of the same process.
 When a thread exits, the whole thread group exits, or exec replaces the image, the service walks the registered list, marks each futex word still owned by the thread with `FUTEX_OWNER_DIED`, and wakes one waiter.
 The walk follows the head's `futex_offset`, also handles the pending list operation that covers the lock-acquire race, and stops when user memory is unreadable or the Linux walk limit is reached.
+When the last native thread has already completed exit, the walk reads Linux's retained resident frame slices and updates shared futex words through an atomic writable mapping.
+This lets a waiter in another process observe owner death after native Task mappings have been reclaimed.
 Fork and clone do not transfer a registration to the child thread, and the thread created by exec starts without one.
 A woken `FUTEX_WAIT` returns zero, and the guest inspects the futex word for `FUTEX_OWNER_DIED` before recovering the mutex.
 The registering call rejects lengths other than 24 with `EINVAL` and unreadable heads with `EFAULT`, while the query reports `ESRCH` for unknown thread IDs and `EFAULT` for unwritable result pointers.

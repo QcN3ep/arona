@@ -60,6 +60,7 @@ pub fn run(mut startup: ReceivedMessage) {
     image.read(0, &mut header).unwrap();
     let entry = word(&header, 24) as usize;
     syscall::run();
+    super::native::run();
     frame_io();
     remote_memory();
     rollback();
@@ -224,10 +225,12 @@ fn check_trap_resumption(
     let mut invalid = state.clone();
     invalid.registers[12] ^= 73;
     invalid.floating.get_or_insert_default().control = u32::MAX;
-    assert_eq!(
-        trap.resume(&invalid),
+    assert!(matches!(
+        trap.resume_and_wait(&invalid, WaitMode::Poll),
         Err(Error::Kernel(abi::Error::InvalidArgument))
-    );
+    ));
+    assert!(trap.is_pending());
+    assert_eq!(trap.state().unwrap(), state);
     trap.resume_registers(&[]).unwrap();
     assert!(!trap.is_pending());
     let mut resumed = port
@@ -244,9 +247,11 @@ fn check_trap_resumption(
     let mut next = port
         .receive(WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000))
         .unwrap();
+    let mut floating = integer;
+    floating.floating = Some(runtime::register::ScalarFloat::default());
     let final_trap = next
         .resume_and_wait(
-            &integer,
+            &floating,
             WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000),
         )
         .unwrap();
@@ -291,7 +296,14 @@ fn syscall_replies() {
             .unwrap();
         worker.start().unwrap();
         if rights.contains(Rights::SET_STATE) {
-            check_syscall_replies(&port, entry);
+            let mut receiver = runtime::trap::Receiver::new(&port).unwrap();
+            assert!(matches!(
+                runtime::trap::Receiver::new(&port),
+                Err(Error::Kernel(abi::Error::InvalidState))
+            ));
+            check_syscall_replies(&mut receiver, entry);
+            drop(receiver);
+            drop(runtime::trap::Receiver::new(&port).unwrap());
         } else {
             check_reply_rights(&port);
         }
@@ -316,8 +328,8 @@ fn check_reply_rights(port: &Handle<runtime::TrapPort>) {
     assert_eq!(trap.state().unwrap(), before);
 }
 
-fn check_syscall_replies(port: &Handle<runtime::TrapPort>, entry: usize) {
-    let mut trap = port.receive(WaitMode::Forever).unwrap();
+fn check_syscall_replies(receiver: &mut runtime::trap::Receiver, entry: usize) {
+    let mut trap = receiver.receive(WaitMode::Forever).unwrap();
     #[cfg(target_arch = "riscv64")]
     let register = 10;
     #[cfg(target_arch = "loongarch64")]
@@ -329,17 +341,18 @@ fn check_syscall_replies(port: &Handle<runtime::TrapPort>, entry: usize) {
     assert_eq!(expected.pc, entry);
     trap.reply(37).unwrap();
     assert!(!trap.is_pending());
-    let mut trap = port.receive(WaitMode::Forever).unwrap();
+    let mut trap = receiver.receive(WaitMode::Forever).unwrap();
     expected.pc += 4;
     expected.registers[register] = 37;
     assert_eq!(trap.state().unwrap(), expected);
     assert!(matches!(
-        trap.reply_and_wait(0, WaitMode::Until(0)),
+        receiver.reply_and_wait(&mut trap, 0, WaitMode::Until(0)),
         Err(Error::Kernel(abi::Error::InvalidArgument))
     ));
     assert!(trap.is_pending());
-    let mut next = trap
+    let mut next = receiver
         .reply_and_wait(
+            &mut trap,
             (-22i64) as u64,
             WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000),
         )
@@ -349,17 +362,17 @@ fn check_syscall_replies(port: &Handle<runtime::TrapPort>, entry: usize) {
     expected.registers[register] = (-22isize) as usize;
     assert_eq!(next.state().unwrap(), expected);
     assert!(matches!(
-        next.reply_and_wait(73, WaitMode::Poll),
+        receiver.reply_and_wait(&mut next, 73, WaitMode::Poll),
         Err(Error::Kernel(abi::Error::WouldBlock))
     ));
     assert!(!next.is_pending());
-    let mut next = port.receive(WaitMode::Forever).unwrap();
+    let mut next = receiver.receive(WaitMode::Forever).unwrap();
     expected.pc += 4;
     expected.registers[register] = 73;
     assert_eq!(next.state().unwrap(), expected);
     next.reply(91).unwrap();
     assert_eq!(next.reply(0), Err(Error::Kernel(abi::Error::InvalidState)));
-    let mut last = port.receive(WaitMode::Forever).unwrap();
+    let mut last = receiver.receive(WaitMode::Forever).unwrap();
     expected.pc += 4;
     expected.registers[register] = 91;
     assert_eq!(last.general_state().unwrap().general(), expected.general());
@@ -546,6 +559,16 @@ fn overlapping_frame_copy() {
         &buffer[offset - 6..offset + 4],
         &[1, 2, 1, 2, 3, 4, 5, 6, 7, 8]
     );
+    let length = 20 * PAGE_SIZE + 17;
+    let mut large: alloc::vec::Vec<u8> = (0..length + PAGE_SIZE)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let mut expected = large.clone();
+    expected.copy_within(..length, 301);
+    process::task()
+        .read_memory(large.as_ptr() as usize, &mut large[301..301 + length])
+        .unwrap();
+    assert_eq!(large, expected);
 }
 
 pub fn child(startup: ReceivedMessage) {

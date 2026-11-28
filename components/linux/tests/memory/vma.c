@@ -157,6 +157,55 @@ static void heap_residency_scenarios(void) {
     CHECK(SC(SYS_BRK, original) == original && resident_pages() == before);
 }
 
+static void discard_unique_scenarios(void) {
+    unsigned long before = resident_pages();
+    long base = SC(SYS_MMAP, 0, PAGE, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base > 0 && resident_pages() == before + 1);
+    volatile unsigned char *bytes = (volatile unsigned char *)base;
+    bytes[0] = 0x61;
+    CHECK(SC(SYS_MADVISE, base, PAGE, MADV_DONTNEED) == 0);
+    CHECK(resident_pages() == before + 1 && bytes[0] == 0);
+    bytes[0] = 0x62;
+    long child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(SC(SYS_MADVISE, base, PAGE, MADV_DONTNEED) == 0);
+        CHECK(bytes[0] == 0);
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    int status = -1;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && status == 0);
+    CHECK(bytes[0] == 0x62);
+    CHECK(SC(SYS_MPROTECT, base, PAGE, PROT_NONE) == 0);
+    CHECK(SC(SYS_MADVISE, base, PAGE, MADV_DONTNEED) == 0);
+    CHECK(resident_pages() == before);
+    CHECK(SC(SYS_MPROTECT, base, PAGE, PROT_READ_WRITE) == 0 && bytes[0] == 0);
+    CHECK(SC(SYS_MUNMAP, base, PAGE) == 0 && resident_pages() == before);
+
+    base = SC(SYS_MMAP, 0, 65536, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base > 0);
+    bytes = (volatile unsigned char *)base;
+    for (unsigned page = 0; page < 16; page++) bytes[page * PAGE] = 0x71;
+    CHECK(resident_pages() == before + 16);
+    CHECK(SC(SYS_MADVISE, base, 65536, MADV_DONTNEED) == 0);
+    CHECK(resident_pages() == before + 16);
+    for (unsigned page = 0; page < 16; page++) CHECK(bytes[page * PAGE] == 0);
+    CHECK(SC(SYS_MPROTECT, base + 2 * P(PAGE), PAGE, PROT_NONE) == 0);
+    CHECK(SC(SYS_MADVISE, base, 65536, MADV_DONTNEED) == 0);
+    CHECK(resident_pages() == before + 15);
+    CHECK(SC(SYS_MPROTECT, base + 2 * P(PAGE), PAGE, PROT_READ_WRITE) == 0);
+    CHECK(bytes[2 * PAGE] == 0);
+    CHECK(SC(SYS_MUNMAP, base, 65536) == 0 && resident_pages() == before);
+
+    base = SC(SYS_MMAP, 0, PAGE, PROT_READ_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(base > 0);
+    bytes = (volatile unsigned char *)base;
+    bytes[0] = 0x72;
+    CHECK(SC(SYS_MADVISE, base, PAGE, MADV_DONTNEED) == 0 && bytes[0] == 0x72);
+    CHECK(SC(SYS_MUNMAP, base, PAGE) == 0 && resident_pages() == before);
+}
+
 static void batch_fork_scenarios(void) {
     // Distinct allocations force fork to map and protect more than one batch.
     volatile unsigned char *pages[130];
@@ -279,14 +328,61 @@ static void file_paging_scenarios(const char *prefix) {
     CHECK(SC(35, -100, P(path), 0) == 0);
 }
 
+// Robust cleanup must retain shared storage after the last native thread exits.
+static void shared_robust_exit_scenarios(void) {
+    long page = SC(SYS_MMAP, 0, PAGE, PROT_READ_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(page > 0);
+    volatile unsigned long *head = (volatile unsigned long *)page;
+    volatile unsigned *lock = (volatile unsigned *)(page + 32);
+    int pipe_fds[2];
+    CHECK(SC(SYS_PIPE2, P(pipe_fds), 0) == 0);
+    for (int killed = 0; killed < 2; killed++) {
+        head[0] = (unsigned long)page + 24;
+        head[1] = 8;
+        head[2] = 0;
+        head[3] = (unsigned long)page;
+        *lock = 0;
+        long child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+        CHECK(child >= 0);
+        if (child == 0) {
+            CHECK(SC(99, page, 24) == 0);
+            *lock = (unsigned)SC(178) | 0x80000000U;
+            char ready = 'R';
+            CHECK(SC(SYS_WRITE, pipe_fds[1], P(&ready), 1) == 1);
+            if (killed) {
+                for (;;) SC(98, P(lock), 0, *lock, 0, 0, 0);
+            }
+            SC(SYS_EXIT_GROUP, 0);
+            for (;;) {}
+        }
+        char ready = 0;
+        CHECK(SC(SYS_READ, pipe_fds[0], P(&ready), 1) == 1 && ready == 'R');
+        if (killed) CHECK(SC(129, child, 9) == 0);
+        while ((*lock & 0x3fffffffU) != 0) {
+            unsigned expected = *lock;
+            long result = SC(98, P(lock), 0, expected, 0, 0, 0);
+            CHECK(result == 0 || result == -11);
+        }
+        CHECK(*lock == 0xc0000000U);
+        int status = -1;
+        CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child);
+        CHECK(status == (killed ? 9 : 0));
+    }
+    CHECK(SC(SYS_CLOSE, pipe_fds[0]) == 0);
+    CHECK(SC(SYS_CLOSE, pipe_fds[1]) == 0);
+    CHECK(SC(SYS_MUNMAP, page, PAGE) == 0);
+}
+
 void vma_scenarios(void) {
+    shared_robust_exit_scenarios();
     noreserve_scenarios();
+    discard_unique_scenarios();
     anonymous_residency_scenarios();
     heap_residency_scenarios();
     batch_fork_scenarios();
     file_paging_scenarios("/dev/shm/arona-file-paging");
     file_paging_scenarios("/var/arona-file-paging");
-    // Reserve 512 MiB of PROT_NONE space (> 131072 base pages, exceeding MAX_USER_MAPPING_RECORDS),
+    // Reserve 512 MiB of PROT_NONE space and materialize only the accessed slices,
     // promote sparse slices, fault pages on demand, and discard materialized ranges.
     const unsigned long arena_size = 512UL * 1024 * 1024;
     long arena = SC(SYS_MMAP, 0, arena_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

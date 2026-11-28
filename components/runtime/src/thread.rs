@@ -4,7 +4,7 @@
 
 use crate::{BorrowedHandle, Error, Handle, HandleInfo, Rights, Task, Thread};
 use abi::method::{task, thread};
-pub use abi::thread::{Lifecycle, Snapshot, UserEntry};
+pub use abi::thread::{Lifecycle, Snapshot, SpawnWord, UserEntry};
 use core::marker::PhantomData;
 
 #[cfg(all(feature = "program", target_os = "none"))]
@@ -134,6 +134,30 @@ impl Handle<Task> {
         weight: u32,
         rights: Rights,
     ) -> Result<(Handle<Thread>, u64), Error> {
+        // SAFETY: The caller supplies the same entry and storage guarantees.
+        unsafe { self.spawn_thread_initialized(entry, state, weight, rights, &[]) }
+    }
+
+    /// Creates and starts a thread after applying the bounded foreign-memory stores.
+    ///
+    /// # Safety
+    ///
+    /// The entry, registers, and any initialization affecting the caller's shared
+    /// storage must uphold the guarantees of [`Self::spawn_thread`].
+    pub unsafe fn spawn_thread_initialized(
+        &self,
+        entry: UserEntry,
+        state: &crate::register::UserState,
+        weight: u32,
+        rights: Rights,
+        words: &[SpawnWord],
+    ) -> Result<(Handle<Thread>, u64), Error> {
+        if words.len() > abi::thread::MAX_SPAWN_WORDS {
+            return Err(Error::Kernel(abi::Error::InvalidArgument));
+        }
+        let mut stores =
+            arrayvec::ArrayVec::<[u8; SpawnWord::SIZE], { abi::thread::MAX_SPAWN_WORDS }>::new();
+        stores.extend(words.iter().map(|word| word.encode()));
         state.with_groups(crate::register::float_size()?, |groups| {
             let records = crate::register::requests(groups)?;
             let bytes = abi::thread::SpawnThread {
@@ -150,8 +174,20 @@ impl Handle<Task> {
             .encode();
             // SAFETY: The request, register records, and group contents remain borrowed until return.
             let [raw, id] = unsafe {
-                self.borrow()
-                    .invoke(task::SPAWN_THREAD, [bytes.as_ptr() as u64, 0, 0, 0, 0])
+                self.borrow().invoke(
+                    task::SPAWN_THREAD,
+                    [
+                        bytes.as_ptr() as u64,
+                        if stores.is_empty() {
+                            0
+                        } else {
+                            stores.as_ptr() as u64
+                        },
+                        stores.len() as u64,
+                        0,
+                        0,
+                    ],
+                )
             }?;
             // SAFETY: A successful SPAWN_THREAD delivers exclusive ownership of a Thread handle.
             Ok((unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) }, id))
@@ -222,6 +258,23 @@ impl Handle<Thread> {
                 .invoke(thread::TERMINATE, [status as u64, 0, 0, 0, 0])
         }
         .map(|_| ())
+    }
+    /// Terminates another thread and waits for its final resource cleanup and CPU accounting.
+    pub fn terminate_with_snapshot(&self, status: usize) -> Result<Snapshot, Error> {
+        let mut bytes = [0; Snapshot::SIZE];
+        // SAFETY: The output remains exclusively borrowed until TERMINATE completes.
+        let [length, _] = unsafe {
+            self.borrow().invoke(
+                thread::TERMINATE,
+                [status as u64, bytes.as_mut_ptr() as u64, 0, 0, 0],
+            )
+        }?;
+        if length != bytes.len() as u64 {
+            return Err(Error::Protocol);
+        }
+        Snapshot::decode(&bytes)
+            .filter(|snapshot| snapshot.lifecycle == Lifecycle::Exited)
+            .ok_or(Error::Protocol)
     }
     pub fn wait(&self, deadline_ns: u64) -> Result<usize, Error> {
         wait_for_exit(self, deadline_ns)?;

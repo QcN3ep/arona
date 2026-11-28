@@ -6,6 +6,7 @@ use crate::{
     Attributes, DirEntry, Error, Metadata, ReadAt, Statistics, backend,
     content::{BLOCK_SIZE, Content, PAGE_SIZE},
     protocol,
+    records::{Record, RecordGrant, RecordPool},
 };
 use alloc::{
     boxed::Box,
@@ -14,7 +15,7 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::{Cell, RefCell};
-use runtime::{FrameAllocation, Handle, Rights, Task};
+use runtime::{FrameAllocation, Handle, Task};
 
 /// Budget for reconstructible blocks; active client grants may pin additional blocks.
 const MAX_BLOCKS: usize = 1024;
@@ -48,24 +49,25 @@ pub(crate) struct Cached {
 
 #[derive(Default)]
 struct State {
-    status: Option<(runtime::memory::AtomicPageWriter, Handle<FrameAllocation>)>,
-    completion: Option<(runtime::memory::AtomicPageWriter, Handle<FrameAllocation>)>,
+    status: Vec<Record>,
+    completion: Vec<Record>,
     reserved: usize,
     generation: u64,
     window_epoch: u64,
     revision: u64,
     writable_mapped: bool,
+    growth_shared: bool,
 }
 
 // REFERENCE: https://docs.kernel.org/locking/seqlock.html
 fn write_status(
-    writer: &runtime::memory::AtomicPageWriter,
+    writer: &Record,
     length: u64,
     generation: u64,
     window_epoch: u64,
     reserved: usize,
     metadata: Metadata,
-    allocation_unit: usize,
+    metadata_policy: u64,
 ) {
     let sequence = writer.load_u64(0).unwrap_or(0);
     writer.store_u64(0, sequence.wrapping_add(1));
@@ -74,10 +76,7 @@ fn write_status(
     writer.store_u64(2, generation);
     writer.store_u64(3, window_epoch);
     writer.store_u64(4, reserved as u64);
-    writer.store_u64(
-        protocol::STATUS_METADATA_POLICY,
-        protocol::STATUS_METADATA_VALID | ((allocation_unit as u64) << 32),
-    );
+    writer.store_u64(protocol::STATUS_METADATA_POLICY, metadata_policy);
     for (index, bytes) in metadata.encode().as_chunks::<8>().0.iter().enumerate() {
         writer.store_u64(
             protocol::STATUS_METADATA + index,
@@ -85,6 +84,47 @@ fn write_status(
         );
     }
     writer.store_u64(0, sequence.wrapping_add(2));
+}
+
+impl State {
+    fn complete(&self, mut length: usize, epoch: u64, reset: bool) -> Result<usize, Error> {
+        for writer in &self.completion {
+            let mut old = writer.load_u64(0).ok_or(Error::InvalidData)?;
+            loop {
+                if !reset && old >> 32 == self.window_epoch {
+                    length = length.max((old as u32 as usize).min(self.reserved));
+                }
+                let observed = writer
+                    .compare_exchange_u64(0, old, (epoch << 32) | length as u64)
+                    .ok_or(Error::InvalidData)?;
+                if observed == old {
+                    break;
+                }
+                old = observed;
+            }
+        }
+        Ok(length)
+    }
+
+    fn publish_status(&self, length: usize, metadata: Metadata, unit: usize) {
+        for writer in &self.status {
+            write_status(
+                writer,
+                length as u64,
+                self.generation,
+                self.window_epoch,
+                self.reserved,
+                metadata,
+                protocol::STATUS_METADATA_VALID
+                    | ((unit as u64) << 32)
+                    | if self.growth_shared {
+                        0
+                    } else {
+                        protocol::STATUS_LOCAL_GROWTH
+                    },
+            );
+        }
+    }
 }
 
 fn next_revision(counter: &Cell<u64>) -> u64 {
@@ -313,7 +353,7 @@ impl Cache {
 
 impl Cached {
     fn invalidate_metadata(&self) {
-        if let Some((writer, _)) = &self.state.borrow().status {
+        for writer in &self.state.borrow().status {
             writer.store_u64(protocol::STATUS_METADATA_POLICY, 0);
         }
     }
@@ -366,11 +406,11 @@ impl Cached {
         let floor = self.content.borrow().len();
         state
             .completion
-            .as_ref()
-            .and_then(|(writer, _)| writer.load_u64(0))
+            .iter()
+            .filter_map(|writer| writer.load_u64(0))
             .filter(|word| word >> 32 == state.window_epoch)
-            .map_or(floor, |word| {
-                floor.max((word as u32 as usize).min(state.reserved))
+            .fold(floor, |length, word| {
+                length.max((word as u32 as usize).min(state.reserved))
             })
     }
 
@@ -392,35 +432,8 @@ impl Cached {
             self.file.len()
         };
         state.reserved = state.reserved.max(length);
-        if let Some((writer, _)) = &state.completion {
-            let mut old = writer.load_u64(0).ok_or(Error::InvalidData)?;
-            loop {
-                let size = if !truncated && old >> 32 == state.window_epoch {
-                    length.max((old as u32 as usize).min(state.reserved))
-                } else {
-                    length
-                };
-                let next = (state.window_epoch << 32) | size as u64;
-                let observed = writer
-                    .compare_exchange_u64(0, old, next)
-                    .ok_or(Error::InvalidData)?;
-                if observed == old {
-                    break;
-                }
-                old = observed;
-            }
-        }
-        if let Some((writer, _)) = &state.status {
-            write_status(
-                writer,
-                length as u64,
-                state.generation,
-                state.window_epoch,
-                state.reserved,
-                self.metadata.get(),
-                self.metadata_unit,
-            );
-        }
+        let length = state.complete(length, state.window_epoch, truncated)?;
+        state.publish_status(length, self.metadata.get(), self.metadata_unit);
         Ok(())
     }
 
@@ -431,41 +444,16 @@ impl Cached {
             .checked_add(1)
             .filter(|epoch| *epoch <= u32::MAX as u64)
             .ok_or(Error::Unavailable)?;
-        let mut length = self.content.borrow().len();
-        if let Some((writer, _)) = &state.completion {
-            let mut old = writer.load_u64(0).ok_or(Error::InvalidData)?;
-            loop {
-                if old >> 32 == state.window_epoch {
-                    length = length.max((old as u32 as usize).min(state.reserved));
-                }
-                let observed = writer
-                    .compare_exchange_u64(0, old, (epoch << 32) | length as u64)
-                    .ok_or(Error::InvalidData)?;
-                if observed == old {
-                    break;
-                }
-                old = observed;
-            }
-        }
+        let length = state.complete(self.content.borrow().len(), epoch, false)?;
         state.window_epoch = epoch;
         self.content.borrow_mut().commit_length(length);
         // Retire byte windows before changing the authoritative contents or permissions.
         for block in self.content.borrow_mut().blocks.values_mut() {
-            if block.contiguous() {
+            if block.contiguous() && !block.mapped() {
                 block.split()?;
             }
         }
-        if let Some((writer, _)) = &state.status {
-            write_status(
-                writer,
-                length as u64,
-                state.generation,
-                epoch,
-                state.reserved,
-                self.metadata.get(),
-                self.metadata_unit,
-            );
-        }
+        state.publish_status(length, self.metadata.get(), self.metadata_unit);
         Ok(())
     }
 
@@ -705,119 +693,90 @@ impl backend::File for Rc<Cached> {
     fn window_epoch(&self) -> u64 {
         self.state.borrow().window_epoch
     }
-    fn mapping_state(
-        &self,
-        _task: &'static Handle<Task>,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    fn mapping_state(&self, pool: &RecordPool) -> Result<RecordGrant, Error> {
         self.observe_length();
         self.refresh_metadata()?;
         let mut state = self.state.borrow_mut();
-        if state.status.is_none() {
-            let (writer, status) = runtime::memory::AtomicPageWriter::new()?;
-            write_status(
-                &writer,
-                self.content.borrow().len() as u64,
-                state.generation,
-                state.window_epoch,
-                state.reserved,
-                self.metadata.get(),
-                self.metadata_unit,
-            );
-            state.status = Some((writer, status));
-        }
-        Ok(state
-            .status
-            .as_ref()
-            .unwrap()
-            .1
-            .try_clone(Rights::READ | Rights::MAP | Rights::TRANSFER)?)
+        pool.record(&mut state.status, 0)?;
+        state.publish_status(
+            self.content.borrow().len(),
+            self.metadata.get(),
+            self.metadata_unit,
+        );
+        pool.record(&mut state.status, 0)?.0.grant()
     }
-    fn completion_state(&self, writable: bool) -> Result<Handle<FrameAllocation>, Error> {
+    fn completion_state(&self, pool: &RecordPool, writable: bool) -> Result<RecordGrant, Error> {
+        if writable {
+            self.file.check_writable()?;
+        }
+        let kind = if writable { 2 } else { 1 };
+        let shared = {
+            let state = self.state.borrow();
+            !state.growth_shared
+                && !state.completion.is_empty()
+                && !pool.contains(&state.completion, kind)
+        };
+        if shared {
+            let mut state = self.state.borrow_mut();
+            let epoch = state
+                .window_epoch
+                .checked_add(1)
+                .filter(|epoch| *epoch <= u32::MAX as u64)
+                .ok_or(Error::Unavailable)?;
+            let length = state.complete(self.content.borrow().len(), epoch, false)?;
+            state.window_epoch = epoch;
+            state.growth_shared = true;
+            self.content.borrow_mut().commit_length(length);
+            state.publish_status(length, self.metadata.get(), self.metadata_unit);
+        }
+        self.observe_length();
         let mut state = self.state.borrow_mut();
-        if state.completion.is_none() {
-            let (writer, frames) = runtime::memory::AtomicPageWriter::new()?;
-            writer.store_u64(
-                0,
-                (state.window_epoch << 32) | self.content.borrow().len() as u64,
-            );
-            state.completion = Some((writer, frames));
+        let epoch = state.window_epoch;
+        let (record, fresh) = pool.record(&mut state.completion, kind)?;
+        if fresh {
+            record.store_u64(0, (epoch << 32) | self.content.borrow().len() as u64);
         }
-        let rights = (if writable {
-            Rights::READ_WRITE
-        } else {
-            Rights::READ
-        }) | Rights::MAP
-            | Rights::TRANSFER;
-        Ok(state.completion.as_ref().unwrap().1.try_clone(rights)?)
+        record.grant()
     }
-    fn map_block(
+    fn map_pages(
         &self,
         task: &'static Handle<Task>,
         offset: usize,
         pages: usize,
         writable: bool,
-    ) -> Result<Option<Handle<FrameAllocation>>, Error> {
+        persistent: bool,
+    ) -> Result<crate::FrameSlice, Error> {
         let base = offset & !(BLOCK_SIZE - 1);
         let first = (offset - base) / PAGE_SIZE;
         if pages == 0
             || !offset.is_multiple_of(PAGE_SIZE)
-            || (!writable && offset >= self.length())
-            || pages > BLOCK_SIZE / PAGE_SIZE - first
-            || (!writable && pages > self.length().saturating_sub(offset).div_ceil(PAGE_SIZE))
-        {
-            return Err(Error::InvalidRequest);
-        }
-        self.ensure(base)?;
-        if !self.content.borrow().blocks[&base].can_map_contiguous()? {
-            return Ok(None);
-        }
-        if writable {
-            self.reserve_mapping(offset, pages * PAGE_SIZE)?;
-        }
-        let frames = self
-            .content
-            .borrow_mut()
-            .blocks
-            .get_mut(&base)
-            .unwrap()
-            .map_contiguous(task, first, pages, writable)?;
-        if writable && frames.is_some() {
-            self.state.borrow_mut().writable_mapped = true;
-        }
-        Ok(frames)
-    }
-    fn map_page(
-        &self,
-        task: &'static Handle<Task>,
-        offset: usize,
-        writable: bool,
-    ) -> Result<Handle<FrameAllocation>, Error> {
-        if !offset.is_multiple_of(4096)
-            || (!writable && offset >= self.length())
             || offset >= 2 * 1024 * 1024 * 1024
+            || pages > BLOCK_SIZE / PAGE_SIZE - first
+            || (!writable
+                && (offset >= self.length()
+                    || pages > self.length().saturating_sub(offset).div_ceil(PAGE_SIZE)))
         {
             return Err(Error::InvalidRequest);
         }
-        if writable {
-            self.reserve_mapping(offset, PAGE_SIZE)?;
-        }
-        let base = offset & !(BLOCK_SIZE - 1);
         self.ensure(base)?;
-        if self.content.borrow().blocks[&base].contiguous() {
-            // Byte I/O windows observe the epoch; mmap grants retain individual pages.
-            self.invalidate_windows()?;
-        }
-        let frames = self
+        let slice = self
             .content
             .borrow_mut()
             .blocks
             .get_mut(&base)
             .unwrap()
-            .map(task, (offset - base) / 4096, writable)?;
+            .map_contiguous(task, first, pages, persistent)?;
         if writable {
+            self.reserve_mapping(offset, slice.pages as usize * PAGE_SIZE)?;
+            self.content
+                .borrow_mut()
+                .blocks
+                .get_mut(&base)
+                .unwrap()
+                .writable |= (((1u32 << slice.pages) - 1) << first) as u16;
             self.state.borrow_mut().writable_mapped = true;
         }
-        Ok(frames)
+        Ok(slice)
     }
 }
 

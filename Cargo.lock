@@ -77,6 +77,7 @@ dependencies = [
  "arona-net",
  "arona-runtime",
  "arona-testkit-core",
+ "arrayvec",
 ]
 
 [[package]]

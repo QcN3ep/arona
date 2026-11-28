@@ -25,6 +25,42 @@ signals:
     move $s0, $a0
     invoke 178
     move $s1, $a0
+    # An untouched FPU stays absent across zero frames; a nonzero frame edit must activate it.
+    action 10, zero_float_action
+    move $a0, $s0
+    li.d $a1, 10
+    invoke 129
+    expect 0
+    move $a0, $s0
+    li.d $a1, 10
+    invoke 129
+    expect 0
+    # A previously unused FPU modified by a handler must return to its saved zero state.
+    action 10, clobber_float_action
+    li.d $a0, 17
+    li.d $a1, 0
+    li.d $a2, 0
+    li.d $a3, 0
+    li.d $a4, 0
+    invoke 220
+    bltz $a0, signal_failure
+    beqz $a0, zero_float_child
+    move $s2, $a0
+    addi.d $a1, $sp, 48
+    li.d $a2, 0
+    li.d $a3, 0
+    invoke 260
+    bne $a0, $s2, signal_failure
+    ld.w $t0, $sp, 48
+    bnez $t0, signal_failure
+    action 10, edit_float_action
+    move $a0, $s0
+    li.d $a1, 10
+    invoke 129
+    expect 0
+    movfr2gr.d $t0, $f31
+    li.d $t1, 0x4000000000000000
+    bne $t0, $t1, signal_failure
     action 10, user_action
     li.d $s7, 12345
     li.d $t0, 0x3ff0000000000000
@@ -42,6 +78,27 @@ signals:
     ld.d $t0, $t0, 0
     li.d $t1, 1
     bne $t0, $t1, signal_failure
+    # Active state honors edits, nested handler writes, and restoration of the outer frame.
+    action 10, edit_float_action
+    move $a0, $s0
+    li.d $a1, 10
+    invoke 129
+    expect 0
+    movfr2gr.d $t0, $f31
+    li.d $t1, 0x4000000000000000
+    bne $t0, $t1, signal_failure
+    action 12, nested_float_action
+    action 10, outer_float_action
+    move $a0, $s0
+    li.d $a1, 10
+    invoke 129
+    expect 0
+    movfr2gr.d $t0, $f31
+    li.d $t1, 0x4000000000000000
+    bne $t0, $t1, signal_failure
+    action 12, default_action
+    li.d $t0, 0x3ff0000000000000
+    movgr2fr.d $f31, $t0
     # Unknown action flags are cleared instead of rejected.
     action 10, unknown_flags_action
     li.d $a0, 10
@@ -348,6 +405,48 @@ signal_sender:
 signal_child:
     invoke 124
     b signal_child
+zero_float_child:
+    invoke 172
+    li.d $a1, 10
+    invoke 129
+    expect 0
+    movfr2gr.d $t0, $f31
+    bnez $t0, signal_failure
+    li.d $a0, 0
+    invoke 94
+    b signal_failure
+clobber_float_handler:
+    li.d $t0, 0x3ff0000000000000
+    movgr2fr.d $f31, $t0
+    ret
+zero_float_handler:
+    ret
+edit_float_handler:
+    li.d $t0, 0x4000000000000000
+    st.d $t0, $a2, 712
+    ret
+nested_float_handler:
+    li.d $t0, 0x4010000000000000
+    st.d $t0, $a2, 712
+    ret
+outer_float_handler:
+    addi.d $sp, $sp, -16
+    st.d $ra, $sp, 0
+    movfr2gr.d $t0, $f31
+    li.d $t1, 0x4000000000000000
+    bne $t0, $t1, signal_failure
+    li.d $t0, 0x4008000000000000
+    movgr2fr.d $f31, $t0
+    move $a0, $s0
+    li.d $a1, 12
+    invoke 129
+    expect 0
+    movfr2gr.d $t0, $f31
+    li.d $t1, 0x4010000000000000
+    bne $t0, $t1, signal_failure
+    ld.d $ra, $sp, 0
+    addi.d $sp, $sp, 16
+    ret
 user_handler:
     li.d $t0, 10
     bne $a0, $t0, signal_failure
@@ -412,6 +511,11 @@ signal_failure:
 .section .data
 .balign 8
 # Each action record is handler, flags, mask (three 64-bit words).
+clobber_float_action: .quad clobber_float_handler, 4, 0
+zero_float_action: .quad zero_float_handler, 4, 0
+edit_float_action: .quad edit_float_handler, 4, 0
+nested_float_action: .quad nested_float_handler, 4, 0
+outer_float_action: .quad outer_float_handler, 4, 0
 protection_action: .quad protection_handler, 4, 0
 continue_action: .quad continue_handler, 4, 0
 default_action: .quad 0, 0, 0

@@ -257,6 +257,7 @@ impl Volume {
         } else {
             self.resize(inode, 0)?;
         }
+        self.take_reservation(inode.number);
         self.directories.remove(inode.number);
         self.free_inode(inode.number, inode.directory())
     }
@@ -291,17 +292,17 @@ impl Volume {
             .iter()
             .flat_map(|extent| extent.physical..extent.physical + extent.length);
         let mut extents = Vec::new();
-        for (logical, mut bytes) in blocks.into_iter().enumerate() {
-            self.checksum.seal_directory(
-                inode.number,
-                inode.generation,
-                &mut Rc::make_mut(&mut bytes)[..self.block_size],
-            );
+        for (logical, bytes) in blocks.into_iter().enumerate() {
             let physical = match old_blocks.next() {
                 Some(number) => number,
                 None => self.allocate_block()?,
             };
             self.stage(physical, bytes);
+            self.mark_seal(
+                physical,
+                0,
+                super::seal::Seal::Directory(inode.number, inode.generation),
+            );
             extents.push(Extent {
                 logical: logical as u32,
                 physical,
@@ -418,9 +419,13 @@ impl Directory {
         } else {
             None
         };
-        let limit = volume
-            .checksum
-            .directory(inode.number, inode.generation, bytes, index)?;
+        let limit = if volume.seals.contains_key(&(physical, 0)) {
+            bytes.len() - usize::from(volume.checksum.enabled) * 12
+        } else {
+            volume
+                .checksum
+                .directory(inode.number, inode.generation, bytes, index)?
+        };
         let mut inside = 0;
         let mut slots = Slots::default();
         while inside < limit {
@@ -586,8 +591,11 @@ impl Volume {
                 (physical, 0)
             }
         };
-        let checksum = self.checksum;
-        let block_size = self.block_size;
+        self.mark_seal(
+            physical,
+            0,
+            super::seal::Seal::Directory(inode.number, inode.generation),
+        );
         self.edit(physical, |bytes| {
             let length = usize::from(super::half(bytes, offset + 4));
             let used = if super::word(bytes, offset) == 0 {
@@ -604,7 +612,6 @@ impl Volume {
             bytes[inside + 6] = entry.name.len() as u8;
             bytes[inside + 7] = entry.file_type;
             bytes[inside + 8..inside + 8 + entry.name.len()].copy_from_slice(&entry.name);
-            checksum.seal_directory(inode.number, inode.generation, &mut bytes[..block_size]);
             Ok(())
         })?;
         self.refresh_directory_block(&mut directory, inode, physical)?;
@@ -615,8 +622,11 @@ impl Volume {
     fn delete_entry(&mut self, inode: &mut Inode, name: &[u8]) -> Result<(), Error> {
         let mut directory = self.linear_directory(inode)?;
         let slot = *directory.names.get(name).ok_or(Error::NotFound)?;
-        let checksum = self.checksum;
-        let block_size = self.block_size;
+        self.mark_seal(
+            slot.block,
+            0,
+            super::seal::Seal::Directory(inode.number, inode.generation),
+        );
         self.edit(slot.block, |bytes| {
             let mut inside = 0;
             let mut previous = None;
@@ -631,7 +641,6 @@ impl Volume {
             } else {
                 bytes[slot.offset..slot.offset + 4].fill(0);
             }
-            checksum.seal_directory(inode.number, inode.generation, &mut bytes[..block_size]);
             Ok(())
         })?;
         self.refresh_directory_block(&mut directory, inode, slot.block)?;
@@ -642,11 +651,13 @@ impl Volume {
     fn replace_entry(&mut self, inode: &mut Inode, name: &[u8], number: u32) -> Result<(), Error> {
         let mut directory = self.linear_directory(inode)?;
         let slot = *directory.names.get(name).ok_or(Error::NotFound)?;
-        let checksum = self.checksum;
-        let block_size = self.block_size;
+        self.mark_seal(
+            slot.block,
+            0,
+            super::seal::Seal::Directory(inode.number, inode.generation),
+        );
         self.edit(slot.block, |bytes| {
             bytes[slot.offset..slot.offset + 4].copy_from_slice(&number.to_le_bytes());
-            checksum.seal_directory(inode.number, inode.generation, &mut bytes[..block_size]);
             Ok(())
         })?;
         self.refresh_directory_block(&mut directory, inode, slot.block)?;

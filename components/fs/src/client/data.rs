@@ -14,7 +14,7 @@ use crate::{
 use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicUsize;
 use runtime::{
-    Call, Channel, Handle, Task,
+    Call, Handle, Task,
     ipc::{self, Message, READABLE, WaitItem, WaitMode},
 };
 
@@ -45,7 +45,7 @@ enum WriteState<'a> {
 
 struct ReadWindow {
     cache: Rc<DataCache>,
-    channel: Handle<Channel>,
+    channel: Rc<super::FileConnection>,
     offset: usize,
     requested: usize,
     output: Vec<u8>,
@@ -56,7 +56,7 @@ struct ReadWindow {
 struct WriteWindow<'a> {
     task: &'a Handle<Task>,
     cache: Rc<DataCache>,
-    channel: Handle<Channel>,
+    channel: Rc<super::FileConnection>,
     scratch: Rc<ScratchPool>,
     length: Arc<AtomicUsize>,
     offset: usize,
@@ -77,7 +77,7 @@ fn is_pending(error: &Error) -> bool {
 }
 
 fn acquire(
-    channel: &Handle<Channel>,
+    channel: &super::FileConnection,
     cache: &DataCache,
     offset: usize,
     length: usize,
@@ -241,6 +241,22 @@ impl<'a> PendingWrite<'a> {
             });
         }
         let cache = file.data();
+        if !cache.can_grow()?
+            && cache
+                .size()?
+                .is_some_and(|size| offset + input.len() > size)
+        {
+            return Ok(Self {
+                state: WriteState::Rpc(write_call(
+                    file.task,
+                    &file.channel,
+                    &file.scratch,
+                    Arc::clone(&file.length),
+                    offset,
+                    input,
+                )?),
+            });
+        }
         let requested = cache.next_missing(offset, input.len(), true)?;
         let channel = file.channel.try_clone(CHANNEL_RIGHTS)?;
         let call = Some(acquire(
@@ -339,6 +355,22 @@ impl WriteWindow<'_> {
                 result => result?,
             }
         }
+        if !self.cache.can_grow()?
+            && self
+                .cache
+                .size()?
+                .is_some_and(|size| self.offset + self.input.len() > size)
+        {
+            self.fallback = Some(write_call(
+                self.task,
+                &self.channel,
+                &self.scratch,
+                Arc::clone(&self.length),
+                self.offset,
+                &self.input,
+            )?);
+            return Err(would_block());
+        }
         if let Some(count) = self.cache.write(self.offset, &self.input)? {
             return Ok(count);
         }
@@ -358,7 +390,7 @@ impl WriteWindow<'_> {
 
 pub(super) fn write_call(
     task: &Handle<Task>,
-    channel: &Handle<Channel>,
+    channel: &super::FileConnection,
     scratch: &Rc<ScratchPool>,
     length: Arc<AtomicUsize>,
     offset: usize,
