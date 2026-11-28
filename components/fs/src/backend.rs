@@ -102,7 +102,7 @@ pub trait File: crate::ReadAt {
 
     fn truncate(&self, size: usize) -> Result<(), Error>;
 
-    /// Reserves backing storage and publishes the length before cached bytes are accepted.
+    /// Reserves backing storage without changing the visible file length.
     fn prepare_write(&self, _offset: usize, _length: usize) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
@@ -119,6 +119,11 @@ pub trait File: crate::ReadAt {
         &self,
         _task: &'static runtime::Handle<runtime::Task>,
     ) -> Result<Handle<FrameAllocation>, Error> {
+        Err(Error::Unsupported)
+    }
+
+    /// Shares completed byte-window EOF separately from authoritative mapping state.
+    fn completion_state(&self, _writable: bool) -> Result<Handle<FrameAllocation>, Error> {
         Err(Error::Unsupported)
     }
 

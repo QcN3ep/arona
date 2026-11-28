@@ -194,6 +194,27 @@ impl Volume {
         Ok(())
     }
 
+    pub fn reserve(&mut self, node: &Rc<RefCell<super::Node>>, end: usize) -> Result<(), Error> {
+        self.check_file_writable(&node.borrow())?;
+        if end > u32::MAX as usize {
+            return Err(Error::FileTooLarge);
+        }
+        let mut entry = node.borrow().entry.clone();
+        let count = end.div_ceil(self.cluster_size());
+        if self.chain(entry.first())?.len() >= count {
+            return Ok(());
+        }
+        self.transaction(|volume| {
+            volume.resize_chain(&mut entry, count)?;
+            if node.borrow().linked {
+                volume.store_entry(&entry)?;
+            }
+            Ok(())
+        })?;
+        node.borrow_mut().entry = entry;
+        Ok(())
+    }
+
     pub fn write(
         &mut self,
         node: &Rc<RefCell<super::Node>>,
@@ -225,7 +246,10 @@ impl Volume {
         let linked = node.borrow().linked;
         self.transaction(|volume| {
             let size = volume.cluster_size();
-            let count = end.max(entry.size()).div_ceil(size);
+            let count = end
+                .max(entry.size())
+                .div_ceil(size)
+                .max(volume.chain(entry.first())?.len());
             let chain = volume.resize_chain(&mut entry, count)?;
             volume.zero_range(&chain, entry.size(), offset)?;
             let mut done = 0;

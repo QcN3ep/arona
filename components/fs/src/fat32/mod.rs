@@ -341,10 +341,7 @@ impl crate::backend::File for File {
 
     fn prepare_write(&self, offset: usize, length: usize) -> Result<(), Error> {
         let end = offset.checked_add(length).ok_or(Error::FileTooLarge)?;
-        if end > self.len() {
-            self.truncate(end)?;
-        }
-        Ok(())
+        self.volume.borrow_mut().reserve(&self.node, end)
     }
 
     fn statistics(&self) -> Result<crate::Statistics, Error> {

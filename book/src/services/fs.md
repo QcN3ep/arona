@@ -90,13 +90,15 @@ Startup mounts provide tmpfs at `/dev/shm` and hugetlbfs at `/dev/hugepages`.
 
 ## Shared Data Windows
 
-File clients keep a bounded cache of mapped file pages. A window request grants up to seven data pages and the file's read-only status page. Huge page files grant a range within one allocation; immutable archive files grant a read-only snapshot. The status page publishes length and window invalidation state.
+File clients retain up to 64 mapped windows. A contiguous grant covers the aligned 64 KiB cache block, clipped to valid data for reads; a writable grant reserves the block without extending the file. Huge page files grant a range within one allocation, and immutable archive files grant a read-only snapshot. Individual mmap pages use separate grants; a block containing active mmap pages falls back to individual page windows.
 
-Reads and overwrites inside retained windows copy memory locally. Missing windows require a file-service request. File growth and append use service requests to reserve storage and serialize length changes. Blocks that grant write access participate in every synchronization because individual stores do not report dirty pages. Writable grants reserve disk backing for their pages before they are delivered.
+The service retains up to 1,024 reconstructible blocks (64 MiB) and 512 idle files. Reclamation runs at pressure thresholds and releases batches of old blocks after writeback. Active grants pin their backing storage. Tmpfs reserves capacity against its volume quota before granting write access, and retired grants remain charged until released.
 
-Truncation and attribute changes invalidate client windows. Clients release invalidated mappings when checking file state and acquire fresh grants for subsequent access. Native mapping capabilities already granted remain valid for their original frames; removed pages stay allocated and, on tmpfs, charged until those references are released.
+A read-only status page publishes the authoritative epoch, truncation generation, committed length floor, and reservation ceiling. A separate completion page publishes a packed epoch and completed EOF. Readers map both pages read-only; writers can update only the completion page. Ordinary misses reuse pages already held, and upgrading to write access transfers only a writable completion handle. Completed EOF is accepted within the service's reservation ceiling and current epoch.
 
-Asynchronous reads and writes expose an optional Call handle. An operation that completes from a retained window has no handle to wait on and is retrieved directly. A pending window request retains its file channel until completion or cancellation. Large reads acquire and copy bounded windows in sequence.
+Reads, overwrites, and growth within retained writable windows copy locally. A writer publishes EOF with compare-and-exchange after copying, so speculative capacity does not expose unwritten EOF and failed copies publish only completed bytes. Append remains serialized by the service. No client holds a shared lock, so a client that exits during copying cannot block the service. Missing windows use asynchronous Calls; large transfers acquire bounded windows in sequence. Linux's retained-window path copies directly through the guest Task's checked memory interface and materializes guest pages on faults.
+
+Truncation and attribute changes advance the epoch and retire contiguous byte-window backing before changing contents. Stale writers cannot publish length into the new epoch. Clients release invalidated mappings when checking file state and request new grants. Individual mmap grants keep sharing retained pages; removed pages stay allocated and, on tmpfs, charged until those references are released. Writable grants participate in every synchronization because individual stores do not report dirty pages.
 
 ## Block Device Access
 

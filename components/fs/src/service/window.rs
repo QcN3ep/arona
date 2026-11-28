@@ -16,7 +16,14 @@ pub(super) fn acquire(
     file: &File,
     request: ReceivedMessage,
 ) -> Result<Message, Error> {
-    let [offset, length, writable @ 0..=1] = *request.words() else {
+    let [
+        offset,
+        length,
+        writable @ 0..=1,
+        status @ 0..=1,
+        completion @ 0..=2,
+    ] = *request.words()
+    else {
         return Err(Error::InvalidRequest);
     };
     if !request.handles().is_empty() || length == 0 {
@@ -24,29 +31,40 @@ pub(super) fn acquire(
     }
     let offset = usize::try_from(offset).map_err(|_| Error::InvalidRequest)?;
     let length = usize::try_from(length).map_err(|_| Error::InvalidRequest)?;
-    offset.checked_add(length).ok_or(Error::InvalidRequest)?;
+    offset
+        .checked_add(length)
+        .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
+        .ok_or(Error::FileTooLarge)?;
     let writable = writable != 0;
     if writable {
         file.check_writable()?;
     }
-    let base = offset & !(PAGE_SIZE - 1);
     let size = file.len();
-    let mut pages = if offset >= size {
-        0
+    let huge = file.hugepage_size() as usize;
+    if writable && huge != 0 && offset + length > size {
+        return Err(Error::Unsupported);
+    }
+    let immutable_file = matches!(file, File::Archive(_));
+    let send_status = !immutable_file && status == 0;
+    let send_completion = !immutable_file && completion < if writable { 2 } else { 1 };
+    let mut base = offset & !(BLOCK_SIZE - 1);
+    let valid = if writable && huge == 0 {
+        BLOCK_SIZE
     } else {
-        (offset - base + length.min(size - offset))
-            .div_ceil(PAGE_SIZE)
-            .min(protocol::MAX_WINDOW_PAGES)
-            .min((BLOCK_SIZE - base % BLOCK_SIZE) / PAGE_SIZE)
+        size.saturating_sub(base).min(BLOCK_SIZE)
     };
+    let mut pages = valid.div_ceil(PAGE_SIZE);
+    if !writable && offset >= size {
+        base = offset & !(PAGE_SIZE - 1);
+        pages = 0;
+    }
     let rights = (if writable {
         Rights::READ_WRITE
     } else {
         Rights::READ
     }) | Rights::MAP;
-    let mut frames = Vec::with_capacity(pages);
-    let huge = file.hugepage_size() as usize;
-    let (kind, first) = if matches!(file, File::Archive(_)) {
+    let mut frames = Vec::new();
+    let (kind, first) = if immutable_file {
         if pages != 0 {
             frames.push(immutable(task, file, base, pages)?);
         }
@@ -60,19 +78,43 @@ pub(super) fn acquire(
         (protocol::WINDOW_CONTIGUOUS, first as u64)
     } else if pages == 0 {
         (protocol::WINDOW_CONTIGUOUS, 0)
-    } else if let Some(block) = file.map_block(task, base, pages, writable)? {
-        frames.push(block);
-        (
-            protocol::WINDOW_CONTIGUOUS,
-            (base % BLOCK_SIZE / PAGE_SIZE) as u64,
-        )
     } else {
-        pages = pages.min(runtime::ipc::MESSAGE_HANDLES - 1);
-        for page in 0..pages {
-            frames.push(file.map_page(task, base + page * PAGE_SIZE, writable)?);
+        let block = match file.map_block(task, base, pages, writable) {
+            Err(Error::NoSpace) if writable => {
+                base = offset & !(PAGE_SIZE - 1);
+                pages = (offset - base + length.min(BLOCK_SIZE - offset % BLOCK_SIZE))
+                    .div_ceil(PAGE_SIZE);
+                file.map_block(task, base, pages, true)?
+            }
+            result => result?,
+        };
+        if let Some(block) = block {
+            frames.push(block);
+            (
+                protocol::WINDOW_CONTIGUOUS,
+                (base % BLOCK_SIZE / PAGE_SIZE) as u64,
+            )
+        } else {
+            base = offset & !(PAGE_SIZE - 1);
+            pages = if writable {
+                length + offset - base
+            } else {
+                length.min(size.saturating_sub(offset)) + offset - base
+            }
+            .div_ceil(PAGE_SIZE)
+            .min((BLOCK_SIZE - base % BLOCK_SIZE) / PAGE_SIZE)
+            .min(
+                runtime::ipc::MESSAGE_HANDLES
+                    - usize::from(send_status)
+                    - usize::from(send_completion),
+            );
+            for page in 0..pages {
+                frames.push(file.map_page(task, base + page * PAGE_SIZE, writable)?);
+            }
+            (protocol::WINDOW_SHARED, 0)
         }
-        (protocol::WINDOW_SHARED, 0)
     };
+    let completion_rights = if writable { 2 } else { 1 };
     let mut response = Message::new(
         protocol::SUCCESS,
         &[
@@ -82,17 +124,26 @@ pub(super) fn acquire(
             kind,
             pages as u64,
             first,
+            u64::from(send_status),
+            if send_completion {
+                completion_rights
+            } else {
+                0
+            },
         ],
     )?;
     for frames in frames {
         protocol::transfer(&mut response, frames, rights)?;
     }
-    if kind != protocol::WINDOW_IMMUTABLE {
+    if send_status {
         protocol::transfer(
             &mut response,
             file.mapping_state(task)?,
             Rights::READ | Rights::MAP,
         )?;
+    }
+    if send_completion {
+        protocol::transfer(&mut response, file.completion_state(writable)?, rights)?;
     }
     Ok(response)
 }

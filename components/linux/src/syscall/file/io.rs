@@ -143,7 +143,7 @@ fn regular_read<'a>(
         if buffers.total_length() == 0 {
             return Ok(None);
         }
-        Ok(Some(Pending::Read(Read {
+        Ok(Some(Read {
             description: Rc::clone(description),
             buffers,
             transferred: 0,
@@ -151,10 +151,13 @@ fn regular_read<'a>(
             offset,
             position: None,
             request: None,
-        })))
+        }))
     })();
     match operation {
-        Ok(Some(operation)) => Outcome::Pending(super::super::Operation::File(operation)),
+        Ok(Some(mut operation)) => match operation.poll(process) {
+            Some(result) => Outcome::Complete(result),
+            None => Outcome::Pending(super::super::Operation::File(Pending::Read(operation))),
+        },
         Ok(None) => Outcome::Complete(Ok(0)),
         Err(error) => Outcome::Complete(Err(error)),
     }
@@ -434,11 +437,10 @@ pub(in crate::syscall) fn write<'a>(
         if buffers.total_length() == 0 {
             return Ok(None);
         }
-        let chunk = buffers.gather_at(process, 0, CHUNK_SIZE)?;
-        Ok(Some(Pending::Write(Write {
+        Ok(Some(Write {
             description: Rc::clone(&descriptor.description),
             buffers,
-            chunk,
+            chunk: Vec::new(),
             transferred: 0,
             requested: 0,
             capped: false,
@@ -446,10 +448,13 @@ pub(in crate::syscall) fn write<'a>(
             limit: process.limits.file_size(),
             position: None,
             request: None,
-        })))
+        }))
     })();
     match operation {
-        Ok(Some(operation)) => Outcome::Pending(super::super::Operation::File(operation)),
+        Ok(Some(mut operation)) => match operation.poll(process) {
+            Some(result) => Outcome::Complete(result),
+            None => Outcome::Pending(super::super::Operation::File(Pending::Write(operation))),
+        },
         Ok(None) => Outcome::Complete(Ok(0)),
         Err(error) => Outcome::Complete(Err(error)),
     }
@@ -712,6 +717,24 @@ impl Read<'_> {
                 if length == 0 {
                     break;
                 }
+                match self
+                    .buffers
+                    .copy_file(process, file, offset, self.transferred, length, false)
+                {
+                    Ok(Some(count)) => {
+                        if let Some(position) = &self.position {
+                            position.set(position.get() + count);
+                        }
+                        self.transferred += count;
+                        if count < length {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(_) if self.transferred > 0 => break,
+                    Err(error) => return Some(Err(error)),
+                }
                 match file.start_read_at(offset, length) {
                     Ok(request) => {
                         self.requested = length;
@@ -769,6 +792,24 @@ impl<'a> Write<'a> {
         };
         loop {
             if self.request.is_none() {
+                match self.copy_next(process, file) {
+                    Ok(Some(count)) => {
+                        if let Some(position) = &self.position {
+                            position.set(position.get() + count);
+                        }
+                        self.transferred += count;
+                        if count < self.requested
+                            || self.capped
+                            || self.transferred >= self.buffers.total_length()
+                        {
+                            return self.finish(file);
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(_) if self.transferred > 0 => return self.finish(file),
+                    Err(error) => return Some(Err(error)),
+                }
                 match self.start_next(process, file) {
                     Ok(true) => {}
                     Ok(false) => return self.finish(file),
@@ -816,6 +857,44 @@ impl<'a> Write<'a> {
                 return self.finish(file);
             }
         }
+    }
+
+    fn copy_next(
+        &mut self,
+        process: &Process<'_>,
+        file: &fs::File<'a>,
+    ) -> Result<Option<usize>, super::super::abi::Errno> {
+        if self.description.flags() & O_APPEND != 0 {
+            return Ok(None);
+        }
+        if self.offset.is_none() && self.position.is_none() {
+            let Some(position) = self.description.position() else {
+                return Ok(None);
+            };
+            self.position = Some(position);
+        }
+        let offset = self.current_offset();
+        let remaining = self.buffers.total_length().saturating_sub(self.transferred);
+        let mut length = remaining
+            .min(CHUNK_SIZE)
+            .min((i64::MAX as usize).saturating_sub(offset));
+        if let Some(limit) = self.limit {
+            if offset >= limit {
+                return Err(EFBIG);
+            }
+            length = length.min(limit - offset);
+        }
+        if length == 0 {
+            return if remaining == 0 {
+                Ok(Some(0))
+            } else {
+                Err(EFBIG)
+            };
+        }
+        self.requested = length;
+        self.capped = length < remaining.min(CHUNK_SIZE);
+        self.buffers
+            .copy_file(process, file, offset, self.transferred, length, true)
     }
 
     fn current_offset(&self) -> usize {

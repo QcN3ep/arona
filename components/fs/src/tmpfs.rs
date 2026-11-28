@@ -45,10 +45,15 @@ impl FileData for Bytes {
         self.0.borrow().len() as u64
     }
     fn data_size(&self) -> usize {
-        self.0.borrow().len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE
+        self.0
+            .borrow()
+            .len()
+            .max(self.0.borrow().reserved)
+            .div_ceil(BLOCK_SIZE)
+            * BLOCK_SIZE
     }
     fn blocks(&self) -> u64 {
-        self.data_size() as u64 / 512
+        (self.0.borrow().len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE) as u64 / 512
     }
 
     fn write(
@@ -65,13 +70,24 @@ impl FileData for Bytes {
             .filter(|end| *end <= crate::memory::MAX_FILE_SIZE)
             .ok_or(Error::FileTooLarge)? as usize;
         let before = self.data_size();
-        let after = end.max(self.0.borrow().len()).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+        let after = (end.div_ceil(BLOCK_SIZE) * BLOCK_SIZE).max(before);
         context.reserve(after - before)?;
         if let Err(error) = self.0.borrow_mut().write(offset as usize, input) {
             context.release(after - before);
             return Err(error);
         }
         Ok(input.len())
+    }
+
+    fn reserve(&mut self, context: &mut Context<'_>, end: usize) -> Result<(), Error> {
+        if end as u64 > crate::memory::MAX_FILE_SIZE {
+            return Err(Error::FileTooLarge);
+        }
+        let after = end.div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+        context.reserve(after.saturating_sub(self.data_size()))?;
+        let mut content = self.0.borrow_mut();
+        content.reserved = content.reserved.max(after);
+        Ok(())
     }
 
     fn truncate(&mut self, context: &mut Context<'_>, size: u64) -> Result<(), Error> {
@@ -91,6 +107,7 @@ impl FileData for Bytes {
                 return Err(error);
             }
         };
+        self.0.borrow_mut().reserved = after;
         let retained = retire(context, discarded);
         if after < before {
             context.release((before - after).saturating_sub(retained));
@@ -308,6 +325,9 @@ impl crate::backend::Backend for Tmpfs {
 }
 
 impl crate::backend::File for File {
+    fn prepare_write(&self, offset: usize, length: usize) -> Result<(), Error> {
+        self.inner.prepare_write(offset, length)
+    }
     fn shared_content(&self) -> Option<Rc<RefCell<Content>>> {
         self.inner.shared_content()
     }

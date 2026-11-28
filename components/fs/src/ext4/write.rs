@@ -32,14 +32,11 @@ impl Volume {
                 .iter()
                 .any(|extent| (extent.logical..extent.logical + extent.length).contains(&logical))
         };
-        if end as u64 <= inode.size && (first..last).all(covered) {
+        if (first..last).all(covered) {
             return Ok(());
         }
         self.check_space(&extents, offset, end)?;
         self.transaction(|volume| {
-            if end as u64 > inode.size {
-                volume.zero_tail(&inode, end)?;
-            }
             for logical in first..last {
                 if !extents.iter().any(|extent| {
                     (extent.logical..extent.logical + extent.length).contains(&logical)
@@ -52,7 +49,6 @@ impl Volume {
                     });
                 }
             }
-            inode.size = inode.size.max(end as u64);
             volume.replace_extents(&mut inode, extents)?;
             volume.store_inode(&inode)
         })
@@ -213,7 +209,11 @@ impl Volume {
         let mut extents = self.extents(inode)?;
         let block_size = self.block_size;
         let keep = size.div_ceil(block_size) as u32;
-        if (size as u64) < inode.size {
+        if size as u64 <= inode.size
+            || extents
+                .iter()
+                .any(|extent| extent.logical + extent.length > keep)
+        {
             for extent in &mut extents {
                 let remaining = keep.saturating_sub(extent.logical).min(extent.length);
                 for block in extent.physical + remaining..extent.physical + extent.length {

@@ -491,6 +491,11 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     let mut attributes = cached.metadata(deadline()).unwrap().attributes();
     attributes.permissions = 0o444;
     cached.set_attributes(attributes, deadline()).unwrap();
+    assert_eq!(
+        cached.write_at(8, b"denied", deadline()),
+        Err(Error::ReadOnly)
+    );
+    assert_eq!(cached.size(deadline()).unwrap(), 8);
     page.write(0, b"modified").unwrap();
     cached.fsync(deadline()).unwrap();
     let mut stored = [0; 8];

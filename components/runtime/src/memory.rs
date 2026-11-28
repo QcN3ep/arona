@@ -651,6 +651,80 @@ impl MappedPages {
         }
     }
 
+    /// Copies mapped bytes directly to another Task through its checked memory interface.
+    pub fn write_to_task(
+        &self,
+        offset: usize,
+        target: &Handle<Task>,
+        address: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.copy_task(offset, target, address, length, false)
+    }
+
+    /// Copies another Task's memory directly into the writable mapping.
+    pub fn read_from_task(
+        &self,
+        offset: usize,
+        target: &Handle<Task>,
+        address: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.copy_task(offset, target, address, length, true)
+    }
+
+    fn copy_task(
+        &self,
+        offset: usize,
+        target: &Handle<Task>,
+        address: usize,
+        length: usize,
+        into_mapping: bool,
+    ) -> Result<(), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            let range = self
+                .inner
+                .mapping
+                .range
+                .as_ref()
+                .ok_or(Error::Kernel(abi::Error::InvalidState))?;
+            if offset
+                .checked_add(length)
+                .is_none_or(|end| end > range.len())
+            {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            if into_mapping && !self.inner.writable {
+                return Err(Error::Kernel(abi::Error::Denied));
+            }
+            // SAFETY: The mapping retains the checked local range throughout this synchronous copy.
+            // The kernel validates target addresses and accesses backing frames without creating references.
+            unsafe {
+                target.borrow().invoke(
+                    if into_mapping {
+                        task::READ_MEMORY
+                    } else {
+                        task::WRITE_MEMORY
+                    },
+                    [
+                        address as u64,
+                        (range.start + offset) as u64,
+                        length as u64,
+                        0,
+                        0,
+                    ],
+                )
+            }?;
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, target, address, length, into_mapping);
+            match self.inner {}
+        }
+    }
+
     /// Writes `length` zero bytes starting at `offset` using volatile stores.
     pub fn zero(&self, offset: usize, length: usize) -> Result<(), Error> {
         #[cfg(all(feature = "program", target_os = "none"))]
@@ -702,7 +776,7 @@ impl MappedPages {
     }
 }
 
-/// Single-writer mapped status page backed by aligned 64-bit atomic words.
+/// Writable mapped page backed by aligned 64-bit atomic words.
 pub struct AtomicPageWriter {
     inner: AtomicWriterInner,
 }
@@ -731,7 +805,7 @@ struct AtomicReaderInner {
 enum AtomicReaderInner {}
 
 impl AtomicPageWriter {
-    /// Allocates one page, maps it writable in the current Task, and returns a read-only handle.
+    /// Allocates one page and returns a writable mapping and transferable handle.
     pub fn new() -> Result<(Self, Handle<FrameAllocation>), Error> {
         #[cfg(all(feature = "program", target_os = "none"))]
         {
@@ -748,13 +822,7 @@ impl AtomicPageWriter {
             if range.len() != 4096 {
                 return Err(Error::Protocol);
             }
-            let shared = raw.try_clone(
-                Rights::READ
-                    .union(Rights::MAP)
-                    .union(Rights::TRANSFER)
-                    .union(Rights::DUPLICATE),
-            )?;
-            drop(raw);
+            let shared = raw;
             Ok((
                 Self {
                     inner: AtomicWriterInner {
@@ -771,6 +839,53 @@ impl AtomicPageWriter {
         }
     }
 
+    /// Maps the first page of `frames` writable for atomic access.
+    pub fn map(frames: &Handle<FrameAllocation>) -> Result<Self, Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            let mapping = crate::process::task().map(frames, 0, 1, None, Permissions::ReadWrite)?;
+            let range = mapping.range().ok_or(Error::Protocol)?;
+            Ok(Self {
+                inner: AtomicWriterInner {
+                    _mapping: mapping,
+                    base: range.start,
+                },
+            })
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = frames;
+            Err(Error::Kernel(abi::Error::Unsupported))
+        }
+    }
+
+    /// Exchanges an aligned word only if it still equals `expected`, returning the observed word.
+    pub fn compare_exchange_u64(&self, index: usize, expected: u64, value: u64) -> Option<u64> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if index >= 512 {
+                return None;
+            }
+            let ptr = (self.inner.base + index * 8) as *const core::sync::atomic::AtomicU64;
+            // SAFETY: The writable mapping retains the aligned word, and index bounds its address.
+            Some(unsafe {
+                (*ptr)
+                    .compare_exchange(
+                        expected,
+                        value,
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Acquire,
+                    )
+                    .unwrap_or_else(|observed| observed)
+            })
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (index, expected, value);
+            match self.inner {}
+        }
+    }
+
     /// Reads the 64-bit word at `index` (`0..512`).
     pub fn load_u64(&self, index: usize) -> Option<u64> {
         #[cfg(all(feature = "program", target_os = "none"))]
@@ -780,7 +895,7 @@ impl AtomicPageWriter {
             }
             let ptr = (self.inner.base + index * 8) as *const core::sync::atomic::AtomicU64;
             // SAFETY: _mapping keeps one 4 KiB page mapped ReadWrite in the current Task,
-            // and dropping the writable capability handle leaves self as the sole writer.
+            // and all access through this interface uses aligned atomic words.
             Some(unsafe { (*ptr).load(core::sync::atomic::Ordering::Acquire) })
         }
         #[cfg(not(all(feature = "program", target_os = "none")))]

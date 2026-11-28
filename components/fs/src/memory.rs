@@ -124,6 +124,10 @@ pub(crate) trait FileData: Sized {
         input: &[u8],
     ) -> Result<usize, Error>;
 
+    fn reserve(&mut self, _context: &mut Context<'_>, _end: usize) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+
     fn truncate(&mut self, context: &mut Context<'_>, size: u64) -> Result<(), Error>;
 
     /// Drops the contents after the last name and session are gone.
@@ -1030,6 +1034,19 @@ impl<F: FileData + 'static> crate::backend::File for MemoryFile<F> {
 
     fn write_at(&self, offset: usize, input: &[u8]) -> Result<usize, Error> {
         self.volume.borrow_mut().write(&self.inode, offset, input)
+    }
+
+    fn prepare_write(&self, offset: usize, length: usize) -> Result<(), Error> {
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end as u64 <= MAX_FILE_SIZE)
+            .ok_or(Error::FileTooLarge)?;
+        let mut volume = self.volume.borrow_mut();
+        let mut inode = self.inode.borrow_mut();
+        let Content::File(file) = &mut inode.content else {
+            return Err(Error::IsDirectory);
+        };
+        file.reserve(&mut volume.context(), end)
     }
 
     fn truncate(&self, size: usize) -> Result<(), Error> {

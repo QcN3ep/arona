@@ -358,11 +358,7 @@ impl crate::backend::File for File {
     fn prepare_write(&self, offset: usize, length: usize) -> Result<(), Error> {
         self.volume
             .borrow_mut()
-            .prepare_write(self.identity.number, offset, length)?;
-        self.identity
-            .size
-            .set(self.identity.size.get().max(offset + length));
-        Ok(())
+            .prepare_write(self.identity.number, offset, length)
     }
 
     fn statistics(&self) -> Result<crate::Statistics, Error> {

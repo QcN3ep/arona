@@ -353,6 +353,10 @@ impl Namespace {
         self.open_path(path)?.set_attributes(attributes)
     }
 
+    pub(crate) fn close_cached(&self, key: (u64, u64)) {
+        self.cache.close(key);
+    }
+
     pub(crate) fn reclaim_files(&self) -> Result<(), Error> {
         self.cache.reclaim()
     }
@@ -499,7 +503,9 @@ impl Namespace {
         let path = normalize(path)?;
         let mounts = self.mounts.borrow();
         if let Some((prefix, filesystem)) = mounted_at(&mounts, &path) {
-            return filesystem.metadata(relative(&path, prefix));
+            return filesystem
+                .metadata(relative(&path, prefix))
+                .map(|metadata| self.cache.metadata(metadata));
         }
         self.archive
             .metadata(if path.is_empty() { b"/" } else { &path })
@@ -734,6 +740,14 @@ impl File {
     ) -> Result<Handle<runtime::FrameAllocation>, Error> {
         match self {
             Self::Archive(file) | Self::Mounted(file) => file.mapping_state(task),
+        }
+    }
+    pub(crate) fn completion_state(
+        &self,
+        writable: bool,
+    ) -> Result<Handle<runtime::FrameAllocation>, Error> {
+        match self {
+            Self::Archive(file) | Self::Mounted(file) => file.completion_state(writable),
         }
     }
     pub(crate) fn map_block(

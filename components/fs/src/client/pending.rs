@@ -285,7 +285,7 @@ impl<'a> File<'a> {
                 let [granule, device, inode] = *response.words() else {
                     return Err(Error::InvalidData);
                 };
-                if response.handles().len() != 1 || !matches!(granule, 0 | 2097152) {
+                if response.handles().len() != 2 || !matches!(granule, 0 | 2097152) {
                     return Err(Error::InvalidData);
                 }
                 let state = response
@@ -293,8 +293,14 @@ impl<'a> File<'a> {
                     .unwrap()
                     .downcast()
                     .map_err(|_| Error::InvalidData)?;
+                let completion = response
+                    .take_handle(0)
+                    .unwrap()
+                    .downcast()
+                    .map_err(|_| Error::InvalidData)?;
                 Ok(super::MappingSource {
                     channel,
+                    completion: runtime::memory::AtomicPageReader::new(&completion)?,
                     state: runtime::memory::AtomicPageReader::new(&state)?,
                     granule: granule as usize,
                     device,

@@ -78,11 +78,12 @@ fn is_pending(error: &Error) -> bool {
 
 fn acquire(
     channel: &Handle<Channel>,
+    cache: &DataCache,
     offset: usize,
     length: usize,
     writable: bool,
 ) -> Result<Handle<Call>, Error> {
-    Ok(channel.start_call(&mut super::window::request(offset, length, writable)?)?)
+    Ok(channel.start_call(&mut cache.request(offset, length, writable)?)?)
 }
 
 impl PendingRead {
@@ -112,6 +113,7 @@ impl PendingRead {
         let channel = file.channel.try_clone(CHANNEL_RIGHTS)?;
         let call = Some(acquire(
             &channel,
+            &cache,
             requested,
             length.min(super::window::MAX_TRANSFER) - (requested - offset),
             false,
@@ -200,6 +202,7 @@ impl ReadWindow {
             self.requested = self.cache.next_missing(offset, length, false)?;
             self.call = Some(acquire(
                 &self.channel,
+                &self.cache,
                 self.requested,
                 length - (self.requested - offset),
                 false,
@@ -224,7 +227,7 @@ impl<'a> PendingWrite<'a> {
                 state: WriteState::Rpc(request),
             });
         }
-        let end = offset.checked_add(input.len()).ok_or(Error::FileTooLarge)?;
+        offset.checked_add(input.len()).ok_or(Error::FileTooLarge)?;
         if input.is_empty() {
             return Ok(Self {
                 state: WriteState::Ready(Some(0)),
@@ -237,24 +240,12 @@ impl<'a> PendingWrite<'a> {
                 state: WriteState::Ready(Some(count)),
             });
         }
-        if end > file.length.load(core::sync::atomic::Ordering::Relaxed) {
-            return write_call(
-                file.task,
-                &file.channel,
-                &file.scratch,
-                Arc::clone(&file.length),
-                offset,
-                input,
-            )
-            .map(|request| Self {
-                state: WriteState::Rpc(request),
-            });
-        }
         let cache = file.data();
         let requested = cache.next_missing(offset, input.len(), true)?;
         let channel = file.channel.try_clone(CHANNEL_RIGHTS)?;
         let call = Some(acquire(
             &channel,
+            &cache,
             requested,
             input.len() - (requested - offset),
             true,
@@ -333,35 +324,34 @@ impl WriteWindow<'_> {
         if let Some(call) = &self.call {
             let response = call.try_receive()?;
             self.call = None;
-            self.cache.receive(response, self.requested, true)?;
+            match self.cache.receive(response, self.requested, true) {
+                Err(Error::Unsupported) => {
+                    self.fallback = Some(write_call(
+                        self.task,
+                        &self.channel,
+                        &self.scratch,
+                        Arc::clone(&self.length),
+                        self.offset,
+                        &self.input,
+                    )?);
+                    return Err(would_block());
+                }
+                result => result?,
+            }
         }
         if let Some(count) = self.cache.write(self.offset, &self.input)? {
             return Ok(count);
         }
-        if self
+        self.requested = self
             .cache
-            .size()?
-            .is_some_and(|size| self.offset + self.input.len() > size)
-        {
-            self.fallback = Some(write_call(
-                self.task,
-                &self.channel,
-                &self.scratch,
-                Arc::clone(&self.length),
-                self.offset,
-                &self.input,
-            )?);
-        } else {
-            self.requested = self
-                .cache
-                .next_missing(self.offset, self.input.len(), true)?;
-            self.call = Some(acquire(
-                &self.channel,
-                self.requested,
-                self.input.len() - (self.requested - self.offset),
-                true,
-            )?);
-        }
+            .next_missing(self.offset, self.input.len(), true)?;
+        self.call = Some(acquire(
+            &self.channel,
+            &self.cache,
+            self.requested,
+            self.input.len() - (self.requested - self.offset),
+            true,
+        )?);
         Err(would_block())
     }
 }

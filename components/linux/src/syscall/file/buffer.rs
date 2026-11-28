@@ -131,83 +131,107 @@ impl IoVectors {
         self.scatter_at(process, 0, bytes)
     }
 
-    pub fn scatter_at(
-        &self,
-        process: &Process<'_>,
-        mut offset: usize,
-        bytes: &[u8],
-    ) -> SyscallResult {
-        let mut copied = 0;
-        for vector in self.vectors.as_slice() {
-            let mut inside = offset.min(vector.length);
-            offset -= inside;
-            while inside < vector.length && copied < bytes.len() {
-                let Some(address) = vector.address.checked_add(inside) else {
-                    return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
-                };
-                let span = (vector.length - inside)
-                    .min(bytes.len() - copied)
-                    .min(CHUNK_SIZE);
-                if process
-                    .address_space
-                    .write(address, &bytes[copied..copied + span])
-                    .is_ok()
-                {
-                    copied += span;
-                    inside += span;
-                    continue;
-                }
-                let step = span.min(PAGE_SIZE - address % PAGE_SIZE);
-                if process
-                    .address_space
-                    .write(address, &bytes[copied..copied + step])
-                    .is_err()
-                {
-                    return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
-                }
-                copied += step;
-                inside += step;
-            }
-        }
-        Ok(copied)
+    pub fn scatter_at(&self, process: &Process<'_>, offset: usize, bytes: &[u8]) -> SyscallResult {
+        self.transfer(offset, bytes.len(), |address, copied, length| {
+            process
+                .address_space
+                .write(address, &bytes[copied..copied + length])
+        })
     }
 
-    fn read_at(
+    pub fn copy_file(
         &self,
         process: &Process<'_>,
+        file: &fs::File<'_>,
+        file_offset: usize,
+        offset: usize,
+        length: usize,
+        writable: bool,
+    ) -> Result<Option<usize>, Errno> {
+        let mut copied = 0;
+        let mut fault = None;
+        let result = file
+            .copy_mapped_at(
+                file_offset,
+                length,
+                writable,
+                |mapping, start, span| match self.copy_mapping(
+                    process,
+                    offset + copied,
+                    mapping,
+                    start,
+                    span,
+                    !writable,
+                ) {
+                    Ok(count) => {
+                        copied += count;
+                        count
+                    }
+                    Err(error) => {
+                        fault = Some(error);
+                        0
+                    }
+                },
+            )
+            .map_err(super::filesystem_error)?;
+        match result {
+            Some(0) if fault.is_some() => Err(fault.unwrap()),
+            result => Ok(result),
+        }
+    }
+
+    fn copy_mapping(
+        &self,
+        process: &Process<'_>,
+        offset: usize,
+        mapping: &runtime::memory::MappedPages,
+        start: usize,
+        length: usize,
+        to_guest: bool,
+    ) -> SyscallResult {
+        self.transfer(offset, length, |address, copied, span| {
+            process
+                .address_space
+                .copy_mapping(mapping, start + copied, address, span, to_guest)
+        })
+    }
+
+    fn read_at(&self, process: &Process<'_>, offset: usize, output: &mut [u8]) -> SyscallResult {
+        self.transfer(offset, output.len(), |address, copied, length| {
+            process
+                .address_space
+                .read(address, &mut output[copied..copied + length])
+        })
+    }
+
+    fn transfer(
+        &self,
         mut offset: usize,
-        output: &mut [u8],
+        length: usize,
+        mut copy: impl FnMut(usize, usize, usize) -> Result<(), runtime::Error>,
     ) -> SyscallResult {
         let mut copied = 0;
         for vector in self.vectors.as_slice() {
             let mut inside = offset.min(vector.length);
             offset -= inside;
-            while inside < vector.length && copied < output.len() {
+            while inside < vector.length && copied < length {
                 let Some(address) = vector.address.checked_add(inside) else {
                     return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
                 };
                 let span = (vector.length - inside)
-                    .min(output.len() - copied)
+                    .min(length - copied)
                     .min(CHUNK_SIZE);
-                if process
-                    .address_space
-                    .read(address, &mut output[copied..copied + span])
-                    .is_ok()
-                {
-                    copied += span;
-                    inside += span;
-                    continue;
-                }
-                let step = span.min(PAGE_SIZE - address % PAGE_SIZE);
-                if process
-                    .address_space
-                    .read(address, &mut output[copied..copied + step])
-                    .is_err()
-                {
-                    return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
-                }
-                copied += step;
-                inside += step;
+                let count = if copy(address, copied, span).is_ok() {
+                    span
+                } else {
+                    let step = span.min(PAGE_SIZE - address % PAGE_SIZE);
+                    if copy(address, copied, step).is_err() {
+                        return if copied == 0 { Err(EFAULT) } else { Ok(copied) };
+                    }
+                    step
+                };
+                copied += count;
+                inside += count;
             }
         }
         Ok(copied)

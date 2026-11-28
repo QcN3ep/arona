@@ -16,8 +16,8 @@ use core::cell::{Cell, RefCell};
 use runtime::{FrameAllocation, Handle, Rights, Task};
 
 /// Budget for reconstructible blocks; active client grants may pin additional blocks.
-const MAX_BLOCKS: usize = 16;
-const MAX_FILES: usize = 64;
+const MAX_BLOCKS: usize = 1024;
+const MAX_FILES: usize = 512;
 type Files = RefCell<BTreeMap<(u64, u64), Rc<Cached>>>;
 
 #[derive(Default)]
@@ -25,6 +25,9 @@ pub(crate) struct Cache {
     files: Rc<Files>,
     clock: Rc<Cell<u64>>,
     next_revision: Rc<Cell<u64>>,
+    resident: Rc<Cell<usize>>,
+    reclaim_at: Rc<Cell<usize>>,
+    reclaimed: Cell<u64>,
 }
 
 pub(crate) struct Cached {
@@ -36,11 +39,15 @@ pub(crate) struct Cached {
     files: Weak<Files>,
     clock: Rc<Cell<u64>>,
     used: Cell<u64>,
+    resident: Rc<Cell<usize>>,
+    reclaim_at: Rc<Cell<usize>>,
 }
 
 #[derive(Default)]
 struct State {
     status: Option<(runtime::memory::AtomicPageWriter, Handle<FrameAllocation>)>,
+    completion: Option<(runtime::memory::AtomicPageWriter, Handle<FrameAllocation>)>,
+    reserved: usize,
     generation: u64,
     window_epoch: u64,
     revision: u64,
@@ -53,6 +60,7 @@ fn write_status(
     length: u64,
     generation: u64,
     window_epoch: u64,
+    reserved: usize,
 ) {
     let sequence = writer.load_u64(0).unwrap_or(0);
     writer.store_u64(0, sequence.wrapping_add(1));
@@ -60,6 +68,7 @@ fn write_status(
     writer.store_u64(1, length);
     writer.store_u64(2, generation);
     writer.store_u64(3, window_epoch);
+    writer.store_u64(4, reserved as u64);
     writer.store_u64(0, sequence.wrapping_add(2));
 }
 
@@ -93,18 +102,22 @@ impl Cache {
                 Rc::new(RefCell::new(content))
             }
         };
+        let length = file.len();
         let entry = Rc::new(Cached {
             file,
             content,
             shared: shared.is_some(),
             state: RefCell::new(State {
                 revision: next_revision(&self.next_revision),
+                reserved: length,
                 ..State::default()
             }),
             next_revision: Rc::clone(&self.next_revision),
             files: Rc::downgrade(&self.files),
             clock: Rc::clone(&self.clock),
             used: Cell::new(0),
+            resident: Rc::clone(&self.resident),
+            reclaim_at: Rc::clone(&self.reclaim_at),
         });
         entry.touch();
         self.files.borrow_mut().insert(key, Rc::clone(&entry));
@@ -112,12 +125,17 @@ impl Cache {
     }
 
     pub(crate) fn reclaim(&self) -> Result<(), Error> {
+        if self.clock.get().wrapping_sub(self.reclaimed.get()) < 128 {
+            return Ok(());
+        }
+        self.reclaimed.set(self.clock.get());
         for file in self.files.borrow().values() {
             for block in file.content.borrow_mut().blocks.values_mut() {
                 block.reclaim();
             }
         }
-        Self::reclaim_blocks(&self.files, MAX_BLOCKS)?;
+        self.reclaim_at.set(0);
+        Self::reclaim_blocks(&self.files, &self.resident, &self.reclaim_at, MAX_BLOCKS)?;
         let mut files = self.files.borrow_mut();
         files.retain(|_, file| !file.shared || Rc::strong_count(file) != 1);
         let mut idle: Vec<_> = files
@@ -146,13 +164,21 @@ impl Cache {
         Ok(())
     }
 
-    fn reclaim_blocks(files: &Files, limit: usize) -> Result<(), Error> {
+    fn reclaim_blocks(
+        files: &Files,
+        resident: &Cell<usize>,
+        reclaim_at: &Cell<usize>,
+        limit: usize,
+    ) -> Result<(), Error> {
+        if resident.get() <= limit || resident.get() < reclaim_at.get() {
+            return Ok(());
+        }
+        let target = limit.saturating_sub(MAX_BLOCKS / 8);
         let files = files.borrow();
-        let mut blocks = 0;
+        let mut blocks = resident.get();
         let mut candidates = Vec::new();
         for (key, file) in files.iter().filter(|(_, file)| !file.shared) {
             let content = file.content.borrow();
-            blocks += content.blocks.len();
             candidates.extend(
                 content
                     .blocks
@@ -175,11 +201,38 @@ impl Cache {
             }
             file.content.borrow_mut().blocks.remove(&base);
             blocks -= 1;
-            if blocks <= limit {
+            resident.set(blocks);
+            if blocks <= target {
                 break;
             }
         }
+        reclaim_at.set(if blocks > target {
+            blocks.saturating_add(MAX_BLOCKS / 8)
+        } else {
+            0
+        });
         Ok(())
+    }
+
+    pub(crate) fn close(&self, key: (u64, u64)) {
+        let mut files = self.files.borrow_mut();
+        if files
+            .get(&key)
+            .is_some_and(|file| file.shared && Rc::strong_count(file) == 1)
+        {
+            files.remove(&key);
+        }
+    }
+
+    pub(crate) fn metadata(&self, mut metadata: Metadata) -> Metadata {
+        if let Some(file) = self.files.borrow().get(&(metadata.device, metadata.inode)) {
+            metadata.size = file.length() as u64;
+            if file.shared && file.file.hugepage_size() == 0 {
+                metadata.blocks =
+                    metadata.size.div_ceil(PAGE_SIZE as u64) * (PAGE_SIZE / 512) as u64;
+            }
+        }
+        metadata
     }
 
     pub(crate) fn unlink(&self, metadata: Metadata) {
@@ -223,18 +276,64 @@ impl Cached {
         clock
     }
 
+    fn length(&self) -> usize {
+        if self.file.hugepage_size() != 0 {
+            return self.file.len();
+        }
+        let state = self.state.borrow();
+        let floor = self.content.borrow().len();
+        state
+            .completion
+            .as_ref()
+            .and_then(|(writer, _)| writer.load_u64(0))
+            .filter(|word| word >> 32 == state.window_epoch)
+            .map_or(floor, |word| {
+                floor.max((word as u32 as usize).min(state.reserved))
+            })
+    }
+
+    fn observe_length(&self) {
+        let length = self.length();
+        self.content.borrow_mut().commit_length(length);
+    }
+
     fn publish(&self, truncated: bool) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
         state.revision = next_revision(&self.next_revision);
         if truncated {
             state.generation = state.generation.checked_add(1).ok_or(Error::Unavailable)?;
         }
+        let length = if self.file.hugepage_size() == 0 {
+            self.content.borrow().len()
+        } else {
+            self.file.len()
+        };
+        state.reserved = state.reserved.max(length);
+        if let Some((writer, _)) = &state.completion {
+            let mut old = writer.load_u64(0).ok_or(Error::InvalidData)?;
+            loop {
+                let size = if !truncated && old >> 32 == state.window_epoch {
+                    length.max((old as u32 as usize).min(state.reserved))
+                } else {
+                    length
+                };
+                let next = (state.window_epoch << 32) | size as u64;
+                let observed = writer
+                    .compare_exchange_u64(0, old, next)
+                    .ok_or(Error::InvalidData)?;
+                if observed == old {
+                    break;
+                }
+                old = observed;
+            }
+        }
         if let Some((writer, _)) = &state.status {
             write_status(
                 writer,
-                self.file.len() as u64,
+                length as u64,
                 state.generation,
                 state.window_epoch,
+                state.reserved,
             );
         }
         Ok(())
@@ -242,16 +341,42 @@ impl Cached {
 
     fn invalidate_windows(&self) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
-        state.window_epoch = state
+        let epoch = state
             .window_epoch
             .checked_add(1)
+            .filter(|epoch| *epoch <= u32::MAX as u64)
             .ok_or(Error::Unavailable)?;
+        let mut length = self.content.borrow().len();
+        if let Some((writer, _)) = &state.completion {
+            let mut old = writer.load_u64(0).ok_or(Error::InvalidData)?;
+            loop {
+                if old >> 32 == state.window_epoch {
+                    length = length.max((old as u32 as usize).min(state.reserved));
+                }
+                let observed = writer
+                    .compare_exchange_u64(0, old, (epoch << 32) | length as u64)
+                    .ok_or(Error::InvalidData)?;
+                if observed == old {
+                    break;
+                }
+                old = observed;
+            }
+        }
+        state.window_epoch = epoch;
+        self.content.borrow_mut().commit_length(length);
+        // Retire byte windows before changing the authoritative contents or permissions.
+        for block in self.content.borrow_mut().blocks.values_mut() {
+            if block.contiguous() {
+                block.split()?;
+            }
+        }
         if let Some((writer, _)) = &state.status {
             write_status(
                 writer,
-                self.file.len() as u64,
+                length as u64,
                 state.generation,
-                state.window_epoch,
+                epoch,
+                state.reserved,
             );
         }
         Ok(())
@@ -264,7 +389,7 @@ impl Cached {
             return Ok(());
         }
         if let Some(files) = self.files.upgrade() {
-            Cache::reclaim_blocks(&files, MAX_BLOCKS - 1)?;
+            Cache::reclaim_blocks(&files, &self.resident, &self.reclaim_at, MAX_BLOCKS - 1)?;
         }
         if self.shared {
             self.content
@@ -280,19 +405,21 @@ impl Cached {
             let count = bytes.len().min(self.file.len().saturating_sub(base));
             self.file.read_exact_at(base, &mut bytes[..count])
         })?;
+        self.resident.set(self.resident.get() + 1);
         self.content.borrow().blocks[&base].used.set(used);
         Ok(())
     }
 
     fn writeback_block(&self, offset: usize) -> Result<(), Error> {
+        self.observe_length();
         if !self.shared {
             let content = self.content.borrow();
             let block = &content.blocks[&offset];
             for range in block.writeback_ranges() {
-                if offset + range.start >= self.file.len() {
+                if offset + range.start >= self.length() {
                     continue;
                 }
-                let count = range.len().min(self.file.len() - offset - range.start);
+                let count = range.len().min(self.length() - offset - range.start);
                 let mut bytes = alloc::vec![0; count];
                 block.read(range.start, &mut bytes)?;
                 let mut done = 0;
@@ -329,24 +456,6 @@ impl Cached {
         self.file.fsync()
     }
 
-    fn extend(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {
-        let base = offset & !(BLOCK_SIZE - 1);
-        self.ensure(base)?;
-        let prepared = self.content.borrow().prepare_write(offset, bytes.len())?;
-        let dirty = self.content.borrow().blocks[&base].dirty;
-        let count = self.file.write_at(offset, bytes)?;
-        if count > bytes.len() {
-            return Err(Error::Io);
-        }
-        if count != 0 {
-            let mut content = self.content.borrow_mut();
-            content.apply_write(prepared, &bytes[..count]);
-            content.blocks.get_mut(&base).unwrap().dirty = dirty;
-        }
-        self.publish(false)?;
-        Ok(count)
-    }
-
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {
         if bytes.is_empty() {
             return Ok(0);
@@ -356,14 +465,7 @@ impl Cached {
             .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
             .ok_or(Error::FileTooLarge)?;
         self.file.check_writable()?;
-        if self.shared {
-            let count = self.file.write_at(offset, bytes)?;
-            self.publish(false)?;
-            return Ok(count);
-        }
-        if offset == self.file.len() && bytes.len() <= BLOCK_SIZE - offset % BLOCK_SIZE {
-            return self.extend(offset, bytes);
-        }
+        self.invalidate_windows()?;
         let mut done = 0;
         while done < bytes.len() {
             let position = offset + done;
@@ -371,12 +473,10 @@ impl Cached {
             let count = (BLOCK_SIZE - position % BLOCK_SIZE).min(bytes.len() - done);
             let result = self.ensure(base).and_then(|()| {
                 let prepared = self.content.borrow().prepare_write(position, count)?;
-                let reserve_start = position & !4095;
-                let reserve_end = (position + count)
-                    .next_multiple_of(4096)
-                    .min(self.file.len().max(position + count));
-                self.file
-                    .prepare_write(reserve_start, reserve_end - reserve_start)?;
+                self.file.prepare_write(position, count)?;
+                let mut state = self.state.borrow_mut();
+                state.reserved = state.reserved.max(position + count);
+                drop(state);
                 self.content
                     .borrow_mut()
                     .apply_write(prepared, &bytes[done..done + count]);
@@ -397,13 +497,14 @@ impl Cached {
 
 impl ReadAt for Rc<Cached> {
     fn len(&self) -> usize {
-        self.file.len()
+        self.length()
     }
     fn read_at(&self, offset: usize, output: &mut [u8]) -> Result<usize, Error> {
         if self.file.hugepage_size() != 0 {
             return self.file.read_at(offset, output);
         }
-        let count = output.len().min(self.file.len().saturating_sub(offset));
+        self.observe_length();
+        let count = output.len().min(self.length().saturating_sub(offset));
         if count == 0 {
             return Ok(0);
         }
@@ -436,7 +537,10 @@ impl backend::File for Rc<Cached> {
         self.file.read_dir()
     }
     fn metadata(&self) -> Result<Metadata, Error> {
-        self.file.metadata()
+        self.observe_length();
+        let mut metadata = self.file.metadata()?;
+        metadata.size = self.length() as u64;
+        Ok(metadata)
     }
     fn parent_metadata(&self) -> Result<Option<Metadata>, Error> {
         self.file.parent_metadata()
@@ -452,7 +556,8 @@ impl backend::File for Rc<Cached> {
             self.publish(false)?;
             return Ok(result);
         }
-        let offset = self.file.len();
+        self.invalidate_windows()?;
+        let offset = self.length();
         self.write(offset, bytes).map(|count| (offset, count))
     }
     fn fsync(&self) -> Result<(), Error> {
@@ -469,9 +574,15 @@ impl backend::File for Rc<Cached> {
     fn truncate(&self, size: usize) -> Result<(), Error> {
         self.invalidate_windows()?;
         self.writeback()?;
-        let resize = self.content.borrow().prepare_resize(size)?;
+        let resize = self.content.borrow().prepare_truncate(size)?;
         self.file.truncate(size)?;
+        let before = self.content.borrow().blocks.len();
         self.content.borrow_mut().apply_resize(resize);
+        if !self.shared {
+            self.resident
+                .set(self.resident.get() - before + self.content.borrow().blocks.len());
+        }
+        self.state.borrow_mut().reserved = size;
         self.publish(true)
     }
     fn content_revision(&self) -> u64 {
@@ -495,14 +606,16 @@ impl backend::File for Rc<Cached> {
         &self,
         _task: &'static Handle<Task>,
     ) -> Result<Handle<FrameAllocation>, Error> {
+        self.observe_length();
         let mut state = self.state.borrow_mut();
         if state.status.is_none() {
             let (writer, status) = runtime::memory::AtomicPageWriter::new()?;
             write_status(
                 &writer,
-                self.file.len() as u64,
+                self.content.borrow().len() as u64,
                 state.generation,
                 state.window_epoch,
+                state.reserved,
             );
             state.status = Some((writer, status));
         }
@@ -512,6 +625,24 @@ impl backend::File for Rc<Cached> {
             .unwrap()
             .1
             .try_clone(Rights::READ | Rights::MAP | Rights::TRANSFER)?)
+    }
+    fn completion_state(&self, writable: bool) -> Result<Handle<FrameAllocation>, Error> {
+        let mut state = self.state.borrow_mut();
+        if state.completion.is_none() {
+            let (writer, frames) = runtime::memory::AtomicPageWriter::new()?;
+            writer.store_u64(
+                0,
+                (state.window_epoch << 32) | self.content.borrow().len() as u64,
+            );
+            state.completion = Some((writer, frames));
+        }
+        let rights = (if writable {
+            Rights::READ_WRITE
+        } else {
+            Rights::READ
+        }) | Rights::MAP
+            | Rights::TRANSFER;
+        Ok(state.completion.as_ref().unwrap().1.try_clone(rights)?)
     }
     fn map_block(
         &self,
@@ -524,9 +655,9 @@ impl backend::File for Rc<Cached> {
         let first = (offset - base) / PAGE_SIZE;
         if pages == 0
             || !offset.is_multiple_of(PAGE_SIZE)
-            || offset >= self.file.len()
+            || (!writable && offset >= self.length())
             || pages > BLOCK_SIZE / PAGE_SIZE - first
-            || pages > (self.file.len() - offset).div_ceil(PAGE_SIZE)
+            || (!writable && pages > self.length().saturating_sub(offset).div_ceil(PAGE_SIZE))
         {
             return Err(Error::InvalidRequest);
         }
@@ -536,10 +667,9 @@ impl backend::File for Rc<Cached> {
         }
         if writable {
             self.file.check_writable()?;
-            if !self.shared {
-                self.file
-                    .prepare_write(offset, (pages * PAGE_SIZE).min(self.file.len() - offset))?;
-            }
+            self.file.prepare_write(offset, pages * PAGE_SIZE)?;
+            let mut state = self.state.borrow_mut();
+            state.reserved = state.reserved.max(offset + pages * PAGE_SIZE);
         }
         let frames = self
             .content
@@ -560,27 +690,23 @@ impl backend::File for Rc<Cached> {
         offset: usize,
         writable: bool,
     ) -> Result<Handle<FrameAllocation>, Error> {
-        if !offset.is_multiple_of(4096) || offset >= self.file.len() {
+        if !offset.is_multiple_of(4096)
+            || (!writable && offset >= self.length())
+            || offset >= 2 * 1024 * 1024 * 1024
+        {
             return Err(Error::InvalidRequest);
         }
         if writable {
             self.file.check_writable()?;
-            if !self.shared {
-                self.file
-                    .prepare_write(offset, 4096.min(self.file.len() - offset))?;
-            }
+            self.file.prepare_write(offset, PAGE_SIZE)?;
+            let mut state = self.state.borrow_mut();
+            state.reserved = state.reserved.max(offset + PAGE_SIZE);
         }
         let base = offset & !(BLOCK_SIZE - 1);
         self.ensure(base)?;
         if self.content.borrow().blocks[&base].contiguous() {
             // Byte I/O windows observe the epoch; mmap grants retain individual pages.
             self.invalidate_windows()?;
-            self.content
-                .borrow_mut()
-                .blocks
-                .get_mut(&base)
-                .unwrap()
-                .split()?;
         }
         let frames = self
             .content
@@ -594,5 +720,18 @@ impl backend::File for Rc<Cached> {
             self.publish(false)?;
         }
         Ok(frames)
+    }
+}
+
+impl Drop for Cached {
+    fn drop(&mut self) {
+        self.observe_length();
+        if !self.shared {
+            self.resident.set(
+                self.resident
+                    .get()
+                    .saturating_sub(self.content.borrow().blocks.len()),
+            );
+        }
     }
 }

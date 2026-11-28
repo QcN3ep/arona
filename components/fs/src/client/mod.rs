@@ -230,6 +230,23 @@ impl File<'_> {
         )
     }
 
+    /// Copies retained windows synchronously; a missing window returns `None` before copying.
+    ///
+    /// The callback returns the bytes copied from each bounded mapping range. A short copy
+    /// stops the operation and publishes only the completed bytes of a write.
+    pub fn copy_mapped_at(
+        &self,
+        offset: usize,
+        length: usize,
+        writable: bool,
+        copy: impl FnMut(&runtime::memory::MappedPages, usize, usize) -> usize,
+    ) -> Result<Option<usize>, Error> {
+        match self.data.borrow().as_ref() {
+            Some(cache) => cache.copy_mapped(offset, length, writable, copy),
+            None => Ok(None),
+        }
+    }
+
     pub fn channel(&self) -> &Handle<Channel> {
         &self.channel
     }
@@ -312,26 +329,22 @@ impl File<'_> {
         {
             return Ok(count);
         }
-        if length <= window::MAX_TRANSFER
-            && offset
-                .checked_add(length)
-                .is_some_and(|end| end <= self.length.load(Ordering::Relaxed))
-        {
+        if length <= window::MAX_TRANSFER {
             let cache = self.data();
             loop {
                 if let Some(count) = cache.write(offset, input)? {
                     return Ok(count);
                 }
-                if cache.size()?.is_some_and(|size| offset + length > size) {
-                    break;
-                }
                 let missing = cache.next_missing(offset, length, true)?;
-                let mut request = window::request(missing, length - (missing - offset), true)?;
-                cache.receive(
+                let mut request = cache.request(missing, length - (missing - offset), true)?;
+                match cache.receive(
                     call_with_reply(&self.channel, &mut request, deadline)?,
                     missing,
                     true,
-                )?;
+                ) {
+                    Err(Error::Unsupported) => break,
+                    result => result?,
+                }
             }
         }
         let (mut request, buffer) = self.write_message(protocol::WRITE, offset, input)?;
@@ -389,7 +402,7 @@ impl File<'_> {
                 return Ok(count);
             }
             let missing = cache.next_missing(offset, output.len(), false)?;
-            let mut request = window::request(missing, output.len() - (missing - offset), false)?;
+            let mut request = cache.request(missing, output.len() - (missing - offset), false)?;
             cache.receive(
                 call_with_reply(&self.channel, &mut request, deadline)?,
                 missing,
@@ -445,6 +458,7 @@ impl Directory<'_> {
 pub struct MappingSource {
     channel: Handle<Channel>,
     state: runtime::memory::AtomicPageReader,
+    completion: runtime::memory::AtomicPageReader,
     pub granule: usize,
     pub device: u64,
     pub inode: u64,
@@ -459,7 +473,13 @@ impl MappingSource {
                 core::hint::spin_loop();
                 continue;
             }
-            let length = self.state.load_u64(1).ok_or(Error::InvalidData)?;
+            let mut length = self.state.load_u64(1).ok_or(Error::InvalidData)?;
+            let epoch = self.state.load_u64(3).ok_or(Error::InvalidData)?;
+            let limit = self.state.load_u64(4).ok_or(Error::InvalidData)?;
+            let completed = self.completion.load_u64(0).ok_or(Error::InvalidData)?;
+            if completed >> 32 == epoch {
+                length = length.max((completed as u32 as u64).min(limit));
+            }
             let generation = self.state.load_u64(2).ok_or(Error::InvalidData)?;
             if self.state.load_u64(0) == Some(first) {
                 return Ok((

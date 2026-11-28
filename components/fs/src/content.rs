@@ -23,6 +23,7 @@ const FRAME_RIGHTS: Rights = Rights::READ_WRITE
 pub struct Content {
     pub(crate) blocks: BTreeMap<usize, Block>,
     length: usize,
+    pub(crate) reserved: usize,
 }
 
 pub(crate) struct Block {
@@ -321,6 +322,10 @@ impl Block {
 }
 
 impl Content {
+    pub(crate) fn commit_length(&mut self, size: usize) {
+        self.length = size;
+    }
+
     pub fn len(&self) -> usize {
         self.length
     }
@@ -468,7 +473,18 @@ impl Content {
             .map(Page::guard)
             .transpose()?
             .flatten();
-        Ok(Resize { size, zero, guard })
+        Ok(Resize {
+            size,
+            zero,
+            guard,
+            trim: size < self.length,
+        })
+    }
+
+    pub(crate) fn prepare_truncate(&self, size: usize) -> Result<Resize, Error> {
+        let mut resize = self.prepare_resize(size)?;
+        resize.trim = true;
+        Ok(resize)
     }
 
     pub(crate) fn apply_resize(&mut self, resize: Resize) -> Vec<Page> {
@@ -485,13 +501,13 @@ impl Content {
                 bytes[offset..offset + length].fill(0);
             }
         }
-        if resize.size < self.length {
+        if resize.trim {
             let first = resize.size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             for (&base, block) in self.blocks.range_mut((first & !(BLOCK_SIZE - 1))..) {
                 for (index, page) in block.pages.iter_mut().enumerate() {
                     if base + index * PAGE_SIZE >= first {
                         if let Some(page) = page.take()
-                            && base + index * PAGE_SIZE < self.length
+                            && base + index * PAGE_SIZE < self.length.max(self.reserved)
                         {
                             discarded.push(page);
                         }
@@ -507,12 +523,13 @@ impl Content {
     }
 
     pub(crate) fn resize(&mut self, size: usize) -> Result<Vec<Page>, Error> {
-        let resize = self.prepare_resize(size)?;
+        let resize = self.prepare_truncate(size)?;
         Ok(self.apply_resize(resize))
     }
 }
 
 pub(crate) struct Resize {
+    trim: bool,
     size: usize,
     zero: Option<(usize, usize, usize)>,
     guard: Option<MappedPages>,

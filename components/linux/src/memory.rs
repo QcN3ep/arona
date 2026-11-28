@@ -725,6 +725,31 @@ impl AddressSpace {
         }
     }
 
+    /// Copies a retained native mapping through the guest Task's checked memory interface.
+    pub fn copy_mapping(
+        &self,
+        mapping: &runtime::memory::MappedPages,
+        offset: usize,
+        address: usize,
+        length: usize,
+        to_guest: bool,
+    ) -> Result<(), runtime::Error> {
+        let copy = || {
+            if to_guest {
+                mapping.write_to_task(offset, self.native.task(), address, length)
+            } else {
+                mapping.read_from_task(offset, self.native.task(), address, length)
+            }
+        };
+        match copy() {
+            Err(runtime::Error::Kernel(KernelError::BadAddress)) => {
+                self.ensure_range(address, length, to_guest)?;
+                copy()
+            }
+            result => result,
+        }
+    }
+
     pub fn compare_exchange(
         &self,
         address: usize,

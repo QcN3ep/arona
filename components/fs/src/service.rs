@@ -124,7 +124,17 @@ impl ServiceState {
             if let Node::Directory(directory) = &session.node {
                 self.directories.remove(&directory.id);
             }
+            let identity = match &session.node {
+                Node::File(file) | Node::Path(file) => file
+                    .metadata()
+                    .ok()
+                    .map(|metadata| (metadata.device, metadata.inode)),
+                Node::Directory(_) => None,
+            };
             drop(session);
+            if let Some(identity) = identity {
+                namespace.close_cached(identity);
+            }
             namespace.reclaim_files()?;
         }
         Ok(())
@@ -715,12 +725,20 @@ fn file_request(
                 file.mapping_state(task)?,
                 Rights::READ | Rights::MAP,
             )?;
+            protocol::transfer(
+                &mut response,
+                file.completion_state(false)?,
+                Rights::READ | Rights::MAP,
+            )?;
             Ok(response)
         }
         (protocol::MAP_PAGE, [offset, writable])
             if request.handles().is_empty() && *writable <= 1 =>
         {
             let offset = usize::try_from(*offset).map_err(|_| Error::InvalidRequest)?;
+            if offset >= file.len() {
+                return Err(Error::InvalidRequest);
+            }
             let frames = if file.hugepage_size() != 0 {
                 file.map_huge(offset)?
             } else {

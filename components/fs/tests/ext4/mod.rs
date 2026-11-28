@@ -1276,9 +1276,9 @@ fn contiguous_capacity(client: &fs::Client<'_>) {
         .create("/var/cache-quota/window", deadline())
         .unwrap();
     file.write_at(0, &[0x5a; 8192], deadline()).unwrap();
-    let mut request = Message::new(WINDOW, &[0, 8192, 0]).unwrap();
+    let mut request = Message::new(WINDOW, &[0, 8192, 0, 0, 0]).unwrap();
     let window = file.channel().call(&mut request, Some(deadline())).unwrap();
-    assert_eq!(window.handles().len(), 2);
+    assert_eq!(window.handles().len(), 3);
     let source = file
         .start_mapping_source()
         .unwrap()
@@ -1382,29 +1382,80 @@ fn shared_windows(client: &fs::Client<'_>) {
             .unwrap(),
         alloc::vec![0; 4096]
     );
+    file.truncate(0, deadline()).unwrap();
+    let alias = client.open("/var/window-file", deadline()).unwrap();
+    let mut reserve = Message::new(WINDOW, &[0, 1024, 1, 0, 0]).unwrap();
+    let reservation = file.channel().call(&mut reserve, Some(deadline())).unwrap();
+    assert_eq!(reservation.words()[4], 16);
+    assert_eq!(alias.size(deadline()).unwrap(), 0);
+    assert_eq!(alias.metadata(deadline()).unwrap().size, 0);
+    drop(reservation);
+    let mut first = file.start_write_at(0, &[0x61; 1024]).unwrap();
+    first.wait(WaitMode::Until(deadline())).unwrap();
+    assert_eq!(alias.size(deadline()).unwrap(), 1024);
+    assert_eq!(
+        client
+            .metadata(b"/var/window-file", deadline())
+            .unwrap()
+            .size,
+        1024
+    );
+    let mut local = file.start_write_at(1024, &[0x62; 1024]).unwrap();
+    assert!(local.call().is_none());
+    assert_eq!(local.try_complete().unwrap(), 1024);
+    assert_eq!(alias.append(b"tail", deadline()).unwrap(), (2048, 4));
+    let mut observed = [0; 5];
+    alias.read_at(2047, &mut observed, deadline()).unwrap();
+    assert_eq!(&observed, b"btail");
+    file.truncate(1025, deadline()).unwrap();
+    file.write_at(4096, b"end", deadline()).unwrap();
+    let mut hole = [1; 3071];
+    alias.read_at(1025, &mut hole, deadline()).unwrap();
+    assert_eq!(hole, [0; 3071]);
+    let mut attributes = file.metadata(deadline()).unwrap().attributes();
+    attributes.permissions = 0o444;
+    alias.set_attributes(attributes, deadline()).unwrap();
+    assert_eq!(alias.size(deadline()).unwrap(), 4099);
+    attributes.permissions = 0o644;
+    alias.set_attributes(attributes, deadline()).unwrap();
+    file.fsync(deadline()).unwrap();
+    drop(alias);
+    drop(local);
+    drop(first);
     drop(file);
     client.unlink("/var/window-file", deadline()).unwrap();
 }
 
 fn window_grants(file: &fs::File<'_>) {
+    let mut held = alloc::vec::Vec::new();
     for offset in [0, 4096, 65536 - 4096, 65536] {
-        let mut request = Message::new(WINDOW, &[offset, 65536, 0]).unwrap();
+        let have_status = u64::from(!held.is_empty());
+        let mut request =
+            Message::new(WINDOW, &[offset, 1024, 0, have_status, have_status]).unwrap();
         let mut response = file.channel().call(&mut request, Some(deadline())).unwrap();
-        let first = offset % 65536 / 4096;
-        let pages = 16 - first;
+        let base = offset / 65536 * 65536;
         assert_eq!(response.tag, 0);
-        assert_eq!(response.words()[1], offset);
-        assert_eq!(response.words()[3..], [WINDOW_CONTIGUOUS, pages, first]);
-        assert_eq!(response.handles().len(), 2);
+        assert_eq!(response.words()[1], base);
+        assert_eq!(
+            response.words()[3..],
+            [WINDOW_CONTIGUOUS, 16, 0, 1 - have_status, 1 - have_status]
+        );
+        assert_eq!(
+            response.handles().len(),
+            if have_status == 0 { 3 } else { 1 }
+        );
         let frames = response
             .take_handle(0)
             .unwrap()
             .downcast::<runtime::FrameAllocation>()
             .unwrap();
         let mut bytes = [0; 4096];
-        frames.read(first as usize * 4096, &mut bytes).unwrap();
+        frames.read((offset - base) as usize, &mut bytes).unwrap();
         for (index, byte) in bytes.iter().enumerate() {
             assert_eq!(*byte, ((offset as usize + index) % 251) as u8);
+        }
+        while let Some(handle) = response.take_handle(0) {
+            held.push(handle);
         }
     }
 }
@@ -1430,7 +1481,7 @@ fn sparse_windows(client: &fs::Client<'_>) {
     assert_eq!(file.metadata(deadline()).unwrap().blocks, before + 8);
     file.write_at(8192, b"stored", deadline()).unwrap();
     file.fsync(deadline()).unwrap();
-    assert_eq!(file.metadata(deadline()).unwrap().blocks, before + 16);
+    assert!(file.metadata(deadline()).unwrap().blocks >= before + 16);
     assert_eq!(
         file.read_at(32768, &mut zeros, deadline()).unwrap(),
         zeros.len()

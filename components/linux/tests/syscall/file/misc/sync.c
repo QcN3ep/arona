@@ -12,6 +12,32 @@ static void fill(void) {
     }
 }
 
+static void check_partial_io(long descriptor) {
+    long arena = SC(SYS_MMAP, 0, 8192, 3, 0x22, -1, 0);
+    CHECK(arena > 0);
+    CHECK(SC(SYS_MUNMAP, arena + 4096, 4096) == 0);
+    unsigned char *bytes = (unsigned char *)arena;
+    for (unsigned index = 0; index < 4096; ++index) bytes[index] = (unsigned char)index;
+    // Keep both file blocks mapped before crossing a guest fault and a file window boundary.
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 0) == 0);
+    CHECK(misc_write(descriptor, payload, 80000) == 80000);
+    CHECK(SC(SYS_LSEEK, descriptor, 65536 - 2048, 0) == 65536 - 2048);
+    struct iovec vectors[2] = {{bytes, 2048}, {bytes + 4096, 2048}};
+    CHECK(SC(SYS_WRITEV, descriptor, P(vectors), 2) == 2048);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 1) == 65536);
+    CHECK(SC(SYS_LSEEK, descriptor, 65536 - 2048, 0) == 65536 - 2048);
+    CHECK(SC(SYS_READV, descriptor, P(vectors), 2) == 2048);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 1) == 65536);
+    CHECK_ERR(misc_read(descriptor, bytes + 4096, 1), EFAULT);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 1) == 65536);
+    CHECK(SC(SYS_LSEEK, descriptor, 80000, 0) == 80000);
+    CHECK(misc_write(descriptor, bytes, 8192) == 4096);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 2) == 84096);
+    CHECK_ERR(misc_write(descriptor, bytes + 4096, 1), EFAULT);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 2) == 84096);
+    CHECK(SC(SYS_MUNMAP, arena, 4096) == 0);
+}
+
 static void check_streaming_io(void) {
     long null_fd = misc_open("/dev/null", O_WRONLY, 0);
     CHECK(null_fd >= 0);
@@ -45,6 +71,7 @@ static void check_streaming_io(void) {
     for (unsigned index = 0; index < 80000; ++index) {
         CHECK(buffer[index] == payload[index]);
     }
+    check_partial_io(descriptor);
     CHECK(misc_close(descriptor) == 0);
 
     int fds[2];
