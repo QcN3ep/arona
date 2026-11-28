@@ -390,7 +390,7 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     service_metadata(&client);
     service_writes(&client);
     cache_coherence(&client, b"/var/cache-file");
-    cache_eviction(&client);
+    cache_writeback(&client);
     mapped_capacity(&control, &client);
     memory_volumes(&control, &client);
     drop(raw);
@@ -1257,7 +1257,7 @@ fn cache_coherence(client: &fs::Client<'_>, path: &[u8]) {
     client.unlink_bytes(path, deadline()).unwrap();
 }
 
-fn cache_eviction(client: &fs::Client<'_>) {
+fn cache_writeback(client: &fs::Client<'_>) {
     let paths = ["/var/cache-large-a", "/var/cache-large-b"];
     let files = paths.map(|path| client.create(path, deadline()).unwrap());
     let mut bytes = alloc::vec![0; 65536];
@@ -1288,7 +1288,9 @@ fn cache_eviction(client: &fs::Client<'_>) {
         );
         assert_eq!(&bytes[7..13], b"cached");
     }
-    client.sync(deadline()).unwrap();
+    // Debug writeback of the retained 1.25 MiB batch can exceed ordinary request deadlines.
+    let writeback_deadline = thread::now_ns().unwrap() + 60_000_000_000;
+    client.sync(writeback_deadline).unwrap();
     drop(files);
     for path in paths {
         client.unlink(path, deadline()).unwrap();
