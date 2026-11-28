@@ -5,9 +5,13 @@
 use crate::{loongarch64::paging::refill, paging::PAGE_TABLE_WINDOW};
 
 const KERNEL_BASE: usize = 0xffff_8000_0020_0000;
+const LARGE_PAGE_SIZE: usize = 0x20_0000;
+const TABLE_ENTRIES: usize = 4096 / size_of::<usize>();
+const BOOT_WINDOW_SIZE: usize = TABLE_ENTRIES * LARGE_PAGE_SIZE;
 pub(super) const MMIO_BASE: usize = 0x8000_0000_0000_0000;
 pub(super) const FIRMWARE_BASE: usize = 0x9000_0000_0000_0000;
-pub(super) const UART_BASE: usize = KERNEL_BASE + 0x40_0000;
+pub(super) const UART_BASE: usize =
+    (KERNEL_BASE & !(BOOT_WINDOW_SIZE - 1)) + BOOT_WINDOW_SIZE - LARGE_PAGE_SIZE;
 pub(super) const UART_PHYSICAL_BASE: usize = 0x1fe0_0000;
 
 // REFERENCE: https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html
@@ -19,7 +23,7 @@ const NO_EXECUTE: usize = 1 << 62;
 
 #[repr(C, align(4096))]
 struct PageTable {
-    entries: [usize; 512],
+    entries: [usize; TABLE_ENTRIES],
 }
 
 #[repr(C)]
@@ -127,8 +131,8 @@ impl PageTables {
         while physical < end {
             self.kernel_l1
                 .map(virtual_address, physical, VALID | DIRTY | CACHED | HUGE);
-            physical = physical.wrapping_add(0x20_0000);
-            virtual_address = virtual_address.wrapping_add(0x20_0000);
+            physical = physical.wrapping_add(LARGE_PAGE_SIZE);
+            virtual_address = virtual_address.wrapping_add(LARGE_PAGE_SIZE);
         }
         self.kernel_l1.map(
             UART_BASE,
@@ -140,7 +144,9 @@ impl PageTables {
 
 impl PageTable {
     const fn new() -> Self {
-        Self { entries: [0; 512] }
+        Self {
+            entries: [0; TABLE_ENTRIES],
+        }
     }
 
     #[inline(always)]
@@ -172,7 +178,10 @@ impl PageTable {
 
     #[inline(always)]
     fn write(&mut self, index: usize, value: usize) {
-        let entry = self.entries.as_mut_ptr().wrapping_add(index & 511);
+        let entry = self
+            .entries
+            .as_mut_ptr()
+            .wrapping_add(index & (TABLE_ENTRIES - 1));
         // SAFETY: The entry lies in an exclusively owned page table; the inline assembly store avoids calling high-address core debug checks before paging is enabled.
         unsafe {
             core::arch::asm!(

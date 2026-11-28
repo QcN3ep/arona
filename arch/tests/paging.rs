@@ -27,9 +27,9 @@ const KERNEL_OFFSET: usize = 0xffff_ffbf_7fe0_0000;
 #[cfg(target_arch = "loongarch64")]
 const KERNEL_OFFSET: usize = 0xffff_8000_0000_0000;
 #[cfg(target_arch = "riscv64")]
-const UART: usize = 0xffff_ffc0_0040_0000;
+const UART: usize = arch::riscv64::boot::UART_ADDRESS;
 #[cfg(target_arch = "loongarch64")]
-const UART: usize = 0xffff_8000_0060_01e0;
+const UART: usize = arch::loongarch64::boot::UART_ADDRESS;
 
 const MAX_LEVELS: usize = 4;
 const TEST_ADDRESS: usize = 0x1_0000;

@@ -15,6 +15,12 @@ The first two entry points establish the boot mappings, the stack, and the highe
 
 RISC-V boot code enters the higher half through a temporary page table.
 LoongArch boot code uses DMW to establish a physical access environment, then switches to kernel virtual addresses.
+The temporary kernel leaf table covers a 1 GiB window using 512 entries of 2 MiB each.
+The image mapping grows to the linked physical image end; the linker rejects any overlap with reserved entries at the window's end.
+RISC-V reserves entry 509 for the UART and entries 510–511 for firmware data. Architecture test entries use the same exported UART address and DTB address conversion as production boot.
+LoongArch reserves entry 511 for the UART and keeps firmware access in its DMW.
+Its kernel starts at entry 1 because the image loads at physical 2 MiB; RISC-V places its loaded image at entry 0 through its kernel offset.
+The physical entry remains limited to one 4 KiB page, and the boot stack remains 64 KiB.
 The final address space is established by the common memory initialization code.
 
 After entering the Rust boot logic, the architecture layer clears BSS and initializes the early UART and the log facade.

@@ -24,7 +24,7 @@ fn run(perf: &mut Perf, case: fn(&mut Perf)) {
     let frequency = {
         let cpu = super::BOOT_CPU.load(core::sync::atomic::Ordering::Relaxed);
         let firmware = super::FIRMWARE.load(core::sync::atomic::Ordering::Relaxed);
-        let address = 0xffff_ffc0_0060_0000 + (firmware & 0x1f_ffff);
+        let address = arch::riscv64::boot::firmware_address(firmware);
         // SAFETY: The boot branch retains the firmware's immutable DTB mapping.
         let parsed = unsafe { arch::boot::dtb::Dtb::new(address as *const u8) }.unwrap();
         if parsed.riscv_has_extension(cpu as u64, "sstc").unwrap() {

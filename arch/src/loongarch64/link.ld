@@ -13,6 +13,11 @@ PHDRS
 _kernel_phys_start = 0x00200000;
 _kernel_offset = 0xffff800000000000;
 
+_boot_leaf_size = 1 << 21;
+_boot_leaf_entries = 4096 / 8;
+_boot_window_base = (_kernel_phys_start + _kernel_offset) & ~(_boot_leaf_size * _boot_leaf_entries - 1);
+_boot_uart_base = _boot_window_base + (_boot_leaf_entries - 1) * _boot_leaf_size;
+
 SECTIONS
 {
     . = _kernel_phys_start;
@@ -107,7 +112,7 @@ SECTIONS
     _boot_stack_phys_top = _boot_stack_top - _kernel_offset;
 
     _kernel_phys_end = . - _kernel_offset;
-    ASSERT(_kernel_phys_end - _kernel_phys_start <= 0x400000, "kernel exceeds boot mapping")
+    ASSERT(_kernel_phys_end + _kernel_offset <= _boot_uart_base, "kernel overlaps reserved boot mappings")
 
     .initramfs ALIGN(4096) : AT(ADDR(.initramfs) - _kernel_offset)
     {

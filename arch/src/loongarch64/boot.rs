@@ -28,9 +28,12 @@ struct InitrdTable {
 }
 
 static mut HARDWARE_INFO: HardwareInfo = HardwareInfo::new();
+/// UART register address in the temporary boot mapping.
+pub const UART_ADDRESS: usize = paging::UART_BASE + 0x1e0;
+
 // SAFETY: The address must correspond to the QEMU virt 16550 UART whose byte width and stride are both 1, and ordinary accesses must be exclusive to this instance.
 pub(super) static EARLY_CONSOLE: EarlyConsole =
-    EarlyConsole::new(unsafe { Uart::new(paging::UART_BASE + 0x1e0) });
+    EarlyConsole::new(unsafe { Uart::new(UART_ADDRESS) });
 
 unsafe extern "C" {}
 

@@ -16,8 +16,17 @@ mod paging;
 use paging::{FIRMWARE_BASE, LARGE_PAGE_SIZE, UART_BASE, UART_PHYSICAL_BASE};
 
 static mut HARDWARE_INFO: HardwareInfo = HardwareInfo::new();
+/// UART register address in the temporary boot mapping.
+pub const UART_ADDRESS: usize = UART_BASE;
+
+/// Returns the DTB's address in the retained boot firmware aperture.
+pub const fn firmware_address(dtb: usize) -> usize {
+    FIRMWARE_BASE + (dtb & (LARGE_PAGE_SIZE - 1))
+}
+
 // SAFETY: The address must correspond to the 16550 UART on QEMU virt with byte width and stride of 1, and normal access must be exclusive to this instance.
-pub(super) static EARLY_CONSOLE: EarlyConsole = EarlyConsole::new(unsafe { Uart::new(UART_BASE) });
+pub(super) static EARLY_CONSOLE: EarlyConsole =
+    EarlyConsole::new(unsafe { Uart::new(UART_ADDRESS) });
 
 unsafe extern "C" {}
 
@@ -79,7 +88,7 @@ pub unsafe extern "C" fn _start_native(hartid: usize, dtb: usize) -> ! {
     // SAFETY: HARDWARE_INFO must be accessed exclusively for the lifetime of the mutable borrow.
     let hardware = unsafe { &mut *core::ptr::addr_of_mut!(HARDWARE_INFO) };
     // SAFETY: dtb must point to a complete DTB that remains readable and unchanged during parsing.
-    let tree = unsafe { Dtb::new((FIRMWARE_BASE + (dtb & (LARGE_PAGE_SIZE - 1))) as *const u8) }
+    let tree = unsafe { Dtb::new(firmware_address(dtb) as *const u8) }
         .unwrap_or_else(|error| panic!("failed to read DTB: {error}"));
     let dtb_range = PhysRange {
         start: dtb as u64,

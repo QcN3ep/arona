@@ -5,10 +5,12 @@
 use crate::paging::PAGE_TABLE_WINDOW;
 
 pub(super) const LARGE_PAGE_SIZE: usize = 0x20_0000;
+const TABLE_ENTRIES: usize = 4096 / size_of::<usize>();
+const BOOT_WINDOW_SIZE: usize = TABLE_ENTRIES * LARGE_PAGE_SIZE;
 const KERNEL_BASE: usize = 0xffff_ffc0_0000_0000;
-pub(super) const UART_BASE: usize = KERNEL_BASE + 0x40_0000;
+pub(super) const UART_BASE: usize = KERNEL_BASE + BOOT_WINDOW_SIZE - 3 * LARGE_PAGE_SIZE;
 pub(super) const UART_PHYSICAL_BASE: usize = 0x1000_0000;
-pub(super) const FIRMWARE_BASE: usize = KERNEL_BASE + 0x60_0000;
+pub(super) const FIRMWARE_BASE: usize = UART_BASE + LARGE_PAGE_SIZE;
 
 // REFERENCE: https://docs.riscv.org/reference/isa/priv/supervisor.html
 const VALID: usize = 1;
@@ -24,7 +26,7 @@ const PAGE_RWX: usize = PAGE_RW | EXECUTE;
 
 #[repr(C, align(4096))]
 struct PageTable {
-    entries: [usize; 512],
+    entries: [usize; TABLE_ENTRIES],
 }
 
 #[repr(C)]
@@ -120,7 +122,9 @@ impl PageTables {
 
 impl PageTable {
     const fn new() -> Self {
-        Self { entries: [0; 512] }
+        Self {
+            entries: [0; TABLE_ENTRIES],
+        }
     }
 
     #[inline(always)]
@@ -150,7 +154,10 @@ impl PageTable {
 
     #[inline(always)]
     fn write(&mut self, index: usize, value: usize) {
-        let entry = self.entries.as_mut_ptr().wrapping_add(index & 511);
+        let entry = self
+            .entries
+            .as_mut_ptr()
+            .wrapping_add(index & (TABLE_ENTRIES - 1));
         // SAFETY: entry lies within the exclusive page table; the inline assembly store avoids calling high-address core debug checks before paging is enabled.
         unsafe {
             core::arch::asm!(

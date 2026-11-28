@@ -6,7 +6,7 @@ use core::arch::naked_asm;
 ///
 /// `cpu` must identify the executing hart and `dtb` must reference the firmware DTB mapped into the boot firmware window.
 pub unsafe fn configure_timer(cpu: usize, dtb: usize) -> Option<u64> {
-    let address = 0xffff_ffc0_0060_0000 + (dtb & 0x1f_ffff);
+    let address = arch::riscv64::boot::firmware_address(dtb);
     // SAFETY: The caller guarantees the firmware DTB stays mapped and immutable in the boot firmware window.
     let parsed = unsafe { arch::boot::dtb::Dtb::new(address as *const u8) }.unwrap();
     if parsed.riscv_has_extension(cpu as u64, "sstc").unwrap() {
