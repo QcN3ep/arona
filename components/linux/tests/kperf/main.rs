@@ -120,6 +120,11 @@ fn file_stat_256(perf: &mut Perf) {
     measure(perf, b"stat");
 }
 
+#[kperf]
+fn clone_exit_64(perf: &mut Perf) {
+    measure(perf, b"thread");
+}
+
 fn run(cases: &[&testkit::Case]) {
     testkit::user::run(cases, process::bootstrap().unwrap());
 }

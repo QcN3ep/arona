@@ -20,3 +20,18 @@ perf_syscall:
     ld.d $a5, $t0, 40
     syscall 0
     jr $ra
+
+.global perf_clone
+perf_clone:
+    move $a3, $a1
+    move $a1, $a0
+    li.d $a0, 0x210f00
+    li.d $a2, 0
+    li.d $a4, 0
+    li.d $a7, 220
+    syscall 0
+    bnez $a0, 1f
+    li.d $a7, 93
+    syscall 0
+1:
+    jr $ra

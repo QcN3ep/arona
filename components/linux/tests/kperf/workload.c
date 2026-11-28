@@ -2,6 +2,7 @@
 
 // Every measured batch includes program setup, its fixed work, and teardown.
 extern long perf_syscall(long, const long *);
+extern long perf_clone(void *, volatile int *);
 static long call(long n, long a, long b, long c, long d) {
     const long args[6] = {a, b, c, d, 0, 0};
     return perf_syscall(n, args);
@@ -15,6 +16,19 @@ int perf_main(const char *operation) {
     if (*operation == 'x') return 42;
     const long alarm[4] = {0, 0, 1800, 0};
     if (call(103, 0, (long)alarm, 0, 0) != 0) return 1;
+    if (*operation == 't') {
+        static long stack[8192];
+        volatile int done;
+        for (int i = 0; i < 64; ++i) {
+            done = 1;
+            if (perf_clone(stack + 8192, &done) <= 0) return 20;
+            while (done) {
+                long value = call(98, (long)&done, 0, 1, 0);
+                if (value != 0 && value != -11 && value != -4) return 21;
+            }
+        }
+        return 42;
+    }
     if (*operation == 'd' || *operation == 'o' || *operation == 's') {
         static char data[65536];
         long fd = call(56, -100, (long)"/tmp/perf-file", 0x242, 0600);
