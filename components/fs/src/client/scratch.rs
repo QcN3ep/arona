@@ -29,7 +29,7 @@ struct ScratchPage {
 
 /// Leased scratch buffer backed by a reusable mapped page or a multi-page allocation.
 ///
-/// Buffers are returned to [`ScratchPool`] only via [`Self::recycle`] after the server
+/// Buffers are returned to [`ScratchPool`] only via `recycle` after the server
 /// replies, so an abandoned in-flight request never aliases a pooled page.
 pub struct ScratchBuffer {
     pool: Option<Rc<ScratchPool>>,
