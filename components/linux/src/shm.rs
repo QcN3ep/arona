@@ -35,6 +35,7 @@ pub(crate) struct Segment {
     pub(crate) dtime: u64,
     pub(crate) ctime: u64,
     pub(crate) removed: bool,
+    pub(crate) locked: bool,
     pub(crate) frames: Option<Rc<Handle<FrameAllocation>>>,
 }
 
@@ -63,6 +64,18 @@ impl Segment {
         };
         requested & !granted == 0
     }
+
+    pub(crate) fn set_locked(
+        &mut self,
+        locked: bool,
+        euid: u32,
+    ) -> Result<(), crate::syscall::abi::Errno> {
+        if euid != 0 && euid != self.uid && euid != self.cuid {
+            return Err(crate::syscall::abi::EPERM);
+        }
+        self.locked = locked;
+        Ok(())
+    }
 }
 
 impl Table {
@@ -84,6 +97,10 @@ impl Table {
 
     pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut Segment> {
         self.segments.get_mut(&id)
+    }
+
+    pub(crate) fn slot(&self, index: usize) -> Option<&Segment> {
+        self.segments.values().nth(index)
     }
 
     /// Record one attachment and its last attaching process.

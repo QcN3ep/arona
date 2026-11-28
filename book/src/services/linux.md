@@ -419,7 +419,7 @@ A failed attachment leaves no mapping or attachment count behind.
 A fork copies the parent's attachments into the child and counts each inherited mapping in `nattch`, while a vfork child shares the address space and only inherits the mapping. An inherited attachment can be detached by the child.
 exec and process exit release every attachment owned by the process.
 
-`shmctl` implements `IPC_STAT`, `IPC_SET`, `IPC_RMID`, `IPC_INFO`, and `SHM_INFO`.
+`shmctl` implements `IPC_STAT`, `IPC_SET`, `IPC_RMID`, `IPC_INFO`, `SHM_INFO`, `SHM_LOCK`, `SHM_UNLOCK`, `SHM_STAT`, and `SHM_STAT_ANY`.
 `IPC_STAT` writes the 112-byte Linux `shmid64_ds` layout, including the kernel `ipc64_perm` layout with a 16-bit sequence field.
 `IPC_SET` accepts a new mode and, for a privileged caller, new user and group owners.
 Owners and group members follow the segment mode; the root user bypasses the permission checks.
@@ -431,8 +431,9 @@ Attachments remain usable, and Linux permits another `shmat` while an attachment
 The identifier becomes invalid when the last attachment detaches.
 `IPC_INFO` reports size and count limits in the 64-bit `shminfo` layout.
 `SHM_INFO` reports total and resident page counts.
+`SHM_LOCK` and `SHM_UNLOCK` toggle the `SHM_LOCKED` mode bit for the owner, creator, or root (returning `EPERM` otherwise).
+`SHM_STAT` and `SHM_STAT_ANY` look up a segment by 0-based table slot index and return its identifier, with `SHM_STAT` enforcing read permission (`EACCES`) and `SHM_STAT_ANY` bypassing that check.
 Invalid control commands return `EINVAL`.
-`SHM_LOCK`, `SHM_UNLOCK`, `SHM_STAT`, and `SHM_STAT_ANY` remain future work.
 
 ## Processes, Threads, and Signals
 

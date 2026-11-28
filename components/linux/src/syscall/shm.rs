@@ -22,7 +22,12 @@ const IPC_RMID: i32 = 0;
 const IPC_SET: i32 = 1;
 const IPC_STAT: i32 = 2;
 const IPC_INFO: i32 = 3;
+const SHM_LOCK: i32 = 11;
+const SHM_UNLOCK: i32 = 12;
+const SHM_STAT: i32 = 13;
 const SHM_INFO: i32 = 14;
+const SHM_STAT_ANY: i32 = 15;
+const SHM_LOCKED: u32 = 0o2000;
 // REFERENCE: https://man7.org/linux/man-pages/man2/shmat.2.html
 const SHM_RDONLY: u32 = 0x1000;
 const SHM_RND: u32 = 0x2000;
@@ -95,6 +100,7 @@ pub(super) fn shmget(process: &Process<'_>, arguments: [usize; 6]) -> SyscallRes
         dtime: now,
         ctime: now,
         removed: false,
+        locked: false,
         frames: None,
     });
     Ok(id)
@@ -265,10 +271,24 @@ pub(super) fn shmctl(process: &Process<'_>, arguments: [usize; 6]) -> SyscallRes
         IPC_RMID => rmid(process, id),
         IPC_SET => set(process, id, address),
         IPC_STAT => stat(process, id, address),
+        SHM_STAT => stat_slot(process, id, address, true),
+        SHM_STAT_ANY => stat_slot(process, id, address, false),
         IPC_INFO => info(process, address),
         SHM_INFO => shm_info(process, address),
+        SHM_LOCK => set_locked(process, id, true),
+        SHM_UNLOCK => set_locked(process, id, false),
         _ => Err(EINVAL),
     }
+}
+
+fn set_locked(process: &Process<'_>, id: usize, locked: bool) -> SyscallResult {
+    let shm = Rc::clone(&process.shm);
+    let mut table = shm.borrow_mut();
+    let Some(segment) = table.get_mut(id) else {
+        return Err(EINVAL);
+    };
+    segment.set_locked(locked, process.credentials.euid)?;
+    Ok(0)
 }
 
 fn rmid(process: &Process<'_>, id: usize) -> SyscallResult {
@@ -307,6 +327,33 @@ fn stat(process: &Process<'_>, id: usize, address: usize) -> SyscallResult {
         .write(address, &bytes)
         .map_err(|_| EFAULT)?;
     Ok(0)
+}
+
+fn stat_slot(
+    process: &Process<'_>,
+    index: usize,
+    address: usize,
+    check_perms: bool,
+) -> SyscallResult {
+    if address == 0 {
+        return Err(EFAULT);
+    }
+    let shm = Rc::clone(&process.shm);
+    let table = shm.borrow();
+    let Some(segment) = table.slot(index) else {
+        return Err(EINVAL);
+    };
+    if check_perms && !segment.permits(process.credentials.euid, process.credentials.egid, 0o444) {
+        return Err(EACCES);
+    }
+    let id = segment.id;
+    let bytes = encode(segment);
+    drop(table);
+    process
+        .address_space
+        .write(address, &bytes)
+        .map_err(|_| EFAULT)?;
+    Ok(id)
 }
 
 fn set(process: &Process<'_>, id: usize, address: usize) -> SyscallResult {
@@ -406,7 +453,9 @@ fn encode(segment: &Segment) -> [u8; STAT_SIZE] {
     write_u32(
         &mut bytes,
         20,
-        u32::from(segment.mode) | if segment.removed { 0o1000 } else { 0 },
+        u32::from(segment.mode)
+            | if segment.removed { 0o1000 } else { 0 }
+            | if segment.locked { SHM_LOCKED } else { 0 },
     );
     // `segsz` is the requested byte count; the timestamps are seconds.
     write_u64(&mut bytes, 48, segment.size as u64);

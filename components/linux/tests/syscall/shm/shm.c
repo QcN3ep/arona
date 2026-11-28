@@ -32,7 +32,12 @@ void *memcpy(void *destination, const void *source, unsigned long length) {
 #define IPC_SET 1
 #define IPC_STAT 2
 #define IPC_INFO 3
+#define SHM_LOCK 11
+#define SHM_UNLOCK 12
+#define SHM_STAT 13
 #define SHM_INFO 14
+#define SHM_STAT_ANY 15
+#define SHM_LOCKED 02000
 
 #define SHM_RDONLY 0x1000
 #define SHM_RND 0x2000
@@ -130,6 +135,41 @@ static void basic(void) {
     struct shmid_ds changed = {0};
     CHECK(SC(195, id, IPC_STAT, P(&changed)) == 0);
     CHECK(changed.perm.mode == 0640);
+
+    CHECK(SC(195, id, SHM_LOCK, 0) == 0);
+    CHECK(SC(195, id, IPC_STAT, P(&changed)) == 0);
+    CHECK(changed.perm.mode == (0640 | SHM_LOCKED));
+    CHECK(SC(195, id, SHM_UNLOCK, 0) == 0);
+    CHECK(SC(195, id, IPC_STAT, P(&changed)) == 0);
+    CHECK(changed.perm.mode == 0640);
+    CHECK(SC(195, 123456, SHM_LOCK, 0) == -22);
+    CHECK(SC(195, 123456, SHM_UNLOCK, 0) == -22);
+
+    long matched_slot = -1;
+    for (long slot = 0; slot < 16; ++slot) {
+        struct shmid_ds slot_stat = {0};
+        long found = SC(195, slot, SHM_STAT_ANY, P(&slot_stat));
+        if (found == -22) {
+            break;
+        }
+        CHECK(found >= 0);
+        if (found == id) {
+            matched_slot = slot;
+            CHECK(slot_stat.perm.key == (int)KEY1);
+            CHECK(slot_stat.perm.mode == 0640);
+            CHECK(slot_stat.segsz == 8192);
+            CHECK(slot_stat.nattch == 2);
+            struct shmid_ds perm_stat = {0};
+            CHECK(SC(195, slot, SHM_STAT, P(&perm_stat)) == id);
+            CHECK(perm_stat.perm.mode == 0640 && perm_stat.segsz == 8192);
+            break;
+        }
+    }
+    CHECK(matched_slot >= 0);
+    CHECK(SC(195, 9999, SHM_STAT, P(&stat)) == -22);
+    CHECK(SC(195, 9999, SHM_STAT_ANY, P(&stat)) == -22);
+    CHECK(SC(195, matched_slot, SHM_STAT, 0x10) == -14);
+    CHECK(SC(195, matched_slot, SHM_STAT_ANY, 0x10) == -14);
 
     CHECK(SC(195, id, IPC_STAT, 0x10) == -14);
     CHECK(SC(195, id, IPC_SET, 0x10) == -14);
@@ -253,6 +293,24 @@ static void permissions(void) {
         CHECK(SC(196, restricted, 0, SHM_RDONLY) == -13);
         CHECK(SC(194, KEY3, 4096, 0666) == -13);
         CHECK(SC(195, restricted, IPC_STAT, P(&stat)) == -13);
+        CHECK(SC(195, restricted, SHM_LOCK, 0) == -1);
+        CHECK(SC(195, restricted, SHM_UNLOCK, 0) == -1);
+        long restricted_slot = -1;
+        for (long slot = 0; slot < 16; ++slot) {
+            struct shmid_ds slot_stat = {0};
+            long found = SC(195, slot, SHM_STAT_ANY, P(&slot_stat));
+            if (found == -22) {
+                break;
+            }
+            CHECK(found >= 0);
+            if (found == restricted) {
+                restricted_slot = slot;
+                CHECK(slot_stat.segsz == 4096);
+                CHECK(SC(195, slot, SHM_STAT, P(&stat)) == -13);
+                break;
+            }
+        }
+        CHECK(restricted_slot >= 0);
         CHECK(SC(195, restricted, IPC_RMID, 0) == -1);
         CHECK(SC(195, group, IPC_RMID, 0) == -1);
         char *mapping = (char *)SC(196, group, 0, SHM_RDONLY);
@@ -271,6 +329,12 @@ static void permissions(void) {
         set.perm.uid = 1000;
         set.perm.mode = 0600;
         CHECK(SC(195, own, IPC_SET, P(&set)) == 0);
+        CHECK(SC(195, own, IPC_STAT, P(&stat)) == 0);
+        CHECK(stat.perm.mode == 0600);
+        CHECK(SC(195, own, SHM_LOCK, 0) == 0);
+        CHECK(SC(195, own, IPC_STAT, P(&stat)) == 0);
+        CHECK(stat.perm.mode == (0600 | SHM_LOCKED));
+        CHECK(SC(195, own, SHM_UNLOCK, 0) == 0);
         CHECK(SC(195, own, IPC_STAT, P(&stat)) == 0);
         CHECK(stat.perm.mode == 0600);
         CHECK(SC(195, own, IPC_RMID, 0) == 0);
