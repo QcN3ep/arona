@@ -221,8 +221,8 @@ impl MemoryManager {
         let mmu = crate::hardware::mmu();
         for frame in allocation.frames() {
             if let Some(address) = self.direct_map.active_address(frame) {
-                let _allocator = self.allocator().lock();
-                self.direct_map.set_writable(frame, true)?;
+                let allocator = self.allocator().lock();
+                self.direct_map.set_writable(&allocator, frame, true)?;
                 // SAFETY: The new allocation is unpublished and has no access references.
                 mmu.zero_mapped_frame(address)?;
             } else {
@@ -345,10 +345,11 @@ impl MemoryManager {
         if access == FrameAccess::Read {
             return Ok(false);
         }
-        match self
-            .direct_map
-            .set_writable(frame, access.writable() || allocator.has_writers(frame))
-        {
+        match self.direct_map.set_writable(
+            allocator,
+            frame,
+            access.writable() || allocator.has_writers(frame),
+        ) {
             Ok(previous) => Ok(previous),
             Err(error) => {
                 allocator.release_access(frame, kind, access);
@@ -360,7 +361,7 @@ impl MemoryManager {
     fn restore_direct_access(&self, allocator: &FrameAllocator, frame: Frame, writable: bool) {
         let writable = allocator.has_writers(frame) || writable && !allocator.has_executors(frame);
         self.direct_map
-            .set_writable(frame, writable)
+            .set_writable(allocator, frame, writable)
             .expect("failed to restore direct map permissions");
     }
 

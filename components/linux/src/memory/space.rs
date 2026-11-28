@@ -4,6 +4,7 @@
 
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use core::{
+    cell::Cell,
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -11,8 +12,8 @@ use runtime::memory::Permissions;
 
 use super::{Origin, files, frames::Span};
 
-pub(super) const MIN_FAULT_PAGES: usize = 16;
-pub(super) const MAX_FAULT_PAGES: usize = 64;
+pub(super) const FILE_FAULT_PAGES: usize = 16;
+const MAX_FAULT_PAGES: usize = 64;
 const PREFERRED_MMAP_OFFSET: usize = 0x2000_0000;
 
 static NEXT_SHARED_BACKING_ID: AtomicU64 = AtomicU64::new(1);
@@ -58,6 +59,28 @@ impl VmaKind {
     }
 }
 
+/// Only consecutive demand faults grow the forward allocation window.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FaultGrowth {
+    next: Option<usize>,
+    pages: usize,
+}
+
+impl FaultGrowth {
+    pub fn pages(self, page: usize) -> usize {
+        if self.next == Some(page) {
+            (self.pages * 4).min(MAX_FAULT_PAGES)
+        } else {
+            1
+        }
+    }
+
+    pub fn committed(&mut self, range: &Range<usize>, page: usize) {
+        self.pages = self.pages(page);
+        self.next = Some(range.end);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Vma {
     pub start: usize,
@@ -68,7 +91,7 @@ pub(super) struct Vma {
     pub file_offset: u64,
     pub file: Option<files::View>,
     pub huge: bool,
-    pub fault_pages: usize,
+    pub fault_growth: FaultGrowth,
 }
 
 impl Vma {
@@ -86,6 +109,7 @@ pub(crate) struct SpaceState {
     pub(super) heap: Range<usize>,
     pub(super) mapped_bytes: usize,
     pub(super) resident_bytes: usize,
+    pub(super) free_cursor: Cell<Option<usize>>,
 }
 
 impl SpaceState {
@@ -189,8 +213,34 @@ impl SpaceState {
             .saturating_add(PREFERRED_MMAP_OFFSET)
             .max(PREFERRED_MMAP_OFFSET)
             .clamp(bounds.start, bounds.end);
-        self.first_gap_in(&(preferred..bounds.end), length, alignment)
-            .or_else(|| self.first_gap_in(bounds, length, alignment))
+        let cursor = self
+            .free_cursor
+            .get()
+            .unwrap_or(preferred)
+            .clamp(bounds.start, bounds.end);
+        let range = self
+            .first_gap_in(&(cursor..bounds.end), length, alignment)
+            .or_else(|| self.first_gap_in(&(preferred..cursor.max(preferred)), length, alignment))
+            .or_else(|| {
+                self.first_gap_in(&(bounds.start..preferred.min(cursor)), length, alignment)
+            })?;
+        self.free_cursor.set(Some(range.end));
+        Some(range)
+    }
+
+    pub(super) fn release_gap(&self, start: usize) {
+        let preferred = self
+            .heap
+            .start
+            .saturating_add(PREFERRED_MMAP_OFFSET)
+            .max(PREFERRED_MMAP_OFFSET);
+        // Ordinary heap shrinkage must retain the initial mmap window above the heap.
+        if start < preferred {
+            return;
+        }
+        if let Some(cursor) = self.free_cursor.get() {
+            self.free_cursor.set(Some(cursor.min(start)));
+        }
     }
 
     fn first_gap_in(
@@ -200,42 +250,70 @@ impl SpaceState {
         alignment: usize,
     ) -> Option<Range<usize>> {
         let mut candidate = window.start.checked_next_multiple_of(alignment)?;
+        if candidate.checked_add(length)? > window.end {
+            return None;
+        }
+        let vma_start = self
+            .vmas
+            .range(..=candidate)
+            .next_back()
+            .map_or(candidate, |(&start, _)| start);
+        let guard_start = self
+            .guards
+            .range(..=candidate)
+            .next_back()
+            .map_or(candidate, |(&start, _)| start);
+        let mut vmas = self
+            .vmas
+            .range(vma_start..window.end)
+            .map(|(&start, vma)| (start, vma.end))
+            .peekable();
+        let mut guards = self
+            .guards
+            .range(guard_start..window.end)
+            .map(|(&start, &end)| (start, end))
+            .peekable();
+        let pending_start = self.pending.partition_point(|range| range.end <= candidate);
+        let mut pending = self.pending[pending_start..]
+            .iter()
+            .map(|range| (range.start, range.end))
+            .peekable();
         loop {
             let end = candidate.checked_add(length)?;
             if end > window.end {
                 return None;
             }
-            let Some(blocker_end) = self.earliest_blocker_end(&(candidate..end)) else {
+            // Each sorted blocker stream is traversed once, including overlapping reservations.
+            let next = [
+                vmas.peek().copied(),
+                guards.peek().copied(),
+                pending.peek().copied(),
+            ]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, range)| range.map(|range| (idx, range)))
+            .min_by_key(|(_, (start, _))| *start);
+            let Some((idx, (start, blocker_end))) = next else {
                 return Some(candidate..end);
             };
-            candidate = blocker_end.checked_next_multiple_of(alignment)?;
-        }
-    }
-
-    fn earliest_blocker_end(&self, range: &Range<usize>) -> Option<usize> {
-        let mut blocker: Option<usize> = None;
-        let mut consider = |end: usize| {
-            blocker = Some(blocker.map_or(end, |prev| prev.max(end)));
-        };
-        if let Some((_, vma)) = self.vmas.range(..=range.start).next_back()
-            && vma.end > range.start
-        {
-            consider(vma.end);
-        }
-        if let Some((_, vma)) = self.vmas.range(range.start..range.end).next() {
-            consider(vma.end);
-        }
-        if let Some((_, &end)) = self.guards.range(..range.end).next_back()
-            && end > range.start
-        {
-            consider(end);
-        }
-        for pending in &self.pending {
-            if pending.start < range.end && pending.end > range.start {
-                consider(pending.end);
+            if start >= end {
+                return Some(candidate..end);
+            }
+            match idx {
+                0 => {
+                    vmas.next();
+                }
+                1 => {
+                    guards.next();
+                }
+                _ => {
+                    pending.next();
+                }
+            }
+            if blocker_end > candidate {
+                candidate = blocker_end.checked_next_multiple_of(alignment)?;
             }
         }
-        blocker
     }
 
     pub(super) fn split_vma(&mut self, address: usize) {
@@ -260,9 +338,10 @@ impl SpaceState {
             },
             file: vma.file.clone(),
             huge: vma.huge,
-            fault_pages: vma.fault_pages,
+            fault_growth: FaultGrowth::default(),
         };
         vma.end = address;
+        vma.fault_growth = FaultGrowth::default();
         self.vmas.insert(address, right);
     }
 
@@ -279,7 +358,6 @@ impl SpaceState {
         self.vmas.remove(&boundary);
         let left = self.vmas.get_mut(&left_start).unwrap();
         left.end = right.end;
-        left.fault_pages = left.fault_pages.max(right.fault_pages);
     }
 
     pub(super) fn insert_vma(&mut self, vma: Vma) {
@@ -295,6 +373,7 @@ impl SpaceState {
         if range.is_empty() {
             return Vec::new();
         }
+        self.release_gap(range.start);
         self.split_vma(range.start);
         self.split_vma(range.end);
         let keys: Vec<usize> = self

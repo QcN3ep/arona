@@ -328,9 +328,9 @@ Unnamed endpoints do not participate in the pathname namespace.
 ## Address Space
 
 The compatibility layer's `AddressSpace` tracks virtual memory areas (VMAs) alongside materialized frame spans and operates the native address space through the supervised Task.
-`brk` manages the heap range after the data segment, while unhinted `mmap` allocations start above a reserved heap window so dynamic loader mappings do not block `brk` growth.
+`brk` lazily reserves and merges compatible heap areas after the data segment. Unhinted `mmap` allocations start above a reserved heap window so dynamic loader mappings do not block `brk` growth; a shared allocation cursor advances through free space and retreats when ranges are released.
 `mmap` establishes anonymous and file-backed mappings and handles address hints, page alignment, `MAP_FIXED` replacement, and `MAP_FIXED_NOREPLACE`.
-Large private anonymous mappings, large `.bss` tails, `PROT_NONE` reservations, and the lower initial stack allowance materialize on demand with adaptive fault-around; `madvise` with `MADV_DONTNEED` releases materialized private anonymous spans back to zero-on-demand state.
+Large private anonymous mappings, the heap, large `.bss` tails, `PROT_NONE` reservations, and the lower initial stack allowance materialize on demand. Anonymous demand faults start with one page and grow forward to 4, 16, and 64 pages only when faults continue at the previous window end; unrelated faults restart at one page. `madvise` with `MADV_DONTNEED` releases materialized private anonymous spans back to zero-on-demand state.
 Advisory flags such as `MAP_DENYWRITE` and `MAP_STACK` are accepted without changing the mapping behavior.
 Anonymous shared mappings retain a shared backing relationship between the relevant processes.
 ELF segments and memory mappings may be writable and executable, including code and mutable data stored in the same page.

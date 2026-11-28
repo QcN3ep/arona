@@ -12,6 +12,7 @@ extern long test_syscall(long number, const long arguments[6]);
 #define SYS_READ 63
 #define SYS_WRITE 64
 #define SYS_EXIT_GROUP 94
+#define SYS_BRK 214
 #define SYS_MUNMAP 215
 #define SYS_CLONE 220
 #define SYS_MMAP 222
@@ -93,6 +94,67 @@ static void noreserve_scenarios(void) {
     CHECK(SC(SYS_MMAP, 0, 4096, PROT_READ_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | 0x800000, -1, 0) == -22);
     CHECK(resident_pages() == before);
+}
+
+static void anonymous_residency_scenarios(void) {
+    const unsigned long length = 130 * P(PAGE);
+    long base = SC(SYS_MMAP, 0, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base > 0);
+    CHECK(SC(SYS_MPROTECT, base + P(PAGE), length - 2 * P(PAGE), PROT_READ_WRITE) == 0);
+    volatile unsigned char *bytes = (volatile unsigned char *)(base + P(PAGE));
+    unsigned long before = resident_pages();
+    bytes[0] = 0x11;
+    CHECK(resident_pages() == before + 1);
+    bytes[P(PAGE)] = 0x22;
+    bytes[5 * P(PAGE)] = 0x33;
+    bytes[21 * P(PAGE)] = 0x44;
+    CHECK(resident_pages() > before + 4);
+    unsigned long sequential = resident_pages();
+    bytes[110 * P(PAGE)] = 0x55;
+    CHECK(resident_pages() == sequential + 1);
+    CHECK(SC(SYS_MADVISE, base + P(PAGE), length - 2 * P(PAGE), MADV_DONTNEED) == 0);
+    CHECK(resident_pages() == before);
+    CHECK(bytes[0] == 0 && bytes[110 * P(PAGE)] == 0);
+    CHECK(SC(SYS_MUNMAP, base, length) == 0 && resident_pages() == before);
+
+    // Released interior holes and aligned hints remain usable as the cursor advances.
+    base = SC(SYS_MMAP, 0, 6 * P(PAGE), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base > 0 && SC(SYS_MUNMAP, base + 2 * P(PAGE), 2 * P(PAGE)) == 0);
+    long first = SC(SYS_MMAP, 0, P(PAGE), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(first == base + 2 * P(PAGE));
+    long hinted = SC(SYS_MMAP, base + 3 * P(PAGE), P(PAGE), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(hinted == base + 3 * P(PAGE));
+    CHECK(SC(SYS_MUNMAP, base, 6 * P(PAGE)) == 0 && resident_pages() == before);
+}
+
+static void heap_residency_scenarios(void) {
+    long original = SC(SYS_BRK, 0);
+    CHECK(original > 0);
+    long base = (original + P(PAGE) - 1) & ~(long)(P(PAGE) - 1);
+    CHECK(SC(SYS_BRK, base) == base);
+    unsigned long before = resident_pages();
+    for (unsigned page = 1; page <= 256; page++) {
+        CHECK(SC(SYS_BRK, base + page * P(PAGE)) == base + page * P(PAGE));
+    }
+    CHECK(resident_pages() == before);
+    volatile unsigned char *bytes = (volatile unsigned char *)base;
+    bytes[0] = 0x61;
+    bytes[255 * P(PAGE)] = 0x62;
+    CHECK(resident_pages() == before + 2);
+    CHECK(SC(SYS_MUNMAP, base + 128 * P(PAGE), P(PAGE)) == 0);
+    CHECK(SC(SYS_BRK, base) == base && resident_pages() == before);
+    CHECK(SC(SYS_BRK, base + 256 * P(PAGE)) == base + 256 * P(PAGE));
+    CHECK(bytes[0] == 0 && bytes[255 * P(PAGE)] == 0 && bytes[128 * P(PAGE)] == 0);
+    CHECK(SC(SYS_BRK, base) == base && resident_pages() == before);
+
+    long blocker = SC(SYS_MMAP, base + P(PAGE), P(PAGE), PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | 0x100000, -1, 0);
+    CHECK(blocker == base + P(PAGE));
+    CHECK(SC(SYS_BRK, base + 3 * P(PAGE)) == base);
+    CHECK(SC(SYS_BRK, 0) == base && resident_pages() == before);
+    CHECK(SC(SYS_MUNMAP, blocker, P(PAGE)) == 0);
+    CHECK(SC(SYS_BRK, base + P(PAGE)) == base + P(PAGE) && bytes[0] == 0);
+    CHECK(SC(SYS_BRK, original) == original && resident_pages() == before);
 }
 
 static void batch_fork_scenarios(void) {
@@ -219,6 +281,8 @@ static void file_paging_scenarios(const char *prefix) {
 
 void vma_scenarios(void) {
     noreserve_scenarios();
+    anonymous_residency_scenarios();
+    heap_residency_scenarios();
     batch_fork_scenarios();
     file_paging_scenarios("/dev/shm/arona-file-paging");
     file_paging_scenarios("/var/arona-file-paging");

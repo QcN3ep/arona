@@ -326,7 +326,58 @@ impl MappingIndex {
         false
     }
 
+    /// Updates records in address order without restarting the tree search for each leaf.
+    pub fn update_range(
+        &mut self,
+        range: VirtRange,
+        mut update: impl FnMut(&mut MappingRecord) -> Result<(), MemoryError>,
+    ) -> Result<(), MemoryError> {
+        fn visit(
+            address: u64,
+            range: VirtRange,
+            update: &mut impl FnMut(&mut MappingRecord) -> Result<(), MemoryError>,
+        ) -> Result<(), MemoryError> {
+            if address == NIL {
+                return Ok(());
+            }
+            let (extent, left, right) = MappingNode::search_fields(address);
+            if range.start < extent.start {
+                visit(left, range, update)?;
+            }
+            if extent.overlaps(range) {
+                let mut record = MappingRecord::read(address, extent);
+                let result = update(&mut record);
+                assert_eq!(extent, record.range, "mapping extent changed");
+                record.write(address);
+                result?;
+            }
+            if range.end > extent.end {
+                visit(right, range, update)?;
+            }
+            Ok(())
+        }
+        visit(self.root, range, &mut update)
+    }
+
+    /// Retains partial journal updates when installation fails, for allocation-free rollback.
+    pub fn insert_with(
+        &mut self,
+        mut record: MappingRecord,
+        update: impl FnOnce(&mut MappingRecord) -> Result<(), MemoryError>,
+    ) -> Result<(), MemoryError> {
+        let address = self.insert_node(record)?;
+        let extent = record.range;
+        let result = update(&mut record);
+        assert_eq!(extent, record.range, "mapping extent changed");
+        record.write(address);
+        result
+    }
+
     pub fn insert(&mut self, record: MappingRecord) -> Result<(), MemoryError> {
+        self.insert_node(record).map(|_| ())
+    }
+
+    fn insert_node(&mut self, record: MappingRecord) -> Result<u64, MemoryError> {
         let mut parent = NIL;
         let mut current = self.root;
         while current != NIL {
@@ -367,7 +418,7 @@ impl MappingIndex {
             self.rebalance(parent);
         }
         self.count += 1;
-        Ok(())
+        Ok(address)
     }
 
     pub fn remove(&mut self, start: usize) -> MappingRecord {
@@ -581,9 +632,9 @@ impl MappingIndex {
             let allocation = manager().allocate(FrameOwner::Kernel, FramePurpose::Data, 1)?;
             let frame = allocation.frames().next().unwrap();
             {
-                let _allocator = manager().allocator().lock();
+                let allocator = manager().allocator().lock();
                 // Reclaimed boot pages and former executable pages may still be read-only in the direct map.
-                manager().direct_map.set_writable(frame, true)?;
+                manager().direct_map.set_writable(&allocator, frame, true)?;
             }
             let physical = frame.address();
             let frame = manager()

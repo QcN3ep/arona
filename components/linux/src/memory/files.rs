@@ -16,7 +16,7 @@ use runtime::{
 use super::{
     HUGE_FRAMES, PAGE_SIZE, SharedTasks,
     frames::{FRAME_RIGHTS, Span, SpanFrames},
-    space::{MIN_FAULT_PAGES, SpaceState, Vma, VmaKind},
+    space::{FaultGrowth, SpaceState, Vma, VmaKind},
 };
 
 pub(crate) struct File {
@@ -161,7 +161,7 @@ fn synchronize_vma(
             file_offset,
             file: Some(next_view.clone()),
             huge: vma.huge,
-            fault_pages: MIN_FAULT_PAGES,
+            fault_growth: FaultGrowth::default(),
         });
     }
     Ok(())

@@ -14,7 +14,7 @@ use super::{
     AddressSpace, EAGER_ANON_BYTES, HUGE_FRAMES, HugeBlock, Origin, SharedTasks, files,
     frames::{FRAME_RIGHTS, Span, SpanFrames, strip_write},
     next_address_space_id,
-    space::{MIN_FAULT_PAGES, Vma, VmaKind},
+    space::{FaultGrowth, Vma, VmaKind},
 };
 use crate::elf::PAGE_SIZE;
 
@@ -227,7 +227,7 @@ impl AddressSpace {
                 file_offset: 0,
                 file: None,
                 huge: false,
-                fault_pages: MIN_FAULT_PAGES,
+                fault_growth: FaultGrowth::default(),
             });
             state.insert_span(Span {
                 start: range.start,
@@ -248,7 +248,7 @@ impl AddressSpace {
             file_offset: 0,
             file: None,
             huge: false,
-            fault_pages: MIN_FAULT_PAGES,
+            fault_growth: FaultGrowth::default(),
         });
         Ok(())
     }
@@ -287,7 +287,7 @@ impl AddressSpace {
                     file_offset,
                     file: Some(view.clone()),
                     huge: false,
-                    fault_pages: MIN_FAULT_PAGES,
+                    fault_growth: FaultGrowth::default(),
                 });
             }
             if active_len < length {
@@ -300,7 +300,7 @@ impl AddressSpace {
                     file_offset: file_offset + active_len as u64,
                     file: Some(view),
                     huge: false,
-                    fault_pages: MIN_FAULT_PAGES,
+                    fault_growth: FaultGrowth::default(),
                 });
             }
             Ok(())
@@ -344,7 +344,7 @@ impl AddressSpace {
                         file_offset: 0,
                         file: None,
                         huge: true,
-                        fault_pages: MIN_FAULT_PAGES,
+                        fault_growth: FaultGrowth::default(),
                     });
                     state.insert_span(Span {
                         start: block.address,
@@ -391,6 +391,7 @@ impl AddressSpace {
         let old = state.remove_vmas(range);
         for mut vma in old {
             vma.permissions = permissions;
+            vma.fault_growth = FaultGrowth::default();
             state.insert_vma(vma);
         }
         Ok(())
@@ -708,7 +709,7 @@ impl AddressSpace {
                 },
                 file: vma.file.clone(),
                 huge: vma.huge,
-                fault_pages: vma.fault_pages,
+                fault_growth: FaultGrowth::default(),
             });
             cursor = end;
         }
@@ -779,10 +780,13 @@ impl AddressSpace {
             let mut dst = child_state.borrow_mut();
             dst.guards = parent_state.guards.clone();
             dst.heap = parent_state.heap.clone();
+            dst.free_cursor.set(parent_state.free_cursor.get());
             dst.mapped_bytes = parent_state.mapped_bytes;
             dst.resident_bytes = parent_state.resident_bytes;
             for (&start, vma) in &parent_state.vmas {
-                dst.vmas.insert(start, vma.clone());
+                let mut vma = vma.clone();
+                vma.fault_growth = FaultGrowth::default();
+                dst.vmas.insert(start, vma);
             }
             map_spans_into(&child_native, parent_state.spans.values())?;
             dst.spans = parent_state.spans.clone();

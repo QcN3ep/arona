@@ -574,7 +574,7 @@ impl AddressSpace {
                         source.nth(frames_per_leaf - 1)
                     }
                     .ok_or(MemoryError::InvalidFrame)?;
-                    let mut record = MappingRecord {
+                    let record = MappingRecord {
                         range: VirtRange {
                             start: address,
                             end: address + leaf_size,
@@ -590,61 +590,48 @@ impl AddressSpace {
                             ..MappingJournal::default()
                         },
                     };
-                    state.mappings.insert(record)?;
-                    let block = address >> block_shift;
-                    record.journal.tables = match cached_block.filter(|(prev, _)| *prev == block) {
-                        Some((_, tables)) => {
-                            table.verify_empty_leaf(
-                                address,
-                                leaf_level,
-                                tables[leaf_level].unwrap(),
-                            )?;
-                            tables
+                    state.mappings.insert_with(record, |record| {
+                        let block = address >> block_shift;
+                        record.journal.tables =
+                            match cached_block.filter(|(prev, _)| *prev == block) {
+                                Some((_, tables)) => {
+                                    table.verify_empty_leaf(
+                                        address,
+                                        leaf_level,
+                                        tables[leaf_level].unwrap(),
+                                    )?;
+                                    tables
+                                }
+                                None => {
+                                    let (walk, created_branch) =
+                                        table.prepare_leaf(address, leaf_level)?;
+                                    branched |= created_branch;
+                                    cached_block = Some((block, walk.tables));
+                                    walk.tables
+                                }
+                            };
+                        for index in 0..frames_per_leaf {
+                            let frame = record.frame_at(address + index * PAGE_SIZE);
+                            let access = reference
+                                .reference(ReferenceKind::Mapping)?
+                                .access(frame, access_kind)?;
+                            record.journal.direct_was_writable = access.direct_was_writable;
+                            core::mem::forget(access);
+                            record.journal.reserved += 1;
                         }
-                        None => {
-                            let (walk, created_branch) = table.prepare_leaf(address, leaf_level)?;
-                            branched |= created_branch;
-                            cached_block = Some((block, walk.tables));
-                            walk.tables
-                        }
-                    };
-                    state.mappings.set(record);
+                        record.journal.referenced = true;
+                        PageTableState::write_leaf_at(
+                            address,
+                            leaf_level,
+                            record.journal.tables[leaf_level].ok_or(MemoryError::InvalidRequest)?,
+                            record.journal.mapping,
+                        )?;
+                        record.journal.written = true;
+                        Ok(())
+                    })?;
                 }
                 Ok::<_, MemoryError>(())
             })?;
-            for address in (range.start..range.end).step_by(leaf_size) {
-                let mut record = state.record(address);
-                let mut reserved = 0;
-                let result = (|| {
-                    for index in 0..frames_per_leaf {
-                        let frame = record.frame_at(address + index * PAGE_SIZE);
-                        let access = reference
-                            .reference(ReferenceKind::Mapping)?
-                            .access(frame, access_kind)?;
-                        record.journal.direct_was_writable = access.direct_was_writable;
-                        core::mem::forget(access);
-                        reserved += 1;
-                    }
-                    Ok::<(), MemoryError>(())
-                })();
-                record.journal.reserved = reserved;
-                if result.is_ok() {
-                    record.journal.referenced = true;
-                }
-                state.mappings.set(record);
-                result?;
-            }
-            for address in (range.start..range.end).step_by(leaf_size) {
-                let mut record = state.record(address);
-                PageTableState::write_leaf_at(
-                    address,
-                    leaf_level,
-                    record.journal.tables[leaf_level].ok_or(MemoryError::InvalidRequest)?,
-                    record.journal.mapping,
-                )?;
-                record.journal.written = true;
-                state.mappings.set(record);
-            }
             Ok::<_, MemoryError>(())
         })();
         if result.is_err() {
@@ -653,12 +640,11 @@ impl AddressSpace {
             return result;
         }
         self.table.invalidate_range(range, leaf_level, branched);
-        for address in (range.start..range.end).step_by(leaf_size) {
-            let mut record = state.record(address);
+        state.mappings.update_range(range, |record| {
             record.kind = leaf.kind;
             record.journal = MappingJournal::default();
-            state.mappings.set(record);
-        }
+            Ok(())
+        })?;
         quota.0 = 0;
         Ok(())
     }

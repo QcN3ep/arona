@@ -35,7 +35,7 @@ use crate::{
 };
 use cache::{ExecutableCache, ImageKey, SegmentKey};
 use frames::{FRAME_RIGHTS, Span, SpanFrames};
-use space::{MIN_FAULT_PAGES, SpaceState, Vma, same_origin};
+use space::{FaultGrowth, SpaceState, Vma, same_origin};
 
 const HUGE_FRAMES: u64 = (HUGE_PAGE_SIZE / PAGE_SIZE) as u64;
 const EAGER_ANON_BYTES: usize = 4 * PAGE_SIZE;
@@ -296,7 +296,12 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     fn new(state: Rc<RefCell<SpaceState>>, range: Range<usize>) -> Self {
-        state.borrow_mut().pending.push(range.clone());
+        let mut guard = state.borrow_mut();
+        let index = guard
+            .pending
+            .partition_point(|entry| entry.start < range.start);
+        guard.pending.insert(index, range.clone());
+        drop(guard);
         Self {
             state,
             range: Some(range),
@@ -309,10 +314,9 @@ impl Reservation {
 
     pub fn release(&mut self) -> Result<(), runtime::Error> {
         if let Some(range) = self.range.take() {
-            self.state
-                .borrow_mut()
-                .pending
-                .retain(|entry| *entry != range);
+            let mut state = self.state.borrow_mut();
+            state.pending.retain(|entry| *entry != range);
+            state.release_gap(range.start);
         }
         Ok(())
     }
@@ -487,7 +491,7 @@ impl AddressSpace {
                 file_offset: 0,
                 file: None,
                 huge: false,
-                fault_pages: MIN_FAULT_PAGES,
+                fault_growth: FaultGrowth::default(),
             });
         }
         Ok(())
@@ -550,7 +554,7 @@ impl AddressSpace {
             file_offset,
             file: None,
             huge: false,
-            fault_pages: MIN_FAULT_PAGES,
+            fault_growth: FaultGrowth::default(),
         });
         state.insert_span(Span {
             start: range.start,
@@ -659,7 +663,7 @@ impl AddressSpace {
             file_offset: 0,
             file: None,
             huge: false,
-            fault_pages: MIN_FAULT_PAGES,
+            fault_growth: FaultGrowth::default(),
         });
         state.insert_span(Span {
             start: materialized_start,
@@ -875,18 +879,18 @@ impl AddressSpace {
         if range.end > self.bounds.end || self.state.borrow().overlaps_any(&range) {
             return Ok(false);
         }
-        match self.install_anonymous(
-            range,
-            Permissions::ReadWrite,
-            false,
-            Some(Rc::clone(&self.heap_origin)),
-        ) {
-            Ok(()) => Ok(true),
-            Err(runtime::Error::Kernel(
-                KernelError::NoMemory | KernelError::Busy | KernelError::InvalidArgument,
-            )) => Ok(false),
-            Err(error) => Err(error),
-        }
+        self.state.borrow_mut().insert_vma(Vma {
+            start: range.start,
+            end: range.end,
+            permissions: Permissions::ReadWrite,
+            kind: VmaKind::Anonymous,
+            origin: Some(Rc::clone(&self.heap_origin)),
+            file_offset: 0,
+            file: None,
+            huge: false,
+            fault_growth: FaultGrowth::default(),
+        });
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -926,7 +930,7 @@ impl AddressSpace {
             file_offset: if file_backed { file_offset } else { 0 },
             file: None,
             huge: false,
-            fault_pages: MIN_FAULT_PAGES,
+            fault_growth: FaultGrowth::default(),
         });
         state.insert_span(Span {
             start: address,

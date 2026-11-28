@@ -63,7 +63,7 @@ A mapping entry point accepts a `&FrameAllocation` or a `FrameAllocationReferenc
 Options include access permissions, maximum permissions, and address alignment requirements.
 
 The mapping index uses an AVL tree, sorted by range start address.
-The index is used to check for overlaps, find free ranges, query mappings, and handle range splitting.
+The index is used to check for overlaps, find free ranges, query mappings, and handle range splitting. Mapping installation retains the new node location while preparing its leaf and access references, and completes a batch by traversing its records in address order.
 Mapping changes also carry a generation, by which internal owners identify the mappings they established.
 
 | Operation | Behavior |
@@ -89,7 +89,7 @@ Switching back to a tag in the current generation retains its cached translation
 Exhausting ASIDs advances the generation and flushes old translations before reusing identifiers; hardware without ASIDs falls back to flushing on each root switch.
 
 Page table edits invalidate the target tag even while another root is active.
-Small base-page edits invalidate individual pages; large ranges, huge leaves, and detached branches invalidate the target address space.
+Small base-page edits invalidate individual pages; large ranges, huge leaves, and detached branches invalidate the target address space. New valid leaves also invalidate cached faults: RISC-V permits caching invalid page table entries.
 Unused tags and tags from older generations require no hardware invalidation when ASIDs are supported.
 Permanent, owned, device, and direct-map kernel leaves with accessible permissions are global, while user leaves, no-access leaves, and the temporary physical access window are not global.
 Shared kernel mapping changes include global translations in their invalidation.
@@ -133,7 +133,7 @@ User memory reads and writes use access objects with pinned backing page frames,
 The RAM direct map establishes a kernel virtual access path for managed RAM.
 It uses the final page tables and is shared with the kernel portion of user page tables along with the kernel mappings.
 The memory manager reads and writes page frames through this path, for example to zero newly allocated memory or copy program segments.
-The boot-time physical access window is also retained for low-level operations.
+The allocator retains the committed direct-map writable bit in each managed frame record, across allocation, recycling, and boot-page reclamation. Unchanged permission requests skip page table walks; changes update the bit only after the PTE and global TLB invalidation succeed. Permanently reserved RAM remains read-only and has no allocator record. The boot-time physical access window is also retained for low-level operations.
 
 Device MMIO is managed separately through `DeviceMapping` and user device mappings.
 Device ranges, memory attributes, and resource authorization are checked by the device module.

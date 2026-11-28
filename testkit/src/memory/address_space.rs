@@ -498,6 +498,66 @@ fn kernel_permissions() {
     space.protect(second, PagePermissions::ReadWrite).unwrap();
     space.unmap(second).unwrap();
     assert_eq!(allocation.info().mappings, 0);
+    kernel_mapping_rollback();
+}
+
+fn kernel_mapping_rollback() {
+    let manager = memory::manager();
+    let space = manager.kernel_address_space();
+    let allocation = manager
+        .allocate(FrameOwner::Kernel, FramePurpose::Data, 3)
+        .unwrap();
+    let direct: alloc::vec::Vec<usize> = allocation
+        .frames()
+        .map(|frame| {
+            allocation
+                .access(frame, ReferenceKind::Temporary, FrameAccess::Read)
+                .unwrap()
+                .virtual_address()
+                .unwrap()
+        })
+        .collect();
+    let alias = space
+        .map(
+            &allocation,
+            2..3,
+            MappingOptions::new(PagePermissions::ReadWrite),
+        )
+        .unwrap();
+    let target = space.reserve(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+    space.unreserve(target).unwrap();
+    let before = manager.stats();
+    let references = allocation.info();
+    // The last frame's writable alias rejects execution after the earlier leaves were prepared.
+    assert_eq!(
+        space.map_at(
+            target.start,
+            &allocation,
+            0..3,
+            MappingOptions::new(PagePermissions::ReadExecute)
+        ),
+        Err(MemoryError::AccessConflict)
+    );
+    assert_eq!(space.query(target.start).unwrap(), None);
+    assert_eq!(space.query(target.end - PAGE_SIZE).unwrap(), None);
+    assert_eq!(allocation.info(), references);
+    assert_eq!(manager.stats(), before);
+    for address in direct {
+        assert_eq!(
+            lookup(space, address).unwrap().attributes.permissions,
+            PagePermissions::ReadWrite
+        );
+    }
+    space.unmap(alias).unwrap();
+    let executable = space.map(&allocation, 0..3, mutable_code()).unwrap();
+    space
+        .protect(executable, PagePermissions::ReadExecute)
+        .unwrap();
+    space
+        .protect(executable, PagePermissions::ReadWrite)
+        .unwrap();
+    space.unmap(executable).unwrap();
+    assert_eq!(allocation.info().mappings, 0);
 }
 
 fn user_permissions() {

@@ -13,6 +13,7 @@ pub(super) const KERNEL_POOL_FRAMES: u64 = 32 * 1024 * 1024 / PAGE_SIZE as u64;
 const END: u64 = u64::MAX;
 const WORDS: usize = 13;
 const FLAGS_WORD: usize = 2;
+const DIRECT_WRITABLE: u64 = 1 << 32;
 const REFERENCES_WORD: usize = 4;
 const ALLOCATION_WORD: usize = 7;
 const WRITERS_WORD: usize = 8;
@@ -378,6 +379,25 @@ impl FrameAllocator {
             self.metadata.write_words(index, EXECUTORS_WORD, &[count]);
         }
         Ok(())
+    }
+
+    /// The direct-map PTE state survives ownership, free-list, and pool transitions.
+    pub fn direct_writable(&self, frame: Frame) -> Result<bool, MemoryError> {
+        let index = self.metadata.index(frame.address())?;
+        Ok(self.metadata.read_words::<1>(index, FLAGS_WORD)[0] & DIRECT_WRITABLE != 0)
+    }
+
+    /// Records a committed hardware permission change while holding the allocator lock.
+    pub fn set_direct_writable(&self, frame: Frame, writable: bool) {
+        let index = self
+            .metadata
+            .index(frame.address())
+            .expect("unmanaged direct-map frame");
+        let flags = self.metadata.read_words::<1>(index, FLAGS_WORD)[0];
+        let flags = (flags & !DIRECT_WRITABLE) | if writable { DIRECT_WRITABLE } else { 0 };
+        let (address, offset) = self.metadata.location(index);
+        super::metadata::write(address, offset + FLAGS_WORD, &[flags])
+            .expect("failed to record direct-map permissions");
     }
 
     pub fn has_executors(&self, frame: Frame) -> bool {
@@ -1213,6 +1233,18 @@ impl FrameMetadata {
     #[inline(always)]
     fn write_words(&self, index: u64, field: usize, words: &[u64]) {
         let (address, offset) = self.location(index);
+        // Allocation records and buddy links never change the retained hardware mapping.
+        // Keep its permission bit even when replacing all allocation-specific fields.
+        let flag = FLAGS_WORD.wrapping_sub(field);
+        if flag < words.len() {
+            let retained = self.read_words::<1>(index, FLAGS_WORD)[0] & DIRECT_WRITABLE;
+            let mut updated = [0; WORDS];
+            updated[..words.len()].copy_from_slice(words);
+            updated[flag] = (updated[flag] & !DIRECT_WRITABLE) | retained;
+            super::metadata::write(address, offset + field, &updated[..words.len()])
+                .expect("failed to write frame metadata");
+            return;
+        }
         super::metadata::write(address, offset + field, words)
             .expect("failed to write frame metadata");
     }

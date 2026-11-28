@@ -469,9 +469,9 @@ impl SlabAllocator {
             let backing = manager().allocate(FrameOwner::Kernel, FramePurpose::Data, 1)?;
             let frame = backing.frames().next().unwrap();
             {
-                let _allocator = manager().allocator().lock();
+                let allocator = manager().allocator().lock();
                 // Reclaimed boot pages and former executable pages may still be read-only in the direct map.
-                manager().direct_map.set_writable(frame, true)?;
+                manager().direct_map.set_writable(&allocator, frame, true)?;
             }
             let frame = frame.address();
             SlabMetadata {

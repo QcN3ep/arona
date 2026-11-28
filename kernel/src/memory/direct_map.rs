@@ -7,7 +7,9 @@ use spin::{Mutex, Once};
 
 use super::{
     AddressSpace, Frame, MAX_MEMORY_REGIONS, MemoryError, MemoryRegion, MemoryRegionState,
-    PhysRange, VirtRange, manager,
+    PhysRange, VirtRange,
+    frame_allocator::FrameAllocator,
+    manager,
     paging::{PageTable, PageTableState},
 };
 use crate::hardware::{
@@ -183,6 +185,12 @@ impl DirectMap {
                             },
                         }),
                     )?;
+                    if state != MemoryRegionState::Reserved {
+                        manager()
+                            .allocator()
+                            .lock()
+                            .set_direct_writable(frame, writable);
+                    }
                     installed_end = physical + PAGE_SIZE as u64;
                 }
                 Ok(())
@@ -203,13 +211,19 @@ impl DirectMap {
         end: u64,
         prepared: Option<usize>,
     ) {
-        for (physical, _) in Self::frames(regions).take_while(|(physical, _)| *physical < end) {
+        for (physical, state) in Self::frames(regions).take_while(|(physical, _)| *physical < end) {
             let address = layout.range.start + (physical - layout.physical_start) as usize;
             let walk = table
                 .walk(address)
                 .expect("failed to inspect direct mapping");
             PageTableState::write_leaf(address, walk.tables[0].unwrap(), None)
                 .expect("failed to roll back direct mapping");
+            if state != MemoryRegionState::Reserved {
+                manager()
+                    .allocator()
+                    .lock()
+                    .set_direct_writable(Frame::new(physical).unwrap(), false);
+            }
         }
         hardware::mmu().invalidate_all();
         let mut previous = None;
@@ -232,10 +246,19 @@ impl DirectMap {
     }
 
     /// Updates direct-map permissions for a frame validated by the allocator.
-    pub fn set_writable(&self, frame: Frame, writable: bool) -> Result<bool, MemoryError> {
+    pub fn set_writable(
+        &self,
+        allocator: &FrameAllocator,
+        frame: Frame,
+        writable: bool,
+    ) -> Result<bool, MemoryError> {
         let Some(layout) = self.layout.get() else {
             return Ok(false);
         };
+        let previous = allocator.direct_writable(frame)?;
+        if previous == writable {
+            return Ok(previous);
+        }
         let address = self.address(frame).ok_or(MemoryError::InvalidFrame)?;
         // The aperture's branch and leaf entries are retained permanently; permission changes are serialized by the frame allocator lock.
         let walk = PageTableState::walk_from(layout.root, address)?;
@@ -245,22 +268,24 @@ impl DirectMap {
         if mapping.physical_address != frame.address() {
             return Err(MmuError::InvalidTable.into());
         }
-        let previous = mapping.attributes.permissions == PagePermissions::ReadWrite;
-        if previous != writable {
-            let original = mapping;
-            mapping.attributes.permissions = if writable {
-                PagePermissions::ReadWrite
-            } else {
-                PagePermissions::ReadOnly
-            };
-            PageTableState::write_leaf(address, walk.tables[0].unwrap(), Some(mapping))?;
-            if let Err(error) = hardware::mmu().invalidate_page(address, None) {
-                PageTableState::write_leaf(address, walk.tables[0].unwrap(), Some(original))
-                    .expect("failed to restore direct map entry");
-                hardware::mmu().invalidate_all();
-                return Err(error.into());
-            }
+        debug_assert_eq!(
+            previous,
+            mapping.attributes.permissions == PagePermissions::ReadWrite
+        );
+        let original = mapping;
+        mapping.attributes.permissions = if writable {
+            PagePermissions::ReadWrite
+        } else {
+            PagePermissions::ReadOnly
+        };
+        PageTableState::write_leaf(address, walk.tables[0].unwrap(), Some(mapping))?;
+        if let Err(error) = hardware::mmu().invalidate_page(address, None) {
+            PageTableState::write_leaf(address, walk.tables[0].unwrap(), Some(original))
+                .expect("failed to restore direct map entry");
+            hardware::mmu().invalidate_all();
+            return Err(error.into());
         }
+        allocator.set_direct_writable(frame, writable);
         Ok(previous)
     }
 }

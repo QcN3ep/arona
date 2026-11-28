@@ -12,7 +12,7 @@ use runtime::{
 use super::{
     AddressSpace, HUGE_FRAMES, files,
     frames::{FRAME_RIGHTS, Span, SpanFrames, strip_write},
-    space::{MAX_FAULT_PAGES, MIN_FAULT_PAGES, VmaKind},
+    space::{FILE_FAULT_PAGES, VmaKind},
 };
 use crate::elf::PAGE_SIZE;
 
@@ -107,7 +107,7 @@ impl AddressSpace {
     }
 
     fn plan_fault(&self, address: usize, page: usize, access: u64) -> Option<FaultPlan> {
-        let mut state = self.state.borrow_mut();
+        let state = self.state.borrow();
         let vma = state.find_vma(address)?;
         if vma.kind == VmaKind::BeyondEof || (vma.permissions as u64 & (1 << access)) == 0 {
             return None;
@@ -116,7 +116,7 @@ impl AddressSpace {
         let permissions = vma.permissions;
         let kind = vma.kind;
         let huge = vma.huge;
-        let fault_pages = vma.fault_pages;
+        let fault_pages = vma.fault_growth.pages(page);
         if let Some(span) = state.find_span(page) {
             if access != 1 || !span.cow {
                 return None;
@@ -159,7 +159,7 @@ impl AddressSpace {
             return None;
         }
         if let Some(view) = &vma.file {
-            let window = fault_window(&state, vma_range, page, MIN_FAULT_PAGES);
+            let window = fault_window(&state, vma_range, page, FILE_FAULT_PAGES);
             return Some(FaultPlan::FileDemand {
                 offset: vma.file_offset as usize + (window.start - vma.start),
                 window,
@@ -170,10 +170,15 @@ impl AddressSpace {
         if kind != VmaKind::Anonymous {
             return None;
         }
-        let window = fault_window(&state, vma_range, page, fault_pages);
-        if let Some(vma) = state.find_vma_mut(address) {
-            vma.fault_pages = (fault_pages * 2).min(MAX_FAULT_PAGES);
-        }
+        let end = page
+            .saturating_add(fault_pages * PAGE_SIZE)
+            .min(vma_range.end);
+        let end = state
+            .spans
+            .range(page..end)
+            .next()
+            .map_or(end, |(&next, _)| next);
+        let window = page..end;
         Some(FaultPlan::Demand {
             window,
             page,
@@ -187,14 +192,19 @@ impl AddressSpace {
         page: usize,
         permissions: Permissions,
     ) -> Result<bool, runtime::Error> {
-        match self.map_demand_range(window.clone(), permissions) {
-            Ok(()) => Ok(true),
+        let mapped = match self.map_demand_range(window.clone(), permissions) {
+            Ok(()) => window,
             Err(runtime::Error::Kernel(KernelError::NoMemory)) if window.len() > PAGE_SIZE => {
-                self.map_demand_range(page..page + PAGE_SIZE, permissions)?;
-                Ok(true)
+                let single = page..page + PAGE_SIZE;
+                self.map_demand_range(single.clone(), permissions)?;
+                single
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if let Some(vma) = self.state.borrow_mut().find_vma_mut(page) {
+            vma.fault_growth.committed(&mapped, page);
         }
+        Ok(true)
     }
 
     fn materialize_file(
