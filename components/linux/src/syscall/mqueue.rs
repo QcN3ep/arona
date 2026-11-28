@@ -474,13 +474,13 @@ fn name(process: &Process<'_>, address: usize) -> Result<Vec<u8>, Errno> {
 }
 
 fn permitted(process: &Process<'_>, queue: &Queue, access: u32) -> Result<(), Errno> {
-    let euid = process.credentials.euid;
-    if euid == 0 {
+    let identity = process.credentials.effective();
+    if identity.uid == 0 {
         return Ok(());
     }
-    let bits = if euid == queue.uid() {
+    let bits = if identity.uid == queue.uid() {
         (queue.mode() >> 6) & 7
-    } else if process.credentials.egid == queue.gid() {
+    } else if identity.in_group(queue.gid()) {
         (queue.mode() >> 3) & 7
     } else {
         queue.mode() & 7

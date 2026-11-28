@@ -50,14 +50,18 @@ pub(crate) struct Attach {
 
 impl Segment {
     /// Check requested permission bits (`rwx` repeated for owner, group, and other).
-    pub(crate) fn permits(&self, uid: u32, gid: u32, requested: u16) -> bool {
-        if uid == 0 {
+    pub(crate) fn permits(
+        &self,
+        identity: &crate::process::AccessIdentity,
+        requested: u16,
+    ) -> bool {
+        if identity.uid == 0 {
             return true;
         }
         let requested = (requested | requested >> 3 | requested >> 6) & 7;
-        let granted = if uid == self.uid {
+        let granted = if identity.uid == self.uid {
             self.mode >> 6 & 7
-        } else if gid == self.gid {
+        } else if identity.in_group(self.gid) {
             self.mode >> 3 & 7
         } else {
             self.mode & 7

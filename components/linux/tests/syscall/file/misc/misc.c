@@ -3,6 +3,7 @@
 #include "misc.h"
 
 extern int access_main(void);
+extern int groups_main(void);
 extern int chmod_main(void);
 extern int chown_main(void);
 extern int open_access_main(void);
@@ -85,6 +86,7 @@ static int same(const char *left, const char *right) {
 
 int misc_main(const char *mode) {
     if (same(mode, "access")) return access_main();
+    if (same(mode, "groups")) return groups_main();
     if (same(mode, "chmod")) return chmod_main();
     if (same(mode, "chown")) return chown_main();
     if (same(mode, "open-access")) return open_access_main();

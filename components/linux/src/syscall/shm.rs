@@ -63,7 +63,7 @@ pub(super) fn shmget(process: &Process<'_>, arguments: [usize; 6]) -> SyscallRes
         if size > segment.size {
             return Err(EINVAL);
         }
-        if !segment.permits(uid, gid, (flags & 0o777) as u16) {
+        if !segment.permits(&process.credentials.effective(), (flags & 0o777) as u16) {
             return Err(EACCES);
         }
         return Ok(segment.id);
@@ -123,15 +123,13 @@ pub(super) fn shmat(process: &mut Process<'_>, arguments: [usize; 6]) -> Syscall
     } else {
         return Err(EINVAL);
     };
-    let uid = process.credentials.euid;
-    let gid = process.credentials.egid;
     let shm = Rc::clone(&process.shm);
     let mut table = shm.borrow_mut();
     let Some(segment) = table.get_mut(id) else {
         return Err(EINVAL);
     };
     let requested = if readonly { 0o444 } else { 0o666 };
-    if !segment.permits(uid, gid, requested) {
+    if !segment.permits(&process.credentials.effective(), requested) {
         return Err(EACCES);
     }
     let length = segment.mapped_length;
@@ -317,7 +315,7 @@ fn stat(process: &Process<'_>, id: usize, address: usize) -> SyscallResult {
     let Some(segment) = table.get(id) else {
         return Err(EINVAL);
     };
-    if !segment.permits(process.credentials.euid, process.credentials.egid, 0o444) {
+    if !segment.permits(&process.credentials.effective(), 0o444) {
         return Err(EACCES);
     }
     let bytes = encode(segment);
@@ -343,7 +341,7 @@ fn stat_slot(
     let Some(segment) = table.slot(index) else {
         return Err(EINVAL);
     };
-    if check_perms && !segment.permits(process.credentials.euid, process.credentials.egid, 0o444) {
+    if check_perms && !segment.permits(&process.credentials.effective(), 0o444) {
         return Err(EACCES);
     }
     let id = segment.id;

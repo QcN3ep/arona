@@ -7,7 +7,11 @@ use super::super::{
     abi::{EBADF, EINVAL, ENOENT, EPERM, Errno, SyscallResult},
 };
 use super::{Pending, completion, filesystem_error, open, outcome};
-use crate::{Services, file::OpenFileDescription, process::Process};
+use crate::{
+    Services,
+    file::OpenFileDescription,
+    process::{AccessIdentity, Process},
+};
 use alloc::{rc::Rc, vec::Vec};
 use runtime::{Call, Handle};
 
@@ -35,8 +39,7 @@ pub(in crate::syscall) struct Utimens<'a> {
     times: [Time; 2],
     now: fs::Timestamp,
     phase: Phase<'a>,
-    uid: u32,
-    gid: u32,
+    identity: AccessIdentity,
 }
 
 enum Phase<'a> {
@@ -107,8 +110,7 @@ pub(in crate::syscall) fn start<'a>(
             times,
             now,
             phase,
-            uid: process.credentials.euid,
-            gid: process.credentials.egid,
+            identity: process.credentials.effective(),
         })))
     })();
     outcome(prepared)
@@ -230,12 +232,12 @@ impl<'a> Utimens<'a> {
                 if matches!(self.times, [Time::Omit, Time::Omit]) {
                     return Some(Ok(0));
                 }
-                if self.uid != 0 && self.uid != info.uid {
+                if self.identity.uid != 0 && self.identity.uid != info.uid {
                     if !matches!(self.times, [Time::Now, Time::Now]) {
                         return Some(Err(EPERM));
                     }
                     if let Err(error) =
-                        super::access::permit(&info, super::access::W_OK, self.uid, self.gid)
+                        super::access::permit(&info, super::access::W_OK, &self.identity)
                     {
                         return Some(Err(error));
                     }

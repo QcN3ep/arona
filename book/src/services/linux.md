@@ -479,7 +479,8 @@ Realtime waits read the clock again before calculating the remaining duration.
 The identity interfaces provide PID, TID, process group, session, and credential queries.
 A process starts with root credentials and passes its real, effective, and saved user and group IDs to its children.
 The `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, and `setresgid` calls update these IDs according to the caller's privilege and saved identities.
-Supplementary group lists are currently empty, and `setgroups` accepts an empty list only for root.
+Supplementary group lists are maintained per process (up to `65536` entries), inherited across `fork` and `execve`, queried via `getgroups`, and updated by root (`euid == 0`) via `setgroups`.
+File access checks (`openat`, `faccessat`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat`, `utimensat`, directory search in `Walk`, `chdir`, `fchdir`, and `execve`) as well as System V shared memory and POSIX message queue permissions honor supplementary group membership.
 
 `prlimit64` queries and updates the soft and hard limits of the calling process.
 The `RLIMIT_NOFILE` soft limit bounds descriptor allocation, `RLIMIT_FSIZE` truncates writes at the limit and reports `EFBIG` afterwards, `RLIMIT_AS` rejects mappings and heap growth beyond the limit, and `RLIMIT_STACK` bounds the initial stack allowance of an executed image.

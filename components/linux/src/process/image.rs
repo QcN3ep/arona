@@ -85,8 +85,11 @@ impl<'a> Chain<'a> {
         cache: &RefCell<ExecutableCache>,
         process: Option<&super::Process<'a>>,
     ) -> Result<Option<Images>, Error> {
+        let credentials = process.map_or_else(super::AccessIdentity::root, |process| {
+            process.credentials.effective()
+        });
         if self.main.is_none() {
-            let Some(loaded) = self.executable.poll(services, cache, credentials)? else {
+            let Some(loaded) = self.executable.poll(services, cache, &credentials)? else {
                 return Ok(None);
             };
             if loaded.bytes.starts_with(b"#!") {
@@ -110,7 +113,7 @@ impl<'a> Chain<'a> {
                             true,
                             false,
                             (process.credentials.euid != 0)
-                                .then(|| (process.credentials.euid, process.credentials.egid)),
+                                .then(|| process.credentials.effective()),
                         )
                         .map_err(|_| Error::InvalidExecutable)?,
                     );
@@ -143,7 +146,7 @@ impl<'a> Chain<'a> {
             self.interpreter_path = None;
         }
         let interpreter = match &mut self.interpreter {
-            Some(executable) => match executable.poll(services, cache, credentials)? {
+            Some(executable) => match executable.poll(services, cache, &credentials)? {
                 Some(loaded) => Some(loaded),
                 None => return Ok(None),
             },
@@ -221,7 +224,7 @@ impl<'a> Executable<'a> {
         &mut self,
         services: &Services<'_>,
         cache: &RefCell<ExecutableCache>,
-        credentials: (u32, u32),
+        credentials: &super::AccessIdentity,
     ) -> Result<Option<Loaded>, Error> {
         loop {
             match &mut self.stage {
@@ -242,8 +245,7 @@ impl<'a> Executable<'a> {
                         crate::syscall::file::access::permit(
                             &metadata,
                             crate::syscall::file::access::X_OK,
-                            credentials.0,
-                            credentials.1,
+                            credentials,
                         )
                         .map_err(|_| Error::PermissionDenied)?;
                         let file = file.take().unwrap();

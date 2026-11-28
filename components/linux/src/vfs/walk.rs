@@ -6,7 +6,7 @@ use super::{Lookup, local};
 use crate::{
     Services,
     file::OpenFileDescription,
-    process::Process,
+    process::{AccessIdentity, Process},
     syscall::{
         abi::{ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, Errno},
         file::{completion, filesystem_error},
@@ -34,7 +34,7 @@ pub(crate) struct Walk<'a> {
     missing: bool,
     directory: bool,
     links: usize,
-    credentials: Option<(u32, u32)>,
+    credentials: Option<AccessIdentity>,
     checks: VecDeque<Vec<u8>>,
     resolved: Option<Resolved<'a>>,
     phase: Phase<'a>,
@@ -56,7 +56,7 @@ impl<'a> Walk<'a> {
         lookup: Lookup<'a>,
         follow: bool,
         missing: bool,
-        credentials: Option<(u32, u32)>,
+        credentials: Option<AccessIdentity>,
     ) -> Result<Self, Errno> {
         Self::with_options(lookup, follow, missing, credentials, false)
     }
@@ -65,7 +65,7 @@ impl<'a> Walk<'a> {
         lookup: Lookup<'a>,
         follow: bool,
         missing: bool,
-        credentials: Option<(u32, u32)>,
+        credentials: Option<AccessIdentity>,
     ) -> Result<Self, Errno> {
         Self::with_options(lookup, follow, missing, credentials, true)
     }
@@ -74,7 +74,7 @@ impl<'a> Walk<'a> {
         lookup: Lookup<'a>,
         follow: bool,
         missing: bool,
-        credentials: Option<(u32, u32)>,
+        credentials: Option<AccessIdentity>,
         trim_trailing: bool,
     ) -> Result<Self, Errno> {
         let (anchor, path) = match lookup.anchor.as_deref() {
@@ -151,7 +151,7 @@ impl<'a> Walk<'a> {
                 return Ok(None);
             };
             let info = result.map_err(filesystem_error)?;
-            permit_directory(&info, self.credentials.unwrap_or((0, 0)))?;
+            permit_directory(&info, self.credentials.as_ref().unwrap())?;
             self.phase = Phase::Local;
             return self.advance_checks(process, files, services);
         }
@@ -379,7 +379,7 @@ impl<'a> Walk<'a> {
         files: &fs::Client<'a>,
         services: &Services<'_>,
     ) -> Result<Option<Resolved<'a>>, Errno> {
-        let credentials = self.credentials.unwrap_or((0, 0));
+        let identity = self.credentials.clone().unwrap_or(AccessIdentity::root());
         loop {
             let Some(next) = self.checks.pop_front() else {
                 self.phase = Phase::Local;
@@ -387,7 +387,7 @@ impl<'a> Walk<'a> {
             };
             if local::contains(&next) {
                 let info = local::metadata(process, services, &next)?;
-                permit_directory(&info, credentials)?;
+                permit_directory(&info, &identity)?;
                 continue;
             }
             let request = files
@@ -474,15 +474,14 @@ fn join(base: &[u8], name: &[u8]) -> Vec<u8> {
     path
 }
 
-fn permit_directory(info: &fs::Metadata, credentials: (u32, u32)) -> Result<(), Errno> {
+fn permit_directory(info: &fs::Metadata, identity: &AccessIdentity) -> Result<(), Errno> {
     if info.mode & 0o170000 != 0o040000 {
         return Err(ENOTDIR);
     }
     crate::syscall::file::access::permit(
         info,
         crate::syscall::file::access::X_OK,
-        credentials.0,
-        credentials.1,
+        identity,
     )
     .map(|_| ())
 }

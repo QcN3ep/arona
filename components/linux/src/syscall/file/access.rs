@@ -7,7 +7,10 @@ use super::super::{
     abi::{self, EACCES, EBADF, EINVAL, ENOENT, Errno, SyscallResult},
 };
 use super::{Pending, completion, filesystem_error, open, outcome};
-use crate::{file::OpenFileDescription, process::Process};
+use crate::{
+    file::OpenFileDescription,
+    process::{AccessIdentity, Process},
+};
 use alloc::rc::Rc;
 use runtime::{Call, Handle};
 
@@ -24,8 +27,7 @@ const AT_EMPTY_PATH: u32 = 0x1000;
 pub(in crate::syscall) struct Access<'a> {
     source: Source,
     requested: u32,
-    uid: u32,
-    gid: u32,
+    identity: AccessIdentity,
     _anchor: Option<Rc<OpenFileDescription<'a>>>,
 }
 
@@ -62,24 +64,23 @@ fn build<'a>(
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
         return Err(EINVAL);
     }
-    let (uid, gid) = if flags & AT_EACCESS != 0 {
-        (process.credentials.euid, process.credentials.egid)
+    let identity = if flags & AT_EACCESS != 0 {
+        process.credentials.effective()
     } else {
-        (process.credentials.uid, process.credentials.gid)
+        process.credentials.real()
     };
     let path = open::path_bytes(process, arguments[1])?;
     if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(ENOENT);
         }
-        return descriptor(process, arguments[0], requested, uid, gid);
+        return descriptor(process, arguments[0], requested, identity);
     }
     let resolved = paths.take()?;
     Ok(Pending::Completed(permit(
         &resolved.info.ok_or(ENOENT)?,
         requested,
-        uid,
-        gid,
+        &identity,
     )))
 }
 
@@ -87,8 +88,7 @@ fn descriptor<'a>(
     process: &Process<'a>,
     raw: usize,
     requested: u32,
-    uid: u32,
-    gid: u32,
+    identity: AccessIdentity,
 ) -> Result<Pending<'a>, Errno> {
     let index = usize::try_from(raw as i32).map_err(|_| EBADF)?;
     let description = Rc::clone(&process.files.get(index).ok_or(EBADF)?.description);
@@ -150,8 +150,7 @@ fn descriptor<'a>(
     Ok(Pending::Access(Access {
         source,
         requested,
-        uid,
-        gid,
+        identity,
         _anchor: Some(description),
     }))
 }
@@ -182,27 +181,31 @@ impl Access<'_> {
             },
             Source::Ready(info) => *info,
         };
-        Some(permit(&info, self.requested, self.uid, self.gid))
+        Some(permit(&info, self.requested, &self.identity))
     }
 }
 
 /// Checks the requested access bits against one metadata record.
-pub(crate) fn permit(info: &fs::Metadata, requested: u32, uid: u32, gid: u32) -> SyscallResult {
+pub(crate) fn permit(
+    info: &fs::Metadata,
+    requested: u32,
+    identity: &AccessIdentity,
+) -> SyscallResult {
     if requested == F_OK {
         return Ok(0);
     }
     let permissions = info.mode & 0o777;
     let directory = info.mode & 0o170000 == 0o040000;
-    if uid == 0 {
+    if identity.uid == 0 {
         // Root bypasses read and write checks; execute still needs a bit on files.
         if requested & X_OK != 0 && !directory && permissions & 0o111 == 0 {
             return Err(EACCES);
         }
         return Ok(0);
     }
-    let (class, shift) = if uid == info.uid {
+    let (class, shift) = if identity.uid == info.uid {
         (0o700, 6)
-    } else if gid == info.gid {
+    } else if identity.in_group(info.gid) {
         (0o070, 3)
     } else {
         (0o007, 0)

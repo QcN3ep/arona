@@ -248,13 +248,7 @@ fn check_access(process: &Process<'_>, info: &fs::Metadata, flags: u32) -> Resul
     if flags & O_TRUNC != 0 {
         needed |= super::access::W_OK;
     }
-    super::access::permit(
-        info,
-        needed,
-        process.credentials.euid,
-        process.credentials.egid,
-    )
-    .map(|_| ())
+    super::access::permit(info, needed, &process.credentials.effective()).map(|_| ())
 }
 
 fn check_existing(process: &Process<'_>, info: &fs::Metadata, flags: u32) -> Result<(), Errno> {
@@ -296,8 +290,7 @@ fn open_tmpfile<'a>(
     super::access::permit(
         &info,
         super::access::W_OK | super::access::X_OK,
-        process.credentials.euid,
-        process.credentials.egid,
+        &process.credentials.effective(),
     )?;
     let temp_path = temporary_path(&resolved.path, process.pid)?;
     let request = files

@@ -55,7 +55,7 @@ pub(in crate::syscall) fn start<'a>(
                 true,
                 false,
                 (process.credentials.euid != 0)
-                    .then(|| (process.credentials.euid, process.credentials.egid)),
+                    .then(|| process.credentials.effective()),
             )?),
             arguments,
             depth: 0,
@@ -161,7 +161,7 @@ impl<'a> Pending<'a> {
             true,
             false,
             (process.credentials.euid != 0)
-                .then(|| (process.credentials.euid, process.credentials.egid)),
+                .then(|| process.credentials.effective()),
         )?;
         self.depth += 1;
         script_arguments(&mut self.arguments, interpreter, argument);

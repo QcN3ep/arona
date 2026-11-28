@@ -150,7 +150,7 @@ pub(crate) struct Membarrier {
 }
 
 /// Real, effective, and saved user and group identities inherited by child processes.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Credentials {
     pub uid: u32,
     pub euid: u32,
@@ -158,6 +158,61 @@ pub(crate) struct Credentials {
     pub gid: u32,
     pub egid: u32,
     pub sgid: u32,
+    pub groups: Rc<[u32]>,
+}
+
+impl Default for Credentials {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            groups: Rc::from([]),
+        }
+    }
+}
+
+/// User, primary group, and supplementary groups evaluated for one access check.
+#[derive(Clone)]
+pub(crate) struct AccessIdentity {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Rc<[u32]>,
+}
+
+impl AccessIdentity {
+    pub fn root() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            groups: Rc::from([]),
+        }
+    }
+
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid == gid || self.groups.contains(&gid)
+    }
+}
+
+impl Credentials {
+    pub fn effective(&self) -> AccessIdentity {
+        AccessIdentity {
+            uid: self.euid,
+            gid: self.egid,
+            groups: Rc::clone(&self.groups),
+        }
+    }
+
+    pub fn real(&self) -> AccessIdentity {
+        AccessIdentity {
+            uid: self.uid,
+            gid: self.gid,
+            groups: Rc::clone(&self.groups),
+        }
+    }
 }
 
 impl Drop for Process<'_> {

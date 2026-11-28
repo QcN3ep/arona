@@ -420,6 +420,7 @@ fn misc_guest(options: &BuildOptions, root: &Path, target: &Path) -> Result<Vec<
         &[
             "misc.c",
             "access.c",
+            "groups.c",
             "chmod.c",
             "chown.c",
             "open_access.c",

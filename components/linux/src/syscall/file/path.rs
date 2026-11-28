@@ -130,8 +130,7 @@ fn fchdir<'a>(
                 super::access::permit(
                     &info,
                     super::access::X_OK,
-                    process.credentials.euid,
-                    process.credentials.egid,
+                    &process.credentials.effective(),
                 )?;
                 process.cwd = Some(anchor);
                 Ok(None)
@@ -168,8 +167,7 @@ fn check_chdir(process: &Process<'_>, info: Option<fs::Metadata>) -> Result<fs::
     super::access::permit(
         &info,
         super::access::X_OK,
-        process.credentials.euid,
-        process.credentials.egid,
+        &process.credentials.effective(),
     )?;
     Ok(info)
 }
@@ -380,8 +378,7 @@ impl<'a> PathOperation<'a> {
                 match super::access::permit(
                     &metadata,
                     super::access::X_OK,
-                    process.credentials.euid,
-                    process.credentials.egid,
+                    &process.credentials.effective(),
                 ) {
                     Ok(value) => {
                         process.cwd = Some(Rc::clone(anchor));

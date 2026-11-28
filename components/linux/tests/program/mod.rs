@@ -636,6 +636,9 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         b"/var/misc-search-dir",
         b"/var/misc-search-rw/child",
         b"/var/misc-search-rw",
+        b"/var/misc-group-dir/item",
+        b"/var/misc-group-dir",
+        b"/var/misc-group-exec",
     ] {
         match files.unlink_bytes(path, service::deadline()) {
             Ok(()) | Err(fs::Error::NotFound) => {}
@@ -710,7 +713,15 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         .unwrap()
         .set_attributes(dir_attrs, service::deadline())
         .unwrap();
-    copy_executable(files, b"/bin/linux-fs-misc", b"/var/misc-exec-root");
+    copy_executable(files, b"/bin/linux-fs-misc", b"/var/misc-exec-root", 0o700, 0, 0);
+    copy_executable(
+        files,
+        b"/bin/linux-fs-misc",
+        b"/var/misc-group-exec",
+        0o010,
+        0,
+        456,
+    );
     files
         .symlink(b"/var/misc-root", b"/var/misc-private", service::deadline())
         .unwrap();
@@ -733,6 +744,8 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
     fixture(b"/var/misc-search-dir/child", 0o644, 0, 0);
     dir_fixture(b"/var/misc-search-rw", 0o666, 0, 0);
     fixture(b"/var/misc-search-rw/child", 0o644, 0, 0);
+    dir_fixture(b"/var/misc-group-dir", 0o010, 0, 456);
+    fixture(b"/var/misc-group-dir/item", 0o040, 0, 456);
     files
         .symlink(
             b"/var/misc-search-dir/child",
@@ -742,7 +755,14 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         .unwrap();
 }
 
-fn copy_executable(files: &fs::Client<'_>, source_path: &[u8], target_path: &[u8]) {
+fn copy_executable(
+    files: &fs::Client<'_>,
+    source_path: &[u8],
+    target_path: &[u8],
+    permissions: u32,
+    uid: u32,
+    gid: u32,
+) {
     let source = files.open_bytes(source_path, service::deadline()).unwrap();
     let length = source.size(service::deadline()).unwrap();
     let mut bytes = alloc::vec![0; length];
@@ -766,9 +786,9 @@ fn copy_executable(files: &fs::Client<'_>, source_path: &[u8], target_path: &[u8
         written += chunk;
     }
     let attrs = fs::Attributes {
-        permissions: 0o700,
-        uid: 0,
-        gid: 0,
+        permissions,
+        uid,
+        gid,
         ..fs::Attributes::default()
     };
     target.set_attributes(attrs, service::deadline()).unwrap();
@@ -782,6 +802,7 @@ fn fs_misc(
     fs_misc_fixtures(files);
     for mode in [
         b"access".as_slice(),
+        b"groups",
         b"chmod",
         b"chown",
         b"open-access",

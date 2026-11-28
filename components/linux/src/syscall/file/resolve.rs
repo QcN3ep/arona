@@ -68,9 +68,9 @@ pub(super) fn start<'a>(
     let credentials = if matches!(number, abi::FACCESSAT | abi::FACCESSAT2)
         && (number == abi::FACCESSAT || args[3] as u32 & 0x200 == 0)
     {
-        (process.credentials.uid, process.credentials.gid)
+        process.credentials.real()
     } else {
-        (process.credentials.euid, process.credentials.egid)
+        process.credentials.effective()
     };
     let operation = (|| {
         let mut walks = VecDeque::new();
@@ -100,9 +100,9 @@ pub(super) fn start<'a>(
                 number,
                 abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
             ) {
-                Walk::new_trimmed(lookup, follow, missing, walk_credentials(credentials))?
+                Walk::new_trimmed(lookup, follow, missing, walk_credentials(&identity))?
             } else {
-                Walk::new(lookup, follow, missing, walk_credentials(credentials))?
+                Walk::new(lookup, follow, missing, walk_credentials(&identity))?
             };
             if number == abi::UNLINKAT {
                 if args[2] as u32 & !0x200 != 0 {
@@ -135,8 +135,8 @@ pub(super) fn start<'a>(
     })
 }
 
-fn walk_credentials(credentials: (u32, u32)) -> Option<(u32, u32)> {
-    (credentials.0 != 0).then_some(credentials)
+fn walk_credentials(identity: &crate::process::AccessIdentity) -> Option<crate::process::AccessIdentity> {
+    (identity.uid != 0).then(|| identity.clone())
 }
 
 fn specifications(

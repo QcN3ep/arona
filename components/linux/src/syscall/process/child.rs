@@ -167,7 +167,7 @@ fn publish<'a>(
         machine: process.machine,
         vfork: waiting.clone(),
         umask: process.umask,
-        credentials: process.credentials,
+        credentials: process.credentials.clone(),
         limits: process.limits,
         cpu_limited: false,
         shm: Rc::clone(&process.shm),

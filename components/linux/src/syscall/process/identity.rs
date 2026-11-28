@@ -8,8 +8,10 @@ use crate::{
     process::{Credentials, Process},
     syscall::abi::{self, EFAULT, EINVAL, EPERM, SyscallResult},
 };
+use alloc::{rc::Rc, vec::Vec};
 
 const NO_CHANGE: u32 = u32::MAX;
+const NGROUPS_MAX: isize = 65536;
 
 pub(super) fn dispatch(
     process: &mut Process<'_>,
@@ -45,22 +47,8 @@ pub(super) fn dispatch(
         abi::SETREGID => set_regid(process, args[0], args[1]),
         abi::SETRESUID => set_resuid(process, args[0], args[1], args[2]),
         abi::SETRESGID => set_resgid(process, args[0], args[1], args[2]),
-        abi::GETGROUPS => {
-            if (args[0] as i32) < 0 {
-                Err(EINVAL)
-            } else {
-                Ok(0)
-            }
-        }
-        abi::SETGROUPS => {
-            if (args[0] as i32) < 0 {
-                Err(EINVAL)
-            } else if process.credentials.euid != 0 || args[0] != 0 {
-                Err(EPERM)
-            } else {
-                Ok(0)
-            }
-        }
+        abi::GETGROUPS => getgroups(process, args[0], args[1]),
+        abi::SETGROUPS => setgroups(process, args[0], args[1]),
         abi::GETPGID | abi::GETSID => {
             process
                 .namespace
@@ -121,6 +109,58 @@ fn write_ids(process: &Process<'_>, addresses: &[usize], ids: [u32; 3]) -> Sysca
 
 fn privileged(credentials: &Credentials) -> bool {
     credentials.euid == 0
+}
+
+// REFERENCE: https://man7.org/linux/man-pages/man2/getgroups.2.html
+fn getgroups(process: &Process<'_>, size: usize, list: usize) -> SyscallResult {
+    let size = size as isize;
+    if size < 0 {
+        return Err(EINVAL);
+    }
+    let groups = &process.credentials.groups;
+    if size == 0 {
+        return Ok(groups.len());
+    }
+    if (size as usize) < groups.len() {
+        return Err(EINVAL);
+    }
+    let mut bytes = Vec::with_capacity(groups.len() * 4);
+    for group in groups.iter() {
+        bytes.extend_from_slice(&group.to_le_bytes());
+    }
+    process
+        .address_space
+        .write(list, &bytes)
+        .map_err(|_| EFAULT)?;
+    Ok(groups.len())
+}
+
+fn setgroups(process: &mut Process<'_>, size: usize, list: usize) -> SyscallResult {
+    if !privileged(&process.credentials) {
+        return Err(EPERM);
+    }
+    let size = size as isize;
+    if !(0..=NGROUPS_MAX).contains(&size) {
+        return Err(EINVAL);
+    }
+    let count = size as usize;
+    if count == 0 {
+        process.credentials.groups = Rc::from([]);
+        return Ok(0);
+    }
+    let mut bytes = alloc::vec![0u8; count * 4];
+    process
+        .address_space
+        .read(list, &mut bytes)
+        .map_err(|_| EFAULT)?;
+    let groups: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    process.credentials.groups = Rc::from(groups);
+    Ok(0)
 }
 
 fn set_user(process: &mut Process<'_>, raw: usize) -> SyscallResult {

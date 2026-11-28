@@ -7,7 +7,11 @@ use super::super::{
     abi::{self, EBADF, EINVAL, EIO, ENOENT, EOPNOTSUPP, EPERM, EROFS, Errno, SyscallResult},
 };
 use super::{Pending, completion, filesystem_error, open, outcome};
-use crate::{Services, file::OpenFileDescription, process::Process};
+use crate::{
+    Services,
+    file::OpenFileDescription,
+    process::{AccessIdentity, Process},
+};
 use alloc::{rc::Rc, vec::Vec};
 use runtime::{Call, Handle};
 
@@ -36,8 +40,7 @@ pub(in crate::syscall) struct SetAttributes<'a> {
     target: Target<'a>,
     operation: Operation,
     phase: Phase<'a>,
-    uid: u32,
-    gid: u32,
+    identity: AccessIdentity,
 }
 
 enum Phase<'a> {
@@ -219,8 +222,7 @@ fn start<'a>(
         target,
         operation,
         phase,
-        uid: process.credentials.euid,
-        gid: process.credentials.egid,
+        identity: process.credentials.effective(),
     })))
 }
 
@@ -274,28 +276,26 @@ fn metadata(target: &Target<'_>) -> Result<fs::client::PendingMetadata, Errno> {
 fn apply(
     info: fs::Metadata,
     operation: Operation,
-    euid: u32,
-    egid: u32,
+    identity: &AccessIdentity,
 ) -> Result<fs::Attributes, Errno> {
     match operation {
-        Operation::Mode(permissions) => apply_mode(info, permissions, euid, egid),
-        Operation::Owner { uid, gid } => apply_owner(info, uid, gid, euid, egid),
+        Operation::Mode(permissions) => apply_mode(info, permissions, identity),
+        Operation::Owner { uid, gid } => apply_owner(info, uid, gid, identity),
     }
 }
 
 fn apply_mode(
     info: fs::Metadata,
     mut permissions: u32,
-    euid: u32,
-    egid: u32,
+    identity: &AccessIdentity,
 ) -> Result<fs::Attributes, Errno> {
     if info.mode & 0o170000 == 0o120000 {
         return Err(EOPNOTSUPP);
     }
-    if euid != 0 && euid != info.uid {
+    if identity.uid != 0 && identity.uid != info.uid {
         return Err(EPERM);
     }
-    if euid != 0 && info.gid != egid && info.mode & 0o170000 != 0o040000 {
+    if identity.uid != 0 && !identity.in_group(info.gid) && info.mode & 0o170000 != 0o040000 {
         permissions &= !0o2000;
     }
     Ok(fs::Attributes {
@@ -308,14 +308,15 @@ fn apply_owner(
     info: fs::Metadata,
     uid: u32,
     gid: u32,
-    euid: u32,
-    egid: u32,
+    identity: &AccessIdentity,
 ) -> Result<fs::Attributes, Errno> {
-    if euid != 0 {
-        if uid != u32::MAX && (euid != info.uid || uid != info.uid) {
+    if identity.uid != 0 {
+        if uid != u32::MAX && (identity.uid != info.uid || uid != info.uid) {
             return Err(EPERM);
         }
-        if gid != u32::MAX && (euid != info.uid || (gid != info.gid && gid != egid)) {
+        if gid != u32::MAX
+            && (identity.uid != info.uid || (gid != info.gid && !identity.in_group(gid)))
+        {
             return Err(EPERM);
         }
     }
@@ -390,7 +391,7 @@ impl SetAttributes<'_> {
                     Ok(info) => info,
                     Err(error) => return Some(Err(filesystem_error(error))),
                 };
-                let attributes = match apply(info, self.operation, self.uid, self.gid) {
+                let attributes = match apply(info, self.operation, &self.identity) {
                     Ok(attributes) => attributes,
                     Err(error) => return Some(Err(error)),
                 };
