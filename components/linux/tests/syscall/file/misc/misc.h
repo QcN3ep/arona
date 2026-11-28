@@ -69,6 +69,7 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define SYS_UNLINKAT 35
 #define SYS_SYMLINKAT 36
 #define SYS_FTRUNCATE 46
+#define SYS_FSTATFS 44
 #define SYS_FACCESSAT 48
 #define SYS_CHDIR 49
 #define SYS_FCHDIR 50

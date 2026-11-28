@@ -174,9 +174,9 @@ A superuser still needs an execute bit to pass `X_OK` on a regular file.
 `sendfile` stages one page at a time between a regular source file and a regular file, pipe, or connected socket destination, honors an explicit offset pointer, and returns short counts for partial writes.
 `statx` also reports the filesystem mount identity and the creation timestamp when the stored inode provides it.
 `statfs` resolves the path and reports its filesystem's capacity and identity.
-`fstatfs` uses the filesystem held by an open regular file or directory, so renaming or unlinking the file does not change the result.
+`fstatfs` uses the filesystem held by an open regular file or directory, so renaming or unlinking the file does not change the result, and reports `PIPEFS_MAGIC`, `SOCKFS_MAGIC`, and `ANON_INODE_FS_MAGIC` for pipe, socket, and anonymous inode (`eventfd`, `timerfd`, `signalfd`, `epoll`) descriptors.
 Statistics distinguish the read-only boot archive from mounted ext4 volumes and account for ext4 blocks reserved for the administrator.
-Virtual device descriptors do not yet provide filesystem statistics.
+Virtual device descriptors report the synthetic `/dev` mount statistics.
 For example, for an ordinary file read, the compatibility service submits the offset and output buffer to fs, writes the data to the target Task after obtaining the result, and updates the open file's offset according to the actual completed length.
 
 The `F_GETPIPE_SZ` and `F_SETPIPE_SZ` commands query and resize a pipe through either endpoint.

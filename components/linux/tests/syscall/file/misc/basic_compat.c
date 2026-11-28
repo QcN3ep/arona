@@ -112,9 +112,48 @@ static void test_pipe_fork_and_kill(void) {
     CHECK_ERR(SC(SYS_KILL, 999999L, 0), ESRCH);
 }
 
+static void check_pseudo_statfs(long fd, long expected_magic) {
+    struct statfs {
+        long f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+        long f_fsid, f_namelen, f_frsize, f_flags, f_spare[4];
+    } info;
+    _Static_assert(sizeof(info) == 120, "unexpected statfs layout");
+    CHECK(SC(SYS_FSTATFS, fd, P(&info)) == 0);
+    CHECK(info.f_type == expected_magic);
+    CHECK(info.f_bsize == 4096);
+    CHECK(info.f_namelen == 255);
+}
+
+static void test_pseudo_fstatfs(void) {
+    int pipe_fds[2];
+    CHECK(SC(SYS_PIPE2, P(pipe_fds), 0) == 0);
+    check_pseudo_statfs(pipe_fds[0], 0x50495045L);
+    check_pseudo_statfs(pipe_fds[1], 0x50495045L);
+    CHECK(misc_close(pipe_fds[0]) == 0);
+    CHECK(misc_close(pipe_fds[1]) == 0);
+
+    int sock_fds[2];
+    CHECK(SC(SYS_SOCKETPAIR, 1, 1, 0, P(sock_fds)) == 0);
+    check_pseudo_statfs(sock_fds[0], 0x534f434bL);
+    CHECK(misc_close(sock_fds[0]) == 0);
+    CHECK(misc_close(sock_fds[1]) == 0);
+
+    long efd = SC(SYS_EVENTFD2, 0, 0);
+    CHECK(efd >= 0);
+    check_pseudo_statfs(efd, 0x09041934L);
+    CHECK_ERR(SC(SYS_FSTATFS, efd, 8), EFAULT);
+    CHECK(misc_close(efd) == 0);
+
+    long epfd = SC(SYS_EPOLL_CREATE1, 0);
+    CHECK(epfd >= 0);
+    check_pseudo_statfs(epfd, 0x09041934L);
+    CHECK(misc_close(epfd) == 0);
+}
+
 int basic_compat_main(void) {
     test_brk_mmap();
     test_at_fdcwd_and_opath();
     test_pipe_fork_and_kill();
+    test_pseudo_fstatfs();
     return 42;
 }

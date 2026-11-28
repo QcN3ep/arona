@@ -11,9 +11,13 @@ use crate::{
     process::Process,
     syscall::{
         Outcome,
-        abi::{EBADF, EFAULT, EOPNOTSUPP, SyscallResult},
+        abi::{EBADF, EFAULT, SyscallResult},
     },
 };
+
+const PIPEFS_MAGIC: u64 = 0x5049_5045;
+const SOCKFS_MAGIC: u64 = 0x534f_434b;
+const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
 
 pub(in crate::syscall) struct Statistics<'a> {
     request: Source,
@@ -79,7 +83,17 @@ pub(super) fn start<'a>(
                     | OpenFileDescription::MqueueFile { .. } => {
                         Source::Local(crate::vfs::mount::statistics(b"/dev/mqueue"))
                     }
-                    _ => return Err(EOPNOTSUPP),
+                    OpenFileDescription::Pipe { .. } => Source::Local(pseudo(PIPEFS_MAGIC)),
+                    OpenFileDescription::Socket { .. }
+                    | OpenFileDescription::SocketPair { .. } => {
+                        Source::Local(pseudo(SOCKFS_MAGIC))
+                    }
+                    OpenFileDescription::Signalfd { .. }
+                    | OpenFileDescription::Timerfd { .. }
+                    | OpenFileDescription::Eventfd { .. }
+                    | OpenFileDescription::Epoll { .. } => {
+                        Source::Local(pseudo(ANON_INODE_FS_MAGIC))
+                    }
                 }
             };
             (request, Some(description))
@@ -103,6 +117,15 @@ pub(super) fn start<'a>(
             _description: description,
         }))
     })())
+}
+
+fn pseudo(kind: u64) -> fs::Statistics {
+    fs::Statistics {
+        kind,
+        block_size: 4096,
+        name_length: 255,
+        ..fs::Statistics::default()
+    }
 }
 
 impl Statistics<'_> {
