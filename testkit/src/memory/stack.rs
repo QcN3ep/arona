@@ -37,3 +37,21 @@ pub fn perf_create_drop(perf: &mut Perf) {
     manager.reclaim_heap();
     assert_eq!(manager.stats(), initial);
 }
+
+/// Create and release the sixteen-page stack used by native threads.
+pub fn perf_thread_stack(perf: &mut Perf) {
+    let manager = memory::manager();
+    let stack = KernelStack::new(16).unwrap();
+    assert_eq!(stack.range().end - stack.range().start, 16 * PAGE_SIZE);
+    assert!(
+        manager
+            .kernel_address_space()
+            .query(stack.range().start - PAGE_SIZE)
+            .unwrap()
+            .is_some_and(|region| region.mapping.is_none())
+    );
+    drop(stack);
+    let warmed = manager.stats();
+    perf.iter(|| KernelStack::new(16).unwrap());
+    assert_eq!(manager.stats(), warmed);
+}

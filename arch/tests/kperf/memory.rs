@@ -231,4 +231,10 @@ mod stack {
         initialize();
         cases::stack::perf_create_drop(perf);
     }
+
+    #[testkit::kperf]
+    fn create_drop_16_pages(perf: &mut Perf) {
+        initialize();
+        cases::stack::perf_thread_stack(perf);
+    }
 }
