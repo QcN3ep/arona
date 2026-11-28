@@ -1288,44 +1288,25 @@ fn cache_writeback(client: &fs::Client<'_>) {
         client.statfs(b"/var", deadline()).unwrap().free_blocks,
         before.free_blocks
     );
-    let reserved = client.create("/var/cache-reserve", deadline()).unwrap();
-    let failed = client.create("/var/cache-no-space", deadline()).unwrap();
-    let mut position = 0;
-    let mut span = 65536;
-    loop {
-        let mut request = Message::new(WINDOW, &[position, span, 1, 1, 1]).unwrap();
-        let response = reserved
-            .channel()
-            .call(&mut request, Some(deadline()))
+    for length in [1024_usize, 4096, 10240] {
+        let file = client.create("/var/cache-short", deadline()).unwrap();
+        file.write_at(0, &alloc::vec![0x63; length], deadline())
             .unwrap();
-        if response.tag == 7 {
-            if span == 4096 {
-                break;
-            }
-            span = 4096;
-            continue;
-        }
-        assert_eq!(response.tag, 0);
-        position += span;
+        assert_eq!(file.size(deadline()).unwrap(), length);
+        assert_eq!(file.metadata(deadline()).unwrap().blocks, 0);
+        file.fsync(deadline()).unwrap();
+        assert_eq!(
+            file.metadata(deadline()).unwrap().blocks,
+            (length.div_ceil(4096) * 8) as u64
+        );
+        drop(file);
+        client.unlink("/var/cache-short", deadline()).unwrap();
+        assert_eq!(
+            client.statfs(b"/var", deadline()).unwrap().free_blocks,
+            before.free_blocks
+        );
     }
-    let exhausted = client.statfs(b"/var", deadline()).unwrap();
-    assert_eq!(
-        failed.write_at(0, &[1; 8192], deadline()),
-        Err(Error::NoSpace)
-    );
-    assert_eq!(failed.size(deadline()).unwrap(), 0);
-    assert_eq!(
-        client.statfs(b"/var", deadline()).unwrap().free_blocks,
-        exhausted.free_blocks
-    );
-    drop(failed);
-    client.unlink("/var/cache-no-space", deadline()).unwrap();
-    client.unlink("/var/cache-reserve", deadline()).unwrap();
-    drop(reserved);
-    assert_eq!(
-        client.statfs(b"/var", deadline()).unwrap().free_blocks,
-        before.free_blocks
-    );
+    reservation_capacity(client);
     let paths = ["/var/cache-large-a", "/var/cache-large-b"];
     let files = paths.map(|path| client.create(path, deadline()).unwrap());
     let mut bytes = alloc::vec![0; 65536];
@@ -1362,6 +1343,151 @@ fn cache_writeback(client: &fs::Client<'_>) {
     drop(files);
     for path in paths {
         client.unlink(path, deadline()).unwrap();
+    }
+}
+
+fn reservation_capacity(client: &fs::Client<'_>) {
+    let before = client.statfs(b"/var", deadline()).unwrap();
+    let reserved = client.create("/var/cache-reserve", deadline()).unwrap();
+    let failed = client.create("/var/cache-no-space", deadline()).unwrap();
+    let sparse = client
+        .create("/var/cache-sparse-space", deadline())
+        .unwrap();
+    sparse.truncate(65536, deadline()).unwrap();
+    let persistent = client.create("/var/cache-sparse-map", deadline()).unwrap();
+    persistent.truncate(65536, deadline()).unwrap();
+    let fragmented = client.create("/var/cache-fragments", deadline()).unwrap();
+    fragmented.truncate(8192, deadline()).unwrap();
+    let source = fragmented
+        .start_mapping_source()
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
+    let prefix = source.map(0, false).unwrap();
+    fragmented.truncate(4096, deadline()).unwrap();
+    fragmented.truncate(65536, deadline()).unwrap();
+    let mut position = 0;
+    let mut span = 65536;
+    loop {
+        let mut request = Message::new(WINDOW, &[position, span, 1, 1, 1]).unwrap();
+        let response = reserved
+            .channel()
+            .call(&mut request, Some(deadline()))
+            .unwrap();
+        if response.tag == 7 {
+            if span == 4096 {
+                break;
+            }
+            span = 4096;
+            continue;
+        }
+        assert_eq!(response.tag, 0);
+        position += span;
+    }
+    let exhausted = client.statfs(b"/var", deadline()).unwrap();
+    assert_eq!(
+        failed.write_at(0, &[1; 8192], deadline()),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(failed.size(deadline()).unwrap(), 0);
+    assert_eq!(
+        client.statfs(b"/var", deadline()).unwrap().free_blocks,
+        exhausted.free_blocks
+    );
+    drop(failed);
+    client.unlink("/var/cache-no-space", deadline()).unwrap();
+    sparse_capacity(
+        client,
+        &reserved,
+        position as usize,
+        &sparse,
+        &persistent,
+        &fragmented,
+    );
+    client.unlink("/var/cache-reserve", deadline()).unwrap();
+    drop(reserved);
+    fragmented.truncate(65536, deadline()).unwrap();
+    fragmented.write_at(0, b"shared", deadline()).unwrap();
+    let mut bytes = [0; 6];
+    prefix.read(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"shared");
+    drop(prefix);
+    drop(source);
+    drop(fragmented);
+    drop(persistent);
+    drop(sparse);
+    client.unlink("/var/cache-fragments", deadline()).unwrap();
+    client.unlink("/var/cache-sparse-map", deadline()).unwrap();
+    client
+        .unlink("/var/cache-sparse-space", deadline())
+        .unwrap();
+    assert_eq!(
+        client.statfs(b"/var", deadline()).unwrap().free_blocks,
+        before.free_blocks
+    );
+}
+
+fn sparse_capacity(
+    client: &fs::Client<'_>,
+    reserved: &fs::File<'_>,
+    position: usize,
+    sparse: &fs::File<'_>,
+    persistent: &fs::File<'_>,
+    fragmented: &fs::File<'_>,
+) {
+    let exhausted = client.statfs(b"/var", deadline()).unwrap();
+    for (file, mode) in [(sparse, 1), (persistent, 3), (fragmented, 3)] {
+        let mut request = Message::new(WINDOW, &[32768, 1024, mode, 1, 2]).unwrap();
+        let response = file.channel().call(&mut request, Some(deadline())).unwrap();
+        assert_eq!(response.tag, 7);
+        assert_eq!(file.size(deadline()).unwrap(), 65536);
+        assert_eq!(file.metadata(deadline()).unwrap().blocks, 0);
+        assert_eq!(
+            client.statfs(b"/var", deadline()).unwrap().free_blocks,
+            exhausted.free_blocks
+        );
+    }
+    // Releasing one promise also retires the retained windows across the full volume.
+    let release_deadline = thread::now_ns().unwrap() + 180_000_000_000;
+    reserved
+        .truncate(position - 4096, release_deadline)
+        .unwrap();
+    let available = client.statfs(b"/var", deadline()).unwrap().free_blocks;
+    assert!(available > exhausted.free_blocks);
+    assert!(available - exhausted.free_blocks < 16);
+    for (file, mode) in [(sparse, 1), (persistent, 3), (fragmented, 3)] {
+        let mut request = Message::new(WINDOW, &[32768, 1024, mode, 1, 2]).unwrap();
+        let mut response = file.channel().call(&mut request, Some(deadline())).unwrap();
+        assert_eq!(response.tag, 0);
+        assert_eq!(response.words()[1], 32768);
+        assert_eq!(response.words()[4], 1);
+        assert_eq!(file.size(deadline()).unwrap(), 65536);
+        assert_eq!(file.metadata(deadline()).unwrap().blocks, 0);
+        assert_eq!(
+            client.statfs(b"/var", deadline()).unwrap().free_blocks + 1,
+            available
+        );
+        let mut frames = response
+            .take_handle(0)
+            .unwrap()
+            .downcast::<runtime::FrameAllocation>()
+            .unwrap();
+        frames
+            .write(response.words()[5] as usize * 4096, b"granted")
+            .unwrap();
+        let mut bytes = [0; 7];
+        file.read_at(32768, &mut bytes, deadline()).unwrap();
+        assert_eq!(&bytes, b"granted");
+        file.fsync(deadline()).unwrap();
+        assert_eq!(file.metadata(deadline()).unwrap().blocks, 8);
+        drop(frames);
+        drop(response);
+        file.truncate(4096, deadline()).unwrap();
+        file.truncate(65536, deadline()).unwrap();
+        assert_eq!(
+            client.statfs(b"/var", deadline()).unwrap().free_blocks,
+            available
+        );
     }
 }
 
@@ -1423,6 +1549,7 @@ fn mapped_capacity(control: &fs::Control<'_>, client: &fs::Client<'_>) {
     );
     contiguous_capacity(client);
     session_authority(control, client);
+    writable_capacity(control, client);
     control.unmount(b"/var/cache-quota", deadline()).unwrap();
 }
 
@@ -1601,11 +1728,90 @@ fn contiguous_capacity(client: &fs::Client<'_>) {
     );
 }
 
+fn writable_capacity(control: &fs::Control<'_>, client: &fs::Client<'_>) {
+    control
+        .mount_tmpfs(b"/var/cache-grants", 20 * 4096, deadline())
+        .unwrap();
+    let before = client.statfs(b"/var/cache-grants", deadline()).unwrap();
+    let file = client.create("/var/cache-grants/file", deadline()).unwrap();
+    let alias = client.open("/var/cache-grants/file", deadline()).unwrap();
+    for index in 0..64 {
+        file.write_at(index * 1024, &[index as u8; 1024], deadline())
+            .unwrap();
+    }
+    assert_eq!(alias.size(deadline()).unwrap(), 65536);
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-grants", deadline())
+            .unwrap()
+            .free_blocks
+            + 16,
+        before.free_blocks
+    );
+    let other = client
+        .create("/var/cache-grants/other", deadline())
+        .unwrap();
+    other.write_at(0, &[0x7a; 3 * 4096], deadline()).unwrap();
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-grants", deadline())
+            .unwrap()
+            .free_blocks,
+        1
+    );
+    assert_eq!(
+        file.write_at(65536, &[0x6a; 1024], deadline()).unwrap(),
+        1024
+    );
+    assert_eq!(alias.size(deadline()).unwrap(), 65536 + 1024);
+    let mut bytes = [0; 1024];
+    alias.read_at(65536, &mut bytes, deadline()).unwrap();
+    assert_eq!(bytes, [0x6a; 1024]);
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-grants", deadline())
+            .unwrap()
+            .free_blocks,
+        0
+    );
+    assert_eq!(file.write_at(69632, b"x", deadline()), Err(Error::NoSpace));
+    assert_eq!(alias.size(deadline()).unwrap(), 65536 + 1024);
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-grants", deadline())
+            .unwrap()
+            .free_blocks,
+        0
+    );
+    drop(alias);
+    drop(file);
+    drop(other);
+    client.unlink("/var/cache-grants/file", deadline()).unwrap();
+    client
+        .unlink("/var/cache-grants/other", deadline())
+        .unwrap();
+    assert_eq!(
+        client
+            .statfs(b"/var/cache-grants", deadline())
+            .unwrap()
+            .free_blocks,
+        before.free_blocks
+    );
+    control.unmount(b"/var/cache-grants", deadline()).unwrap();
+}
+
 fn shared_windows(client: &fs::Client<'_>) {
     let file = client.create("/var/window-file", deadline()).unwrap();
     let bytes: alloc::vec::Vec<_> = (0..512 * 1024).map(|index| (index % 251) as u8).collect();
     assert_eq!(file.write_at(0, &bytes, deadline()).unwrap(), bytes.len());
+    file.fsync(deadline()).unwrap();
+    let before = client.statfs(b"/var", deadline()).unwrap().free_blocks;
     window_grants(&file);
+    file.fsync(deadline()).unwrap();
+    assert_eq!(
+        client.statfs(b"/var", deadline()).unwrap().free_blocks,
+        before
+    );
     let mut read = file.start_read_at(0, bytes.len()).unwrap();
     assert_eq!(read.wait(WaitMode::Until(deadline())).unwrap(), bytes);
     assert_eq!(
@@ -1712,10 +1918,14 @@ fn shared_windows(client: &fs::Client<'_>) {
 
 fn window_grants(file: &fs::File<'_>) {
     let mut held = alloc::vec::Vec::new();
-    for offset in [0, 4096, 65536 - 4096, 65536] {
+    for (mode, offset) in [0, 1]
+        .into_iter()
+        .flat_map(|mode| [0, 4096, 65536 - 4096, 65536].map(|offset| (mode, offset)))
+    {
         let have_status = u64::from(!held.is_empty());
+        let have_completion = if mode == 1 { 2 } else { have_status };
         let mut request =
-            Message::new(WINDOW, &[offset, 1024, 0, have_status, have_status]).unwrap();
+            Message::new(WINDOW, &[offset, 1024, mode, have_status, have_completion]).unwrap();
         let mut response = file.channel().call(&mut request, Some(deadline())).unwrap();
         let base = offset / 65536 * 65536;
         assert_eq!(response.tag, 0);

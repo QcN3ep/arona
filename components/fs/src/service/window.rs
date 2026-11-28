@@ -81,16 +81,12 @@ pub(super) fn acquire(
         pages = pages.min(huge / PAGE_SIZE - first as usize);
         Some(file.map_huge(base - base % huge)?)
     } else {
-        let mut slice = file.map_pages(task, base, pages, writable, persistent)?;
-        if offset >= base + slice.pages as usize * PAGE_SIZE {
-            base = offset & !(PAGE_SIZE - 1);
-            pages = (size
-                .saturating_sub(base)
-                .min(BLOCK_SIZE - base % BLOCK_SIZE))
+        let requested = offset & !(PAGE_SIZE - 1);
+        let count = (offset - requested + length)
             .div_ceil(PAGE_SIZE)
-            .max(1);
-            slice = file.map_pages(task, base, pages, writable, persistent)?;
-        }
+            .min(pages - (requested - base) / PAGE_SIZE);
+        let slice = file.map_pages(task, requested, count, writable, persistent)?;
+        base = slice.base;
         first = slice.first;
         pages = slice.pages as usize;
         Some(alloc::rc::Rc::try_unwrap(slice.frames).map_err(|_| Error::InvalidData)?)

@@ -759,23 +759,56 @@ impl backend::File for Rc<Cached> {
             return Err(Error::InvalidRequest);
         }
         self.ensure(base)?;
-        let slice = self
-            .content
-            .borrow_mut()
-            .blocks
-            .get_mut(&base)
-            .unwrap()
-            .map_contiguous(task, first, pages, persistent)?;
-        if writable {
-            self.reserve_mapping(offset, slice.pages as usize * PAGE_SIZE)?;
+        let (mut begin, mut end) = (first, first + pages);
+        let size = self.length();
+        let existing = size
+            .saturating_sub(base)
+            .min(BLOCK_SIZE)
+            .div_ceil(PAGE_SIZE);
+        end = end.max(existing);
+        if !writable || persistent || offset < size {
+            begin = 0;
+        } else if offset - size < PAGE_SIZE {
+            let growth = if size >= BLOCK_SIZE {
+                BLOCK_SIZE / PAGE_SIZE
+            } else {
+                existing * 2
+            };
+            end = end.max(growth.min(BLOCK_SIZE / PAGE_SIZE));
+        }
+        let map = |begin, count| {
             self.content
                 .borrow_mut()
                 .blocks
                 .get_mut(&base)
                 .unwrap()
-                .writable |= (((1u32 << slice.pages) - 1) << first) as u16;
+                .map_contiguous(task, begin, count, persistent)
+        };
+        let mut slice = map(begin, end - begin)?;
+        // Select a run containing the requested page before charging any writable capacity.
+        if first >= begin + slice.pages as usize {
+            begin = first;
+            slice = map(begin, end - begin)?;
+        }
+        if writable {
+            match self.reserve_mapping(base + begin * PAGE_SIZE, slice.pages as usize * PAGE_SIZE) {
+                Err(Error::NoSpace) if begin != first || slice.pages as usize > pages => {
+                    drop(slice);
+                    begin = first;
+                    slice = map(begin, pages)?;
+                    self.reserve_mapping(offset, slice.pages as usize * PAGE_SIZE)?;
+                }
+                result => result?,
+            }
+            self.content
+                .borrow_mut()
+                .blocks
+                .get_mut(&base)
+                .unwrap()
+                .writable |= (((1u32 << slice.pages) - 1) << begin) as u16;
             self.state.borrow_mut().writable_mapped = true;
         }
+        slice.base = base + begin * PAGE_SIZE;
         Ok(slice)
     }
 }
