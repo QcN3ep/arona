@@ -167,7 +167,7 @@ impl<'a> Client<'a> {
     fn open_request(&self, method: u64, path: &[u8], deadline: u64) -> Result<File<'a>, Error> {
         let (mut request, file, hold) =
             self.open_message(method, path, CHANNEL_RIGHTS | Rights::TRANSFER)?;
-        let reply = call(&self.channel, &mut request, deadline)?;
+        let reply = call_with_reply(&self.channel, &mut request, deadline)?;
         response::complete_open((self.task, file, Rc::clone(&self.scratch), hold), reply)
     }
 
@@ -256,7 +256,17 @@ impl File<'_> {
         self.revision
     }
 
+    fn local_metadata(&self) -> Result<Option<crate::Metadata>, Error> {
+        self.data
+            .borrow()
+            .as_ref()
+            .map_or(Ok(None), |data| data.metadata())
+    }
+
     pub fn metadata(&self, deadline: u64) -> Result<crate::Metadata, Error> {
+        if let Some(metadata) = self.local_metadata()? {
+            return Ok(metadata);
+        }
         let mut request = Message::new(protocol::METADATA, &[])?;
         response::complete_metadata(call_with_reply(&self.channel, &mut request, deadline)?)
     }
@@ -301,7 +311,19 @@ impl File<'_> {
             data: RefCell::new(None),
             scratch: ScratchPool::new(),
         };
-        file.size(deadline)?;
+        let cache = file.data();
+        let mut request = cache.request(0, 1, false)?;
+        match cache.receive(
+            call_with_reply(&file.channel, &mut request, deadline)?,
+            0,
+            false,
+        ) {
+            Ok(()) => {}
+            Err(Error::Unsupported | Error::InvalidRequest) => {
+                file.size(deadline)?;
+            }
+            Err(error) => return Err(error),
+        }
         Ok(file)
     }
 

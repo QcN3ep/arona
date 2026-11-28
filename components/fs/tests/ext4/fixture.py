@@ -57,6 +57,18 @@ def create_modern_volume(directory):
     assert result.returncode in (0, 1, 2), result.stdout + result.stderr
     return volume
 
+def create_small_block_volumes(directory):
+    for block_size, capacity in ((1024, 20), (2048, 24)):
+        volume = directory / f"block-{block_size}.raw"
+        with volume.open("wb") as output:
+            output.truncate(SLICE)
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", str(block_size), "-I", "256",
+                        "-O", "none,has_journal,extent,filetype,sparse_super,large_file,metadata_csum",
+                        "-E", "lazy_itable_init=0", "-d", str(directory / "root"), str(volume)], check=True)
+        with volume.open("r+b") as output:
+            output.truncate(capacity * 1024 * 1024)
+
+
 def create_image(directory):
     good = create_volume(directory).read_bytes()
     variants = []
@@ -86,6 +98,7 @@ def create_image(directory):
 def create_persistence_images(directory):
     disk = create_image(directory)
     create_modern_volume(directory)
+    create_small_block_volumes(directory)
     with disk.open("rb") as source:
         good = source.read(SLICE)
     with disk.open("ab") as output:
@@ -174,7 +187,8 @@ def check_pending_journal(directory):
 
 
 def check_persistence_images(directory, disk):
-    subprocess.run(["e2fsck", "-fn", str(directory / "modern.raw")], check=True)
+    for name in ("modern.raw", "block-1024.raw", "block-2048.raw"):
+        subprocess.run(["e2fsck", "-fn", str(directory / name)], check=True)
     with disk.open("rb") as source:
         volume = source.read(SLICE)
         source.seek(7 * SLICE + 1082)

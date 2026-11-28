@@ -481,7 +481,19 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
         Err(Error::NotFound)
     );
     let cached = client.create("/var/cached-attributes", deadline()).unwrap();
+    let alias = client.open("/var/cached-attributes", deadline()).unwrap();
+    let mut metadata = cached.start_metadata().unwrap();
+    assert!(metadata.call().is_none());
+    assert_eq!(metadata.try_complete().unwrap().size, 0);
     cached.write_at(0, b"accepted", deadline()).unwrap();
+    let mut growth = alias.start_metadata().unwrap();
+    assert!(growth.call().is_none());
+    let growth = growth.try_complete().unwrap();
+    let allocation = client
+        .statfs(b"/var/cached-attributes", deadline())
+        .unwrap()
+        .block_size;
+    assert_eq!((growth.size, growth.blocks), (8, allocation / 512));
     let source = cached
         .start_mapping_source()
         .unwrap()
@@ -491,6 +503,16 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     let mut attributes = cached.metadata(deadline()).unwrap().attributes();
     attributes.permissions = 0o444;
     cached.set_attributes(attributes, deadline()).unwrap();
+    let mut metadata = alias.start_metadata().unwrap();
+    assert!(metadata.call().is_none());
+    let metadata = metadata.try_complete().unwrap();
+    assert_eq!(metadata.mode & 0o777, 0o444);
+    assert_eq!(metadata.size, 8);
+    let allocation = client
+        .statfs(b"/var/cached-attributes", deadline())
+        .unwrap()
+        .block_size;
+    assert_eq!(metadata.blocks, allocation / 512);
     assert_eq!(
         cached.write_at(8, b"denied", deadline()),
         Err(Error::ReadOnly)
@@ -507,6 +529,10 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     drop(source);
     drop(cached);
     client.unlink("/var/cached-attributes", deadline()).unwrap();
+    let mut metadata = alias.start_metadata().unwrap();
+    assert!(metadata.call().is_none());
+    assert_eq!(metadata.try_complete().unwrap().links, 0);
+    drop(alias);
     let short = client.open("/var/data/Short.bin", deadline()).unwrap();
     let mut attributes = short.metadata(deadline()).unwrap().attributes();
     assert_eq!(attributes.modified, fs::Timestamp::default());

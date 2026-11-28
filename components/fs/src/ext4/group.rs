@@ -188,33 +188,41 @@ impl Volume {
         bit: usize,
         allocated: bool,
     ) -> Result<(), Error> {
-        let mut bitmap = self.group_bitmap(index, inode)?;
-        let bytes = Rc::make_mut(&mut bitmap);
-        let mask = 1 << (bit % 8);
-        if (bytes[bit / 8] & mask != 0) == allocated {
-            return Err(Error::InvalidData);
-        }
-        if allocated {
-            bytes[bit / 8] |= mask;
+        let bitmap = self.group_bitmap(index, inode)?;
+        let group = &self.groups[index];
+        let number = if inode {
+            group.inode_bitmap
         } else {
-            bytes[bit / 8] &= !mask;
+            group.block_bitmap
+        };
+        let (descriptor, slot) = self.descriptor(index)?;
+        if half(&descriptor[..], slot + 18) & if inode { 1 } else { 2 } != 0 {
+            self.stage(number, bitmap);
+        } else {
+            drop(bitmap);
         }
+        drop(descriptor);
         let count = if inode {
             self.inodes_per_group
         } else {
             self.blocks_per_group
         };
-        let sum = crc32c(self.checksum.seed, &bytes[..count as usize / 8]);
-        let enabled = self.checksum.enabled;
-        let group = &self.groups[index];
-        self.stage(
-            if inode {
-                group.inode_bitmap
+        let seed = self.checksum.seed;
+        let mut sum = 0;
+        self.edit(number, |bytes| {
+            let mask = 1 << (bit % 8);
+            if (bytes[bit / 8] & mask != 0) == allocated {
+                return Err(Error::InvalidData);
+            }
+            if allocated {
+                bytes[bit / 8] |= mask;
             } else {
-                group.block_bitmap
-            },
-            bitmap,
-        );
+                bytes[bit / 8] &= !mask;
+            }
+            sum = crc32c(seed, &bytes[..count as usize / 8]);
+            Ok(())
+        })?;
+        let enabled = self.checksum.enabled;
         self.edit_group(index, |bytes| {
             let flags = half(bytes, 18) & !if inode { 1 } else { 2 };
             bytes[18..20].copy_from_slice(&flags.to_le_bytes());

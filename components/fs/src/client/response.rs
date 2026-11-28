@@ -24,21 +24,43 @@ pub(super) fn complete_open<'a>(
     response: ReceivedMessage,
 ) -> Result<File<'a>, Error> {
     hold.recycle();
-    let response = response_result(response)?;
-    let (size, revision) = match *response.words() {
-        [size] => (size, 0),
-        [size, 0, revision] => (size, revision),
+    let mut response = protocol::response_status(response)?;
+    let (size, revision, shared) = match *response.words() {
+        [size] => (size, 0, false),
+        [size, 0, revision] => (size, revision, false),
+        [size, 0, revision, 1] => (size, revision, true),
         _ => return Err(Error::InvalidData),
     };
     let length = usize::try_from(size).map_err(|_| Error::InvalidData)?;
+    if response.handles().len() != if shared { 2 } else { 0 } {
+        return Err(Error::InvalidData);
+    }
+    let length = Arc::new(AtomicUsize::new(length));
+    let data = if shared {
+        let status = complete_frame(&mut response)?;
+        let completion = complete_frame(&mut response)?;
+        let data = Rc::new(super::window::DataCache::new(Arc::clone(&length)));
+        data.install_status(&status, &completion)?;
+        Some(data)
+    } else {
+        None
+    };
     Ok(File {
         task,
         channel,
-        length: Arc::new(AtomicUsize::new(length)),
+        length,
         revision,
-        data: core::cell::RefCell::new(None),
+        data: core::cell::RefCell::new(data),
         scratch,
     })
+}
+
+fn complete_frame(response: &mut ReceivedMessage) -> Result<Handle<FrameAllocation>, Error> {
+    response
+        .take_handle(0)
+        .ok_or(Error::InvalidData)?
+        .downcast::<FrameAllocation>()
+        .map_err(|_| Error::InvalidData)
 }
 
 pub(super) fn response_size(response: ReceivedMessage) -> Result<usize, Error> {

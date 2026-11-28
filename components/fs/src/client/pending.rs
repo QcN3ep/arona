@@ -39,7 +39,44 @@ pub type PendingDirectory<'a> = Pending<
 >;
 use super::{PendingRead, PendingWrite};
 pub type PendingBytes = Pending<Vec<u8>, (ScratchBuffer, usize, ScratchHold)>;
-pub type PendingMetadata = Pending<Metadata, ScratchHold>;
+/// A coherent local metadata snapshot or a service query for nodes without shared status.
+#[must_use = "The metadata operation must be completed or canceled"]
+pub enum PendingMetadata {
+    Ready(Option<Metadata>),
+    Rpc(Pending<Metadata, ScratchHold>),
+}
+
+impl PendingMetadata {
+    pub fn call(&self) -> Option<&Handle<runtime::Call>> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Rpc(request) => Some(request.call()),
+        }
+    }
+
+    pub fn cancel(&self) -> Result<(), Error> {
+        match self {
+            Self::Ready(_) => Ok(()),
+            Self::Rpc(request) => request.cancel(),
+        }
+    }
+
+    pub fn try_complete(&mut self) -> Result<Metadata, Error> {
+        match self {
+            Self::Ready(metadata) => metadata
+                .take()
+                .ok_or_else(|| runtime::Error::Kernel(runtime::KernelError::InvalidState).into()),
+            Self::Rpc(request) => request.try_complete(),
+        }
+    }
+
+    pub fn wait(&mut self, mode: runtime::ipc::WaitMode) -> Result<Metadata, Error> {
+        match self {
+            Self::Ready(_) => self.try_complete(),
+            Self::Rpc(request) => request.wait(mode),
+        }
+    }
+}
 pub type PendingStatistics = Pending<crate::Statistics, (ScratchBuffer, ScratchHold)>;
 pub type PendingHugepageInfo = Pending<usize>;
 pub type PendingPageMap = Pending<Handle<FrameAllocation>>;
@@ -209,6 +246,9 @@ impl<'a> File<'a> {
     }
 
     pub fn start_metadata(&self) -> Result<PendingMetadata, Error> {
+        if let Some(metadata) = self.local_metadata()? {
+            return Ok(PendingMetadata::Ready(Some(metadata)));
+        }
         metadata_call(
             &self.channel,
             Message::new(protocol::METADATA, &[])?,
@@ -439,9 +479,9 @@ pub(super) fn metadata_call(
     mut request: Message,
     hold: ScratchHold,
 ) -> Result<PendingMetadata, Error> {
-    Ok(Pending::new(
+    Ok(PendingMetadata::Rpc(Pending::new(
         channel.start_call(&mut request)?,
         hold,
         complete_metadata_held,
-    ))
+    )))
 }

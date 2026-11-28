@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use super::{half, volume::Volume, word};
-use crate::{Error, block::MAX_BLOCK_SIZE};
-use alloc::{collections::BTreeSet, vec::Vec};
+use crate::Error;
+use alloc::vec::Vec;
 
 #[derive(Clone)]
 pub(super) struct Inode {
@@ -173,76 +173,5 @@ impl Volume {
             done += length;
         }
         Ok(count)
-    }
-
-    // REFERENCE: https://www.kernel.org/doc/html/v6.12/filesystems/ext4/directory.html
-    pub fn entries(&mut self, inode: &Inode) -> Result<Vec<Entry>, Error> {
-        if !inode.directory() || !inode.size.is_multiple_of(self.block_size as u64) {
-            return Err(Error::InvalidData);
-        }
-        let mut result = Vec::new();
-        let mut names = BTreeSet::new();
-        for offset in (0..inode.size as usize).step_by(self.block_size) {
-            let mut bytes = [0; MAX_BLOCK_SIZE];
-            if self.read(inode, offset, &mut bytes[..self.block_size])? != self.block_size {
-                return Err(Error::InvalidData);
-            }
-            let index = if inode.flags & 0x1000 != 0 {
-                if offset == 0 {
-                    Some(32)
-                } else if word(&bytes, 0) == 0 && usize::from(half(&bytes, 4)) == self.block_size {
-                    Some(8)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let limit = self.checksum.directory(
-                inode.number,
-                inode.generation,
-                &bytes[..self.block_size],
-                index,
-            )?;
-            let mut inside = 0;
-            while inside < limit {
-                if limit - inside < 8 {
-                    return Err(Error::InvalidData);
-                }
-                let number = word(&bytes, inside);
-                let length = usize::from(half(&bytes, inside + 4));
-                let name_length = usize::from(bytes[inside + 6]);
-                if length < 8
-                    || !length.is_multiple_of(4)
-                    || inside + length > limit
-                    || name_length > length - 8
-                    || number > self.inodes
-                    || bytes[inside + 7] > 7
-                {
-                    return Err(Error::InvalidData);
-                }
-                if number != 0 {
-                    let name = &bytes[inside + 8..inside + 8 + name_length];
-                    if name.is_empty()
-                        || name.contains(&0)
-                        || name.contains(&b'/')
-                        || !names.insert(name.to_vec())
-                        || name == b"." && number != inode.number
-                    {
-                        return Err(Error::InvalidData);
-                    }
-                    result.push(Entry {
-                        inode: number,
-                        name: name.to_vec(),
-                        file_type: bytes[inside + 7],
-                    });
-                }
-                inside += length;
-            }
-        }
-        if !names.contains(b".".as_slice()) || !names.contains(b"..".as_slice()) {
-            return Err(Error::InvalidData);
-        }
-        Ok(result)
     }
 }

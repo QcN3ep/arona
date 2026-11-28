@@ -57,6 +57,55 @@ impl DataCache {
         }
     }
 
+    pub fn install_status(
+        &self,
+        status: &runtime::Handle<FrameAllocation>,
+        completion: &runtime::Handle<FrameAllocation>,
+    ) -> Result<(), Error> {
+        *self.status.borrow_mut() = Some(AtomicPageReader::new(status)?);
+        *self.completion.borrow_mut() = Some(AtomicPageReader::new(completion)?);
+        Ok(())
+    }
+
+    pub fn metadata(&self) -> Result<Option<crate::Metadata>, Error> {
+        let status = self.status.borrow();
+        let Some(status) = status.as_ref() else {
+            return Ok(None);
+        };
+        let sequence = status.load_u64(0).ok_or(Error::InvalidData)?;
+        let policy = status
+            .load_u64(protocol::STATUS_METADATA_POLICY)
+            .ok_or(Error::InvalidData)?;
+        if sequence & 1 != 0 || policy & protocol::STATUS_METADATA_VALID == 0 {
+            return Ok(None);
+        }
+        let Some(state) = self.state()? else {
+            return Ok(None);
+        };
+        let mut bytes = [0; crate::Metadata::SIZE];
+        for (index, bytes) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *bytes = status
+                .load_u64(protocol::STATUS_METADATA + index)
+                .ok_or(Error::InvalidData)?
+                .to_le_bytes();
+        }
+        if status.load_u64(0) != Some(sequence)
+            || status.load_u64(protocol::STATUS_METADATA_POLICY) != Some(policy)
+        {
+            return Ok(None);
+        }
+        let mut metadata = crate::Metadata::decode(&bytes).map_err(|_| Error::InvalidData)?;
+        metadata.size = state.size as u64;
+        let allocation_unit = policy >> 32;
+        if allocation_unit != 0 {
+            if !allocation_unit.is_multiple_of(512) {
+                return Err(Error::InvalidData);
+            }
+            metadata.blocks = metadata.size.div_ceil(allocation_unit) * (allocation_unit / 512);
+        }
+        Ok(Some(metadata))
+    }
+
     fn state(&self) -> Result<Option<State>, Error> {
         let status = self.status.borrow();
         let Some(status) = status.as_ref() else {

@@ -92,9 +92,14 @@ pub(super) fn relative(
             rest,
             request,
         ),
-        protocol::OPEN | protocol::OPEN_DIRECTORY => {
-            open_at(namespace, state, method, *anchor, flags, rest, request)
-        }
+        protocol::OPEN | protocol::OPEN_DIRECTORY => open_at(
+            task,
+            namespace,
+            state,
+            (method, *anchor, flags),
+            rest,
+            request,
+        ),
         protocol::SET_ATTRIBUTES | protocol::MKDIR | protocol::UNLINK => update_at(
             namespace,
             &state.directories,
@@ -351,11 +356,10 @@ fn link_at(
 }
 
 fn open_at(
+    task: &'static Handle<runtime::Task>,
     namespace: &Namespace,
     state: &mut ServiceState,
-    method: u64,
-    anchor: u64,
-    flags: u64,
+    (method, anchor, flags): (u64, u64, u64),
     words: &[u64],
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
@@ -414,7 +418,7 @@ fn open_at(
         _ => return Err(Error::InvalidRequest),
     };
     let channel = take_channel(&mut request, Rights::READ | Rights::WAIT)?;
-    let response = session_response(&node)?;
+    let response = session_response(task, &node)?;
     state.add_file(FileSession { channel, node })?;
     Ok(response)
 }

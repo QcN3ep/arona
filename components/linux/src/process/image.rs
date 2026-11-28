@@ -203,7 +203,7 @@ impl<'a> Executable<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.stage {
             Stage::Open(request) => Some(request.call()),
-            Stage::Check { pending, .. } => Some(pending.call()),
+            Stage::Check { pending, .. } => pending.call(),
             Stage::Read(read) => read.pending.call(),
             Stage::Entropy { request, .. } => Some(request.call()),
             Stage::Ready(_) => None,
@@ -296,7 +296,9 @@ impl<'a> Executable<'a> {
             if let Stage::Ready(loaded) = &mut self.stage {
                 return Ok(loaded.take());
             }
-            if matches!(&self.stage, Stage::Read(read) if read.pending.call().is_none()) {
+            if matches!(&self.stage, Stage::Read(read) if read.pending.call().is_none())
+                || matches!(&self.stage, Stage::Check { pending, .. } if pending.call().is_none())
+            {
                 continue;
             }
             return Ok(None);

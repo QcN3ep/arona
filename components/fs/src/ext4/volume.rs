@@ -52,7 +52,9 @@ pub(super) struct Volume {
     pub(super) pending: BTreeMap<u32, Rc<[u8; MAX_BLOCK_SIZE]>>,
     pub(super) failure: Option<Error>,
     pub(super) open: BTreeMap<u32, Weak<FileIdentity>>,
-    last_inode: Option<(Inode, Weak<[u8; MAX_BLOCK_SIZE]>)>,
+    pub(super) last_inode: Option<(Inode, Weak<[u8; MAX_BLOCK_SIZE]>)>,
+    pub(super) undo: Option<BTreeMap<u32, Option<Rc<[u8; MAX_BLOCK_SIZE]>>>>,
+    pub(super) directories: super::directory::Directories,
 }
 
 pub(super) struct Group {
@@ -203,6 +205,8 @@ impl Volume {
             failure: None,
             open: BTreeMap::new(),
             last_inode: None,
+            undo: None,
+            directories: super::directory::Directories::default(),
         };
         volume.load_groups()?;
         volume.load_journal(sb)?;
@@ -334,6 +338,8 @@ impl Volume {
         self.cache.clear();
         self.recent.clear();
         self.verified_bitmaps.clear();
+        self.last_inode = None;
+        self.directories.clear();
     }
 
     pub fn data_block(&self, number: u32) -> bool {

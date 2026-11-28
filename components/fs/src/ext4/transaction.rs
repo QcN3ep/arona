@@ -28,11 +28,16 @@ impl Volume {
         operation: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.check_writable()?;
-        let before = self.pending.clone();
-        let value = match operation(self) {
+        if self.undo.is_some() {
+            return Err(Error::InvalidRequest);
+        }
+        self.undo = Some(alloc::collections::BTreeMap::new());
+        let result = operation(self);
+        let undo = self.undo.take().unwrap();
+        let value = match result {
             Ok(value) => value,
             Err(error) => {
-                self.pending = before;
+                self.restore(undo);
                 return Err(error);
             }
         };
@@ -43,21 +48,17 @@ impl Volume {
             .check_capacity(self.pending.len())
             .is_err()
         {
-            let changed = self
-                .pending
-                .iter()
-                .filter(|(number, bytes)| {
-                    before.get(number).is_none_or(|old| !Rc::ptr_eq(old, bytes))
-                })
-                .map(|(&number, bytes)| (number, Rc::clone(bytes)))
+            let changed = undo
+                .keys()
+                .map(|number| (*number, self.pending.remove(number).unwrap()))
                 .collect::<alloc::collections::BTreeMap<_, _>>();
-            self.pending = before;
+            self.restore(undo);
             self.journal
                 .as_ref()
                 .unwrap()
                 .check_capacity(changed.len())?;
             self.commit_pending()?;
-            self.pending = changed;
+            self.pending.extend(changed);
         }
         Ok(value)
     }
@@ -166,7 +167,35 @@ impl Volume {
         Ok(())
     }
 
+    fn restore(
+        &mut self,
+        undo: alloc::collections::BTreeMap<u32, Option<Rc<[u8; MAX_BLOCK_SIZE]>>>,
+    ) {
+        for (number, previous) in undo {
+            match previous {
+                Some(bytes) => {
+                    self.pending.insert(number, bytes);
+                }
+                None => {
+                    self.pending.remove(&number);
+                }
+            }
+        }
+        self.clear_cache();
+    }
+
+    fn remember(&mut self, number: u32) {
+        if let Some(undo) = &mut self.undo {
+            undo.entry(number)
+                .or_insert_with(|| self.pending.get(&number).cloned());
+        }
+        // The inode cache uses backing identity, which stays unchanged for unique edits.
+        self.last_inode = None;
+        self.verified_bitmaps.remove(&number);
+    }
+
     pub fn stage(&mut self, number: u32, bytes: Rc<[u8; MAX_BLOCK_SIZE]>) {
+        self.remember(number);
         self.pending.insert(number, bytes);
     }
 
@@ -175,10 +204,12 @@ impl Volume {
         number: u32,
         operation: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut bytes = self.block(number)?;
-        operation(&mut Rc::make_mut(&mut bytes)[..])?;
-        self.stage(number, bytes);
-        Ok(())
+        self.remember(number);
+        if !self.pending.contains_key(&number) {
+            let bytes = self.block(number)?;
+            self.pending.insert(number, bytes);
+        }
+        operation(&mut Rc::make_mut(self.pending.get_mut(&number).unwrap())[..])
     }
 
     pub fn edit_inode(

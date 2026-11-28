@@ -23,19 +23,20 @@ impl Volume {
             return Err(Error::IsDirectory);
         }
         let (mut parent, name) = self.parent(target)?;
-        let mut entries = self.entries(&parent)?;
-        if entries.iter().any(|entry| entry.name == name) {
+        if self.entry(&parent, &name)?.is_some() {
             return Err(Error::AlreadyExists);
         }
         inode.links = inode.links.checked_add(1).ok_or(Error::NoSpace)?;
-        entries.push(Entry {
-            inode: inode.number,
-            name,
-            file_type: inode.file_type(),
-        });
         self.transaction(|volume| {
             volume.store_inode(&inode)?;
-            volume.set_entries(&mut parent, &entries)
+            volume.insert_entry(
+                &mut parent,
+                Entry {
+                    inode: inode.number,
+                    name,
+                    file_type: inode.file_type(),
+                },
+            )
         })
     }
 
@@ -44,8 +45,7 @@ impl Volume {
             return Err(Error::InvalidRequest);
         }
         let (mut parent, name) = self.parent(path)?;
-        let mut entries = self.entries(&parent)?;
-        if entries.iter().any(|entry| entry.name == name) {
+        if self.entry(&parent, &name)?.is_some() {
             return Err(Error::AlreadyExists);
         }
         self.transaction(|volume| {
@@ -85,12 +85,14 @@ impl Volume {
             }
             inode.size = target.len() as u64;
             volume.store_inode(&inode)?;
-            entries.push(Entry {
-                inode: number,
-                name,
-                file_type: 7,
-            });
-            volume.set_entries(&mut parent, &entries)
+            volume.insert_entry(
+                &mut parent,
+                Entry {
+                    inode: number,
+                    name,
+                    file_type: 7,
+                },
+            )
         })
     }
 

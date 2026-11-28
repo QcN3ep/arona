@@ -228,7 +228,7 @@ fn drain_control(
                         state.reclaim_closed(namespace)?;
                     }
                     let response = admin(task, namespace, state, request);
-                    protocol::respond(reply, response)?;
+                    protocol::respond(reply, namespace.observe_error(response))?;
                 }
             }
             Err(runtime::Error::Kernel(KernelError::WouldBlock)) => return Ok(false),
@@ -255,7 +255,10 @@ fn drain_mount(
                     if request.tag == protocol::UNMOUNT_MEMORY {
                         state.reclaim_closed(namespace)?;
                     }
-                    protocol::respond(reply, mount_admin(task, namespace, id, request))?;
+                    protocol::respond(
+                        reply,
+                        namespace.observe_error(mount_admin(task, namespace, id, request)),
+                    )?;
                 }
             }
             Err(runtime::Error::Kernel(KernelError::WouldBlock)) => return Ok(()),
@@ -290,7 +293,7 @@ fn drain_file(
                     } else {
                         node_request(task, &session.node, request)
                     };
-                    protocol::respond(reply, response)?;
+                    protocol::respond(reply, namespace.observe_error(response))?;
                 }
             }
             Err(runtime::Error::Kernel(KernelError::WouldBlock)) => return Ok(()),
@@ -326,7 +329,7 @@ fn drain_client(
                         state.reclaim_closed(namespace)?;
                     }
                     let response = client_request(task, namespace, state, key, request);
-                    protocol::respond(reply, response)?;
+                    protocol::respond(reply, namespace.observe_error(response))?;
                 }
             }
             Err(runtime::Error::Kernel(KernelError::WouldBlock)) => return Ok(()),
@@ -449,7 +452,7 @@ fn client_request(
         protocol::OPEN | protocol::CREATE | protocol::OPEN_DIRECTORY
     ) {
         let session = open(namespace, request)?;
-        let response = session_response(&session.node)?;
+        let response = session_response(task, &session.node)?;
         state.add_file(session)?;
         return Ok(response);
     }
@@ -839,13 +842,22 @@ fn take_channel(request: &mut ReceivedMessage, rights: Rights) -> Result<Handle<
     Ok(channel)
 }
 
-fn session_response(node: &Node) -> Result<Message, Error> {
-    Ok(match node {
-        Node::File(file) => Message::new(
-            protocol::SUCCESS,
-            &[file.len() as u64, 0, file.content_revision()],
-        )?,
-        Node::Path(file) => Message::new(protocol::SUCCESS, &[file.len() as u64, 0, 0])?,
-        Node::Directory(directory) => Message::new(protocol::SUCCESS, &[0, directory.id])?,
-    })
+fn session_response(task: &'static Handle<runtime::Task>, node: &Node) -> Result<Message, Error> {
+    if let Node::File(file) | Node::Path(file) = node {
+        let size = file.len() as u64;
+        let revision = file.content_revision();
+        if let Ok(status) = file.mapping_state(task)
+            && let Ok(completion) = file.completion_state(false)
+        {
+            let mut response = Message::new(protocol::SUCCESS, &[size, 0, revision, 1])?;
+            protocol::transfer(&mut response, status, Rights::READ | Rights::MAP)?;
+            protocol::transfer(&mut response, completion, Rights::READ | Rights::MAP)?;
+            return Ok(response);
+        }
+        return Ok(Message::new(protocol::SUCCESS, &[size, 0, revision])?);
+    }
+    let Node::Directory(directory) = node else {
+        unreachable!()
+    };
+    Ok(Message::new(protocol::SUCCESS, &[0, directory.id])?)
 }

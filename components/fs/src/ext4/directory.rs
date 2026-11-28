@@ -9,7 +9,11 @@ use super::{
     volume::Volume,
 };
 use crate::{Error, block::MAX_BLOCK_SIZE};
-use alloc::{collections::BTreeSet, rc::Rc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    rc::Rc,
+    vec::Vec,
+};
 
 impl Volume {
     pub fn directory_path(&mut self, mut number: u32) -> Result<Vec<u8>, Error> {
@@ -23,12 +27,7 @@ impl Volume {
             if !inode.directory() {
                 return Err(Error::NotDirectory);
             }
-            let parent = self
-                .entries(&inode)?
-                .into_iter()
-                .find(|entry| entry.name == b"..")
-                .ok_or(Error::InvalidData)?
-                .inode;
+            let parent = self.entry(&inode, b"..")?.ok_or(Error::InvalidData)?.inode;
             let parent_inode = self.inode(parent)?;
             let entry = self
                 .entries(&parent_inode)?
@@ -48,12 +47,7 @@ impl Volume {
             if !inode.directory() {
                 return Err(Error::NotDirectory);
             }
-            let number = self
-                .entries(&inode)?
-                .iter()
-                .find(|entry| entry.name == name)
-                .ok_or(Error::NotFound)?
-                .inode;
+            let number = self.entry(&inode, name)?.ok_or(Error::NotFound)?.inode;
             inode = self.inode(number)?;
         }
         Ok(inode)
@@ -67,12 +61,7 @@ impl Volume {
             if !inode.directory() {
                 return Err(Error::NotDirectory);
             }
-            let number = self
-                .entries(&inode)?
-                .iter()
-                .find(|entry| entry.name == *part)
-                .ok_or(Error::NotFound)?
-                .inode;
+            let number = self.entry(&inode, part)?.ok_or(Error::NotFound)?.inode;
             inode = self.inode(number)?;
         }
         if !inode.directory() {
@@ -83,8 +72,7 @@ impl Volume {
 
     pub fn create(&mut self, path: &[u8], directory: bool, permissions: u16) -> Result<u32, Error> {
         let (mut parent, name) = self.parent(path)?;
-        let mut entries = self.entries(&parent)?;
-        if entries.iter().any(|entry| entry.name == name) {
+        if self.entry(&parent, &name)?.is_some() {
             return Err(Error::AlreadyExists);
         }
         self.transaction(|volume| {
@@ -116,7 +104,7 @@ impl Volume {
             inode.root[..2].copy_from_slice(&0xf30au16.to_le_bytes());
             inode.root[4..6].copy_from_slice(&4u16.to_le_bytes());
             if directory {
-                volume.set_entries(
+                volume.rebuild_directory(
                     &mut inode,
                     &[
                         Entry {
@@ -135,33 +123,31 @@ impl Volume {
             } else {
                 volume.store_inode(&inode)?;
             }
-            entries.push(Entry {
-                inode: number,
-                name,
-                file_type: if directory { 2 } else { 1 },
-            });
-            volume.set_entries(&mut parent, &entries)?;
+            volume.insert_entry(
+                &mut parent,
+                Entry {
+                    inode: number,
+                    name,
+                    file_type: if directory { 2 } else { 1 },
+                },
+            )?;
             Ok(number)
         })
     }
 
     pub fn unlink(&mut self, path: &[u8]) -> Result<(), Error> {
         let (mut parent, name) = self.parent(path)?;
-        let mut entries = self.entries(&parent)?;
-        let index = entries
-            .iter()
-            .position(|entry| entry.name == name)
-            .ok_or(Error::NotFound)?;
-        let mut inode = self.inode(entries[index].inode)?;
-        if inode.directory() && self.entries(&inode)?.len() != 2 {
+        let entry = self.entry(&parent, &name)?.ok_or(Error::NotFound)?;
+        let mut inode = self.inode(entry.inode)?;
+        if inode.directory() && !self.empty_directory(&inode)? {
             return Err(Error::NotEmpty);
         }
         self.transaction(|volume| {
-            entries.remove(index);
+            volume.delete_entry(&mut parent, &name)?;
             if inode.directory() {
                 parent.change_subdirectories(-1)?;
+                volume.store_inode(&parent)?;
             }
-            volume.set_entries(&mut parent, &entries)?;
             volume.remove_link(&mut inode)
         })
     }
@@ -169,25 +155,15 @@ impl Volume {
     pub fn rename(&mut self, source: &[u8], target: &[u8]) -> Result<(), Error> {
         let (mut old_parent, old_name) = self.parent(source)?;
         let (mut new_parent, new_name) = self.parent(target)?;
-        let mut old_entries = self.entries(&old_parent)?;
-        let old_index = old_entries
-            .iter()
-            .position(|entry| entry.name == old_name)
-            .ok_or(Error::NotFound)?;
-        let mut inode = self.inode(old_entries[old_index].inode)?;
+        let old = self.entry(&old_parent, &old_name)?.ok_or(Error::NotFound)?;
+        let mut inode = self.inode(old.inode)?;
         let same = old_parent.number == new_parent.number;
         if same && old_name == new_name {
             return Ok(());
         }
-        let mut new_entries = if same {
-            old_entries.clone()
-        } else {
-            self.entries(&new_parent)?
-        };
-        let replacement = new_entries
-            .iter()
-            .position(|entry| entry.name == new_name)
-            .map(|index| self.inode(new_entries[index].inode))
+        let replacement = self
+            .entry(&new_parent, &new_name)?
+            .map(|entry| self.inode(entry.inode))
             .transpose()?;
         if replacement
             .as_ref()
@@ -203,7 +179,7 @@ impl Volume {
                     Error::NotDirectory
                 });
             }
-            if other.directory() && self.entries(other)?.len() != 2 {
+            if other.directory() && !self.empty_directory(other)? {
                 return Err(Error::NotEmpty);
             }
         }
@@ -211,37 +187,32 @@ impl Volume {
             self.check_ancestry(inode.number, new_parent.number)?;
         }
         self.transaction(|volume| {
-            old_entries.remove(old_index);
+            volume.delete_entry(&mut old_parent, &old_name)?;
             if same {
-                new_entries = old_entries.clone();
+                new_parent = old_parent.clone();
             }
             if let Some(mut other) = replacement {
-                new_entries.retain(|entry| entry.name != new_name);
+                volume.delete_entry(&mut new_parent, &new_name)?;
                 if other.directory() {
                     new_parent.change_subdirectories(-1)?;
                 }
                 volume.remove_link(&mut other)?;
             }
-            new_entries.push(Entry {
-                inode: inode.number,
-                name: new_name,
-                file_type: inode.file_type(),
-            });
+            volume.insert_entry(
+                &mut new_parent,
+                Entry {
+                    inode: inode.number,
+                    name: new_name,
+                    file_type: inode.file_type(),
+                },
+            )?;
             if inode.directory() && !same {
-                let mut children = volume.entries(&inode)?;
-                children
-                    .iter_mut()
-                    .find(|entry| entry.name == b"..")
-                    .ok_or(Error::InvalidData)?
-                    .inode = new_parent.number;
-                volume.set_entries(&mut inode, &children)?;
+                volume.replace_entry(&mut inode, b"..", new_parent.number)?;
                 old_parent.change_subdirectories(-1)?;
                 new_parent.change_subdirectories(1)?;
+                volume.store_inode(&old_parent)?;
             }
-            if !same {
-                volume.set_entries(&mut old_parent, &old_entries)?;
-            }
-            volume.set_entries(&mut new_parent, &new_entries)
+            volume.store_inode(&new_parent)
         })
     }
 
@@ -258,12 +229,7 @@ impl Volume {
                 return Err(Error::InvalidData);
             }
             let inode = self.inode(parent)?;
-            parent = self
-                .entries(&inode)?
-                .iter()
-                .find(|entry| entry.name == b"..")
-                .ok_or(Error::InvalidData)?
-                .inode;
+            parent = self.entry(&inode, b"..")?.ok_or(Error::InvalidData)?.inode;
         }
     }
 
@@ -291,10 +257,12 @@ impl Volume {
         } else {
             self.resize(inode, 0)?;
         }
+        self.directories.remove(inode.number);
         self.free_inode(inode.number, inode.directory())
     }
 
-    pub fn set_entries(&mut self, inode: &mut Inode, entries: &[Entry]) -> Result<(), Error> {
+    fn rebuild_directory(&mut self, inode: &mut Inode, entries: &[Entry]) -> Result<(), Error> {
+        self.directories.remove(inode.number);
         let old_extents = self.extents(inode)?;
         let limit = self.block_size - if self.checksum.enabled { 12 } else { 0 };
         let mut blocks: Vec<Rc<[u8; MAX_BLOCK_SIZE]>> = Vec::new();
@@ -348,6 +316,341 @@ impl Volume {
         for number in old_blocks {
             self.free_block(number)?;
         }
+        Ok(())
+    }
+}
+
+/// Reconstructible directory indexes, bounded independently of staged disk updates.
+#[derive(Default)]
+pub(super) struct Directories {
+    entries: BTreeMap<u32, Directory>,
+    recent: VecDeque<u32>,
+    names: usize,
+}
+
+#[derive(Default)]
+struct Directory {
+    names: BTreeMap<Vec<u8>, Slot>,
+    blocks: BTreeMap<u32, Slots>,
+    spaces: BTreeSet<(usize, u32, usize)>,
+}
+
+#[derive(Default)]
+struct Slots {
+    names: Vec<Vec<u8>>,
+    spaces: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    inode: u32,
+    file_type: u8,
+    block: u32,
+    offset: usize,
+}
+
+impl Directories {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.recent.clear();
+        self.names = 0;
+    }
+
+    fn take(&mut self, number: u32) -> Option<Directory> {
+        let directory = self.entries.remove(&number)?;
+        self.names -= directory.cost();
+        self.recent.retain(|cached| *cached != number);
+        Some(directory)
+    }
+
+    pub fn remove(&mut self, number: u32) {
+        self.take(number);
+    }
+
+    fn put(&mut self, number: u32, directory: Directory) {
+        const MAX_NAMES: usize = 16384;
+        self.remove(number);
+        if directory.cost() > MAX_NAMES {
+            return;
+        }
+        while self.entries.len() >= 64 || self.names + directory.cost() > MAX_NAMES {
+            let oldest = self.recent.front().copied().unwrap();
+            self.remove(oldest);
+        }
+        self.names += directory.cost();
+        self.entries.insert(number, directory);
+        self.recent.push_back(number);
+    }
+}
+
+impl Directory {
+    fn cost(&self) -> usize {
+        self.names.len() + self.blocks.len() * 16
+    }
+
+    fn forget_block(&mut self, physical: u32) {
+        if let Some(slots) = self.blocks.remove(&physical) {
+            for name in slots.names {
+                self.names.remove(&name);
+            }
+            for (size, offset) in slots.spaces {
+                self.spaces.remove(&(size, physical, offset));
+            }
+        }
+    }
+
+    fn parse_block(
+        &mut self,
+        volume: &Volume,
+        inode: &Inode,
+        physical: u32,
+        logical: u32,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let indexed = inode.flags & 0x1000 != 0;
+        let index = if indexed && logical == 0 {
+            Some(32)
+        } else if indexed
+            && super::word(bytes, 0) == 0
+            && usize::from(super::half(bytes, 4)) == volume.block_size
+        {
+            Some(8)
+        } else {
+            None
+        };
+        let limit = volume
+            .checksum
+            .directory(inode.number, inode.generation, bytes, index)?;
+        let mut inside = 0;
+        let mut slots = Slots::default();
+        while inside < limit {
+            if limit - inside < 8 {
+                return Err(Error::InvalidData);
+            }
+            let number = super::word(bytes, inside);
+            let length = usize::from(super::half(bytes, inside + 4));
+            let name_length = usize::from(bytes[inside + 6]);
+            if length < 8
+                || !length.is_multiple_of(4)
+                || inside + length > limit
+                || name_length > length - 8
+                || number > volume.inodes
+                || bytes[inside + 7] > 7
+            {
+                return Err(Error::InvalidData);
+            }
+            if number != 0 {
+                let name = &bytes[inside + 8..inside + 8 + name_length];
+                if name.is_empty()
+                    || name.contains(&0)
+                    || name.contains(&b'/')
+                    || self.names.contains_key(name)
+                    || name == b"." && number != inode.number
+                {
+                    return Err(Error::InvalidData);
+                }
+                self.names.insert(
+                    name.to_vec(),
+                    Slot {
+                        inode: number,
+                        file_type: bytes[inside + 7],
+                        block: physical,
+                        offset: inside,
+                    },
+                );
+                slots.names.push(name.to_vec());
+            }
+            let used = if number == 0 {
+                0
+            } else {
+                (8 + name_length).next_multiple_of(4)
+            };
+            if !indexed && length - used >= 8 {
+                slots.spaces.push((length - used, inside));
+                self.spaces.insert((length - used, physical, inside));
+            }
+            inside += length;
+        }
+        self.blocks.insert(physical, slots);
+        Ok(())
+    }
+}
+
+impl Volume {
+    fn directory(&mut self, inode: &Inode) -> Result<Directory, Error> {
+        if let Some(directory) = self.directories.take(inode.number) {
+            return Ok(directory);
+        }
+        if !inode.directory() || !inode.size.is_multiple_of(self.block_size as u64) {
+            return Err(Error::InvalidData);
+        }
+        let extents = self.extents(inode)?;
+        let mut directory = Directory::default();
+        for logical in 0..(inode.size / self.block_size as u64) as u32 {
+            let extent = extents
+                .iter()
+                .find(|extent| {
+                    !extent.unwritten
+                        && (extent.logical..extent.logical + extent.length).contains(&logical)
+                })
+                .ok_or(Error::InvalidData)?;
+            let physical = extent.physical + logical - extent.logical;
+            let bytes = self.block(physical)?;
+            directory.parse_block(self, inode, physical, logical, &bytes[..self.block_size])?;
+        }
+        if !directory.names.contains_key(b".".as_slice())
+            || !directory.names.contains_key(b"..".as_slice())
+        {
+            return Err(Error::InvalidData);
+        }
+        Ok(directory)
+    }
+
+    pub fn entry(&mut self, inode: &Inode, name: &[u8]) -> Result<Option<Entry>, Error> {
+        let directory = self.directory(inode)?;
+        let entry = directory.names.get(name).map(|slot| Entry {
+            inode: slot.inode,
+            name: name.to_vec(),
+            file_type: slot.file_type,
+        });
+        self.directories.put(inode.number, directory);
+        Ok(entry)
+    }
+
+    fn empty_directory(&mut self, inode: &Inode) -> Result<bool, Error> {
+        let directory = self.directory(inode)?;
+        let empty = directory.names.len() == 2;
+        self.directories.put(inode.number, directory);
+        Ok(empty)
+    }
+
+    pub fn entries(&mut self, inode: &Inode) -> Result<Vec<Entry>, Error> {
+        let directory = self.directory(inode)?;
+        let result = directory
+            .names
+            .iter()
+            .map(|(name, slot)| Entry {
+                name: name.clone(),
+                inode: slot.inode,
+                file_type: slot.file_type,
+            })
+            .collect();
+        self.directories.put(inode.number, directory);
+        Ok(result)
+    }
+
+    fn linear_directory(&mut self, inode: &mut Inode) -> Result<Directory, Error> {
+        if inode.flags & 0x1000 != 0 {
+            let entries = self.entries(inode)?;
+            self.rebuild_directory(inode, &entries)?;
+        }
+        self.directory(inode)
+    }
+
+    fn refresh_directory_block(
+        &mut self,
+        directory: &mut Directory,
+        inode: &Inode,
+        physical: u32,
+    ) -> Result<(), Error> {
+        directory.forget_block(physical);
+        let bytes = self.block(physical)?;
+        directory.parse_block(self, inode, physical, 0, &bytes[..self.block_size])
+    }
+
+    pub fn insert_entry(&mut self, inode: &mut Inode, entry: Entry) -> Result<(), Error> {
+        let mut directory = self.linear_directory(inode)?;
+        if directory.names.contains_key(&entry.name) {
+            self.directories.put(inode.number, directory);
+            return Err(Error::AlreadyExists);
+        }
+        let needed = (8 + entry.name.len()).next_multiple_of(4);
+        let (physical, offset) = match directory.spaces.range((needed, 0, 0)..).next().copied() {
+            Some((_, block, offset)) => (block, offset),
+            None => {
+                let physical = self.allocate_block()?;
+                let logical = (inode.size / self.block_size as u64) as u32;
+                let mut extents = self.extents(inode)?;
+                extents.push(Extent {
+                    logical,
+                    physical,
+                    length: 1,
+                    unwritten: false,
+                });
+                inode.size += self.block_size as u64;
+                self.replace_extents(inode, extents)?;
+                let mut bytes = [0; MAX_BLOCK_SIZE];
+                let limit = self.block_size - if self.checksum.enabled { 12 } else { 0 };
+                bytes[4..6].copy_from_slice(&(limit as u16).to_le_bytes());
+                self.stage(physical, Rc::new(bytes));
+                (physical, 0)
+            }
+        };
+        let checksum = self.checksum;
+        let block_size = self.block_size;
+        self.edit(physical, |bytes| {
+            let length = usize::from(super::half(bytes, offset + 4));
+            let used = if super::word(bytes, offset) == 0 {
+                0
+            } else {
+                (8 + usize::from(bytes[offset + 6])).next_multiple_of(4)
+            };
+            let inside = offset + used;
+            if used != 0 {
+                bytes[offset + 4..offset + 6].copy_from_slice(&(used as u16).to_le_bytes());
+            }
+            bytes[inside..inside + 4].copy_from_slice(&entry.inode.to_le_bytes());
+            bytes[inside + 4..inside + 6].copy_from_slice(&((length - used) as u16).to_le_bytes());
+            bytes[inside + 6] = entry.name.len() as u8;
+            bytes[inside + 7] = entry.file_type;
+            bytes[inside + 8..inside + 8 + entry.name.len()].copy_from_slice(&entry.name);
+            checksum.seal_directory(inode.number, inode.generation, &mut bytes[..block_size]);
+            Ok(())
+        })?;
+        self.refresh_directory_block(&mut directory, inode, physical)?;
+        self.directories.put(inode.number, directory);
+        self.store_inode(inode)
+    }
+
+    fn delete_entry(&mut self, inode: &mut Inode, name: &[u8]) -> Result<(), Error> {
+        let mut directory = self.linear_directory(inode)?;
+        let slot = *directory.names.get(name).ok_or(Error::NotFound)?;
+        let checksum = self.checksum;
+        let block_size = self.block_size;
+        self.edit(slot.block, |bytes| {
+            let mut inside = 0;
+            let mut previous = None;
+            while inside < slot.offset {
+                previous = Some(inside);
+                inside += usize::from(super::half(bytes, inside + 4));
+            }
+            let length = usize::from(super::half(bytes, slot.offset + 4));
+            if let Some(previous) = previous {
+                bytes[previous + 4..previous + 6]
+                    .copy_from_slice(&((slot.offset + length - previous) as u16).to_le_bytes());
+            } else {
+                bytes[slot.offset..slot.offset + 4].fill(0);
+            }
+            checksum.seal_directory(inode.number, inode.generation, &mut bytes[..block_size]);
+            Ok(())
+        })?;
+        self.refresh_directory_block(&mut directory, inode, slot.block)?;
+        self.directories.put(inode.number, directory);
+        Ok(())
+    }
+
+    fn replace_entry(&mut self, inode: &mut Inode, name: &[u8], number: u32) -> Result<(), Error> {
+        let mut directory = self.linear_directory(inode)?;
+        let slot = *directory.names.get(name).ok_or(Error::NotFound)?;
+        let checksum = self.checksum;
+        let block_size = self.block_size;
+        self.edit(slot.block, |bytes| {
+            bytes[slot.offset..slot.offset + 4].copy_from_slice(&number.to_le_bytes());
+            checksum.seal_directory(inode.number, inode.generation, &mut bytes[..block_size]);
+            Ok(())
+        })?;
+        self.refresh_directory_block(&mut directory, inode, slot.block)?;
+        self.directories.put(inode.number, directory);
         Ok(())
     }
 }

@@ -202,12 +202,12 @@ impl<'a> Utimens<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
             Phase::Resolve(request) => Some(request.call()),
-            Phase::Metadata(request) => Some(request.call()),
+            Phase::Metadata(request) => request.call(),
             Phase::Update(request) => Some(request.call()),
         }
     }
 
-    pub fn poll(&mut self, _files: &fs::Client<'a>) -> Option<SyscallResult> {
+    pub fn poll(&mut self) -> Option<SyscallResult> {
         match &mut self.phase {
             Phase::Resolve(request) => {
                 let node = match completion(request.try_complete())? {
@@ -220,7 +220,7 @@ impl<'a> Utimens<'a> {
                     Err(error) => return Some(Err(error)),
                 };
                 self.phase = Phase::Metadata(request);
-                None
+                self.poll()
             }
             Phase::Metadata(request) => {
                 let info = match completion(request.try_complete())? {

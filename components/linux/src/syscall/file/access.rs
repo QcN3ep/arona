@@ -168,7 +168,7 @@ fn synthetic(mode: u32, inode: u64) -> fs::Metadata {
 impl Access<'_> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.source {
-            Source::Pending(request) => Some(request.call()),
+            Source::Pending(request) => request.call(),
             Source::Ready(_) => None,
         }
     }

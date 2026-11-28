@@ -142,6 +142,9 @@ impl Resources {
             };
             resources.drive("fs", &directory.join("disk.raw"), "");
             resources.drive("modern", &directory.join("modern.raw"), "");
+            for name in ["block-1024", "block-2048"] {
+                resources.drive(name, &directory.join(format!("{name}.raw")), "");
+            }
             vm::run(
                 build.target,
                 &build.root,
@@ -271,6 +274,9 @@ impl Resources {
         } else {
             self.drive("fs", &directory.join("disk.raw"), "");
             self.drive("modern", &directory.join("modern.raw"), "");
+            for name in ["block-1024", "block-2048"] {
+                self.drive(name, &directory.join(format!("{name}.raw")), "");
+            }
             self.drive("ro", &directory.join("ro.raw"), ",readonly=on");
             for name in ["write", "flush", "prepare"] {
                 self.faulty_drive(name, directory);

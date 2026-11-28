@@ -88,7 +88,9 @@ fn main() {
 }
 
 fn exercise(disk: &Rc<Disk>) {
-    if disk.capacity() == MODERN {
+    if matches!(disk.capacity(), 20971520 | 25165824) {
+        small_block_volume(disk);
+    } else if disk.capacity() == MODERN {
         modern_volume(disk);
     } else if disk.read_only() {
         read_only(disk);
@@ -144,6 +146,34 @@ fn volume_length(disk: &Disk) -> u64 {
     }
 }
 
+fn small_block_volume(disk: &Rc<Disk>) {
+    let filesystem = Ext4::mount(Rc::clone(disk), 0, SLICE).unwrap();
+    let content: alloc::vec::Vec<_> = (0..9000).map(|index| (index % 239) as u8).collect();
+    if filesystem.metadata(b"/small").is_err() {
+        directory_operations(&filesystem);
+        let file = filesystem.create(b"/small").unwrap();
+        file.write_at(1021, &content).unwrap();
+        filesystem.hard_link(b"/small", b"/small-alias").unwrap();
+        filesystem
+            .rename(b"/small-alias", b"/small-renamed")
+            .unwrap();
+        filesystem.unlink(b"/small-renamed").unwrap();
+    }
+    let file = filesystem.open("/small").unwrap();
+    assert_eq!(file.metadata().unwrap().links, 1);
+    let mut bytes = alloc::vec![0; content.len()];
+    file.read_exact_at(1021, &mut bytes).unwrap();
+    assert_eq!(bytes, content);
+    drop(file);
+    filesystem.unmount().unwrap();
+    let filesystem = Ext4::mount(Rc::clone(disk), 0, SLICE).unwrap();
+    let file = filesystem.open("/small").unwrap();
+    file.read_exact_at(1021, &mut bytes).unwrap();
+    assert_eq!(bytes, content);
+    drop(file);
+    filesystem.unmount().unwrap();
+}
+
 fn modern_volume(disk: &Rc<Disk>) {
     if persisted(disk) {
         return;
@@ -160,6 +190,17 @@ fn modern_volume(disk: &Rc<Disk>) {
     filesystem
         .rename(b"/indexed/entry-0042", b"/indexed/changed")
         .unwrap();
+    filesystem
+        .hard_link(b"/indexed/changed", b"/indexed/alias")
+        .unwrap();
+    filesystem
+        .symlink(b"changed", b"/indexed/symbolic")
+        .unwrap();
+    drop(filesystem.create(b"/indexed/temporary").unwrap());
+    filesystem.unlink(b"/indexed/temporary").unwrap();
+    filesystem.unlink(b"/indexed/alias").unwrap();
+    filesystem.unlink(b"/indexed/symbolic").unwrap();
+    assert_eq!(filesystem.read_dir(b"/indexed").unwrap().len(), 600);
     let file = filesystem.open("/data/tree").unwrap();
     file.write_at(4096 * 4 + 3, b"tree").unwrap();
     drop(file);
@@ -194,6 +235,14 @@ fn modern_volume(disk: &Rc<Disk>) {
         before.free_files
     );
     filesystem.unlink(b"/allocation").unwrap();
+    filesystem.unmount().unwrap();
+    let filesystem = Ext4::mount(Rc::clone(disk), 0, MODERN).unwrap();
+    assert_eq!(filesystem.read_dir(b"/indexed").unwrap().len(), 600);
+    let changed = filesystem.open("/indexed/changed").unwrap();
+    let mut text = [0; 7];
+    changed.read_exact_at(0, &mut text).unwrap();
+    assert_eq!(&text, b"item 42");
+    drop(changed);
     filesystem.unmount().unwrap();
     persistence(disk);
 }
@@ -454,12 +503,9 @@ fn service_metadata(client: &fs::Client<'_>) {
         .unwrap()
         .wait(WaitMode::Until(deadline()))
         .unwrap();
-    let mut attributes = file
-        .start_metadata()
-        .unwrap()
-        .wait(WaitMode::Until(deadline()))
-        .unwrap()
-        .attributes();
+    let mut initial = file.start_metadata().unwrap();
+    assert!(initial.call().is_none());
+    let mut attributes = initial.try_complete().unwrap().attributes();
     attributes.permissions = 0o640;
     attributes.uid = 100_000;
     attributes.modified = fs::Timestamp {
@@ -479,6 +525,9 @@ fn service_metadata(client: &fs::Client<'_>) {
             .attributes(),
         attributes
     );
+    let mut current = file.start_metadata().unwrap();
+    assert!(current.call().is_none());
+    assert_eq!(current.try_complete().unwrap().attributes(), attributes);
     service_links(client, directory, file);
 }
 
@@ -504,6 +553,9 @@ fn service_links(client: &fs::Client<'_>, directory: fs::Directory<'_>, file: fs
         (0, 5)
     );
     let other = client.open_bytes(b"/var/\xfe/link", deadline()).unwrap();
+    let mut linked = other.start_metadata().unwrap();
+    assert!(linked.call().is_none());
+    assert_eq!(linked.try_complete().unwrap().links, 2);
     assert_eq!(
         other
             .start_append(b"second")
@@ -546,6 +598,17 @@ fn service_links(client: &fs::Client<'_>, directory: fs::Directory<'_>, file: fs
             .len(),
         3
     );
+    let replaced = client.create("/var/renamed/replaced", deadline()).unwrap();
+    client
+        .rename("/var/renamed/link", "/var/renamed/replaced", deadline())
+        .unwrap();
+    let mut metadata = replaced.start_metadata().unwrap();
+    assert!(metadata.call().is_none());
+    assert_eq!(metadata.try_complete().unwrap().links, 0);
+    client
+        .rename("/var/renamed/replaced", "/var/renamed/link", deadline())
+        .unwrap();
+    drop(replaced);
     service_unlink(client, directory, file, other);
 }
 
@@ -578,6 +641,10 @@ fn service_unlink(
             .links,
         0
     );
+    let mut unlinked = other.start_metadata().unwrap();
+    assert!(unlinked.call().is_none());
+    let info = unlinked.try_complete().unwrap();
+    assert_eq!((info.links, info.size), (0, 11));
     let mut bytes = [0; 11];
     file.read_at(0, &mut bytes, deadline()).unwrap();
     assert_eq!(&bytes, b"firstsecond");
@@ -627,11 +694,18 @@ fn write_volume(disk: &Rc<Disk>) {
         assert_eq!(byte, [index as u8 + 1]);
     }
     let allocated = filesystem.statistics().unwrap();
+    other.read_exact_at(0, &mut bytes).unwrap();
+    let previous_metadata = other.metadata().unwrap();
     assert_eq!(
         file.write_at(0, &alloc::vec![0; SLICE as usize]),
         Err(Error::NoSpace)
     );
     assert_eq!(filesystem.statistics().unwrap(), allocated);
+    assert_eq!(other.metadata().unwrap(), previous_metadata);
+    let mut restored = alloc::vec![0; bytes.len()];
+    other.read_exact_at(0, &mut restored).unwrap();
+    assert_eq!(restored, bytes);
+    assert!(filesystem.open("/work/file").is_ok());
     filesystem
         .rename(b"/work/file", b"/work/child/moved")
         .unwrap();
@@ -924,6 +998,16 @@ fn directory_operations(filesystem: &Ext4) {
         drop(filesystem.create(&path).unwrap());
     }
     assert_eq!(filesystem.read_dir(b"/many").unwrap().len(), 20);
+    for index in (0..20).step_by(2) {
+        let mut target = alloc::vec![b'x'; 240];
+        target[..6].copy_from_slice(b"/many/");
+        target[6] = b'a' + index;
+        let mut source = target.clone();
+        source[6] += 1;
+        filesystem.unlink(&target).unwrap();
+        filesystem.hard_link(&source, &target).unwrap();
+        assert_eq!(filesystem.metadata(&target).unwrap().links, 2);
+    }
     for index in 0..20 {
         let mut path = alloc::vec![b'x'; 240];
         path[..6].copy_from_slice(b"/many/");
@@ -1403,11 +1487,17 @@ fn shared_windows(client: &fs::Client<'_>) {
     let mut local = file.start_write_at(1024, &[0x62; 1024]).unwrap();
     assert!(local.call().is_none());
     assert_eq!(local.try_complete().unwrap(), 1024);
+    let mut metadata = alias.start_metadata().unwrap();
+    assert!(metadata.call().is_none());
+    assert_eq!(metadata.try_complete().unwrap().size, 2048);
     assert_eq!(alias.append(b"tail", deadline()).unwrap(), (2048, 4));
     let mut observed = [0; 5];
     alias.read_at(2047, &mut observed, deadline()).unwrap();
     assert_eq!(&observed, b"btail");
     file.truncate(1025, deadline()).unwrap();
+    let mut metadata = alias.start_metadata().unwrap();
+    assert!(metadata.call().is_none());
+    assert_eq!(metadata.try_complete().unwrap().size, 1025);
     file.write_at(4096, b"end", deadline()).unwrap();
     let mut hole = [1; 3071];
     alias.read_at(1025, &mut hole, deadline()).unwrap();
@@ -1415,6 +1505,9 @@ fn shared_windows(client: &fs::Client<'_>) {
     let mut attributes = file.metadata(deadline()).unwrap().attributes();
     attributes.permissions = 0o444;
     alias.set_attributes(attributes, deadline()).unwrap();
+    let mut metadata = file.start_metadata().unwrap();
+    assert!(metadata.call().is_none());
+    assert_eq!(metadata.try_complete().unwrap().attributes(), attributes);
     assert_eq!(alias.size(deadline()).unwrap(), 4099);
     attributes.permissions = 0o644;
     alias.set_attributes(attributes, deadline()).unwrap();

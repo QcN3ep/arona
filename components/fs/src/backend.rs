@@ -85,6 +85,11 @@ pub trait File: crate::ReadAt {
 
     fn metadata(&self) -> Result<Metadata, Error>;
 
+    /// Allocation unit when block counts follow logical EOF, or zero for physical allocation counts.
+    fn metadata_allocation_unit(&self) -> usize {
+        0
+    }
+
     fn parent_metadata(&self) -> Result<Option<Metadata>, Error>;
 
     fn set_attributes(&self, attributes: Attributes) -> Result<(), Error>;

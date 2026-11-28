@@ -94,7 +94,7 @@ File clients retain up to 64 mapped windows. A contiguous grant covers the align
 
 The service retains up to 1,024 reconstructible blocks (64 MiB) and 512 idle files. Reclamation runs at pressure thresholds and releases batches of old blocks after writeback. Active grants pin their backing storage. Tmpfs reserves capacity against its volume quota before granting write access, and retired grants remain charged until released.
 
-A read-only status page publishes the authoritative epoch, truncation generation, committed length floor, and reservation ceiling. A separate completion page publishes a packed epoch and completed EOF. Readers map both pages read-only; writers can update only the completion page. Ordinary misses reuse pages already held, and upgrading to write access transfers only a writable completion handle. Completed EOF is accepted within the service's reservation ceiling and current epoch.
+A read-only status page publishes the authoritative epoch, truncation generation, committed length floor, reservation ceiling, and inode metadata under one sequence counter. Open replies supply this status mapping and a read-only completion mapping, so held ordinary file metadata queries complete locally. The service republishes metadata after writes, allocation, truncation, attribute changes, and link or rename operations through the shared inode cache. A local snapshot merges accepted completed EOF with fixed inode fields; tmpfs and FAT32 derive their logical block counts from that length and the backend allocation unit, while ext4 publishes allocated sectors. Directories and backends without shared status use the metadata request. An I/O or unavailable error invalidates held metadata snapshots so subsequent queries return through the service. Unlinked files retain their shared cache entry while sessions remain and release it directly on last close. A separate completion page publishes a packed epoch and completed EOF. Readers map both pages read-only; writers can update only the completion page. Ordinary misses reuse pages already held, and upgrading to write access transfers only a writable completion handle. Completed EOF is accepted within the service's reservation ceiling and current epoch.
 
 Reads, overwrites, and growth within retained writable windows copy locally. A writer publishes EOF with compare-and-exchange after copying, so speculative capacity does not expose unwritten EOF and failed copies publish only completed bytes. Append remains serialized by the service. No client holds a shared lock, so a client that exits during copying cannot block the service. Missing windows use asynchronous Calls; large transfers acquire bounded windows in sequence. Linux's retained-window path copies directly through the guest Task's checked memory interface and materializes guest pages on faults.
 
@@ -115,11 +115,11 @@ Mounting and unmounting a volume register and release its disk range respectivel
 Mounting starts from the superblock and checks the capacity, block size, feature bits, group layout, and inode size.
 It accepts 1024-, 2048-, and 4096-byte blocks and 128- or 256-byte inodes, using extents and typed directory entries.
 The driver supports 64-byte group descriptors, flex block groups, lazy bitmap initialization, and metadata checksums.
-Indexed directories are read by scanning their leaf blocks and rewritten as linear directories when modified.
+Indexed directories are validated by scanning their leaf blocks and converted once to linear directories on their first modification. Subsequent name changes edit one filesystem block and update its checksum. Insertion splits available record space, deletion merges record lengths, and a directory grows only when its cached free slots cannot hold the new name.
 Block addresses and the filesystem block count must fit in 32 bits.
 
 A volume stores block groups, block and inode bitmaps, the inode table, the block cache, and the identities of open nodes.
-When looking up a file, a directory entry gives the inode, and the extent in the inode converts the file's logical blocks into disk blocks.
+A reclaimable directory cache keeps owned byte names, inode types, block and slot locations, and available record space. Its budget counts names and block indexes, with at most 64 directories retained. Lookups use this cache; the extent in the inode converts the file's logical blocks into disk blocks.
 Reads return zeros when they encounter a hole or an unwritten extent, and a read past the end of the file completes with the actual content length.
 
 A writable volume updates blocks and inodes through the allocator and maintains extents, directory contents, link counts, and attributes.
@@ -151,7 +151,7 @@ Mounting merges the new root into the parent directory entry list, and the unmou
 
 Creating a file changes the directory entry, inode, and allocation bitmap at the same time.
 fs stages modified blocks and combines updates until synchronization or the journal capacity requires a commit.
-If operation validation fails, its edits are rolled back while earlier staged updates remain. Before committing, the journal capacity and device flush capability are checked.
+Each operation retains previous versions only for blocks it first touches. Editing an earlier staged block copies that block once to preserve rollback; repeated edits then mutate its uniquely owned staged version. If operation validation fails, its edits are rolled back while earlier staged updates remain, and derived inode and directory caches are invalidated. Before committing, the journal capacity and device flush capability are checked.
 JBD2 commit writes descriptor, data, and commit records and computes CRC32C checksums.
 After committing, it syncs the device, then writes the modifications to the target blocks and syncs, and finally updates the journal state.
 

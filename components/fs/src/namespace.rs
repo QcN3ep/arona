@@ -353,6 +353,13 @@ impl Namespace {
         self.open_path(path)?.set_attributes(attributes)
     }
 
+    pub(crate) fn observe_error<T>(&self, response: Result<T, Error>) -> Result<T, Error> {
+        if matches!(response, Err(Error::Io | Error::Unavailable)) {
+            self.cache.invalidate_metadata();
+        }
+        response
+    }
+
     pub(crate) fn close_cached(&self, key: (u64, u64)) {
         self.cache.close(key);
     }
@@ -419,7 +426,9 @@ impl Namespace {
         }
         self.mounted(path, |filesystem, path| {
             let metadata = filesystem.metadata(path)?;
-            filesystem.unlink(path)?;
+            let result = filesystem.unlink(path);
+            let published = self.cache.changed(metadata);
+            result.and(published)?;
             self.cache.unlink(metadata);
             Ok(())
         })
@@ -490,7 +499,10 @@ impl Namespace {
         let target = relative(&target, prefix);
         let replaced = filesystem.metadata(target).ok();
         let original = filesystem.metadata(source)?;
-        filesystem.rename(source, target)?;
+        let result = filesystem.rename(source, target);
+        let published = self.cache.changed(original);
+        let replacement = replaced.map(|info| self.cache.changed(info)).transpose();
+        result.and(published).and(replacement.map(|_| ()))?;
         if let Some(replaced) = replaced
             && replaced.inode != original.inode
         {
@@ -553,7 +565,11 @@ impl Namespace {
         if mounted_at(&mounts, &target).is_none_or(|(target_prefix, _)| target_prefix != prefix) {
             return Err(Error::CrossDevice);
         }
-        filesystem.hard_link(relative(&source, prefix), relative(&target, prefix))
+        let source = relative(&source, prefix);
+        let metadata = filesystem.metadata(source)?;
+        let result = filesystem.hard_link(source, relative(&target, prefix));
+        let published = self.cache.changed(metadata);
+        result.and(published)
     }
     pub fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Error> {
         self.mounted(path, |filesystem, path| filesystem.symlink(target, path))

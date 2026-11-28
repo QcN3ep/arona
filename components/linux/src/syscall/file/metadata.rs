@@ -63,7 +63,17 @@ fn descriptor_stat<'a>(process: &Process<'a>, raw: usize, buffer: StatBuffer) ->
                 },
             ));
         }
-        OpenFileDescription::Regular { file, .. } => file.start_metadata(),
+        OpenFileDescription::Regular { file, .. } => match file.start_metadata() {
+            Ok(mut request) if request.call().is_none() => {
+                return Outcome::Complete(
+                    request
+                        .try_complete()
+                        .map_err(filesystem_error)
+                        .and_then(|info| buffer.write(process, info)),
+                );
+            }
+            result => result,
+        },
         OpenFileDescription::Block { device, .. } => {
             return Outcome::Complete(buffer.write(
                 process,
@@ -311,7 +321,7 @@ fn empty_stat<'a>(
 }
 
 impl Stat<'_> {
-    pub fn call(&self) -> &Handle<Call> {
+    pub fn call(&self) -> Option<&Handle<Call>> {
         self.request.call()
     }
 

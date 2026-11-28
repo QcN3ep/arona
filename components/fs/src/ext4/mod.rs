@@ -83,22 +83,26 @@ impl Ext4 {
         if inode.symlink() && !path_only {
             return Err(Error::InvalidRequest);
         }
+        Ok(self.file(&mut volume, inode.number, inode.size as usize))
+    }
+
+    fn file(&self, volume: &mut Volume, number: u32, size: usize) -> File {
         let identity = volume
             .open
-            .get(&inode.number)
+            .get(&number)
             .and_then(alloc::rc::Weak::upgrade)
             .unwrap_or_else(|| {
                 let identity = Rc::new(FileIdentity {
-                    number: inode.number,
-                    size: Cell::new(inode.size as usize),
+                    number,
+                    size: Cell::new(size),
                 });
-                volume.open.insert(inode.number, Rc::downgrade(&identity));
+                volume.open.insert(number, Rc::downgrade(&identity));
                 identity
             });
-        Ok(File {
+        File {
             volume: Rc::clone(&self.volume),
             identity,
-        })
+        }
     }
 
     pub fn create(&self, path: &[u8]) -> Result<File, Error> {
@@ -109,8 +113,9 @@ impl Ext4 {
         if permissions & !0o7777 != 0 {
             return Err(Error::InvalidRequest);
         }
-        self.volume.borrow_mut().create(path, false, permissions)?;
-        self.open_bytes(path)
+        let mut volume = self.volume.borrow_mut();
+        let number = volume.create(path, false, permissions)?;
+        Ok(self.file(&mut volume, number, 0))
     }
     pub fn metadata(&self, path: &[u8]) -> Result<crate::Metadata, Error> {
         let mut volume = self.volume.borrow_mut();
@@ -226,9 +231,7 @@ impl File {
         let mut volume = self.volume.borrow_mut();
         let inode = volume.inode(self.identity.number)?;
         let parent = volume
-            .entries(&inode)?
-            .into_iter()
-            .find(|entry| entry.name == b"..")
+            .entry(&inode, b"..")?
             .ok_or(Error::InvalidData)?
             .inode;
         Ok(Some(

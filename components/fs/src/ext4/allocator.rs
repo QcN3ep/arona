@@ -19,6 +19,7 @@ impl Volume {
             for number in (hint..end).chain(first..hint) {
                 let bit = (number - first) as usize;
                 if bitmap[bit / 8] & (1 << (bit % 8)) == 0 && self.data_block(number) {
+                    drop(bitmap);
                     self.update_bitmap(group, false, bit, true)?;
                     self.count(group, 12, 12, -1)?;
                     self.allocation_hint = (number + 1) % self.blocks;
@@ -51,6 +52,7 @@ impl Volume {
                     break;
                 }
                 if number >= first_inode && bitmap[bit as usize / 8] & (1 << (bit % 8)) == 0 {
+                    drop(bitmap);
                     self.update_bitmap(group, true, bit as usize, true)?;
                     self.count(group, 14, 16, -1)?;
                     if directory {

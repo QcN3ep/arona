@@ -86,7 +86,7 @@ impl ReadDirectory<'_> {
             .or_else(|| {
                 self.overlay_request
                     .as_ref()
-                    .map(fs::client::PendingMetadata::call)
+                    .and_then(fs::client::PendingMetadata::call)
             })
     }
 

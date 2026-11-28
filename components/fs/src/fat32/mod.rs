@@ -333,6 +333,10 @@ impl crate::backend::Backend for Fat32 {
 }
 
 impl crate::backend::File for File {
+    fn metadata_allocation_unit(&self) -> usize {
+        self.volume.borrow().cluster_size()
+    }
+
     fn writeback_at(&self, offset: usize, input: &[u8]) -> Result<usize, Error> {
         self.volume
             .borrow_mut()

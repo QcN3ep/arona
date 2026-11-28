@@ -5,6 +5,7 @@
 use crate::{
     Attributes, DirEntry, Error, Metadata, ReadAt, Statistics, backend,
     content::{BLOCK_SIZE, Content, PAGE_SIZE},
+    protocol,
 };
 use alloc::{
     boxed::Box,
@@ -34,6 +35,8 @@ pub(crate) struct Cached {
     file: Box<dyn backend::File>,
     content: Rc<RefCell<Content>>,
     shared: bool,
+    metadata: Cell<Metadata>,
+    metadata_unit: usize,
     state: RefCell<State>,
     next_revision: Rc<Cell<u64>>,
     files: Weak<Files>,
@@ -61,6 +64,8 @@ fn write_status(
     generation: u64,
     window_epoch: u64,
     reserved: usize,
+    metadata: Metadata,
+    allocation_unit: usize,
 ) {
     let sequence = writer.load_u64(0).unwrap_or(0);
     writer.store_u64(0, sequence.wrapping_add(1));
@@ -69,6 +74,16 @@ fn write_status(
     writer.store_u64(2, generation);
     writer.store_u64(3, window_epoch);
     writer.store_u64(4, reserved as u64);
+    writer.store_u64(
+        protocol::STATUS_METADATA_POLICY,
+        protocol::STATUS_METADATA_VALID | ((allocation_unit as u64) << 32),
+    );
+    for (index, bytes) in metadata.encode().as_chunks::<8>().0.iter().enumerate() {
+        writer.store_u64(
+            protocol::STATUS_METADATA + index,
+            u64::from_le_bytes(*bytes),
+        );
+    }
     writer.store_u64(0, sequence.wrapping_add(2));
 }
 
@@ -94,6 +109,11 @@ impl Cache {
             return Ok(Box::new(Rc::clone(entry)));
         }
         let shared = file.shared_content();
+        let metadata_unit = if shared.is_some() && file.hugepage_size() == 0 {
+            PAGE_SIZE
+        } else {
+            file.metadata_allocation_unit()
+        };
         let content = match shared.as_ref() {
             Some(content) => Rc::clone(content),
             None => {
@@ -107,6 +127,8 @@ impl Cache {
             file,
             content,
             shared: shared.is_some(),
+            metadata: Cell::new(metadata),
+            metadata_unit,
             state: RefCell::new(State {
                 revision: next_revision(&self.next_revision),
                 reserved: length,
@@ -144,11 +166,12 @@ impl Cache {
             .map(|(key, file)| (file.used.get(), *key))
             .collect();
         idle.sort_unstable();
+        drop(files);
         for (_, key) in idle {
-            if files.len() <= MAX_FILES {
+            if self.files.borrow().len() <= MAX_FILES {
                 break;
             }
-            let file = &files[&key];
+            let file = Rc::clone(&self.files.borrow()[&key]);
             let evictable = file
                 .content
                 .borrow()
@@ -158,7 +181,7 @@ impl Cache {
                     Ok::<_, Error>(evictable && block.evictable()?)
                 })?;
             if evictable && file.writeback().is_ok() {
-                files.remove(&key);
+                self.files.borrow_mut().remove(&key);
             }
         }
         Ok(())
@@ -216,10 +239,9 @@ impl Cache {
 
     pub(crate) fn close(&self, key: (u64, u64)) {
         let mut files = self.files.borrow_mut();
-        if files
-            .get(&key)
-            .is_some_and(|file| file.shared && Rc::strong_count(file) == 1)
-        {
+        if files.get(&key).is_some_and(|file| {
+            (file.shared || file.metadata.get().links == 0) && Rc::strong_count(file) == 1
+        }) {
             files.remove(&key);
         }
     }
@@ -227,19 +249,37 @@ impl Cache {
     pub(crate) fn metadata(&self, mut metadata: Metadata) -> Metadata {
         if let Some(file) = self.files.borrow().get(&(metadata.device, metadata.inode)) {
             metadata.size = file.length() as u64;
-            if file.shared && file.file.hugepage_size() == 0 {
-                metadata.blocks =
-                    metadata.size.div_ceil(PAGE_SIZE as u64) * (PAGE_SIZE / 512) as u64;
+            if file.metadata_unit != 0 {
+                metadata.blocks = metadata.size.div_ceil(file.metadata_unit as u64)
+                    * (file.metadata_unit / 512) as u64;
             }
         }
         metadata
     }
 
+    pub(crate) fn invalidate_metadata(&self) {
+        for file in self.files.borrow().values() {
+            file.invalidate_metadata();
+        }
+    }
+
+    pub(crate) fn changed(&self, metadata: Metadata) -> Result<(), Error> {
+        if let Some(file) = self.files.borrow().get(&(metadata.device, metadata.inode)) {
+            file.observe_length();
+            file.publish(false)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn unlink(&self, metadata: Metadata) {
-        if metadata.links <= 1 {
-            self.files
-                .borrow_mut()
-                .remove(&(metadata.device, metadata.inode));
+        let key = (metadata.device, metadata.inode);
+        let mut files = self.files.borrow_mut();
+        if metadata.links <= 1
+            && files
+                .get(&key)
+                .is_some_and(|file| Rc::strong_count(file) == 1)
+        {
+            files.remove(&key);
         }
     }
 
@@ -248,15 +288,17 @@ impl Cache {
     }
 
     pub(crate) fn release_device(&self, device: u64) -> Result<(), Error> {
-        let mut files = self.files.borrow_mut();
-        let keys: Vec<_> = files
+        let keys: Vec<_> = self
+            .files
+            .borrow()
             .iter()
             .filter(|(key, file)| key.0 == device && Rc::strong_count(file) == 1)
             .map(|(key, _)| *key)
             .collect();
         for key in keys {
-            files[&key].writeback()?;
-            files.remove(&key);
+            let file = Rc::clone(&self.files.borrow()[&key]);
+            file.writeback()?;
+            self.files.borrow_mut().remove(&key);
         }
         Ok(())
     }
@@ -270,6 +312,46 @@ impl Cache {
 }
 
 impl Cached {
+    fn invalidate_metadata(&self) {
+        if let Some((writer, _)) = &self.state.borrow().status {
+            writer.store_u64(protocol::STATUS_METADATA_POLICY, 0);
+        }
+    }
+
+    fn refresh_metadata(&self) -> Result<(), Error> {
+        match self.file.metadata() {
+            Ok(metadata) => {
+                self.metadata.set(metadata);
+                Ok(())
+            }
+            Err(error) => {
+                self.invalidate_metadata();
+                if let Some(files) = self.files.upgrade() {
+                    for ((device, _), file) in files.borrow().iter() {
+                        if *device == self.metadata.get().device {
+                            file.invalidate_metadata();
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn reserve_mapping(&self, offset: usize, length: usize) -> Result<(), Error> {
+        self.file.check_writable()?;
+        if let Err(error) = self.file.prepare_write(offset, length) {
+            let _ = self.refresh_metadata();
+            return Err(error);
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.reserved = state.reserved.max(offset + length);
+        }
+        // Reservations change allocated blocks even when granting the mapping later fails.
+        self.publish(false)
+    }
+
     fn touch(&self) -> u64 {
         let clock = next_revision(&self.clock);
         self.used.set(clock);
@@ -298,6 +380,7 @@ impl Cached {
     }
 
     fn publish(&self, truncated: bool) -> Result<(), Error> {
+        self.refresh_metadata()?;
         let mut state = self.state.borrow_mut();
         state.revision = next_revision(&self.next_revision);
         if truncated {
@@ -334,6 +417,8 @@ impl Cached {
                 state.generation,
                 state.window_epoch,
                 state.reserved,
+                self.metadata.get(),
+                self.metadata_unit,
             );
         }
         Ok(())
@@ -377,6 +462,8 @@ impl Cached {
                 state.generation,
                 epoch,
                 state.reserved,
+                self.metadata.get(),
+                self.metadata_unit,
             );
         }
         Ok(())
@@ -446,14 +533,19 @@ impl Cached {
     fn writeback(&self) -> Result<(), Error> {
         let offsets: Vec<_> = self.content.borrow().blocks.keys().copied().collect();
         for offset in offsets {
-            self.writeback_block(offset)?;
+            if let Err(error) = self.writeback_block(offset) {
+                let _ = self.refresh_metadata();
+                return Err(error);
+            }
         }
         Ok(())
     }
 
     fn flush(&self) -> Result<(), Error> {
         self.writeback()?;
-        self.file.fsync()
+        let result = self.file.fsync();
+        let published = self.publish(false);
+        result.and(published)
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {
@@ -484,6 +576,7 @@ impl Cached {
             });
             if let Err(error) = result {
                 if done == 0 {
+                    let _ = self.publish(false);
                     return Err(error);
                 }
                 break;
@@ -538,8 +631,13 @@ impl backend::File for Rc<Cached> {
     }
     fn metadata(&self) -> Result<Metadata, Error> {
         self.observe_length();
-        let mut metadata = self.file.metadata()?;
+        self.refresh_metadata()?;
+        let mut metadata = self.metadata.get();
         metadata.size = self.length() as u64;
+        if self.metadata_unit != 0 {
+            metadata.blocks = metadata.size.div_ceil(self.metadata_unit as u64)
+                * (self.metadata_unit / 512) as u64;
+        }
         Ok(metadata)
     }
     fn parent_metadata(&self) -> Result<Option<Metadata>, Error> {
@@ -548,7 +646,9 @@ impl backend::File for Rc<Cached> {
     fn set_attributes(&self, attributes: Attributes) -> Result<(), Error> {
         self.invalidate_windows()?;
         self.writeback()?;
-        self.file.set_attributes(attributes)
+        let result = self.file.set_attributes(attributes);
+        let published = self.publish(false);
+        result.and(published)
     }
     fn append(&self, bytes: &[u8]) -> Result<(usize, usize), Error> {
         if self.file.hugepage_size() != 0 {
@@ -575,7 +675,10 @@ impl backend::File for Rc<Cached> {
         self.invalidate_windows()?;
         self.writeback()?;
         let resize = self.content.borrow().prepare_truncate(size)?;
-        self.file.truncate(size)?;
+        if let Err(error) = self.file.truncate(size) {
+            let _ = self.publish(false);
+            return Err(error);
+        }
         let before = self.content.borrow().blocks.len();
         self.content.borrow_mut().apply_resize(resize);
         if !self.shared {
@@ -607,6 +710,7 @@ impl backend::File for Rc<Cached> {
         _task: &'static Handle<Task>,
     ) -> Result<Handle<FrameAllocation>, Error> {
         self.observe_length();
+        self.refresh_metadata()?;
         let mut state = self.state.borrow_mut();
         if state.status.is_none() {
             let (writer, status) = runtime::memory::AtomicPageWriter::new()?;
@@ -616,6 +720,8 @@ impl backend::File for Rc<Cached> {
                 state.generation,
                 state.window_epoch,
                 state.reserved,
+                self.metadata.get(),
+                self.metadata_unit,
             );
             state.status = Some((writer, status));
         }
@@ -666,10 +772,7 @@ impl backend::File for Rc<Cached> {
             return Ok(None);
         }
         if writable {
-            self.file.check_writable()?;
-            self.file.prepare_write(offset, pages * PAGE_SIZE)?;
-            let mut state = self.state.borrow_mut();
-            state.reserved = state.reserved.max(offset + pages * PAGE_SIZE);
+            self.reserve_mapping(offset, pages * PAGE_SIZE)?;
         }
         let frames = self
             .content
@@ -680,7 +783,6 @@ impl backend::File for Rc<Cached> {
             .map_contiguous(task, first, pages, writable)?;
         if writable && frames.is_some() {
             self.state.borrow_mut().writable_mapped = true;
-            self.publish(false)?;
         }
         Ok(frames)
     }
@@ -697,10 +799,7 @@ impl backend::File for Rc<Cached> {
             return Err(Error::InvalidRequest);
         }
         if writable {
-            self.file.check_writable()?;
-            self.file.prepare_write(offset, PAGE_SIZE)?;
-            let mut state = self.state.borrow_mut();
-            state.reserved = state.reserved.max(offset + PAGE_SIZE);
+            self.reserve_mapping(offset, PAGE_SIZE)?;
         }
         let base = offset & !(BLOCK_SIZE - 1);
         self.ensure(base)?;
@@ -717,7 +816,6 @@ impl backend::File for Rc<Cached> {
             .map(task, (offset - base) / 4096, writable)?;
         if writable {
             self.state.borrow_mut().writable_mapped = true;
-            self.publish(false)?;
         }
         Ok(frames)
     }
