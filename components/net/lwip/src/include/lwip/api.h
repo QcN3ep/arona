@@ -262,8 +262,9 @@ struct netconn {
 #endif /* LWIP_SO_RCVTIMEO */
 #if LWIP_SO_RCVBUF
   /** maximum amount of bytes queued in recvmbox
-      not used for TCP: adjust TCP_WND instead! */
+      mirrored by the TCP receive window limit */
   int recv_bufsize;
+  int send_bufsize;
   /** number of bytes currently in recvmbox to be received,
       tested against recv_bufsize to limit bytes on recvmbox
       for UDP and RAW, used for FIONREAD */

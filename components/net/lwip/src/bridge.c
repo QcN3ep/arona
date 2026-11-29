@@ -188,24 +188,8 @@ int arona_lwip_option(int fd, int option, int *value, int set) {
     case 4: name = TCP_KEEPINTVL; break;
     case 5: name = TCP_KEEPCNT; break;
     case 8: level = IPPROTO_IPV6; name = IPV6_V6ONLY; break;
-    case 6:
-    case 7: {
-      int type;
-      socklen_t size = sizeof(type);
-      if (lwip_getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0) { return -1; }
-      if (option == 7 || type == SOCK_STREAM) {
-        if (set) { errno = EOPNOTSUPP; return -1; }
-        if (type == SOCK_STREAM) { *value = option == 6 ? TCP_WND : TCP_SND_BUF; }
-        else {
-          union socket_address local;
-          socklen_t length = sizeof(local);
-          if (lwip_getsockname(fd, &local.base, &length) < 0) { return -1; }
-          *value = local.base.sa_family == AF_INET6 ? 65487 : 65507;
-        }
-        return 0;
-      }
-      level = SOL_SOCKET; name = SO_RCVBUF; break;
-    }
+    case 6: level = SOL_SOCKET; name = SO_RCVBUF; break;
+    case 7: level = SOL_SOCKET; name = SO_SNDBUF; break;
     default: errno = ENOPROTOOPT; return -1;
   }
   if (set) { return lwip_setsockopt(fd, level, name, value, sizeof(*value)); }

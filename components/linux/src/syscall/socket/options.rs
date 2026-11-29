@@ -63,8 +63,9 @@ pub(super) fn dispatch<'a>(
         let value = i32::from_le_bytes(bytes.try_into().unwrap());
         let value = match (level, name) {
             (1, 2 | 9) | (6, 1) | (41, 26) => u32::from(value != 0),
-            (1, 7) => return Err(EOPNOTSUPP),
-            (1, 8) if state.kind == net::SocketKind::Tcp => return Err(EOPNOTSUPP),
+            (1, 7) if value >= 0 => (value as u32)
+                .saturating_mul(2)
+                .clamp(4608, i32::MAX as u32),
             (1, 8) if value >= 0 => (value as u32).saturating_mul(2).clamp(256, i32::MAX as u32),
             _ if value > 0 => value as u32,
             _ => return Err(EINVAL),

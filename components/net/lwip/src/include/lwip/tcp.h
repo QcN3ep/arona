@@ -137,12 +137,12 @@ typedef err_t (*tcp_connected_fn)(void *arg, struct tcp_pcb *tpcb, err_t err);
 #define RCV_WND_SCALE(pcb, wnd) (((wnd) >> (pcb)->rcv_scale))
 #define SND_WND_SCALE(pcb, wnd) (((wnd) << (pcb)->snd_scale))
 #define TCPWND16(x)             ((u16_t)LWIP_MIN((x), 0xFFFF))
-#define TCP_WND_MAX(pcb)        ((tcpwnd_size_t)(((pcb)->flags & TF_WND_SCALE) ? TCP_WND : TCPWND16(TCP_WND)))
+#define TCP_WND_MAX(pcb)        ((tcpwnd_size_t)(((pcb)->flags & TF_WND_SCALE) ? LWIP_MIN((pcb)->rcv_buf_limit, (tcpwnd_size_t)0xffff << (pcb)->rcv_scale) : TCPWND16((pcb)->rcv_buf_limit)))
 #else
 #define RCV_WND_SCALE(pcb, wnd) (wnd)
 #define SND_WND_SCALE(pcb, wnd) (wnd)
 #define TCPWND16(x)             (x)
-#define TCP_WND_MAX(pcb)        TCP_WND
+#define TCP_WND_MAX(pcb)        ((pcb)->rcv_buf_limit)
 #endif
 /* Increments a tcpwnd_size_t and holds at max value rather than rollover */
 #define TCP_WND_INC(wnd, inc)   do { \
@@ -216,7 +216,9 @@ typedef u16_t tcpflags_t;
   enum tcp_state state; /* TCP state */ \
   u8_t prio; \
   /* ports are in host byte order */ \
-  u16_t local_port
+  u16_t local_port; \
+  tcpwnd_size_t snd_buf_limit; \
+  tcpwnd_size_t rcv_buf_limit
 
 
 /** the TCP protocol control block for listening pcbs */
@@ -324,6 +326,7 @@ struct tcp_pcb {
   tcpwnd_size_t snd_wnd_max; /* the maximum sender window announced by the remote host */
 
   tcpwnd_size_t snd_buf;   /* Available buffer space for sending (in bytes). */
+  tcpwnd_size_t snd_buf_used; /* Queued bytes, including bytes above a reduced limit. */
 #define TCP_SNDQUEUELEN_OVERFLOW (0xffffU-3)
   u16_t snd_queuelen; /* Number of pbufs currently in the send buffer. */
 
@@ -431,6 +434,12 @@ void             tcp_poll    (struct tcp_pcb *pcb, tcp_poll_fn poll, u8_t interv
 #define          tcp_mss(pcb)             ((pcb)->mss)
 #endif /* LWIP_TCP_TIMESTAMPS */
 /** @ingroup tcp_raw */
+#define tcp_sndqueuelen_max(pcb) ((u32_t)LWIP_MAX(4U, LWIP_MIN(TCP_SNDQUEUELEN_OVERFLOW, \
+    ((u64_t)(pcb)->snd_buf_limit * 4U + (pcb)->mss - 1) / (pcb)->mss)))
+#define tcp_sndlowat(pcb) LWIP_MIN(TCP_SNDLOWAT, (pcb)->snd_buf_limit / 2)
+#define tcp_sndqueuelowat(pcb) LWIP_MAX(2U, tcp_sndqueuelen_max(pcb) / 2)
+void tcp_set_send_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size);
+void tcp_set_receive_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size);
 #define          tcp_sndbuf(pcb)          (TCPWND16((pcb)->snd_buf))
 /** @ingroup tcp_raw */
 #define          tcp_sndqueuelen(pcb)     ((pcb)->snd_queuelen)

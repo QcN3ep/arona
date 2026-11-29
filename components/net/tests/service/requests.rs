@@ -210,7 +210,7 @@ fn options(client: &Client<'_>, sender: &mut net::Socket<'_>, output: &devmgr::u
     }
     assert!(matches!(
         tcp.perform(Request::SetOption(OptionName::SendBuffer, 4096), until()),
-        Err(Error::Unsupported)
+        Ok(Completion::Done)
     ));
     tcp.perform(Request::SetOption(OptionName::NoDelay, 1), until())
         .unwrap();

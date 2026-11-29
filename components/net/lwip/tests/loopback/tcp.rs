@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use lwip::{Endpoint, Error, Shutdown, Socket, SocketKind, Stack};
+use lwip::{Endpoint, Error, OptionName, Shutdown, Socket, SocketKind, Stack};
 use runtime::ipc::WaitMode;
 use runtime::thread;
 
@@ -8,12 +8,18 @@ const LENGTH: usize = 64 * 1024;
 
 pub(super) fn run(stack: &Stack) {
     let mut listener = stack.socket(SocketKind::Tcp).unwrap();
+    listener.set_option(OptionName::SendBuffer, 65536).unwrap();
+    listener
+        .set_option(OptionName::ReceiveBuffer, 65536)
+        .unwrap();
     listener.bind(Endpoint::loopback(0)).unwrap();
     let address = listener.local_endpoint().unwrap();
     listener.listen(4).unwrap();
     let mut incoming = listener.subscribe().unwrap();
     assert!(matches!(listener.accept(), Err(Error::WouldBlock)));
     let mut client = stack.socket(SocketKind::Tcp).unwrap();
+    client.set_option(OptionName::SendBuffer, 4096).unwrap();
+    client.set_option(OptionName::ReceiveBuffer, 4096).unwrap();
     assert_eq!(
         client.receive_from(&mut [0; 1]),
         Err(Error::InvalidArgument)
@@ -42,6 +48,8 @@ pub(super) fn run(stack: &Stack) {
     })
     .unwrap();
     let (mut accepted, peer) = super::readiness::attempt(&mut incoming, || listener.accept());
+    assert_eq!(accepted.option(OptionName::SendBuffer).unwrap(), 65536);
+    assert_eq!(accepted.option(OptionName::ReceiveBuffer).unwrap(), 65536);
     let mut changes = accepted.subscribe().unwrap();
     assert_eq!(accepted.peer_endpoint().unwrap(), peer);
     assert_eq!(accepted.local_endpoint().unwrap(), address);

@@ -383,8 +383,8 @@ poll_tcp(void *arg, struct tcp_pcb *pcb)
   if (conn->flags & NETCONN_FLAG_CHECK_WRITESPACE) {
     /* If the queued byte- or pbuf-count drops below the configured low-water limit,
        let select mark this pcb as writable again. */
-    if ((conn->pcb.tcp != NULL) && (tcp_sndbuf(conn->pcb.tcp) > TCP_SNDLOWAT) &&
-        (tcp_sndqueuelen(conn->pcb.tcp) < TCP_SNDQUEUELOWAT)) {
+    if ((conn->pcb.tcp != NULL) && (tcp_sndbuf(conn->pcb.tcp) > tcp_sndlowat(conn->pcb.tcp)) &&
+        (tcp_sndqueuelen(conn->pcb.tcp) < tcp_sndqueuelowat(conn->pcb.tcp))) {
       netconn_clear_flags(conn, NETCONN_FLAG_CHECK_WRITESPACE);
       API_EVENT(conn, NETCONN_EVT_SENDPLUS, 0);
     }
@@ -417,8 +417,8 @@ sent_tcp(void *arg, struct tcp_pcb *pcb, u16_t len)
 
     /* If the queued byte- or pbuf-count drops below the configured low-water limit,
        let select mark this pcb as writable again. */
-    if ((conn->pcb.tcp != NULL) && (tcp_sndbuf(conn->pcb.tcp) > TCP_SNDLOWAT) &&
-        (tcp_sndqueuelen(conn->pcb.tcp) < TCP_SNDQUEUELOWAT)) {
+    if ((conn->pcb.tcp != NULL) && (tcp_sndbuf(conn->pcb.tcp) > tcp_sndlowat(conn->pcb.tcp)) &&
+        (tcp_sndqueuelen(conn->pcb.tcp) < tcp_sndqueuelowat(conn->pcb.tcp))) {
       netconn_clear_flags(conn, NETCONN_FLAG_CHECK_WRITESPACE);
       API_EVENT(conn, NETCONN_EVT_SENDPLUS, len);
     }
@@ -575,6 +575,8 @@ accept_function(void *arg, struct tcp_pcb *newpcb, err_t err)
     return ERR_MEM;
   }
   newconn->pcb.tcp = newpcb;
+  newconn->recv_bufsize = (int)newpcb->rcv_buf_limit;
+  newconn->send_bufsize = (int)newpcb->snd_buf_limit;
   setup_tcp(newconn);
 
   /* handle backlog counter */
@@ -781,7 +783,8 @@ netconn_alloc(enum netconn_type t, netconn_callback callback)
   conn->recv_timeout = 0;
 #endif /* LWIP_SO_RCVTIMEO */
 #if LWIP_SO_RCVBUF
-  conn->recv_bufsize = RECV_BUFSIZE_DEFAULT;
+  conn->recv_bufsize = NETCONNTYPE_GROUP(t) == NETCONN_TCP ? TCP_WND : RECV_BUFSIZE_DEFAULT;
+  conn->send_bufsize = NETCONNTYPE_GROUP(t) == NETCONN_TCP ? TCP_SND_BUF : (NETCONNTYPE_ISIPV6(t) ? 65487 : 65507);
   conn->recv_avail   = 0;
 #endif /* LWIP_SO_RCVBUF */
 #if LWIP_SO_LINGER
@@ -1742,8 +1745,8 @@ err_mem:
            and let poll_tcp check writable space to mark the pcb writable again */
         API_EVENT(conn, NETCONN_EVT_SENDMINUS, 0);
         conn->flags |= NETCONN_FLAG_CHECK_WRITESPACE;
-      } else if ((tcp_sndbuf(conn->pcb.tcp) <= TCP_SNDLOWAT) ||
-                 (tcp_sndqueuelen(conn->pcb.tcp) >= TCP_SNDQUEUELOWAT)) {
+      } else if ((tcp_sndbuf(conn->pcb.tcp) <= tcp_sndlowat(conn->pcb.tcp)) ||
+                 (tcp_sndqueuelen(conn->pcb.tcp) >= tcp_sndqueuelowat(conn->pcb.tcp))) {
         /* The queued byte- or pbuf-count exceeds the configured low-water limit,
            let select mark this pcb as non-writable. */
         API_EVENT(conn, NETCONN_EVT_SENDMINUS, 0);

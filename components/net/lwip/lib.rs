@@ -482,7 +482,7 @@ impl Socket {
             OptionName::KeepIdle | OptionName::KeepInterval => (1..=32767).contains(&value),
             OptionName::KeepCount => (1..=127).contains(&value),
             OptionName::ReceiveBuffer => (1..=i32::MAX as u32).contains(&value),
-            OptionName::SendBuffer => return Err(Error::Other(95)),
+            OptionName::SendBuffer => (1..=i32::MAX as u32).contains(&value),
             OptionName::Ipv6Only => value <= 1 && self.family() == AddressFamily::Ipv6,
         };
         if !valid {
@@ -490,9 +490,6 @@ impl Socket {
         }
         if option == OptionName::Ipv6Only && self.local_endpoint()?.port != 0 {
             return Err(Error::InvalidArgument);
-        }
-        if option == OptionName::ReceiveBuffer && self.kind() != SocketKind::Udp {
-            return Err(Error::Other(95));
         }
         let mut value = value as i32;
         // SAFETY: Exclusive socket access; value is readable for this call.

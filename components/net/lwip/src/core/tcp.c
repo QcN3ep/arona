@@ -887,6 +887,8 @@ tcp_listen_with_backlog_and_err(struct tcp_pcb *pcb, u8_t backlog, err_t *err)
   }
   lpcb->callback_arg = pcb->callback_arg;
   lpcb->local_port = pcb->local_port;
+  lpcb->snd_buf_limit = pcb->snd_buf_limit;
+  lpcb->rcv_buf_limit = pcb->rcv_buf_limit;
   lpcb->state = LISTEN;
   lpcb->prio = pcb->prio;
   lpcb->so_options = pcb->so_options;
@@ -938,7 +940,7 @@ tcp_update_rcv_ann_wnd(struct tcp_pcb *pcb)
   LWIP_ASSERT("tcp_update_rcv_ann_wnd: invalid pcb", pcb != NULL);
   new_right_edge = pcb->rcv_nxt + pcb->rcv_wnd;
 
-  if (TCP_SEQ_GEQ(new_right_edge, pcb->rcv_ann_right_edge + LWIP_MIN((TCP_WND / 2), pcb->mss))) {
+  if (TCP_SEQ_GEQ(new_right_edge, pcb->rcv_ann_right_edge + LWIP_MIN((TCP_WND_MAX(pcb) / 2), pcb->mss))) {
     /* we can advertise more window */
     pcb->rcv_ann_wnd = pcb->rcv_wnd;
     return new_right_edge - pcb->rcv_ann_right_edge;
@@ -997,7 +999,7 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
    * watermark is TCP_WND/4), then send an explicit update now.
    * Otherwise wait for a packet to be sent in the normal course of
    * events (or more window to be available later) */
-  if (wnd_inflation >= TCP_WND_UPDATE_THRESHOLD) {
+  if (wnd_inflation >= LWIP_MIN(TCP_WND_MAX(pcb) / 4, (tcpwnd_size_t)pcb->mss * 4)) {
     tcp_ack_now(pcb);
     tcp_output(pcb);
   }
@@ -1153,7 +1155,7 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
   pcb->snd_lbb = iss - 1;
   /* Start with a window that does not need scaling. When window scaling is
      enabled and used, the window is enlarged when both sides agree on scaling. */
-  pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
+  pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(pcb->rcv_buf_limit);
   pcb->rcv_ann_right_edge = pcb->rcv_nxt;
   pcb->snd_wnd = TCP_WND;
   /* As initial send MSS, we use TCP_MSS but limit it to 536.
@@ -1893,10 +1895,11 @@ tcp_alloc(u8_t prio)
     /* zero out the whole pcb, so there is no need to initialize members to zero */
     memset(pcb, 0, sizeof(struct tcp_pcb));
     pcb->prio = prio;
-    pcb->snd_buf = TCP_SND_BUF;
+    pcb->snd_buf = pcb->snd_buf_limit = TCP_SND_BUF;
+    pcb->rcv_buf_limit = TCP_WND;
     /* Start with a window that does not need scaling. When window scaling is
        enabled and used, the window is enlarged when both sides agree on scaling. */
-    pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
+    pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(pcb->rcv_buf_limit);
     pcb->ttl = TCP_TTL;
     /* As initial send MSS, we use TCP_MSS but limit it to 536.
        The send MSS is updated when an MSS option is received. */
@@ -2694,3 +2697,30 @@ tcp_ext_arg_invoke_callbacks_passive_open(struct tcp_pcb_listen *lpcb, struct tc
 #endif /* LWIP_TCP_PCB_NUM_EXT_ARGS */
 
 #endif /* LWIP_TCP */
+
+void
+tcp_set_send_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size)
+{
+  pcb->snd_buf_limit = size;
+  if (pcb->state != LISTEN) {
+    pcb->snd_buf = size - LWIP_MIN(size, pcb->snd_buf_used);
+  }
+}
+
+void
+tcp_set_receive_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size)
+{
+  tcpwnd_size_t previous = pcb->rcv_buf_limit;
+  pcb->rcv_buf_limit = size;
+  if (pcb->state != LISTEN) {
+    tcpwnd_size_t used = previous - LWIP_MIN(previous, pcb->rcv_wnd);
+    pcb->rcv_wnd = TCP_WND_MAX(pcb) - LWIP_MIN(TCP_WND_MAX(pcb), used);
+    if (pcb->state == ESTABLISHED || pcb->state == CLOSE_WAIT) {
+      tcp_update_rcv_ann_wnd(pcb);
+      tcp_ack_now(pcb);
+      tcp_output(pcb);
+    } else {
+      pcb->rcv_ann_wnd = pcb->rcv_wnd;
+    }
+  }
+}

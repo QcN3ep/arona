@@ -333,9 +333,9 @@ tcp_write_checks(struct tcp_pcb *pcb, u16_t len)
   /* If total number of pbufs on the unsent/unacked queues exceeds the
    * configured maximum, return an error */
   /* check for configured max queuelen and possible overflow */
-  if (pcb->snd_queuelen >= LWIP_MIN(TCP_SND_QUEUELEN, (TCP_SNDQUEUELEN_OVERFLOW + 1))) {
+  if (pcb->snd_queuelen >= LWIP_MIN(tcp_sndqueuelen_max(pcb), (TCP_SNDQUEUELEN_OVERFLOW + 1))) {
     LWIP_DEBUGF(TCP_OUTPUT_DEBUG | LWIP_DBG_LEVEL_SEVERE, ("tcp_write: too long queue %"U16_F" (max %"U16_F")\n",
-                pcb->snd_queuelen, (u16_t)TCP_SND_QUEUELEN));
+                pcb->snd_queuelen, (u16_t)tcp_sndqueuelen_max(pcb)));
     TCP_STATS_INC(tcp.memerr);
     tcp_set_flags(pcb, TF_NAGLEMEMERR);
     return ERR_MEM;
@@ -659,9 +659,9 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
     /* Now that there are more segments queued, we check again if the
      * length of the queue exceeds the configured maximum or
      * overflows. */
-    if (queuelen > LWIP_MIN(TCP_SND_QUEUELEN, TCP_SNDQUEUELEN_OVERFLOW)) {
+    if (queuelen > LWIP_MIN(tcp_sndqueuelen_max(pcb), TCP_SNDQUEUELEN_OVERFLOW)) {
       LWIP_DEBUGF(TCP_OUTPUT_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("tcp_write: queue too long %"U16_F" (%d)\n",
-                  queuelen, (int)TCP_SND_QUEUELEN));
+                  queuelen, (int)tcp_sndqueuelen_max(pcb)));
       pbuf_free(p);
       goto memerr;
     }
@@ -781,6 +781,7 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
    */
   pcb->snd_lbb += len;
   pcb->snd_buf -= len;
+  pcb->snd_buf_used += len;
   pcb->snd_queuelen = queuelen;
 
   LWIP_DEBUGF(TCP_QLEN_DEBUG, ("tcp_write: %"S16_F" (after enqueued)\n",
@@ -862,7 +863,7 @@ tcp_split_unsent_seg(struct tcp_pcb *pcb, u16_t split)
   LWIP_ASSERT("split <= mss", split <= pcb->mss);
   LWIP_ASSERT("useg->len > 0", useg->len > 0);
 
-  /* We should check that we don't exceed TCP_SND_QUEUELEN but we need
+  /* We should check that we don't exceed tcp_sndqueuelen_max(pcb) but we need
    * to split this packet so we may actually exceed the max value by
    * one!
    */
@@ -965,7 +966,7 @@ tcp_split_unsent_seg(struct tcp_pcb *pcb, u16_t split)
 #endif /* TCP_CHECKSUM_ON_COPY */
 
   /* Update number of segments on the queues. Note that length now may
-   * exceed TCP_SND_QUEUELEN! We don't have to touch pcb->snd_buf
+   * exceed tcp_sndqueuelen_max(pcb)! We don't have to touch pcb->snd_buf
    * because the total amount of data is constant when packet is split */
   pcb->snd_queuelen += pbuf_clen(seg->p);
 

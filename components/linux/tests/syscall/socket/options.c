@@ -68,7 +68,10 @@ static void receive_timeout(void) {
     set(fd, 1, 8, 2048);
     CHECK(SC(206, fd, P(payload), 512, 0, P(&address), sizeof(address)) == 512);
     CHECK(SC(207, fd, P(payload), 512, 0, 0, 0) == 512);
-    CHECK(SC(208, fd, 1, 7, P(&length), 4) == -95);
+    set(fd, 1, 7, 16384);
+    CHECK(get(fd, 1, 7) == 32768);
+    set(fd, 1, 7, 0);
+    CHECK(get(fd, 1, 7) == 4608);
     CHECK(SC(209, fd, 6, 4, P(&value), P(&length)) == -92);
     CHECK(SC(57, copy) == 0 && SC(57, fd) == 0);
 }
@@ -102,7 +105,13 @@ static void stream_options(void) {
     CHECK(SC(208, client, 6, 4, P(&invalid), 4) == -22);
     CHECK(get(client, 6, 4) == 7);
     CHECK(get(client, 1, 7) > 0 && get(client, 1, 8) > 0);
-    CHECK(SC(208, client, 1, 8, P(&length), 4) == -95);
+    set(client, 1, 8, 32768);
+    CHECK(get(client, 1, 8) == 65536);
+    set(client, 1, 7, 32768);
+    CHECK(get(client, 1, 7) == 65536);
+    int bad = -1;
+    CHECK(SC(208, client, 1, 7, P(&bad), 4) == -22);
+    CHECK(get(client, 1, 7) == 65536);
     for (unsigned i = 0; i < sizeof(payload); ++i) payload[i] = 'Q';
     unsigned long queued = 0;
     for (;;) {

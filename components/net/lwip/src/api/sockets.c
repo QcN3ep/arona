@@ -1681,7 +1681,7 @@ lwip_sendto(int s, const void *data, size_t size, int flags,
 #endif /* LWIP_TCP */
   }
 
-  if (size > LWIP_MIN(0xFFFF, SSIZE_MAX)) {
+  if (size > (size_t)sock->conn->send_bufsize || size > LWIP_MIN(0xFFFF, SSIZE_MAX)) {
     /* cannot fit into one datagram (at least for us) */
     set_errno(EMSGSIZE);
     done_socket(sock);
@@ -3137,8 +3137,9 @@ lwip_getsockopt_impl(int s, int level, int optname, void *optval, socklen_t *opt
 #endif /* LWIP_SO_RCVTIMEO */
 #if LWIP_SO_RCVBUF
         case SO_RCVBUF:
+        case SO_SNDBUF:
           LWIP_SOCKOPT_CHECK_OPTLEN_CONN(sock, *optlen, int);
-          *(int *)optval = netconn_get_recvbufsize(sock->conn);
+          *(int *)optval = optname == SO_RCVBUF ? sock->conn->recv_bufsize : sock->conn->send_bufsize;
           break;
 #endif /* LWIP_SO_RCVBUF */
 #if LWIP_SO_LINGER
@@ -3538,9 +3539,30 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
 #endif /* LWIP_SO_RCVTIMEO */
 #if LWIP_SO_RCVBUF
         case SO_RCVBUF:
+        case SO_SNDBUF: {
           LWIP_SOCKOPT_CHECK_OPTLEN_CONN(sock, optlen, int);
-          netconn_set_recvbufsize(sock->conn, *(const int *)optval);
+          int size = *(const int *)optval;
+          if (size <= 0) { done_socket(sock); return EINVAL; }
+          if (optname == SO_RCVBUF) {
+            sock->conn->recv_bufsize = size;
+            if (NETCONNTYPE_GROUP(sock->conn->type) == NETCONN_TCP && sock->conn->pcb.tcp != NULL) {
+              tcp_set_receive_buffer(sock->conn->pcb.tcp, (tcpwnd_size_t)size);
+            }
+          } else {
+            sock->conn->send_bufsize = size;
+            if (NETCONNTYPE_GROUP(sock->conn->type) == NETCONN_TCP && sock->conn->pcb.tcp != NULL) {
+              struct tcp_pcb *pcb = sock->conn->pcb.tcp;
+              tcp_set_send_buffer(pcb, (tcpwnd_size_t)size);
+              if (pcb->state != LISTEN) {
+                int writable = tcp_sndbuf(pcb) > tcp_sndlowat(pcb) &&
+                               tcp_sndqueuelen(pcb) < tcp_sndqueuelowat(pcb);
+                event_callback(sock->conn, writable ? NETCONN_EVT_SENDPLUS : NETCONN_EVT_SENDMINUS, 0);
+                if (!writable) netconn_set_flags(sock->conn, NETCONN_FLAG_CHECK_WRITESPACE);
+              }
+            }
+          }
           break;
+        }
 #endif /* LWIP_SO_RCVBUF */
 #if LWIP_SO_LINGER
         case SO_LINGER: {
