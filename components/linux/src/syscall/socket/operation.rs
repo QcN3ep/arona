@@ -40,7 +40,7 @@ pub(in crate::syscall) struct Operation<'a> {
 
 pub(super) enum Action {
     Bind(net::Endpoint),
-    Listen(u8),
+    Listen(u32),
     Connect {
         endpoint: net::Endpoint,
         finishing: bool,

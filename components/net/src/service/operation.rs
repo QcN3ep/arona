@@ -12,7 +12,7 @@ use runtime::{
 pub(super) enum Command {
     Create(lwip::SocketKind, lwip::AddressFamily, u32),
     Bind(lwip::Endpoint),
-    Listen(u8),
+    Listen(u32),
     Connect(lwip::Endpoint),
     Disconnect,
     Accept,
@@ -113,7 +113,7 @@ impl Command {
                 Self::Create(create_kind(value), create_family(family), uid as u32)
             }
             [_, p::BIND, header, high, low] => Self::Bind(endpoint(&[header, high, low])?),
-            [_, p::LISTEN, backlog] if backlog <= u8::MAX as u64 => Self::Listen(backlog as u8),
+            [_, p::LISTEN, backlog] if backlog <= i32::MAX as u64 => Self::Listen(backlog as u32),
             [_, p::CONNECT, header, high, low] => Self::Connect(endpoint(&[header, high, low])?),
             [_, p::DISCONNECT] if kind == Some(net::SocketKind::Udp) => Self::Disconnect,
             [_, p::ACCEPT] => Self::Accept,

@@ -5,10 +5,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use runtime::{Error, KernelError, ipc::WaitMode, sync::Mailbox, thread};
 
 pub(super) fn run() {
-    assert!(matches!(
-        Mailbox::<u8>::new(0),
-        Err(Error::Kernel(KernelError::InvalidArgument))
-    ));
+    let growing = Mailbox::new(0).unwrap();
+    for value in 0..256 {
+        growing.send(value, WaitMode::Poll).unwrap();
+    }
+    for value in 0..256 {
+        assert_eq!(growing.receive(WaitMode::Poll).unwrap(), value);
+    }
     let mailbox = Mailbox::new(2).unwrap();
     mailbox.send(10, WaitMode::Poll).unwrap();
     mailbox.send(20, WaitMode::Poll).unwrap();

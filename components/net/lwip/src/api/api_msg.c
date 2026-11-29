@@ -1472,7 +1472,7 @@ lwip_netconn_do_listen(void *m)
           /* connection is not closed, cannot listen */
           err = ERR_VAL;
         } else {
-          u8_t backlog;
+          u32_t backlog;
 #if TCP_LISTEN_BACKLOG
           backlog = msg->msg.lb.backlog;
 #else  /* TCP_LISTEN_BACKLOG */
@@ -1503,7 +1503,7 @@ lwip_netconn_do_listen(void *m)
             }
             err = ERR_OK;
             if (!sys_mbox_valid(&msg->conn->acceptmbox)) {
-              err = sys_mbox_new(&msg->conn->acceptmbox, DEFAULT_ACCEPTMBOX_SIZE);
+              err = sys_mbox_new(&msg->conn->acceptmbox, 0);
             }
             if (err == ERR_OK) {
               msg->conn->state = NETCONN_LISTEN;

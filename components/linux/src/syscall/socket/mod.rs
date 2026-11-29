@@ -96,7 +96,7 @@ fn action(
             }
             Action::Bind(endpoint)
         }
-        LISTEN => Action::Listen((args[1] as i32).clamp(0, 255) as u8),
+        LISTEN => Action::Listen((args[1] as i32).max(0) as u32),
         CONNECT => connect(process, description, args)?,
         ACCEPT | ACCEPT4 => {
             let flags = if number == ACCEPT4 { args[3] as u32 } else { 0 };

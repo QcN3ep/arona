@@ -9,7 +9,7 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
     listener
         .perform(Request::Bind(Endpoint::loopback(0)), until())
         .unwrap();
-    listener.perform(Request::Listen(1), until()).unwrap();
+    listener.perform(Request::Listen(512), until()).unwrap();
     let address = match listener.perform(Request::LocalEndpoint, until()).unwrap() {
         Completion::Endpoint(address) => address,
         _ => panic!("missing address"),

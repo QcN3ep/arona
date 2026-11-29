@@ -12,14 +12,12 @@ pub struct Mailbox<T> {
 }
 
 impl<T> Mailbox<T> {
-    /// Allocate storage for a nonzero number of queued values.
+    /// Create a queue with the given capacity, or no fixed capacity when zero.
     pub fn new(capacity: usize) -> Result<Self, Error> {
-        if capacity == 0 {
-            return Err(Error::Kernel(KernelError::InvalidArgument));
-        }
+        let capacity = if capacity == 0 { usize::MAX } else { capacity };
         let mut queue = VecDeque::new();
         queue
-            .try_reserve_exact(capacity)
+            .try_reserve_exact(if capacity == usize::MAX { 64 } else { capacity })
             .map_err(|_| Error::Kernel(KernelError::NoMemory))?;
         Ok(Self {
             queue: spin::Mutex::new(queue),
@@ -33,7 +31,16 @@ impl<T> Mailbox<T> {
         if let Err(error) = self.writable.wait(mode) {
             return Err((error, value));
         }
-        state_lock(&self.queue).push_back(value);
+        {
+            let mut queue = state_lock(&self.queue);
+            if queue.try_reserve(1).is_err() {
+                self.writable
+                    .post()
+                    .expect("failed to restore mailbox slot");
+                return Err((Error::Kernel(KernelError::NoMemory), value));
+            }
+            queue.push_back(value);
+        }
         self.readable
             .post()
             .expect("failed to publish mailbox item");

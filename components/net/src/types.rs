@@ -288,7 +288,7 @@ impl From<RuntimeError> for Error {
 /// UDP payload limits are 65,507 bytes for IPv4 and 65,487 bytes for IPv6.
 pub enum Request<'a> {
     Bind(Endpoint),
-    Listen(u8),
+    Listen(u32),
     Connect(Endpoint),
     /// Remove a UDP socket's default peer without closing the socket.
     Disconnect,

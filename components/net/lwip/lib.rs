@@ -325,10 +325,13 @@ impl Socket {
         })
     }
 
-    pub fn listen(&mut self, backlog: u8) -> Result<(), Error> {
+    pub fn listen(&mut self, backlog: u32) -> Result<(), Error> {
         // SAFETY: This method exclusively owns C API access to the socket.
         status(unsafe {
-            ffi::arona_lwip_listen(self.shared().fd.load(Ordering::Acquire), backlog.into())
+            ffi::arona_lwip_listen(
+                self.shared().fd.load(Ordering::Acquire),
+                i32::try_from(backlog).map_err(|_| Error::InvalidArgument)?,
+            )
         })
     }
 

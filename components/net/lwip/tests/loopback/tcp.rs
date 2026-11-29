@@ -14,7 +14,7 @@ pub(super) fn run(stack: &Stack) {
         .unwrap();
     listener.bind(Endpoint::loopback(0)).unwrap();
     let address = listener.local_endpoint().unwrap();
-    listener.listen(4).unwrap();
+    listener.listen(512).unwrap();
     let mut incoming = listener.subscribe().unwrap();
     assert!(matches!(listener.accept(), Err(Error::WouldBlock)));
     let mut client = stack.socket(SocketKind::Tcp).unwrap();
