@@ -11,7 +11,6 @@ use super::super::{
 };
 use super::{Pending, completion, fd, filesystem_error, outcome};
 use crate::{
-    elf::PAGE_SIZE,
     file::{FilePosition, OpenFileDescription},
     process::Process,
 };
@@ -66,7 +65,7 @@ pub(in crate::syscall) fn read<'a>(
             volume_index: 0,
             volumes_done: false,
             address,
-            length: (length as u32 as usize).min(PAGE_SIZE),
+            length: length as u32 as usize,
         })))
     })();
     outcome(operation)

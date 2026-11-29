@@ -153,8 +153,44 @@ static void test_sync(void) {
     CHECK(misc_close(fd) == 0);
 }
 
+static void test_large_directory(void) {
+    static unsigned char entries[16384];
+    CHECK(SC(SYS_MKDIRAT, AT_FDCWD, P("/var/misc-dir-page"), 0700) == 0);
+    long dir = misc_open("/var/misc-dir-page", O_RDONLY | O_DIRECTORY, 0);
+    CHECK(dir >= 0);
+    for (unsigned index = 0; index < 140; ++index) {
+        char name[] = "entry-0000-padding";
+        name[7] = '0' + index / 100;
+        name[8] = '0' + index / 10 % 10;
+        name[9] = '0' + index % 10;
+        long fd = SC(SYS_OPENAT, dir, P(name), O_CREAT | O_RDWR, 0600);
+        CHECK(fd >= 0);
+        CHECK(misc_close(fd) == 0);
+    }
+    long length = SC(SYS_GETDENTS64, dir, P(entries), sizeof(entries));
+    CHECK(length > 4096 && length <= (long)sizeof(entries));
+    unsigned count = 0;
+    for (long offset = 0; offset < length; ++count) {
+        unsigned short size = entries[offset + 16] | (entries[offset + 17] << 8);
+        CHECK(size >= 24 && offset + size <= length);
+        offset += size;
+    }
+    CHECK(count == 142);
+    CHECK(SC(SYS_GETDENTS64, dir, P(entries), sizeof(entries)) == 0);
+    for (unsigned index = 0; index < 140; ++index) {
+        char name[] = "entry-0000-padding";
+        name[7] = '0' + index / 100;
+        name[8] = '0' + index / 10 % 10;
+        name[9] = '0' + index % 10;
+        CHECK(SC(SYS_UNLINKAT, dir, P(name), 0) == 0);
+    }
+    CHECK(misc_close(dir) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P("/var/misc-dir-page"), 0x200) == 0);
+}
+
 int open_flags_main(void) {
     cleanup_paths();
+    test_large_directory();
     test_tmpfile();
     test_async();
     test_sync();
