@@ -28,8 +28,8 @@ pub fn run(uart: &Uart) {
     uart.flush().unwrap();
     let bytes = [b'x'; 1025];
     let oversized = core::str::from_utf8(&bytes).unwrap();
-    assert!(uart.write(format_args!("{oversized}")).is_err());
-    assert!(uart.emergency_write(format_args!("{oversized}")).is_err());
+    uart.write(format_args!("{oversized}")).unwrap();
+    uart.emergency_write(format_args!("{oversized}")).unwrap();
     uart.write(format_args!("\nUART tests passed\n")).unwrap();
     uart.flush().unwrap();
 }

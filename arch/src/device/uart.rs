@@ -7,7 +7,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::io_fence;
 
-const MAX_BYTES: usize = 1024;
 const MAX_POLLS: usize = 16384;
 
 pub struct Uart {
@@ -55,12 +54,7 @@ impl Uart {
     }
 
     fn write_unlocked(&self, arguments: fmt::Arguments<'_>) -> fmt::Result {
-        Writer {
-            uart: self,
-            bytes_left: MAX_BYTES,
-            polls_left: MAX_POLLS,
-        }
-        .write_fmt(arguments)
+        Writer { uart: self }.write_fmt(arguments)
     }
 
     fn try_lock(&self) -> Result<WriteGuard<'_>, fmt::Error> {
@@ -95,20 +89,13 @@ impl Drop for WriteGuard<'_> {
 
 struct Writer<'a> {
     uart: &'a Uart,
-    bytes_left: usize,
-    polls_left: usize,
 }
 
 impl Writer<'_> {
     fn write_byte(&mut self, byte: u8) -> fmt::Result {
-        if self.bytes_left == 0 {
-            return Err(fmt::Error);
-        }
-        while self.polls_left > 0 {
-            self.polls_left -= 1;
+        for _ in 0..MAX_POLLS {
             if self.uart.read_register(5) & 0x20 != 0 {
                 self.uart.write_register(0, byte);
-                self.bytes_left -= 1;
                 return Ok(());
             }
             core::hint::spin_loop();
