@@ -13,6 +13,11 @@
 .global files_terminal
 files_terminal:
     addi.d $sp, $sp, -512
+    li.d $a0, 1
+    la.local $a1, long_output
+    li.d $a2, 137
+    invoke 64
+    expect 137
     li.d $a0, 0
     li.d $a1, 0x5401
     move $a2, $sp
@@ -671,3 +676,10 @@ flow_byte: .ascii "!"
 .balign 8
 terminal_signals: .skip 8
 .section .note.GNU-stack,"",@progbits
+
+.section .rodata
+long_output:
+    .rept 2
+    .ascii "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU\n"
+    .endr
+    .ascii "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN\n"

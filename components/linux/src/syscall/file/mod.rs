@@ -49,7 +49,6 @@ pub(super) enum Pending<'a> {
     Resolve(alloc::boxed::Box<resolve::Resolve<'a>>),
     TerminalChange(terminal::Change),
     Terminal(terminal::Read<'a>),
-    TerminalOutput(terminal::Output),
     TerminalWrite(terminal::Write<'a>),
     Pipe(pipe::PipeIo<'a>),
     Poll(poll::Poll<'a>),
@@ -74,11 +73,6 @@ pub(super) enum Pending<'a> {
     Stat(metadata::Stat<'a>),
     Statistics(statistics::Statistics<'a>),
     Directory(alloc::boxed::Box<directory::ReadDirectory<'a>>),
-    Output {
-        request: devmgr::device::Pending<usize, usize>,
-        consumed: usize,
-        _description: Rc<OpenFileDescription<'a>>,
-    },
     Truncate {
         request: fs::client::PendingTruncate,
         _description: Rc<OpenFileDescription<'a>>,
@@ -349,8 +343,6 @@ impl<'a> Pending<'a> {
                 | Self::Signalfd(_)
                 | Self::Timerfd(_)
                 | Self::Terminal(_)
-                | Self::TerminalWrite(_)
-                | Self::TerminalOutput(_)
                 | Self::TerminalChange(_)
                 | Self::Sendfile(_)
         )
@@ -360,9 +352,9 @@ impl<'a> Pending<'a> {
         match self {
             Self::Resolve(resolve) => resolve.interrupt(process),
             Self::Terminal(read) => Some(read.interrupt(process)),
-            Self::TerminalOutput(output) => output.interrupt(),
+            Self::TerminalWrite(write) => write.interrupt(),
             Self::Pipe(pipe) => Some(pipe.interrupt()),
-            Self::TerminalWrite(_) | Self::Eventfd(_) | Self::Timerfd(_) | Self::Signalfd(_) => {
+            Self::Eventfd(_) | Self::Timerfd(_) | Self::Signalfd(_) => {
                 Some((true, Err(abi::EINTR)))
             }
             Self::Poll(poll) => Some((false, poll.interrupt(process))),
@@ -390,12 +382,8 @@ impl<'a> Pending<'a> {
         match self {
             Self::Completed(_) => None,
             Self::Resolve(resolve) => resolve.call(),
-            Self::Terminal(_)
-            | Self::TerminalWrite(_)
-            | Self::Eventfd(_)
-            | Self::Timerfd(_)
-            | Self::Signalfd(_) => None,
-            Self::TerminalOutput(output) => output.call(),
+            Self::Terminal(_) | Self::Eventfd(_) | Self::Timerfd(_) | Self::Signalfd(_) => None,
+            Self::TerminalWrite(write) => write.call(),
             Self::TerminalChange(change) => change.call(),
             Self::Pipe(_) | Self::Poll(_) | Self::Epoll(_) => None,
             Self::Open(open) => Some(open.call()),
@@ -412,7 +400,6 @@ impl<'a> Pending<'a> {
             Self::Stat(stat) => stat.call(),
             Self::Statistics(statistics) => statistics.call(),
             Self::Directory(directory) => directory.call(),
-            Self::Output { request, .. } => Some(request.call()),
             Self::Truncate { request, .. } => Some(request.call()),
             Self::Sync { request, .. } => Some(request.call()),
             Self::GlobalSync { request } => Some(request.call()),
@@ -430,8 +417,7 @@ impl<'a> Pending<'a> {
             Self::Completed(result) => Some(*result),
             Self::Resolve(resolve) => resolve.poll(process, index, files, services),
             Self::Terminal(read) => read.poll(process),
-            Self::TerminalOutput(output) => output.poll(),
-            Self::TerminalWrite(write) => write.poll(),
+            Self::TerminalWrite(write) => write.poll(process),
             Self::Eventfd(read) => read.poll(process),
             Self::Timerfd(read) => read.poll(process),
             Self::Signalfd(read) => read.poll(process, index),
@@ -453,14 +439,6 @@ impl<'a> Pending<'a> {
             Self::Stat(stat) => stat.poll(process),
             Self::Statistics(statistics) => statistics.poll(process),
             Self::Directory(directory) => directory.poll(process, files, services),
-            Self::Output {
-                request, consumed, ..
-            } => match request.try_complete() {
-                Err(devmgr::Error::Runtime(runtime::Error::Kernel(
-                    runtime::KernelError::WouldBlock,
-                ))) => None,
-                result => Some(result.map(|_| *consumed).map_err(|_| EIO)),
-            },
             Self::Truncate { request, .. } => Some(
                 completion(request.try_complete())?
                     .map(|()| 0)

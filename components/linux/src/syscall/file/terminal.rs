@@ -2,7 +2,11 @@
 
 //! Terminal input and terminal ioctl.
 
-use super::{Buffer, O_CLOEXEC, Pending, buffer::IoVectors, fd, outcome};
+use super::{
+    Buffer, O_CLOEXEC, Pending,
+    buffer::{CHUNK_SIZE, IoVectors},
+    fd, outcome,
+};
 use crate::{
     file::{
         Descriptor, O_NONBLOCK, OpenFileDescription,
@@ -17,7 +21,7 @@ use crate::{
         },
     },
 };
-use alloc::{rc::Rc, vec::Vec};
+use alloc::rc::Rc;
 
 pub(in crate::syscall) struct Read<'a> {
     description: Rc<OpenFileDescription<'a>>,
@@ -85,86 +89,15 @@ pub(super) fn write_output<'a>(
         {
             return Ok(Outcome::Restart);
         }
-        let input = buffer
-            .import(process)?
-            .gather(process, devmgr::uart::MAX_BYTES)?;
-        if input.is_empty() {
-            return Ok(Outcome::Complete(Ok(0)));
-        }
-        if terminal.is_pty() {
-            return Ok(outcome(Ok(Pending::TerminalWrite(Write {
-                description,
-                bytes: input,
-            }))));
-        }
-        if terminal.stopped() {
-            if description.flags() & O_NONBLOCK != 0 {
-                return Err(EAGAIN);
-            }
-            return Ok(outcome(Ok(Pending::TerminalOutput(Output {
-                terminal: Rc::clone(terminal),
-                input,
-                request: None,
-                consumed: 0,
-            }))));
-        }
-        let (bytes, consumed) = terminal.output(&input);
-        Ok(outcome(Ok(Pending::Output {
-            request: terminal
-                .uart_output()
-                .start_write(&bytes)
-                .map_err(|_| EIO)?,
-            consumed,
-            _description: description,
-        })))
+        Ok(outcome(Ok(Pending::TerminalWrite(Write {
+            description,
+            buffers: buffer.import(process)?,
+            transferred: 0,
+            consumed: 0,
+            request: None,
+        }))))
     })();
     operation.unwrap_or_else(|error| Outcome::Complete(Err(error)))
-}
-
-/// A terminal write stopped by output flow control; it submits once output resumes.
-pub(in crate::syscall) struct Output {
-    terminal: Rc<Terminal>,
-    input: Vec<u8>,
-    request: Option<devmgr::device::Pending<usize, usize>>,
-    consumed: usize,
-}
-
-impl Output {
-    pub fn call(&self) -> Option<&runtime::Handle<runtime::Call>> {
-        Some(self.request.as_ref()?.call())
-    }
-
-    /// The service registers one resume wait per terminal, so a stopped write waits on
-    /// nothing itself. Once the write is submitted it can no longer be interrupted,
-    /// like an ordinary terminal write.
-    pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
-        if self.request.is_none() {
-            return Some((true, Err(super::super::abi::EINTR)));
-        }
-        None
-    }
-
-    pub fn poll(&mut self) -> Option<SyscallResult> {
-        if self.request.is_none() {
-            if self.terminal.stopped() {
-                return None;
-            }
-            let (bytes, consumed) = self.terminal.output(&self.input);
-            self.consumed = consumed;
-            let request = match self.terminal.uart_output().start_write(&bytes) {
-                Ok(request) => request,
-                Err(_) => return Some(Err(EIO)),
-            };
-            self.request = Some(request);
-        }
-        match self.request.as_mut().unwrap().try_complete() {
-            Err(devmgr::Error::Runtime(runtime::Error::Kernel(
-                runtime::KernelError::WouldBlock,
-            ))) => None,
-            Err(_) => Some(Err(EIO)),
-            Ok(_) => Some(Ok(self.consumed)),
-        }
-    }
 }
 
 impl Read<'_> {
@@ -595,30 +528,86 @@ fn terminal_ioctl(
 
 pub(in crate::syscall) struct Write<'a> {
     description: Rc<OpenFileDescription<'a>>,
-    bytes: Vec<u8>,
+    buffers: IoVectors,
+    transferred: usize,
+    consumed: usize,
+    request: Option<devmgr::device::Pending<usize, usize>>,
 }
 
 impl Write<'_> {
-    pub fn poll(&self) -> Option<SyscallResult> {
+    pub fn call(&self) -> Option<&runtime::Handle<runtime::Call>> {
+        Some(self.request.as_ref()?.call())
+    }
+
+    pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
+        if self.request.is_some() {
+            return None;
+        }
+        Some((self.transferred == 0, self.result(super::super::abi::EINTR)))
+    }
+
+    fn result(&self, error: Errno) -> SyscallResult {
+        if self.transferred == 0 {
+            Err(error)
+        } else {
+            Ok(self.transferred)
+        }
+    }
+
+    pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
         let OpenFileDescription::Terminal { terminal, .. } = self.description.as_ref() else {
             unreachable!()
         };
-        if terminal.failed() && terminal.is_slave() {
-            return Some(Err(EIO));
-        }
-        if terminal.stopped() && terminal.is_slave() {
-            return if self.description.flags() & O_NONBLOCK != 0 {
-                Some(Err(EAGAIN))
+        let terminal = Rc::clone(terminal);
+        loop {
+            if let Some(request) = &mut self.request {
+                match request.try_complete() {
+                    Err(devmgr::Error::Runtime(runtime::Error::Kernel(
+                        runtime::KernelError::WouldBlock,
+                    ))) => return None,
+                    Ok(_) => self.transferred += self.consumed,
+                    Err(_) => return Some(self.result(EIO)),
+                }
+                self.request = None;
+            }
+            if self.transferred == self.buffers.total_length() {
+                return Some(Ok(self.transferred));
+            }
+            if terminal.failed() && terminal.is_slave() {
+                return Some(self.result(EIO));
+            }
+            if terminal.stopped() && !terminal.is_master() {
+                return self.blocked();
+            }
+            let limit = if terminal.is_pty() {
+                CHUNK_SIZE
             } else {
-                None
+                devmgr::uart::MAX_BYTES
             };
+            let input = match self.buffers.gather_at(process, self.transferred, limit) {
+                Ok(input) => input,
+                Err(error) => return Some(self.result(error)),
+            };
+            if terminal.is_pty() {
+                let count = terminal.write_pty(&input);
+                self.transferred += count;
+                if count == 0 {
+                    return self.blocked();
+                }
+            } else {
+                let (bytes, consumed) = terminal.output(&input);
+                self.consumed = consumed;
+                match terminal.uart_output().start_write(&bytes) {
+                    Ok(request) => self.request = Some(request),
+                    Err(_) => return Some(self.result(EIO)),
+                }
+            }
         }
-        let count = terminal.write_pty(&self.bytes);
-        if count != 0 {
-            return Some(Ok(count));
-        }
+    }
+
+    fn blocked(&self) -> Option<SyscallResult> {
         if self.description.flags() & O_NONBLOCK != 0 {
-            Some(Err(EAGAIN))
+            Some(self.result(EAGAIN))
         } else {
             None
         }

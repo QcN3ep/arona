@@ -13,6 +13,23 @@ void pty_limits(void) {
     CHECK(slave >= 0);
     unsigned char settings[36];
     CHECK(SC(29, slave, 0x5401, P(settings)) == 0);
+    for (unsigned i = 0; i < 137; ++i) pty_buffer[i] = i == 47 || i == 95 ? '\n' : 'a' + i % 26;
+    CHECK(SC(64, slave, P(pty_buffer), 137) == 137);
+    char received[256];
+    CHECK(SC(63, master, P(received), sizeof(received)) == 139);
+    for (unsigned i = 0, j = 0; i < 137; ++i) {
+        if (pty_buffer[i] == '\n') CHECK(received[j++] == '\r');
+        CHECK(received[j++] == pty_buffer[i]);
+    }
+    struct { char *base; unsigned long length; } vectors[] = {
+        {pty_buffer, 49}, {pty_buffer + 49, 88}
+    };
+    CHECK(SC(66, slave, P(vectors), 2) == 137);
+    CHECK(SC(63, master, P(received), sizeof(received)) == 139);
+    for (unsigned i = 0, j = 0; i < 137; ++i) {
+        if (pty_buffer[i] == '\n') CHECK(received[j++] == '\r');
+        CHECK(received[j++] == pty_buffer[i]);
+    }
     settings[12] &= ~8; // Disable echo so input capacity is independent of output.
     CHECK(SC(29, slave, 0x5402, P(settings)) == 0);
     for (unsigned index = 0; index < sizeof(pty_buffer); ++index) pty_buffer[index] = 'x';

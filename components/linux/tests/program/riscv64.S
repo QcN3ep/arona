@@ -225,8 +225,8 @@ write:
     sub s1, s1, a0
     addi s2, s2, 1
     bnez s1, write
-    li t0, 2
-    bltu s2, t0, failure
+    li t0, 1
+    bne s2, t0, failure
     li a0, 298
     li a7, 93
     ecall
@@ -388,7 +388,7 @@ test_syscall:
     ret
 .section .rodata
 message:
-    .ascii "Linux ABI guest write\nLinux partial write: "
+    .ascii "Linux ABI guest write\nLinux complete write: "
     .rept 256
     .ascii "#"
     .endr
