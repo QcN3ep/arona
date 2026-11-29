@@ -19,6 +19,11 @@ scheduler:
     li.d $t2, 115
     beq $t1, $t2, scheduler_inherited
 
+    li.d $t2, 114
+    sub.d $a0, $t1, $t2
+    sltui $a0, $a0, 1
+    bl realtime_scheduler
+
     addi.d $sp, $sp, -160
     li.d $s8, 0
     st.d $zero, $sp, 0

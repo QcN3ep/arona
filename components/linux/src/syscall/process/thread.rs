@@ -62,7 +62,11 @@ pub(super) fn clone(
         thread_pointer: process.machine.thread_pointer(&state) as u64,
         argument: 0,
     };
-    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+    let (policy, nice, priority) = (
+        process.threads[index].policy,
+        process.threads[index].nice,
+        process.threads[index].priority,
+    );
     let (native, native_id) = start(
         process,
         index,
@@ -92,6 +96,7 @@ pub(super) fn clone(
         tid,
         policy,
         nice,
+        priority,
         clear_tid: if flags & CHILD_CLEARTID != 0 {
             child_tid
         } else {
@@ -157,7 +162,7 @@ fn start(
         .spawn_thread(
             entry,
             state,
-            process.threads[index].scheduling_weight(),
+            process.threads[index].scheduling(),
             Rights::WAIT | Rights::READ | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
             &words,
         )

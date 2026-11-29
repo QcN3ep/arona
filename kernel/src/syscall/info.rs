@@ -64,9 +64,10 @@ pub(super) fn invoke(
             TaskState::Dead(status) => [Lifecycle::Exited as u64, status as u64],
             _ => [Lifecycle::Live as u64, 0],
         },
-        (ObjectReference::Thread(thread), info::thread::SCHEDULING) => {
-            [u64::from(thread.weight()), 0]
-        }
+        (ObjectReference::Thread(thread), info::thread::SCHEDULING) => [
+            u64::from(thread.weight()),
+            thread.scheduling().encode() >> 32,
+        ],
         (ObjectReference::Thread(thread), info::thread::IDENTITY) => [thread.id(), 0],
         (ObjectReference::FrameAllocation(frames), info::memory::SIZE) => [frames.info().frames, 0],
         (ObjectReference::FrameAllocation(frames), info::memory::USAGE) => {

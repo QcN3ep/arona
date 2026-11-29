@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, Once};
 
 mod fair;
+mod realtime;
 
 use kernel::{
     hardware::{
@@ -306,6 +307,7 @@ fn entry_rollback_and_creator_exit(set_floating_enabled: fn(bool)) {
 
 fn scenarios(_: usize) -> usize {
     fair::run();
+    realtime::run();
     distinct_spaces_and_start();
     cancelled_continuations();
     cancelled_ipc_wait();

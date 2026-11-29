@@ -26,6 +26,21 @@ pub(super) fn dispatch(
         }
         abi::SCHED_GETPARAM => get_param(process, index, args),
         abi::SCHED_SETPARAM => set_param(process, index, args),
+        abi::SCHED_GET_PRIORITY_MAX | abi::SCHED_GET_PRIORITY_MIN => {
+            priority_range(args[0] as i32, number == abi::SCHED_GET_PRIORITY_MAX)
+        }
+        abi::SCHED_RR_GET_INTERVAL => {
+            let target = sched_target(process, index, args[0])?;
+            let mut bytes = [0; 16];
+            if process.threads[target].policy == 2 {
+                bytes[8..].copy_from_slice(&runtime::thread::ROUND_ROBIN_QUANTUM_NS.to_le_bytes());
+            }
+            process
+                .address_space
+                .write(args[1], &bytes)
+                .map_err(|_| EFAULT)?;
+            Ok(0)
+        }
         abi::SCHED_SETAFFINITY => set_affinity(process, index, args),
         abi::SCHED_GETAFFINITY => get_affinity(process, index, args),
         abi::SETPRIORITY => set_priority(process, index, args),
@@ -39,35 +54,64 @@ fn set_scheduler(process: &mut Process<'_>, index: usize, args: [usize; 6]) -> S
     let target = sched_target(process, index, args[0])?;
     let policy = args[1] as i32;
     let requested = read_param(process, args[2])?;
-    if requested != 0 {
-        return Err(EINVAL);
-    }
-    if !matches!(policy, SCHED_OTHER | SCHED_BATCH | SCHED_IDLE) {
-        // TODO: Support SCHED_FIFO and SCHED_RR once the kernel provides static priority bands.
-        return Err(EINVAL);
-    }
+    check_priority(process, target, policy, requested)?;
     let nice = process.threads[target].nice;
     process.threads[target]
-        .set_scheduling(policy, nice)
+        .set_scheduling(policy, nice, requested as u8)
         .map_err(error)?;
     Ok(0)
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/sched_getparam.2.html
 fn get_param(process: &Process<'_>, index: usize, args: [usize; 6]) -> SyscallResult {
-    sched_target(process, index, args[0])?;
-    write_param(process, args[1], 0)?;
+    let target = sched_target(process, index, args[0])?;
+    write_param(
+        process,
+        args[1],
+        i32::from(process.threads[target].priority),
+    )?;
     Ok(0)
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/sched_setparam.2.html
-fn set_param(process: &Process<'_>, index: usize, args: [usize; 6]) -> SyscallResult {
-    sched_target(process, index, args[0])?;
-    if read_param(process, args[1])? != 0 {
-        // Non-real-time policies require a zero static priority.
+fn set_param(process: &mut Process<'_>, index: usize, args: [usize; 6]) -> SyscallResult {
+    let target = sched_target(process, index, args[0])?;
+    let requested = read_param(process, args[1])?;
+    let policy = process.threads[target].policy;
+    check_priority(process, target, policy, requested)?;
+    let nice = process.threads[target].nice;
+    process.threads[target]
+        .set_scheduling(policy, nice, requested as u8)
+        .map_err(error)?;
+    Ok(0)
+}
+
+fn priority_range(policy: i32, maximum: bool) -> SyscallResult {
+    match policy {
+        1 | 2 => Ok(if maximum { 99 } else { 1 }),
+        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0),
+        _ => Err(EINVAL),
+    }
+}
+
+fn check_priority(
+    process: &Process<'_>,
+    target: usize,
+    policy: i32,
+    priority: i32,
+) -> Result<(), Errno> {
+    let maximum = priority_range(policy, true)?;
+    let minimum = priority_range(policy, false)?;
+    if priority < minimum as i32 || priority > maximum as i32 {
         return Err(EINVAL);
     }
-    Ok(0)
+    if priority != 0 && process.credentials.euid != 0 {
+        let limit = process.limits.get(crate::limits::RTPRIO).unwrap().current;
+        if priority as u64 > limit.max(u64::from(process.threads[target].priority)) {
+            return Err(EPERM);
+        }
+    }
+    Ok(())
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/setpriority.2.html
@@ -82,8 +126,9 @@ fn set_priority(process: &mut Process<'_>, index: usize, args: [usize; 6]) -> Sy
         return Err(EPERM);
     }
     let policy = process.threads[target].policy;
+    let priority = process.threads[target].priority;
     process.threads[target]
-        .set_scheduling(policy, nice)
+        .set_scheduling(policy, nice, priority)
         .map_err(error)?;
     Ok(0)
 }

@@ -3,6 +3,7 @@
 //! CFS execution accounting, placement, and preemption policy.
 
 use super::{Scheduler, Thread, ThreadKind};
+use abi::thread::{ROUND_ROBIN_QUANTUM_NS, SchedulingPolicy};
 
 const LATENCY_NS: u64 = 6_000_000;
 const MIN_GRANULARITY_NS: u64 = 750_000;
@@ -61,20 +62,24 @@ impl Scheduler {
                 data.dispatched_ns = Some(previous.max(now));
                 let elapsed = now.saturating_sub(previous);
                 data.cpu_ns = data.cpu_ns.saturating_add(elapsed);
-                data.fair.account(elapsed);
+                if data.scheduling.priority == 0 {
+                    data.fair.account(elapsed);
+                } else if data.scheduling.policy == SchedulingPolicy::RoundRobin {
+                    data.rr_remaining = data.rr_remaining.saturating_sub(elapsed);
+                }
             }
         }
         self.update_min_vruntime();
     }
 
     pub(super) fn update_min_vruntime(&mut self) {
-        let running = self
-            .current
-            .as_ref()
-            .map(|thread| thread.0.data.lock().fair.vruntime);
+        let running = self.current.as_ref().and_then(|thread| {
+            let data = thread.0.data.lock();
+            (data.scheduling.priority == 0).then_some(data.fair.vruntime)
+        });
         let queued = self
             .ready
-            .first()
+            .first_fair()
             .map(|thread| thread.0.data.lock().fair.vruntime);
         let minimum = match (running, queued) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -96,20 +101,45 @@ impl Scheduler {
     pub(super) fn place_woken(&self, thread: &Thread) {
         let floor = self.min_vruntime.saturating_sub(i128::from(LATENCY_NS / 2));
         let mut data = thread.0.data.lock();
-        data.fair.vruntime = data.fair.vruntime.max(floor);
+        if data.scheduling.priority == 0 {
+            data.fair.vruntime = data.fair.vruntime.max(floor);
+        } else {
+            data.rr_remaining = ROUND_ROBIN_QUANTUM_NS;
+        }
     }
 
     // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/sched/fair.c?h=v6.5
     pub(in crate::thread) fn enqueue(&mut self, thread: Thread, placement: Placement) {
-        let current_weight = self
-            .current
-            .as_ref()
-            .map_or(0, |current| u64::from(current.0.data.lock().fair.weight()));
+        let priority = thread.0.data.lock().scheduling.priority;
+        if priority != 0 {
+            if matches!(placement, Placement::Requeue) {
+                self.ready.restore(thread);
+            } else {
+                thread.0.data.lock().rr_remaining = ROUND_ROBIN_QUANTUM_NS;
+                self.ready.push(thread);
+            }
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.0.data.lock().scheduling.priority < priority)
+            {
+                self.preemption_requested = true;
+            }
+            return;
+        }
+        let current_weight = self.current.as_ref().map_or(0, |current| {
+            let data = current.0.data.lock();
+            if data.scheduling.priority == 0 {
+                u64::from(data.fair.weight())
+            } else {
+                0
+            }
+        });
         if matches!(placement, Placement::Wake) {
             self.place_woken(&thread);
         }
         let mut data = thread.0.data.lock();
-        let count = self.ready.count + 1 + usize::from(self.current.is_some());
+        let count = self.ready.fair_count + 1 + usize::from(current_weight != 0);
         match placement {
             Placement::New => {
                 // A batch started on an idle CPU shares one starting point.
@@ -129,6 +159,7 @@ impl Scheduler {
         drop(data);
         if matches!(placement, Placement::Wake | Placement::New)
             && let Some(current) = &self.current
+            && current.0.data.lock().scheduling.priority == 0
             && current.0.data.lock().fair.vruntime - vruntime > i128::from(granularity)
         {
             self.preemption_requested = true;
@@ -139,7 +170,28 @@ impl Scheduler {
     pub(super) fn refresh_slice(&mut self, now: u64) {
         let previous = self.quantum_deadline.take();
         let Some(current) = &self.current else { return };
-        if self.ready.count == 0 || !matches!(current.0.kind, ThreadKind::User(_)) {
+        let data = current.0.data.lock();
+        let priority = data.scheduling.priority;
+        let first_priority = self
+            .ready
+            .first()
+            .map_or(0, |first| first.0.data.lock().scheduling.priority);
+        if first_priority > priority {
+            self.preemption_requested = true;
+        }
+        if priority != 0 {
+            if data.scheduling.policy == SchedulingPolicy::RoundRobin && first_priority == priority
+            {
+                if data.rr_remaining == 0 {
+                    self.preemption_requested = true;
+                } else {
+                    self.quantum_deadline = Some(now.saturating_add(data.rr_remaining));
+                }
+            }
+            return;
+        }
+        drop(data);
+        if self.ready.fair_count == 0 || !matches!(current.0.kind, ThreadKind::User(_)) {
             return;
         }
         let data = current.0.data.lock();
@@ -147,10 +199,10 @@ impl Scheduler {
         let slice = self.slice(
             data.fair.weight(),
             self.ready.weight + u64::from(data.fair.weight()),
-            self.ready.count + 1,
+            self.ready.fair_count + 1,
         );
         let remaining = slice.saturating_sub(elapsed);
-        let ahead = self.ready.first().is_some_and(|first| {
+        let ahead = self.ready.first_fair().is_some_and(|first| {
             data.fair.vruntime - first.0.data.lock().fair.vruntime
                 > i128::from(slice * NORMAL_WEIGHT / u64::from(data.fair.weight()))
         });

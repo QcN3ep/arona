@@ -52,6 +52,9 @@ pub(super) fn dispatch<'a>(
         | abi::SCHED_GETSCHEDULER
         | abi::SCHED_GETPARAM
         | abi::SCHED_SETAFFINITY
+        | abi::SCHED_GET_PRIORITY_MAX
+        | abi::SCHED_GET_PRIORITY_MIN
+        | abi::SCHED_RR_GET_INTERVAL
         | abi::SCHED_GETAFFINITY
         | abi::SETPRIORITY
         | abi::GETPRIORITY => scheduler::dispatch(process, index, number, args),

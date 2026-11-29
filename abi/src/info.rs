@@ -41,7 +41,7 @@ topics!(thread {
     LIFECYCLE = 16 => READ_WAIT;
     /// Returns `[thread_id, 0]`, unique for the lifetime of the kernel.
     IDENTITY = 17 => READ;
-    /// Returns `[weight, 0]` for the thread's relative CPU share.
+    /// Returns `[weight, priority | (policy << 8)]` for thread::Scheduling.
     SCHEDULING = 19 => READ;
     /// Queries a u64 group ID and writes the ISA register record before START.
     REGISTERS = 20 => READ;

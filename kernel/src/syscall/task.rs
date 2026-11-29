@@ -105,7 +105,7 @@ fn spawn_thread(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2]
                 |group| thread.register_size(group),
                 |groups| thread.set_registers(groups),
             )?;
-            thread.set_weight(request.weight)?;
+            thread.set_scheduling(request.scheduling)?;
             for (buffer, _, value) in &words {
                 buffer.write(0, &value.to_le_bytes())?;
             }

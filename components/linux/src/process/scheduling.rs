@@ -24,14 +24,33 @@ fn weight(policy: i32, nice: i8) -> u32 {
 }
 
 impl Thread<'_> {
-    pub(crate) fn scheduling_weight(&self) -> u32 {
-        weight(self.policy, self.nice)
+    pub(crate) fn scheduling(&self) -> runtime::thread::Scheduling {
+        use runtime::thread::{Scheduling, SchedulingPolicy};
+        Scheduling {
+            policy: match self.policy {
+                1 => SchedulingPolicy::Fifo,
+                2 => SchedulingPolicy::RoundRobin,
+                _ => SchedulingPolicy::Fair,
+            },
+            priority: self.priority,
+            weight: weight(self.policy, self.nice),
+        }
     }
 
-    pub(crate) fn set_scheduling(&mut self, policy: i32, nice: i8) -> Result<(), runtime::Error> {
-        self.native.set_weight(weight(policy, nice))?;
+    pub(crate) fn set_scheduling(
+        &mut self,
+        policy: i32,
+        nice: i8,
+        priority: u8,
+    ) -> Result<(), runtime::Error> {
+        let previous = (self.policy, self.nice, self.priority);
         self.policy = policy;
         self.nice = nice;
+        self.priority = priority;
+        if let Err(error) = self.native.set_scheduling(self.scheduling()) {
+            (self.policy, self.nice, self.priority) = previous;
+            return Err(error);
+        }
         Ok(())
     }
 }

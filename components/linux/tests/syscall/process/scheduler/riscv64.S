@@ -19,6 +19,11 @@ scheduler:
     li t2, 115
     beq t1, t2, scheduler_inherited
 
+    li t2, 114
+    sub a0, t1, t2
+    seqz a0, a0
+    call realtime_scheduler
+
     addi sp, sp, -160
     li s8, 0
     sd zero, 0(sp)

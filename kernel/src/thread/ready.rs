@@ -17,6 +17,7 @@ pub(super) struct ReadyQueue {
     first: Option<Thread>,
     pub count: usize,
     pub weight: u64,
+    pub fair_count: usize,
     sequence: u64,
 }
 
@@ -27,12 +28,28 @@ impl ReadyQueue {
             first: None,
             count: 0,
             weight: 0,
+            fair_count: 0,
             sequence: 0,
         }
     }
 
     pub fn first(&self) -> Option<&Thread> {
         self.first.as_ref()
+    }
+
+    pub fn first_fair(&self) -> Option<Thread> {
+        let mut node = self.root.clone();
+        let mut first = None;
+        while let Some(thread) = node {
+            let data = thread.0.data.lock();
+            if data.scheduling.priority == 0 {
+                first = Some(thread.clone());
+                node = data.ready.children[0].clone();
+            } else {
+                node = data.ready.children[1].clone();
+            }
+        }
+        first
     }
 
     pub fn push(&mut self, thread: Thread) {
@@ -53,8 +70,11 @@ impl ReadyQueue {
             assert!(!data.ready.queued);
             data.ready.queued = true;
             data.ready.red = true;
-            self.weight += u64::from(data.fair.weight());
-            (data.fair.vruntime, data.ready.sequence)
+            if data.scheduling.priority == 0 {
+                self.weight += u64::from(data.fair.weight());
+                self.fair_count += 1;
+            }
+            key(&data)
         };
         if self
             .first
@@ -82,7 +102,10 @@ impl ReadyQueue {
         self.first = self.root.clone().map(minimum);
         self.count -= 1;
         let mut data = thread.0.data.lock();
-        self.weight -= u64::from(data.fair.weight());
+        if data.scheduling.priority == 0 {
+            self.weight -= u64::from(data.fair.weight());
+            self.fair_count -= 1;
+        }
         data.ready.children = [None, None];
         data.ready.queued = false;
         data.ready.red = false;
@@ -95,9 +118,23 @@ impl ReadyQueue {
     }
 }
 
-fn node_key(thread: &Thread) -> (i128, u64) {
-    let data = thread.0.data.lock();
-    (data.fair.vruntime, data.ready.sequence)
+pub(super) fn precedes(left: &Thread, right: &Thread) -> bool {
+    let left = node_key(left);
+    let right = node_key(right);
+    left.0 < right.0 || left.0 == 255 && right.0 == 255 && left.1 <= right.1
+}
+
+fn key(data: &super::ThreadData) -> (u8, i128, u64) {
+    let priority = data.scheduling.priority;
+    (
+        255 - priority,
+        if priority == 0 { data.fair.vruntime } else { 0 },
+        data.ready.sequence,
+    )
+}
+
+fn node_key(thread: &Thread) -> (u8, i128, u64) {
+    key(&thread.0.data.lock())
 }
 
 fn child(thread: &Thread, direction: usize) -> Option<Thread> {
@@ -166,7 +203,7 @@ fn balance(mut root: Thread) -> Thread {
     root
 }
 
-fn insert(root: Option<Thread>, thread: Thread, key: (i128, u64)) -> Thread {
+fn insert(root: Option<Thread>, thread: Thread, key: (u8, i128, u64)) -> Thread {
     let Some(root) = root else { return thread };
     let direction = usize::from(key >= node_key(&root));
     let subtree = insert(take_child(&root, direction), thread, key);
@@ -206,7 +243,7 @@ fn take_minimum(mut root: Thread) -> (Thread, Option<Thread>) {
     (first, Some(balance(root)))
 }
 
-fn remove(mut root: Thread, key: (i128, u64)) -> Option<Thread> {
+fn remove(mut root: Thread, key: (u8, i128, u64)) -> Option<Thread> {
     if key < node_key(&root) {
         let left = child(&root, 0).expect("missing ready thread");
         if !is_red(&Some(left.clone())) && !is_red(&child(&left, 0)) {

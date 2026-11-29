@@ -122,7 +122,7 @@ Each entry enforces the same handle, allocation, range, permission, and leaf-lev
 The Linux runtime uses mapping batches for fork and vfork and protection batches for CoW preparation and mprotect.
 It restores committed protection changes on failure before updating its mapping records.
 
-`abi::thread::SpawnThread` is 64 bytes: a 32-byte `UserEntry`, followed by four little-endian u64 words containing the returned handle's rights, scheduling weight, register-group records address, and register-group count.
+`abi::thread::SpawnThread` is 64 bytes: a 32-byte `UserEntry`, followed by four little-endian u64 words containing the returned handle's rights, encoded scheduling parameters, register-group records address, and register-group count.
 Weight must be in `1..=u32::MAX`.
 Register groups use the same `abi::register::WriteRequest` encoding and validation as `SET_REGISTERS`; zero groups require a zero address.
 The kernel validates the entry, initializes the registers and weight, and starts the thread before returning its handle and identity.
@@ -144,3 +144,9 @@ Private ordinary anonymous mappings carrying this flag retain only their virtual
 Fault handling supplies zero-filled pages, and fork retains CoW isolation.
 Address-space limits and fixed-address checks still apply.
 Shared and huge mappings retain their existing allocation policy; file mappings accept the flag without changing their backing storage policy.
+
+Thread scheduling parameters combine the fair CPU weight, scheduling policy, and static priority.
+Fair threads use priority zero. FIFO and round-robin threads use priorities 1 through 255 and precede fair threads.
+Higher static priorities preempt lower priorities at user return boundaries. FIFO retains its turn until blocking or yielding; round-robin rotates equal priorities after 10 ms of CPU time.
+`SET_POLICY` changes the complete parameters atomically; `SET_SCHEDULING` changes only the weight.
+The spawn request carries the parameters before the thread starts. The Linux service maps real-time priorities 1 through 99 onto this interface.

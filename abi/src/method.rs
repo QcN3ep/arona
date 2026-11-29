@@ -145,6 +145,8 @@ methods!(thread {
     /// Sets the relative CPU weight, accepting 1..=u32::MAX.
     /// The default weight is 1024. Failure preserves the previous weight.
     SET_SCHEDULING = 32 => SET_STATE (weight);
+    /// Applies one encoded thread::Scheduling value atomically.
+    SET_POLICY = 33 => SET_STATE (scheduling);
 });
 
 methods!(trap_port {

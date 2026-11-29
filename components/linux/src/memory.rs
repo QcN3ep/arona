@@ -680,13 +680,13 @@ impl AddressSpace {
         &self,
         entry: UserEntry,
         state: &runtime::trap::UserState,
-        weight: u32,
+        scheduling: runtime::thread::Scheduling,
         rights: Rights,
         words: &[runtime::thread::SpawnWord],
     ) -> Result<(Handle<runtime::Thread>, u64), runtime::Error> {
         self.prepare_entry(entry)?;
         self.native
-            .spawn_thread_initialized(entry, state, weight, rights, words)
+            .spawn_thread_scheduled(entry, state, scheduling, rights, words)
     }
 
     pub fn spawn_word(

@@ -4,7 +4,9 @@
 
 use crate::{BorrowedHandle, Error, Handle, HandleInfo, Rights, Task, Thread};
 use abi::method::{task, thread};
-pub use abi::thread::{Lifecycle, Snapshot, SpawnWord, UserEntry};
+pub use abi::thread::{
+    Lifecycle, ROUND_ROBIN_QUANTUM_NS, Scheduling, SchedulingPolicy, Snapshot, SpawnWord, UserEntry,
+};
 use core::marker::PhantomData;
 
 #[cfg(all(feature = "program", target_os = "none"))]
@@ -41,6 +43,12 @@ impl CurrentThread {
 
     pub fn set_weight(&self, weight: u32) -> Result<(), Error> {
         self.handle().set_weight(weight)
+    }
+    pub fn scheduling(&self) -> Result<Scheduling, Error> {
+        self.handle().scheduling()
+    }
+    pub fn set_scheduling(&self, value: Scheduling) -> Result<(), Error> {
+        self.handle().set_scheduling(value)
     }
 
     pub fn state(&self) -> Result<(Lifecycle, usize), Error> {
@@ -152,6 +160,26 @@ impl Handle<Task> {
         rights: Rights,
         words: &[SpawnWord],
     ) -> Result<(Handle<Thread>, u64), Error> {
+        // SAFETY: The caller retains the entry, register, and initialization storage.
+        unsafe {
+            self.spawn_thread_scheduled(entry, state, Scheduling::fair(weight), rights, words)
+        }
+    }
+
+    /// Creates and starts a thread with its initial scheduling class.
+    ///
+    /// # Safety
+    ///
+    /// The entry, registers, and initialization stores must satisfy
+    /// [`Self::spawn_thread_initialized`].
+    pub unsafe fn spawn_thread_scheduled(
+        &self,
+        entry: UserEntry,
+        state: &crate::register::UserState,
+        scheduling: Scheduling,
+        rights: Rights,
+        words: &[SpawnWord],
+    ) -> Result<(Handle<Thread>, u64), Error> {
         if words.len() > abi::thread::MAX_SPAWN_WORDS {
             return Err(Error::Kernel(abi::Error::InvalidArgument));
         }
@@ -163,7 +191,7 @@ impl Handle<Task> {
             let bytes = abi::thread::SpawnThread {
                 entry,
                 rights,
-                weight,
+                scheduling,
                 groups_address: if records.is_empty() {
                     0
                 } else {
@@ -237,6 +265,12 @@ impl Handle<Thread> {
     pub fn set_weight(&self, weight: u32) -> Result<(), Error> {
         self.borrow().set_weight(weight)
     }
+    pub fn scheduling(&self) -> Result<Scheduling, Error> {
+        self.borrow().scheduling()
+    }
+    pub fn set_scheduling(&self, value: Scheduling) -> Result<(), Error> {
+        self.borrow().set_scheduling(value)
+    }
 
     pub fn start(&self) -> Result<(), Error> {
         // SAFETY: START takes only handles and scalar values, with no local buffers.
@@ -308,6 +342,14 @@ impl BorrowedHandle<'_, Thread> {
     pub fn set_weight(&self, weight: u32) -> Result<(), Error> {
         // SAFETY: SET_SCHEDULING takes only handles and scalar values, with no local buffers.
         unsafe { self.invoke(thread::SET_SCHEDULING, [u64::from(weight), 0, 0, 0, 0]) }.map(|_| ())
+    }
+    pub fn scheduling(&self) -> Result<Scheduling, Error> {
+        let [weight, policy] = self.query(abi::info::thread::SCHEDULING)?;
+        Scheduling::decode(weight | (policy << 32)).map_err(|_| Error::Protocol)
+    }
+    pub fn set_scheduling(&self, value: Scheduling) -> Result<(), Error> {
+        // SAFETY: SET_POLICY uses scalar arguments and retains no local storage.
+        unsafe { self.invoke(thread::SET_POLICY, [value.encode(), 0, 0, 0, 0]) }.map(|_| ())
     }
     pub fn state(&self) -> Result<(Lifecycle, usize), Error> {
         let snapshot = self.snapshot()?;

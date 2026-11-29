@@ -99,7 +99,11 @@ fn publish<'a>(
     (native, native_id): (runtime::Handle<runtime::Thread>, u64),
     [pid, group, session, flags, child_tid]: [usize; 5],
 ) -> (usize, Option<Rc<Vfork>>) {
-    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+    let (policy, nice, priority) = (
+        process.threads[index].policy,
+        process.threads[index].nice,
+        process.threads[index].priority,
+    );
     let vfork = flags & VFORK != 0;
     let native = Rc::new(native);
     let signals = Rc::new(core::cell::RefCell::new(process.signals.borrow().fork()));
@@ -139,6 +143,7 @@ fn publish<'a>(
             tid: pid,
             policy,
             nice,
+            priority,
             clear_tid: if flags & CHILD_CLEARTID != 0 {
                 child_tid
             } else {
@@ -284,7 +289,7 @@ fn start(
         .spawn_thread(
             entry(process.machine, state),
             state,
-            process.threads[index].scheduling_weight(),
+            process.threads[index].scheduling(),
             Rights::READ_WAIT | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
             &words,
         )

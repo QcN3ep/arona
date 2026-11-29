@@ -227,6 +227,7 @@ pub(super) fn build_guest(
         ("syscall/system/timer.c", "system-timer"),
         ("syscall/file/proc.c", "syscall-file-proc"),
         ("memory/vma.c", "memory-vma"),
+        ("syscall/process/scheduler/realtime.c", "scheduler-realtime"),
     ] {
         let object = directory.join(format!("{name}.o"));
         let mut compile = Command::new("clang");

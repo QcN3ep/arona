@@ -137,6 +137,20 @@ impl SupervisedTask {
                 .spawn_thread_initialized(entry, state, weight, rights, words)
         }
     }
+    pub fn spawn_thread_scheduled(
+        &self,
+        entry: UserEntry,
+        state: &crate::register::UserState,
+        scheduling: crate::thread::Scheduling,
+        rights: Rights,
+        words: &[crate::thread::SpawnWord],
+    ) -> Result<(Handle<crate::Thread>, u64), Error> {
+        // SAFETY: The supervised Task owns code, stack, and initialization storage isolated from the caller.
+        unsafe {
+            self.task
+                .spawn_thread_scheduled(entry, state, scheduling, rights, words)
+        }
+    }
 }
 
 impl Drop for SupervisedTask {

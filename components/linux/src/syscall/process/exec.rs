@@ -280,7 +280,11 @@ fn replace(
     )
     .map_err(error)?;
     // execve keeps the scheduling policy and nice value of the replaced thread.
-    let (policy, nice) = (process.threads[index].policy, process.threads[index].nice);
+    let (policy, nice, priority) = (
+        process.threads[index].policy,
+        process.threads[index].nice,
+        process.threads[index].priority,
+    );
     let (native, native_id) = space
         .spawn_thread(
             UserEntry {
@@ -290,7 +294,7 @@ fn replace(
                 argument: 0,
             },
             &process.machine.initial(entry, stack),
-            process.threads[index].scheduling_weight(),
+            process.threads[index].scheduling(),
             Rights::WAIT | Rights::SET_STATE | Rights::READ | Rights::TERMINATE | Rights::INTERRUPT,
             &[],
         )
@@ -352,6 +356,7 @@ fn replace(
         tid: process.pid,
         policy,
         nice,
+        priority,
         clear_tid: 0,
         robust_list: 0,
         pending: None,

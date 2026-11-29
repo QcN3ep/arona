@@ -123,13 +123,66 @@ impl Snapshot {
     }
 }
 
+/// Native scheduling classes; real-time priorities precede fair threads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SchedulingPolicy {
+    Fair = 0,
+    Fifo = 1,
+    RoundRobin = 2,
+}
+
+/// A fair CPU weight or a static real-time priority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Scheduling {
+    pub policy: SchedulingPolicy,
+    pub priority: u8,
+    pub weight: u32,
+}
+
+/// CPU time granted to one round-robin turn.
+pub const ROUND_ROBIN_QUANTUM_NS: u64 = 10_000_000;
+
+impl Scheduling {
+    pub const fn fair(weight: u32) -> Self {
+        Self {
+            policy: SchedulingPolicy::Fair,
+            priority: 0,
+            weight,
+        }
+    }
+
+    pub fn encode(self) -> u64 {
+        u64::from(self.weight) | (u64::from(self.priority) << 32) | ((self.policy as u64) << 40)
+    }
+
+    pub fn decode(word: u64) -> Result<Self, crate::Error> {
+        let policy = match word >> 40 {
+            0 => SchedulingPolicy::Fair,
+            1 => SchedulingPolicy::Fifo,
+            2 => SchedulingPolicy::RoundRobin,
+            _ => return Err(crate::Error::InvalidArgument),
+        };
+        let priority = (word >> 32) as u8;
+        let weight = word as u32;
+        if weight == 0 || (priority == 0) != (policy == SchedulingPolicy::Fair) {
+            return Err(crate::Error::InvalidArgument);
+        }
+        Ok(Self {
+            policy,
+            priority,
+            weight,
+        })
+    }
+}
+
 /// Combined creation and start request. Register groups use register::WriteRequest.
 /// Weight must fit in a nonzero u32; handle rights must be supported by Thread.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpawnThread {
     pub entry: UserEntry,
     pub rights: crate::Rights,
-    pub weight: u32,
+    pub scheduling: Scheduling,
     pub groups_address: u64,
     pub groups_count: u64,
 }
@@ -146,7 +199,7 @@ impl SpawnThread {
             .iter_mut()
             .zip([
                 self.rights.bits(),
-                u64::from(self.weight),
+                self.scheduling.encode(),
                 self.groups_address,
                 self.groups_count,
             ])
@@ -167,14 +220,11 @@ impl SpawnThread {
                     .contains(*rights)
             })
             .ok_or(crate::Error::InvalidArgument)?;
-        let weight = u32::try_from(words[1])
-            .ok()
-            .filter(|weight| *weight != 0)
-            .ok_or(crate::Error::InvalidArgument)?;
+        let scheduling = Scheduling::decode(words[1])?;
         Ok(Self {
             entry: UserEntry::decode(bytes[..UserEntry::SIZE].try_into().unwrap()),
             rights,
-            weight,
+            scheduling,
             groups_address: words[2],
             groups_count: words[3],
         })

@@ -102,6 +102,8 @@ struct ThreadData {
     resources: Option<ThreadResources>,
     ready: ready::Links,
     fair: scheduler::Entity,
+    scheduling: abi::thread::Scheduling,
+    rr_remaining: u64,
     live_next: Option<Thread>,
     task_next: Option<Thread>,
     reap_next: Option<Thread>,
@@ -215,6 +217,8 @@ impl Thread {
                 }),
                 ready: ready::Links::default(),
                 fair: scheduler::Entity::new(),
+                scheduling: abi::thread::Scheduling::fair(1024),
+                rr_remaining: abi::thread::ROUND_ROBIN_QUANTUM_NS,
                 live_next: None,
                 task_next: None,
                 reap_next: None,
@@ -243,6 +247,15 @@ impl Thread {
     pub fn weight(&self) -> u32 {
         let _interrupts = InterruptGuard::new();
         self.0.data.lock().fair.weight()
+    }
+
+    pub fn scheduling(&self) -> abi::thread::Scheduling {
+        let _interrupts = InterruptGuard::new();
+        self.0.data.lock().scheduling
+    }
+
+    pub fn set_scheduling(&self, scheduling: abi::thread::Scheduling) -> Result<(), ThreadError> {
+        scheduler::set_scheduling(self, scheduling)
     }
 
     pub fn set_weight(&self, weight: u32) -> Result<(), ThreadError> {

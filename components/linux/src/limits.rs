@@ -6,13 +6,14 @@
 pub(crate) const INFINITY: u64 = u64::MAX;
 
 /// The number of resources addressed by `prlimit64`.
-pub(crate) const COUNT: usize = 10;
+pub(crate) const COUNT: usize = 16;
 
 pub(crate) const CPU: usize = 0;
 pub(crate) const FSIZE: usize = 1;
 pub(crate) const STACK: usize = 3;
 pub(crate) const NOFILE: usize = 7;
 pub(crate) const AS: usize = 9;
+pub(crate) const RTPRIO: usize = 14;
 
 /// The current and maximum value of one resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,12 +49,19 @@ impl Default for Limits {
             current: 1024,
             maximum: 4096,
         };
+        values[RTPRIO] = Rlimit {
+            current: 0,
+            maximum: 0,
+        };
         Self { values }
     }
 }
 
 impl Limits {
     pub fn get(&self, resource: usize) -> Option<Rlimit> {
+        if resource >= 10 && resource != RTPRIO {
+            return None;
+        }
         self.values.get(resource).copied()
     }
 

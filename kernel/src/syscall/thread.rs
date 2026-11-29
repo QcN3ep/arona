@@ -56,6 +56,13 @@ pub(super) fn invoke(
             }
             Ok([0; 2])
         }
+        thread::SET_POLICY => {
+            if args[1..] != [0; 4] {
+                return Err(Error::InvalidArgument.into());
+            }
+            target.set_scheduling(abi::thread::Scheduling::decode(args[0])?)?;
+            Ok([0; 2])
+        }
         thread::SET_SCHEDULING => {
             let weight = u32::try_from(args[0]).map_err(|_| Error::InvalidArgument)?;
             if args[1..] != [0; 4] {

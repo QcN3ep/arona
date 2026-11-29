@@ -144,26 +144,53 @@ pub(super) fn set_weight(thread: &Thread, weight: u32) -> Result<(), ThreadError
     if weight == 0 {
         return Err(ThreadError::InvalidArgument);
     }
-    change_fair(thread, |entity| entity.set_weight(weight))
+    change_scheduling(thread, |data| {
+        data.scheduling.weight = weight;
+        data.fair.set_weight(weight);
+    })
 }
 
-fn change_fair(thread: &Thread, change: impl FnOnce(&mut Entity)) -> Result<(), ThreadError> {
+pub(super) fn set_scheduling(
+    thread: &Thread,
+    value: abi::thread::Scheduling,
+) -> Result<(), ThreadError> {
+    if abi::thread::Scheduling::decode(value.encode()).ok() != Some(value) {
+        return Err(ThreadError::InvalidArgument);
+    }
+    change_scheduling(thread, |data| {
+        if data.scheduling.policy != value.policy || data.scheduling.priority != value.priority {
+            data.rr_remaining = abi::thread::ROUND_ROBIN_QUANTUM_NS;
+        }
+        data.scheduling = value;
+        data.fair.set_weight(value.weight);
+    })
+}
+
+fn change_scheduling(
+    thread: &Thread,
+    change: impl FnOnce(&mut super::ThreadData),
+) -> Result<(), ThreadError> {
     with_scheduler(|scheduler| {
-        let mut data = thread.0.data.lock();
+        let data = thread.0.data.lock();
         if matches!(data.state, ThreadState::Dying(_) | ThreadState::Dead(_)) {
             return Err(ThreadError::InvalidState);
         }
         let queued = data.state == ThreadState::Ready;
+        let was_realtime = data.scheduling.priority != 0;
         drop(data);
         if queued {
             scheduler.ready.remove(thread);
         }
-        data = thread.0.data.lock();
-        change(&mut data.fair);
+        let mut data = thread.0.data.lock();
+        change(&mut data);
+        if was_realtime && data.scheduling.priority == 0 {
+            data.fair.vruntime = scheduler.min_vruntime;
+        }
         drop(data);
         if queued {
             scheduler.ready.restore(thread.clone());
         }
+        scheduler.preemption_requested = true;
         Ok(())
     })
 }
@@ -659,9 +686,7 @@ impl Scheduler {
         });
         let next = if let Some(preferred) = preferred {
             let first = self.ready.first();
-            if first.is_none_or(|first| {
-                preferred.0.data.lock().fair.vruntime <= first.0.data.lock().fair.vruntime
-            }) {
+            if first.is_none_or(|first| super::ready::precedes(&preferred, first)) {
                 Some(preferred)
             } else {
                 self.ready.push(preferred);
@@ -748,15 +773,26 @@ impl Scheduler {
         } else {
             ThreadState::Blocked
         };
+        let realtime = data.scheduling.priority != 0;
+        let rotate = realtime
+            && (matches!(reason, SuspendReason::Yield | SuspendReason::Block)
+                || data.rr_remaining == 0);
         drop(data);
         if !ready && was_runnable {
             self.change_runnable(false);
         }
         if ready {
-            if matches!(reason, SuspendReason::Yield) {
+            if !realtime && matches!(reason, SuspendReason::Yield) {
                 self.yielded = Some(thread.id());
             }
-            self.enqueue(thread, Placement::Requeue);
+            self.enqueue(
+                thread,
+                if rotate {
+                    Placement::Wake
+                } else {
+                    Placement::Requeue
+                },
+            );
         }
         self.update_min_vruntime();
         Some((ready, was_runnable))
