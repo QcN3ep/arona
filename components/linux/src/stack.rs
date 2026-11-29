@@ -12,11 +12,8 @@ use crate::{
     protocol::Arguments,
 };
 
-/// Maximum stack allowance for one Linux image.
-///
-/// `Limits::stack` caps this allowance at the process limit. Arguments and
-/// auxiliary data occupy additional space above the initial stack pointer.
-pub(crate) const STACK_SIZE: usize = 1024 * 1024;
+/// Initial virtual reservation; demand faults extend it up to the process limit.
+pub(crate) const INITIAL_ALLOWANCE: usize = 8 * 1024 * 1024;
 const INITIAL_WARM_PAGES: usize = 4;
 
 // REFERENCE: https://refspecs.linuxfoundation.org/elf/gabi4+/ch5.pheader.html
@@ -45,7 +42,9 @@ pub(crate) fn build(
         .checked_add(words)
         .and_then(|size| size.checked_add(31))
         .ok_or(Error::InvalidRequest)?;
+    space.set_stack_limit(stack);
     let length = stack
+        .min(INITIAL_ALLOWANCE)
         .checked_add(payload)
         .and_then(|size| size.checked_next_multiple_of(PAGE_SIZE))
         .ok_or(Error::InvalidRequest)?;
@@ -79,6 +78,7 @@ pub(crate) fn build(
     let mut frames = space.allocate(count, Rights::READ_WRITE | Rights::MAP | Rights::EXECUTE)?;
     frames.write(sp_rel - init_offset, &bytes[sp_rel - init_offset..])?;
     space.map_stack(base..top, base + init_offset, frames)?;
+    space.set_stack_top(top, payload);
     Ok(base + sp_rel)
 }
 

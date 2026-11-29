@@ -60,6 +60,9 @@ impl AddressSpace {
             return Ok(false);
         }
         let page = address & !(PAGE_SIZE - 1);
+        if !self.contains(address) {
+            self.grow_stack(page);
+        }
         let Some(plan) = self.plan_fault(address, page, access) else {
             return Ok(false);
         };
@@ -110,6 +113,18 @@ impl AddressSpace {
         let state = self.state.borrow();
         let vma = state.find_vma(address)?;
         if vma.kind == VmaKind::BeyondEof || (vma.permissions as u64 & (1 << access)) == 0 {
+            return None;
+        }
+        if vma
+            .origin
+            .as_ref()
+            .is_some_and(|origin| alloc::rc::Rc::ptr_eq(origin, &self.stack_origin))
+            && state.find_span(page).is_none()
+            && page
+                < state
+                    .stack_top
+                    .saturating_sub(state.stack_limit.saturating_add(state.stack_payload))
+        {
             return None;
         }
         let vma_range = vma.start..vma.end;

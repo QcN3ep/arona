@@ -99,9 +99,7 @@ impl Limits {
 
     /// The initial stack allowance of a newly executed image.
     pub fn stack(&self) -> usize {
-        self.bytes(STACK)
-            .unwrap_or(crate::stack::STACK_SIZE)
-            .min(crate::stack::STACK_SIZE)
+        self.bytes(STACK).unwrap_or(usize::MAX)
     }
 
     pub fn cpu(&self) -> Rlimit {

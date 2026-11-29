@@ -810,6 +810,10 @@ impl AddressSpace {
             let mut dst = child_state.borrow_mut();
             dst.guards = parent_state.guards.clone();
             dst.heap = parent_state.heap.clone();
+            dst.stack_limit = parent_state.stack_limit;
+            dst.address_space_limit = parent_state.address_space_limit;
+            dst.stack_top = parent_state.stack_top;
+            dst.stack_payload = parent_state.stack_payload;
             dst.free_cursor.set(parent_state.free_cursor.get());
             dst.mapped_bytes = parent_state.mapped_bytes;
             dst.resident_bytes = parent_state.resident_bytes;

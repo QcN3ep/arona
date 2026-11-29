@@ -375,10 +375,16 @@ impl AddressSpace {
         let segments = collect_segments(images, arguments, ctx.keys)?;
         let native = Rc::new(SupervisedTask::new(parent, port)?);
         let bounds = native.task().address_range()?;
-        let heap_start = validate_segments(&segments, &bounds, ctx.stack, ctx.address_space_limit)?;
+        let heap_start = validate_segments(
+            &segments,
+            &bounds,
+            ctx.stack.min(crate::stack::INITIAL_ALLOWANCE),
+            ctx.address_space_limit,
+        )?;
         let tasks = SharedTasks::new(&native);
         let state = Rc::new(RefCell::new(SpaceState {
             heap: heap_start..heap_start,
+            address_space_limit: ctx.address_space_limit,
             ..SpaceState::default()
         }));
         ctx.registry.register(&tasks, &state);
@@ -630,6 +636,71 @@ impl AddressSpace {
             .guards
             .insert(range.start, range.end);
         Ok(())
+    }
+
+    pub(crate) fn set_stack_limit(&self, limit: usize) {
+        self.state.borrow_mut().stack_limit = limit;
+    }
+
+    pub(crate) fn set_address_space_limit(&self, limit: Option<usize>) {
+        self.state.borrow_mut().address_space_limit = limit;
+    }
+
+    pub(crate) fn set_stack_top(&self, top: usize, payload: usize) {
+        let mut state = self.state.borrow_mut();
+        state.stack_top = top;
+        state.stack_payload = payload;
+    }
+
+    pub(super) fn grow_stack(&self, page: usize) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some((&start, vma)) = state.vmas.range(page..).next() else {
+            return false;
+        };
+        if start <= page
+            || !vma
+                .origin
+                .as_ref()
+                .is_some_and(|origin| Rc::ptr_eq(origin, &self.stack_origin))
+        {
+            return false;
+        }
+        if state.vmas.range(..start).any(|(_, vma)| {
+            vma.origin
+                .as_ref()
+                .is_some_and(|origin| Rc::ptr_eq(origin, &self.stack_origin))
+        }) {
+            return false;
+        }
+        let minimum = state
+            .stack_top
+            .saturating_sub(state.stack_limit.saturating_add(state.stack_payload));
+        if page < minimum || page < self.bounds.start + PAGE_SIZE {
+            return false;
+        }
+        if state
+            .address_space_limit
+            .is_some_and(|limit| state.mapped_bytes.saturating_add(start - page) > limit)
+        {
+            return false;
+        }
+        let guard = page - PAGE_SIZE;
+        // Replace only the guard immediately below this stack; other mappings keep their gaps.
+        let old_guard = start - PAGE_SIZE;
+        let removed = state.guards.remove(&old_guard);
+        if state.overlaps_any(&(guard..start)) {
+            if let Some(end) = removed {
+                state.guards.insert(old_guard, end);
+            }
+            return false;
+        }
+        let mut vma = state.vmas.remove(&start).unwrap();
+        state.mapped_bytes += start - page;
+        vma.start = page;
+        state.vmas.insert(page, vma);
+        state.guards.insert(guard, page);
+        state.free_cursor.set(None);
+        true
     }
 
     pub(crate) fn map_stack(

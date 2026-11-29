@@ -54,6 +54,16 @@ fn change(process: &mut Process<'_>, arguments: [usize; 6]) -> SyscallResult {
     if let Some(value) = requested {
         process.limits.set(resource, value);
         process.waits_dirty = true;
+        if resource == limits::STACK {
+            process
+                .address_space
+                .set_stack_limit(process.limits.stack());
+        }
+        if resource == limits::AS {
+            process
+                .address_space
+                .set_address_space_limit(process.limits.address_space());
+        }
         if resource == limits::NOFILE {
             process.files.set_maximum(process.limits.file_descriptors());
         }

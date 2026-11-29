@@ -139,9 +139,6 @@ static unsigned long hex_number(const unsigned char *text, long *cursor) {
     return value;
 }
 
-// The loader caps the initial stack allowance at 1 MiB although RLIMIT_STACK
-// defaults to 8 MiB, so the mapping must stay far below the limit while still
-// covering frames larger than 96 KiB.
 static void stack_mapping(void) {
     static unsigned char maps[16384];
     long fd = misc_open("/proc/self/maps", O_RDONLY, 0);
@@ -169,7 +166,15 @@ static void stack_mapping(void) {
     CHECK(end > base);
     unsigned long size = end - base;
     CHECK(size >= 96 * 1024);
-    CHECK(size <= 2 * 1024 * 1024);
+    CHECK(size >= 8 * 1024 * 1024 && size < 9 * 1024 * 1024);
+}
+
+__attribute__((noinline)) static unsigned stack_pages(unsigned depth) {
+    volatile unsigned char bytes[65536];
+    __asm__ volatile("" : : "r"(bytes) : "memory");
+    for (unsigned offset = 0; offset < sizeof(bytes); offset += 4096) bytes[offset] = (unsigned char)depth;
+    unsigned total = depth == 0 ? 0 : stack_pages(depth - 1);
+    return total + bytes[0];
 }
 
 static void stack_and_cpu(void) {
@@ -177,6 +182,21 @@ static void stack_and_cpu(void) {
     stack_mapping();
     CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_STACK, 0, P(&limit)) == 0);
     CHECK(limit.current == 8 * 1024 * 1024 && limit.maximum == INFINITY_);
+    CHECK(stack_pages(32) == 32 * 33 / 2);
+    struct rlimit expanded = {24 * 1024 * 1024, INFINITY_};
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_STACK, P(&expanded), 0) == 0);
+    long child = SC(SYS_CLONE, 17, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct rlimit space = {8 * 1024 * 1024, INFINITY_};
+        CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_AS, P(&space), 0) == 0);
+        (void)stack_pages(140);
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    int status = 0;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && (status & 127) == 11);
+    CHECK(stack_pages(180) == 180 * 181 / 2);
     struct rlimit stack = {1024 * 1024, INFINITY_};
     CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_STACK, P(&stack), 0) == 0);
     CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_STACK, 0, P(&limit)) == 0);
