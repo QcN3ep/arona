@@ -40,7 +40,7 @@ It checks the machine type, loadable segments, page-aligned ranges, and entry, a
 Segment contents are written into newly allocated page frames, zero-initialized parts within a segment remain zero, and the segments are then mapped according to permissions.
 
 The loader uses a ChildTask to establish a user stack with a guard page and a ProcessStart.
-Services use a 64 KiB initial user stack.
+Services use the runtime default native stack allocation.
 init selects the permissions on each service's handle to its own Task according to that service's responsibilities and delivers the remaining objects through bootstrap messages.
 
 `Service` holds the returned Task handle.

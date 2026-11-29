@@ -12,7 +12,6 @@ use fs::{FileSystem, ReadAt, archive::Archive};
 use crate::{InitError, config::PowerAction, program::Loader};
 
 const START_TIMEOUT_NS: u64 = 10_000_000_000;
-const STACK_SIZE: usize = 64 * 1024;
 
 pub struct Service {
     task: Handle<Task>,
@@ -243,7 +242,7 @@ fn launch(
     let service = Service {
         task: child.start(
             entry,
-            STACK_SIZE,
+            thread::DEFAULT_STACK_SIZE,
             Some((receiver, control_rights)),
             process::clock()
                 .map(|clock| clock.try_clone(runtime::ObjectType::Clock.supported_rights()))

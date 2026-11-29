@@ -534,7 +534,6 @@ fn start_filesystem(devices: &Handle<DeviceSet>) -> TestFilesystem {
         .channel(CHANNEL_RIGHTS, CHANNEL_RIGHTS)
         .unwrap();
     let fs_worker = thread::Builder::new()
-        .stack_size(64 * 1024)
         .spawn(move || fs::service::run(process::task(), fs_server))
         .unwrap();
     let archive = archive();

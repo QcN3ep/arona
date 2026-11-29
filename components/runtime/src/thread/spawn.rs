@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use super::{Lifecycle, UserEntry, reaper};
+use super::{DEFAULT_STACK_SIZE, Lifecycle, UserEntry, reaper};
 use crate::{
     Error, Handle, Rights, Thread,
     memory::{Mapping, Permissions, Reservation},
@@ -16,7 +16,6 @@ use core::{
 };
 
 const PAGE_SIZE: usize = 4096;
-const DEFAULT_STACK_SIZE: usize = 2 * 1024 * 1024;
 
 pub struct Builder {
     stack_size: usize,

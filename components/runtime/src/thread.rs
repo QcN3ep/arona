@@ -16,6 +16,9 @@ mod spawn;
 #[cfg(all(feature = "program", target_os = "none"))]
 pub use spawn::{Builder, JoinError, JoinHandle, spawn};
 
+/// Default stack allocation for native threads and service entry points.
+pub const DEFAULT_STACK_SIZE: usize = 2 * 1024 * 1024;
+
 /// Access to the calling thread that cannot move or be shared across threads.
 /// Duplicate it to obtain an owned handle with a fixed target.
 pub struct CurrentThread {

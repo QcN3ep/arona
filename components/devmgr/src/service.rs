@@ -200,28 +200,26 @@ impl DeviceManager {
         let wake = Arc::clone(&self.wake);
         let worker_grant = Arc::clone(&grant);
         let id = instance.id;
-        let thread = thread::Builder::new()
-            .stack_size(64 * 1024)
-            .spawn(move || {
-                let result = serve(
-                    id,
-                    configuration,
-                    &worker_grant,
-                    &event,
-                    &server,
-                    &worker_ready,
-                    &wake,
-                );
-                worker_ready.store(false, Ordering::Release);
-                if let Err(error) = result {
-                    while let Ok(message) = server.receive(WaitMode::Poll) {
-                        if let Ok(Some(request)) = OpenRequest::decode(message) {
-                            let _ = request.reject(error);
-                        }
+        let thread = thread::Builder::new().spawn(move || {
+            let result = serve(
+                id,
+                configuration,
+                &worker_grant,
+                &event,
+                &server,
+                &worker_ready,
+                &wake,
+            );
+            worker_ready.store(false, Ordering::Release);
+            if let Err(error) = result {
+                while let Ok(message) = server.receive(WaitMode::Poll) {
+                    if let Ok(Some(request)) = OpenRequest::decode(message) {
+                        let _ = request.reject(error);
                     }
                 }
-                result
-            })?;
+            }
+            result
+        })?;
         Ok(Worker {
             control: Some(control),
             thread,

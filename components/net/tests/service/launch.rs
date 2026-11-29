@@ -52,7 +52,7 @@ pub fn launch(bytes: &[u8], machine: Machine, rights: Rights) -> (Service, Handl
     let task = child
         .start(
             image.entry,
-            64 * 1024,
+            runtime::thread::DEFAULT_STACK_SIZE,
             Some((receiver, Rights::READ | Rights::WAIT)),
             process::clock().map(|clock| {
                 clock

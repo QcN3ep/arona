@@ -448,7 +448,6 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
         )
         .unwrap();
     let worker = thread::Builder::new()
-        .stack_size(64 * 1024)
         .spawn(move || fs::service::run(process::task(), server).unwrap())
         .unwrap();
     let mut archive = [b'0'; 124];

@@ -21,7 +21,7 @@ The device manager stores the device instance identity, resource group, driver c
 
 The manager returns ready instances by device type and cursor.
 Devices in the same group share the resource authorization holder, and each instance has its own control channel, event, and worker thread.
-The worker thread user stack is 64 KiB.
+Worker threads use the runtime default native stack allocation.
 
 ## Opening Sessions
 

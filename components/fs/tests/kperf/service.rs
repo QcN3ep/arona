@@ -27,7 +27,6 @@ impl Fixture {
             )
             .unwrap();
         let worker = thread::Builder::new()
-            .stack_size(64 * 1024)
             .spawn(move || fs::service::run(process::task(), server).unwrap())
             .unwrap();
         let mut archive = [b'0'; 124];
