@@ -12,8 +12,6 @@ use core::cell::{Cell, RefCell};
 pub(crate) const NAME_MAX: usize = 255;
 pub(crate) const DEFAULT_MAXMSG: usize = 10;
 pub(crate) const DEFAULT_MSGSIZE: usize = 8192;
-pub(crate) const MAXMSG_LIMIT: usize = 1024;
-pub(crate) const MSGSIZE_LIMIT: usize = 65536;
 pub(crate) const PRIORITY_MAX: u32 = 32768;
 pub(crate) const DIRECTORY_INODE: u64 = 0x6d71_0001;
 

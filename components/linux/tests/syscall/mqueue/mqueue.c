@@ -184,6 +184,19 @@ static long fork_child(void) {
     return child;
 }
 
+static void large_queue(void) {
+    static char message[131072], received[131072];
+    struct mq_attr attr = attributes(2048, sizeof(message));
+    long fd = open_queue("mq-large", O_CREAT | O_RDWR | O_NONBLOCK, 0600, &attr);
+    CHECK(fd >= 0);
+    for (unsigned index = 0; index < sizeof(message); ++index) message[index] = (char)(index * 13);
+    CHECK(SC(MQ_TIMEDSEND, fd, P(message), sizeof(message), 0, 0) == 0);
+    CHECK(SC(MQ_TIMEDRECEIVE, fd, P(received), sizeof(received), 0, 0) == sizeof(received));
+    for (unsigned index = 0; index < sizeof(message); ++index) CHECK(message[index] == received[index]);
+    CHECK(SC(57, fd) == 0);
+    CHECK(SC(MQ_UNLINK, P("mq-large")) == 0);
+}
+
 static void basic(void) {
     struct mq_attr attr = attributes(4, 128);
     long fd = open_queue("mq-basic", O_CREAT | O_RDONLY, 0600, &attr);
@@ -554,7 +567,7 @@ static void permission(void) {
 }
 
 int mqueue_main(const char *mode) {
-    if (mode[0] == 'b' && mode[1] == 'a') basic();
+    if (mode[0] == 'b' && mode[1] == 'a') { large_queue(); basic(); }
     else if (mode[0] == 'p' && mode[1] == 'r') priority();
     else if (mode[0] == 'b' && mode[1] == 'l') block();
     else if (mode[0] == 'n') notify();

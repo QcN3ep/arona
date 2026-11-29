@@ -19,8 +19,7 @@ use crate::{
     process::{
         Process,
         mqueue::{
-            DEFAULT_MAXMSG, DEFAULT_MSGSIZE, DIRECTORY_INODE, MAXMSG_LIMIT, MSGSIZE_LIMIT,
-            NAME_MAX, Notify, PRIORITY_MAX, Queue,
+            DEFAULT_MAXMSG, DEFAULT_MSGSIZE, DIRECTORY_INODE, NAME_MAX, Notify, PRIORITY_MAX, Queue,
         },
     },
 };
@@ -142,9 +141,6 @@ fn create_attributes(process: &Process<'_>, address: usize) -> Result<(usize, us
         return Err(EINVAL);
     }
     let (maxmsg, msgsize) = (maxmsg as usize, msgsize as usize);
-    if maxmsg > MAXMSG_LIMIT || msgsize > MSGSIZE_LIMIT {
-        return Err(EINVAL);
-    }
     Ok((maxmsg, msgsize))
 }
 
