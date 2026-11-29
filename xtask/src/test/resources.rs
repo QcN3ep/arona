@@ -373,7 +373,7 @@ impl Resources {
             "-netdev".to_owned(),
             format!("socket,id=net0,connect=127.0.0.1:{port}"),
         ]);
-        self.device("virtio-net-pci,id=nic,disable-legacy=on,netdev=net0,mac=52:54:00:12:34:56");
+        self.device("virtio-net-pci,id=nic,disable-legacy=on,host_mtu=9000,netdev=net0,mac=52:54:00:12:34:56");
         self.peer = Some(child);
         self.monitor = Some(SocketPath(path));
         Ok(())

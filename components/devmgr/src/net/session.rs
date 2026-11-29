@@ -87,9 +87,10 @@ impl<'a> Session<'a> {
 
     /// Wait for one complete frame. Canceled replies leave the frame available.
     pub fn start_receive(&self) -> Result<PendingReceive, Error> {
-        let buffer = self
-            .task
-            .allocate(1, Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER)?;
+        let buffer = self.task.allocate(
+            MAX_FRAME.div_ceil(4096) as u64,
+            Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER,
+        )?;
         let mut message = Message::new(RECEIVE, &[])?;
         message
             .push(Transfer {
@@ -122,9 +123,10 @@ impl<'a> Session<'a> {
         if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) {
             return Err(Error::InvalidRequest);
         }
-        let mut buffer = self
-            .task
-            .allocate(1, Rights::READ_WRITE | Rights::TRANSFER)?;
+        let mut buffer = self.task.allocate(
+            frame.len().div_ceil(4096) as u64,
+            Rights::READ_WRITE | Rights::TRANSFER,
+        )?;
         buffer.write(0, frame)?;
         let mut message = Message::new(TRANSMIT, &[frame.len() as u64])?;
         message
@@ -151,7 +153,7 @@ fn decode_info(response: ReceivedMessage) -> Result<Info, Error> {
     let [mac, mtu, link, sequence] = *response.words() else {
         return Err(runtime::Error::Protocol.into());
     };
-    if mac >> 48 != 0 || !(68..=1500).contains(&mtu) || link > 1 {
+    if mac >> 48 != 0 || !(68..=u16::MAX as u64).contains(&mtu) || link > 1 {
         return Err(runtime::Error::Protocol.into());
     }
     let mac: [u8; 6] = mac.to_le_bytes()[..6].try_into().unwrap();

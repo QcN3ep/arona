@@ -177,7 +177,7 @@ fn invalid_requests(session: &Session<'_>) {
         Err(Error::InvalidRequest)
     ));
     assert!(matches!(
-        session.start_transmit(&[0; net::MAX_FRAME + 1]),
+        session.start_transmit(&alloc::vec![0; net::MAX_FRAME + 1]),
         Err(Error::InvalidRequest)
     ));
     for tag in [3, 4, 99] {

@@ -3,7 +3,7 @@
 //! Exclusive frame session dispatch, bounded receive buffering, and DMA completions.
 
 use super::{
-    Info, MAX_FRAME, MIN_FRAME, Net,
+    Info, MIN_FRAME, Net,
     session::{INFO, RECEIVE, TRANSMIT, WATCH},
 };
 use crate::protocol::{BUSY, INVALID_REQUEST, SUCCESS, UNAVAILABLE};
@@ -14,8 +14,6 @@ use runtime::{
     Channel, Event, FrameAllocation, Handle, KernelError, Reply, Rights,
     ipc::{self, ReceivedMessage, WaitItem, WaitMode},
 };
-
-const RECEIVE_CAPACITY: usize = 32;
 
 struct Connection {
     channel: Handle<Channel>,
@@ -50,7 +48,7 @@ fn serve(
 ) -> Result<(), Error> {
     let mut frames = VecDeque::new();
     frames
-        .try_reserve_exact(RECEIVE_CAPACITY)
+        .try_reserve_exact(net.receive_capacity())
         .map_err(|_| runtime::Error::Kernel(KernelError::NoMemory))?;
     let mut state = State {
         connection: None,
@@ -132,13 +130,13 @@ impl State {
                 .ok_or(Error::DeviceFault)?;
             respond(&reply, SUCCESS, &[])?;
         }
-        let mut bytes = [0; MAX_FRAME];
+        let mut bytes = alloc::vec![0; net.info()?.max_frame()];
         // Bound one dispatch turn so continuous RX cannot starve control or session closure.
-        for _ in 0..RECEIVE_CAPACITY {
+        for _ in 0..net.receive_capacity() {
             let Some(length) = net.receive(&mut bytes)? else {
                 break;
             };
-            if self.connection.is_some() && self.frames.len() < RECEIVE_CAPACITY {
+            if self.connection.is_some() && self.frames.try_reserve(1).is_ok() {
                 let mut frame = Vec::new();
                 if frame.try_reserve_exact(length).is_ok() {
                     frame.extend_from_slice(&bytes[..length]);
@@ -205,7 +203,7 @@ impl State {
                 if (MIN_FRAME as u64..=net.info()?.max_frame() as u64).contains(length) =>
             {
                 let length = *length as usize;
-                let mut frame = [0; MAX_FRAME];
+                let mut frame = alloc::vec![0; length];
                 let result = buffer(&mut message, Rights::READ).and_then(|buffer| {
                     buffer
                         .read(0, &mut frame[..length])

@@ -24,12 +24,9 @@ use crate::{
     },
 };
 
-pub const MAX_FRAME: usize = 1518;
+pub const MAX_FRAME: usize = u16::MAX as usize + 18;
 pub const MIN_FRAME: usize = 14;
 const HEADER: usize = 12;
-const SLOT: usize = 2048;
-const SLOTS_PER_PAGE: usize = 4096 / SLOT;
-const MAX_SLOTS: usize = 32;
 const MAC: u64 = 1 << 5;
 const MTU: u64 = 1 << 3;
 const STATUS: u64 = 1 << 16;
@@ -64,6 +61,7 @@ pub struct Net<'a> {
     transmit: Vec<DmaBuffer<'a>>,
     busy: Vec<bool>,
     rx_slots: usize,
+    slot_size: usize,
     domain: &'a Handle<DmaDomain>,
     features: u64,
     info: Info,
@@ -95,10 +93,15 @@ impl<'a> Net<'a> {
         let info = configuration_info(&mut transport, features)?;
         let rx = Queue::new(domain, task, &mut transport, 0)?;
         let tx = Queue::new(domain, task, &mut transport, 1)?;
-        let rx_slots = rx.size().min(MAX_SLOTS);
-        let tx_slots = tx.size().min(MAX_SLOTS);
-        let receive = allocate_buffers(domain, task, rx_slots, DmaDirection::FromDevice)?;
-        let transmit = allocate_buffers(domain, task, tx_slots, DmaDirection::ToDevice)?;
+        let rx_slots = rx.size();
+        let tx_slots = tx.size();
+        let slot_size = (HEADER + info.max_frame())
+            .div_ceil(4096)
+            .next_power_of_two()
+            * 4096;
+        let receive =
+            allocate_buffers(domain, task, rx_slots, slot_size, DmaDirection::FromDevice)?;
+        let transmit = allocate_buffers(domain, task, tx_slots, slot_size, DmaDirection::ToDevice)?;
         let interrupt = virtio::bind_interrupt(grant, configuration.id, event)?;
         let mut net = Self {
             transport,
@@ -109,6 +112,7 @@ impl<'a> Net<'a> {
             transmit,
             busy: alloc::vec![false; tx_slots],
             rx_slots,
+            slot_size,
             domain,
             features,
             info,
@@ -129,6 +133,10 @@ impl<'a> Net<'a> {
         Ok(self.info)
     }
 
+    pub fn receive_capacity(&self) -> usize {
+        self.rx_slots
+    }
+
     pub fn transmit_capacity(&self) -> usize {
         self.busy.len()
     }
@@ -145,9 +153,9 @@ impl<'a> Net<'a> {
         }
         self.transport.check()?;
         let slot = self.busy.iter().position(|busy| !busy).ok_or(Error::Busy)?;
-        let buffer = &mut self.transmit[slot / SLOTS_PER_PAGE];
-        let offset = (slot % SLOTS_PER_PAGE * SLOT) as u64;
-        let mut bytes = [0; HEADER + MAX_FRAME];
+        let buffer = &mut self.transmit[slot];
+        let offset = 0;
+        let mut bytes = alloc::vec![0; HEADER + frame.len().max(60)];
         bytes[HEADER..HEADER + frame.len()].copy_from_slice(frame);
         let length = HEADER + frame.len().max(60);
         buffer.write(offset, &bytes[..length])?;
@@ -198,8 +206,8 @@ impl<'a> Net<'a> {
             if usize::from(slot) >= self.rx_slots || length < HEADER as u32 {
                 return Err(Error::DeviceFault);
             }
-            let buffer = &self.receive[usize::from(slot) / SLOTS_PER_PAGE];
-            let offset = (usize::from(slot) % SLOTS_PER_PAGE * SLOT) as u64;
+            let buffer = &self.receive[usize::from(slot)];
+            let offset = 0;
             let mut header = [0; HEADER];
             buffer.read(offset, &mut header)?;
             // REFERENCE: https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html#x1-2440006
@@ -258,13 +266,12 @@ impl<'a> Net<'a> {
     }
 
     fn replenish(&mut self, slot: u16) -> Result<(), Error> {
-        let buffer = &self.receive[usize::from(slot) / SLOTS_PER_PAGE];
-        let offset = (usize::from(slot) % SLOTS_PER_PAGE * SLOT) as u64;
+        let buffer = &self.receive[usize::from(slot)];
         self.rx.publish(
             slot,
             &[Descriptor {
-                address: buffer.bus_address().ok_or(Error::Unavailable)? + offset,
-                length: SLOT as u32,
+                address: buffer.bus_address().ok_or(Error::Unavailable)?,
+                length: self.slot_size as u32,
                 writable: true,
             }],
         )
@@ -281,11 +288,15 @@ fn allocate_buffers<'a>(
     domain: &'a Handle<DmaDomain>,
     task: &Handle<Task>,
     slots: usize,
+    slot_size: usize,
     direction: DmaDirection,
 ) -> Result<Vec<DmaBuffer<'a>>, Error> {
-    // Ordinary frame allocations do not guarantee physical contiguity across pages.
-    (0..slots.div_ceil(SLOTS_PER_PAGE))
-        .map(|_| domain.allocate(task, 1, direction).map_err(Error::from))
+    (0..slots)
+        .map(|_| {
+            domain
+                .allocate_contiguous(task, (slot_size / 4096) as u64, direction)
+                .map_err(Error::from)
+        })
         .collect()
 }
 
@@ -309,7 +320,7 @@ fn configuration_info(transport: &mut Transport<'_>, features: u64) -> Result<In
             }
             return Ok(Info {
                 mac,
-                mtu: mtu.min(1500),
+                mtu,
                 link_up,
                 sequence: 0,
             });

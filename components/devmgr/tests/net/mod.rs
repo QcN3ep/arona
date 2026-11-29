@@ -54,6 +54,8 @@ fn main() {
         let info = net.info().unwrap();
         assert_eq!(&info.mac[..5], &[0x52, 0x54, 0, 0x12, 0x34]);
         assert!(info.link_up);
+        assert_eq!(info.mtu, 9000);
+        assert!(net.transmit_capacity() > 32);
         driver(&mut net, &event);
         // Leave TX uncollected and every RX slot device-owned during reset.
         net.transmit(&frame(info, 0x10000, 60)).unwrap();
@@ -61,7 +63,7 @@ fn main() {
         assert_eq!(domain.state().unwrap(), DmaState::Quiesced);
         assert_eq!(net.transmit(&frame(info, 0, 60)), Err(Error::Unavailable));
         assert_eq!(
-            net.receive(&mut [0; net::MAX_FRAME]),
+            net.receive(&mut alloc::vec![0; info.max_frame()]),
             Err(Error::Unavailable)
         );
         drop(net);
@@ -83,7 +85,7 @@ fn driver(net: &mut Net<'_>, event: &Handle<Event>) {
     let info = net.info().unwrap();
     assert_eq!(net.transmit(&[0; 13]), Err(Error::InvalidRequest));
     assert_eq!(
-        net.transmit(&[0; net::MAX_FRAME + 1]),
+        net.transmit(&alloc::vec![0; info.max_frame() + 1]),
         Err(Error::InvalidRequest)
     );
     assert_eq!(net.receive(&mut [0; 1]), Err(Error::InvalidRequest));
@@ -108,7 +110,7 @@ fn driver(net: &mut Net<'_>, event: &Handle<Event>) {
             while net.poll_transmit().unwrap().is_some() {
                 completed += 1;
             }
-            let mut bytes = [0; net::MAX_FRAME];
+            let mut bytes = alloc::vec![0; info.max_frame()];
             while let Some(length) = net.receive(&mut bytes).unwrap() {
                 let id = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
                 assert!((round * capacity..(round + 1) * capacity).contains(&id));
@@ -141,7 +143,7 @@ fn driver(net: &mut Net<'_>, event: &Handle<Event>) {
     let until = deadline();
     loop {
         completed |= net.poll_transmit().unwrap().is_some();
-        let mut bytes = [0; net::MAX_FRAME];
+        let mut bytes = alloc::vec![0; info.max_frame()];
         if let Some(length) = net.receive(&mut bytes).unwrap() {
             assert_eq!(length, 60);
             check_frame(info, &bytes[..length], &short);
