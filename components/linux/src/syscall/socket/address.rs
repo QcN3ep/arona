@@ -32,9 +32,6 @@ pub(super) fn input(
             return Err(EINVAL);
         }
         let address = net::Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).unwrap());
-        if address.to_ipv4_mapped().is_some() {
-            return Err(EAFNOSUPPORT);
-        }
         net::IpAddr::V6(address)
     } else {
         net::IpAddr::V4(net::Ipv4Addr::from(
@@ -125,7 +122,7 @@ impl Output {
 
 pub(super) fn route(endpoint: net::Endpoint) -> Result<(), Errno> {
     // TODO: Route non-loopback destinations after external interfaces are attached.
-    if endpoint.address.is_loopback() {
+    if is_loopback(endpoint.address) {
         Ok(())
     } else {
         Err(ENETUNREACH)
@@ -136,9 +133,20 @@ pub(super) fn check_family(
     endpoint: net::Endpoint,
     socket: &crate::file::socket::Socket<'_>,
 ) -> Result<(), Errno> {
-    if endpoint.family() == socket.family {
+    let mapped =
+        matches!(endpoint.address, net::IpAddr::V6(address) if address.to_ipv4_mapped().is_some());
+    if endpoint.family() == socket.family && (!mapped || !socket.ipv6_only.get()) {
         Ok(())
     } else {
         Err(EAFNOSUPPORT)
+    }
+}
+
+pub(super) fn is_loopback(address: net::IpAddr) -> bool {
+    match address {
+        net::IpAddr::V4(address) => address.is_loopback(),
+        net::IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map_or_else(|| address.is_loopback(), |address| address.is_loopback()),
     }
 }

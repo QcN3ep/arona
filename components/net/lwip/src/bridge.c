@@ -118,8 +118,18 @@ int arona_lwip_disconnect(int fd) {
 int arona_lwip_accept(int fd, struct arona_lwip_endpoint *peer) {
   union socket_address value;
   socklen_t length = sizeof(value);
+  int ipv6only = 0;
+  socklen_t option_length = sizeof(ipv6only);
+  int ipv6 = lwip_getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &ipv6only, &option_length) == 0;
   int accepted = lwip_accept(fd, &value.base, &length);
-  if (accepted >= 0) { accepted = nonblocking(accepted, value.base.sa_family); }
+  if (accepted >= 0 && (lwip_fcntl(accepted, F_SETFL, O_NONBLOCK) < 0 ||
+      (ipv6 && lwip_setsockopt(accepted, IPPROTO_IPV6, IPV6_V6ONLY,
+                              &ipv6only, sizeof(ipv6only)) < 0))) {
+    int saved = errno;
+    lwip_close(accepted);
+    errno = saved;
+    return -1;
+  }
   if (accepted >= 0) { endpoint(peer, &value); }
   return accepted;
 }

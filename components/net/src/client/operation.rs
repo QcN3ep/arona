@@ -126,7 +126,7 @@ impl<'a> Socket<'a> {
                 }
                 Phase::Retrieve => {
                     super::status(response.tag)?;
-                    pending.result = Some(decode(self.task, response));
+                    pending.result = Some(decode(self.task, self.family, response));
                     pending.phase = Phase::Acknowledge;
                 }
                 Phase::Acknowledge => {
@@ -154,6 +154,7 @@ impl<'a> Socket<'a> {
 
 fn decode(
     task: &Handle<runtime::Task>,
+    family: AddressFamily,
     mut response: ReceivedMessage,
 ) -> Result<Completion<'_>, Error> {
     super::status(response.tag)?;
@@ -197,7 +198,7 @@ fn decode(
                     task,
                     p::take(&mut response, p::CHANNEL)?,
                     SocketKind::Tcp,
-                    peer.family(),
+                    family,
                 ),
                 peer,
             }

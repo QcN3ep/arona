@@ -91,7 +91,7 @@ fn action(
         BIND => {
             let endpoint = address::input(process, args[1], args[2])?;
             address::check_family(endpoint, Socket::state(description))?;
-            if !endpoint.address.is_unspecified() && !endpoint.address.is_loopback() {
+            if !endpoint.address.is_unspecified() && !address::is_loopback(endpoint.address) {
                 return Err(EADDRNOTAVAIL);
             }
             Action::Bind(endpoint)

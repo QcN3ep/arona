@@ -17,6 +17,7 @@ pub(crate) enum Connection {
 pub(crate) struct Socket<'a> {
     pub kind: net::SocketKind,
     pub family: net::AddressFamily,
+    pub ipv6_only: Cell<bool>,
     native: RefCell<Option<net::Socket<'a>>>,
     pub connection: Cell<Connection>,
     failed: Cell<bool>,
@@ -55,6 +56,7 @@ impl<'a> Socket<'a> {
         Self {
             kind: native.kind(),
             family: native.family(),
+            ipv6_only: Cell::new(true),
             native: RefCell::new(Some(native)),
             connection: Cell::new(if connected {
                 Connection::Connected

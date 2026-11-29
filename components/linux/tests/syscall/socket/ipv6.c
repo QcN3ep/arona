@@ -61,8 +61,8 @@ static void addresses(void) {
     long fd = open_socket(2);
     CHECK(option(fd, 41, 26) == 1);
     int value = 0;
-    CHECK(SC(208, fd, 41, 26, P(&value), 4) == -95);
-    CHECK(option(fd, 41, 26) == 1);
+    CHECK(SC(208, fd, 41, 26, P(&value), 4) == 0);
+    CHECK(option(fd, 41, 26) == 0);
     value = 1;
     CHECK(SC(208, fd, 41, 26, P(&value), 4) == 0);
     long ipv4 = SC(198, 2, 2, 0);
@@ -223,7 +223,46 @@ static void refused(void) {
     close_fd(unused);
 }
 
+static void dual_stack(int kind) {
+    long server = open_socket(kind);
+    int value = 0;
+    CHECK(SC(208, server, 41, 26, P(&value), 4) == 0);
+    struct address6 address = {10, {0}, 0, {0}, 0};
+    CHECK(SC(200, server, P(&address), 28) == 0);
+    unsigned length = 28;
+    CHECK(SC(204, server, P(&address), P(&length)) == 0 && length == 28);
+    CHECK(SC(208, server, 41, 26, P(&value), 4) == -22);
+    if (kind == 1) CHECK(SC(201, server, 4) == 0);
+    long client = SC(198, 2, kind, 0);
+    CHECK(client >= 0);
+    struct address target = {2, {address.port[0], address.port[1]}, {127, 0, 0, 1}, {0}};
+    CHECK(SC(203, client, P(&target), 16) == 0);
+    struct address6 peer = {0};
+    length = 28;
+    long channel = server;
+    if (kind == 1) {
+        channel = SC(202, server, P(&peer), P(&length));
+        CHECK(channel >= 0 && length == 28);
+        CHECK(option(channel, 41, 26) == 0);
+        CHECK(SC(205, channel, P(&peer), P(&length)) == 0);
+    }
+    CHECK(SC(64, client, P("dual-stack"), 10) == 10);
+    if (kind == 1) CHECK(SC(63, channel, P(payload), 10) == 10);
+    else CHECK(SC(207, channel, P(payload), 10, 0, P(&peer), P(&length)) == 10);
+    CHECK(length == 28 && peer.family == 10 && peer.ip[10] == 255 && peer.ip[11] == 255);
+    CHECK(peer.ip[12] == 127 && peer.ip[15] == 1);
+    if (kind == 1) CHECK(SC(64, channel, P(payload), 10) == 10);
+    else CHECK(SC(206, channel, P(payload), 10, 0, P(&peer), 28) == 10);
+    CHECK(SC(63, client, P(payload), 10) == 10);
+    CHECK(payload[0] == 'd' && payload[9] == 'k');
+    close_fd(client);
+    if (kind == 1) close_fd(channel);
+    close_fd(server);
+}
+
 void socket_ipv6(void) {
+    dual_stack(1);
+    dual_stack(2);
     addresses();
     datagrams();
     streams();

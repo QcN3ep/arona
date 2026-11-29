@@ -82,6 +82,16 @@ impl Endpoint {
             family: 0,
         }
     }
+    pub(super) fn decode_in(&self, family: AddressFamily) -> Result<crate::Endpoint, Error> {
+        let mut endpoint = self.decode()?;
+        if family == AddressFamily::Ipv6
+            && let IpAddr::V4(address) = endpoint.address
+        {
+            endpoint.address = IpAddr::V6(address.to_ipv6_mapped());
+        }
+        Ok(endpoint)
+    }
+
     pub(super) fn decode(&self) -> Result<crate::Endpoint, Error> {
         let address = match self.family {
             4 => IpAddr::V4(Ipv4Addr::from(

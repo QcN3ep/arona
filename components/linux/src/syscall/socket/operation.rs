@@ -454,6 +454,10 @@ impl<'a> Operation<'a> {
                 return Ok(None);
             }
             (Action::Send { .. }, net::Completion::Count(count)) => count,
+            (Action::SetOption(net::OptionName::Ipv6Only, value), net::Completion::Done) => {
+                Socket::state(&self.description).ipv6_only.set(*value != 0);
+                0
+            }
             (Action::Endpoint { output, .. }, net::Completion::Endpoint(endpoint)) => {
                 output.endpoint(process, endpoint)?
             }

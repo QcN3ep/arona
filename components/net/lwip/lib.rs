@@ -360,7 +360,11 @@ impl Socket {
         // SAFETY: The listener is exclusively borrowed and peer is writable.
         let fd =
             unsafe { ffi::arona_lwip_accept(self.shared().fd.load(Ordering::Acquire), &mut peer) };
-        Ok((Self::from_result(fd, shared)?, subscription, peer.decode()?))
+        Ok((
+            Self::from_result(fd, shared)?,
+            subscription,
+            peer.decode_in(self.family())?,
+        ))
     }
 
     pub fn accept(&mut self) -> Result<(Self, Endpoint), Error> {
@@ -369,7 +373,10 @@ impl Socket {
         // SAFETY: The listener is exclusively borrowed; peer is writable.
         let fd =
             unsafe { ffi::arona_lwip_accept(self.shared().fd.load(Ordering::Acquire), &mut peer) };
-        Ok((Self::from_result(fd, shared)?, peer.decode()?))
+        Ok((
+            Self::from_result(fd, shared)?,
+            peer.decode_in(self.family())?,
+        ))
     }
 
     pub fn local_endpoint(&mut self) -> Result<Endpoint, Error> {
@@ -378,7 +385,7 @@ impl Socket {
         status(unsafe {
             ffi::arona_lwip_endpoint(self.shared().fd.load(Ordering::Acquire), &mut endpoint, 0)
         })?;
-        endpoint.decode()
+        endpoint.decode_in(self.family())
     }
 
     pub fn peer_endpoint(&mut self) -> Result<Endpoint, Error> {
@@ -387,7 +394,7 @@ impl Socket {
         status(unsafe {
             ffi::arona_lwip_endpoint(self.shared().fd.load(Ordering::Acquire), &mut endpoint, 1)
         })?;
-        endpoint.decode()
+        endpoint.decode_in(self.family())
     }
 
     pub fn send(&mut self, bytes: &[u8]) -> Result<usize, Error> {
@@ -447,7 +454,7 @@ impl Socket {
                 &mut peer,
             )
         })?;
-        Ok((count, peer.decode()?))
+        Ok((count, peer.decode_in(self.family())?))
     }
 
     pub fn option(&mut self, option: OptionName) -> Result<u32, Error> {
@@ -476,14 +483,12 @@ impl Socket {
             OptionName::KeepCount => (1..=127).contains(&value),
             OptionName::ReceiveBuffer => (1..=i32::MAX as u32).contains(&value),
             OptionName::SendBuffer => return Err(Error::Other(95)),
-            OptionName::Ipv6Only => {
-                if value != 1 {
-                    return Err(Error::Other(95));
-                }
-                self.family() == AddressFamily::Ipv6
-            }
+            OptionName::Ipv6Only => value <= 1 && self.family() == AddressFamily::Ipv6,
         };
         if !valid {
+            return Err(Error::InvalidArgument);
+        }
+        if option == OptionName::Ipv6Only && self.local_endpoint()?.port != 0 {
             return Err(Error::InvalidArgument);
         }
         if option == OptionName::ReceiveBuffer && self.kind() != SocketKind::Udp {
@@ -521,9 +526,11 @@ impl Socket {
     pub fn family(&self) -> AddressFamily {
         self.shared().family
     }
-    fn check_family(&self, endpoint: Endpoint) -> Result<(), Error> {
+    fn check_family(&mut self, endpoint: Endpoint) -> Result<(), Error> {
+        let mapped =
+            matches!(endpoint.address, IpAddr::V6(address) if address.to_ipv4_mapped().is_some());
         if endpoint.family() == self.family()
-            && !matches!(endpoint.address, IpAddr::V6(address) if address.to_ipv4_mapped().is_some())
+            && (!mapped || self.option(OptionName::Ipv6Only)? == 0)
         {
             Ok(())
         } else {

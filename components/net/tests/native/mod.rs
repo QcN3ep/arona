@@ -58,8 +58,14 @@ fn serve(client: &Client<'_>, ready: &runtime::Handle<Event>, family: AddressFam
                 Request::SetOption(net::OptionName::Ipv6Only, 0),
                 socket::until()
             ),
-            Err(net::Error::Unsupported)
+            Ok(Completion::Done)
         ));
+        listener
+            .perform(
+                Request::SetOption(net::OptionName::Ipv6Only, 1),
+                socket::until(),
+            )
+            .unwrap();
         assert!(matches!(
             listener.perform(Request::Bind(Endpoint::loopback(31000)), socket::until()),
             Err(net::Error::InvalidRequest)
