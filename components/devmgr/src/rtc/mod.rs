@@ -25,7 +25,7 @@ const CONTROL: usize = 0x40;
 const TOY_ENABLE: u32 = (1 << 11) | (1 << 8);
 const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000;
 const MIN_YEAR: i64 = 1970;
-const MAX_YEAR: i64 = 2100;
+const MAX_YEAR: i64 = i32::MAX as i64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Timestamp {
@@ -89,8 +89,7 @@ pub fn probe(device: &DeviceDescription<'_>) -> Result<Option<Configuration>, Er
 impl Timestamp {
     /// Converts calendar fields into Unix time in UTC.
     ///
-    /// The accepted year range matches the representable range of both backends and keeps
-    /// malformed or wrapped dates away from the registers.
+    /// Hardware backends validate their own representable ranges when programming registers.
     pub fn from_calendar(
         year: i32,
         month: u32,
@@ -169,10 +168,10 @@ impl<'a> Rtc<'a> {
                 // Reading the low word latches the high word.
                 let low = self.read(TIME_LOW)?;
                 let high = self.read(TIME_HIGH)?;
-                let nanoseconds = ((u64::from(high) << 32) | u64::from(low)) as i64;
+                let nanoseconds = (u64::from(high) << 32) | u64::from(low);
                 Ok(Timestamp {
-                    seconds: nanoseconds.div_euclid(NANOSECONDS_PER_SECOND),
-                    nanoseconds: nanoseconds.rem_euclid(NANOSECONDS_PER_SECOND) as u32,
+                    seconds: (nanoseconds / NANOSECONDS_PER_SECOND as u64) as i64,
+                    nanoseconds: (nanoseconds % NANOSECONDS_PER_SECOND as u64) as u32,
                 })
             }
             Kind::Ls7a => {

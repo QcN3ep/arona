@@ -111,6 +111,8 @@ fn exercise_set(rtc: &mut Rtc<'_>, baseline: Timestamp) {
             expected
         );
     }
+    let future = Timestamp::from_calendar(2400, 2, 29, 12, 0, 0).unwrap();
+    assert_eq!(future.calendar().unwrap().year, 2400);
     let target = Timestamp::from_calendar(2025, 3, 9, 12, 34, 56).unwrap();
     rtc.set(target).unwrap();
     let changed = rtc.now().unwrap();
