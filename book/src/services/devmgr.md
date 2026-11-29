@@ -90,14 +90,14 @@ Block and RNG currently use queue 0.
 
 The block driver reads the first sector once and parses the MBR primary partition table.
 A session reports its accessible capacity, byte range, and block size, so a partition session sees offsets relative to the partition while the driver checks them against the whole disk.
-The block device transfers at most 64 KiB at a time and maintains at most 16 requests.
+The block driver derives request slots from the device virtqueue. It allocates DMA buffers for the requested transfer length, subject to the descriptor length format and available memory.
 The client submits reads and writes with a request identity and acknowledges up to four completions in one message. Results remain available until the acknowledgement reply is delivered. The filesystem combines adjacent block writes into transfers of up to 64 KiB and waits for every submitted write before issuing a persistence barrier.
 The cancel interface returns a result depending on whether the request has already been handed to the device.
 When the device supports the FLUSH feature, the service provides the corresponding persistence boundary.
 
 The RNG driver submits a writable DMA buffer; after the device completes, it reads the random bytes and returns them to the client.
 The RTC driver reads seconds and nanoseconds through its registers, and the LS7A path converts the calendar registers into Unix time.
-A session can also write Unix time. The driver validates the UTC calendar, accepts years from 1970 to 2100, programs the Goldfish nanosecond counter or the LS7A TOY registers, and reads the value back before reporting success.
+A session can also write Unix time. The driver validates the UTC calendar, validates dates against the selected hardware representation, programs the Goldfish nanosecond counter or the LS7A TOY registers, and reads the value back before reporting success.
 The LS7A path writes the year before the calendar fields, so a leap-day target is not normalized by the previous year, and it rejects subsecond targets because the TOY registers store whole seconds.
 The Goldfish path writes the low and high halves of the 64-bit nanosecond counter in that order.
 
@@ -118,11 +118,11 @@ The QEMU `virt` machine exposes both operations through its `sifive,test0` syste
 
 The net driver uses RX queue 0 and TX queue 1 on a modern VirtIO PCI device.
 It requires the device MAC feature and negotiates MTU and link status when available.
-The effective MTU is at most 1500 bytes, with 1500 as the default when the device does not advertise an MTU.
+The driver uses the advertised MTU, with 1500 as the default when the device does not advertise one. DMA slot sizes follow the MTU, and slot counts follow the device queues.
 Without the status feature, the link is treated as up.
 Configuration reads use the transport generation to obtain a consistent MAC, MTU, and link snapshot.
 
-Each queue uses at most 32 DMA slots, limited by its negotiated size.
+Each queue uses one DMA slot per negotiated descriptor.
 Every buffer begins with the modern 12-byte VirtIO net header, which the session does not expose.
 Checksum and segmentation offloads, mergeable receive buffers, control queues, and additional queue pairs are disabled.
 The frame length includes the Ethernet header and an optional VLAN tag, and excludes FCS.

@@ -144,7 +144,7 @@ The file service also rejects mounting on the read-only boot archive, so the nam
 The startup `/tmp` mount and administrative `/var` disk mount are not removable through `umount2`.
 `/proc/mounts` combines native volume information with the local VFS mounts. `statfs` and `fstatfs` report the filesystem that contains the selected node.
 Both calls are dispatched as pending operations, so waiting for the file service does not stall other guests or timer handling.
-In-memory volumes share a 256 MiB capacity budget. User mounts reserve 64 MiB each, while administrative mounts can select a capacity. Mounting beyond the total returns `ENOSPC`, and unmounting releases the reservation.
+In-memory mounts have no implicit global reservation budget. The `size=` mount option sets an individual tmpfs or hugetlbfs quota; an omitted option leaves allocation bounded by available resources.
 
 `mount` and `umount2` require both root credentials and a process mount capability.
 The capability is off for every program by default; `/etc/init.toml` grants it per program with `mount = true`, and the test harness grants it explicitly to the filesystem scenario.
@@ -208,7 +208,7 @@ A queue records its creator's effective user and group IDs, its permission bits 
 An existing queue is reopened when the requested read or write access is allowed by its owner, group, or other bits; root bypasses the check.
 `O_CREAT` without `O_EXCL` on an existing name ignores the supplied attributes, and `O_CREAT | O_EXCL` returns `EEXIST`.
 When `O_CREAT` is given without an attribute buffer, the queue uses 10 messages and 8,192 bytes per message.
-Explicit attributes must have positive `mq_maxmsg` and `mq_msgsize` values, currently bounded at 1,024 messages and 65,536 bytes.
+Explicit attributes must have positive `mq_maxmsg` and `mq_msgsize` values. Messages allocate storage on demand.
 
 Each message stores its priority and data.
 `mq_timedsend` rejects data longer than `mq_msgsize` with `EMSGSIZE` and priorities at or above 32,768 with `EINVAL`.
@@ -267,10 +267,10 @@ Reading `SO_ERROR` consumes the pending error, while readiness queries leave it 
 | `SO_REUSEADDR`, `TCP_NODELAY` | Read or change the boolean setting |
 | `SO_KEEPALIVE` | Read or change keepalive enablement |
 | `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | Set idle seconds, interval seconds, and probe count |
-| `SO_RCVBUF` | Set the UDP byte queue limit or query the fixed TCP receive window |
-| `SO_SNDBUF` | Query the fixed TCP send capacity or maximum UDP payload |
+| `SO_RCVBUF` | Set or query the socket receive buffer capacity |
+| `SO_SNDBUF` | Set or query the socket send buffer capacity |
 | `SO_RCVTIMEO`, `SO_SNDTIMEO` | Read or change the receive or send timeout as a Linux timeval |
-| `IPV6_V6ONLY` | Read or retain IPv6-only mode. Disabling it returns `EOPNOTSUPP` |
+| `IPV6_V6ONLY` | Set or query IPv6-only mode; disabling it permits IPv4-mapped loopback connections |
 
 UDP receive buffer requests are doubled with a minimum effective limit of 256 bytes.
 The limit applies to queued payload bytes, and a datagram exceeding the remaining capacity is dropped whole.
@@ -332,9 +332,9 @@ The supported types are `SOCK_STREAM` and `SOCK_DGRAM` with protocol zero.
 Pathname Unix sockets, `bind`, `listen`, and `accept` remain unsupported; `connect` on an already connected pair returns `EISCONN`.
 Endpoint queries report the two-byte `AF_UNIX` family for the unnamed pair.
 
-Each endpoint owns one 64 KiB queue in each direction, so both sides can read and write independently.
-A stream transfer may return a short count when the receive queue fills, and blocking writers wait until the peer makes room.
-A datagram is accepted whole or not at all, preserves empty payloads, and is limited to 65,507 bytes.
+Each endpoint starts with a 64 KiB queue in each direction. Socket buffer options adjust the capacities, and blocking stream writes continue across internal batches.
+Nonblocking stream transfers may return a short count when the receive queue fills, and blocking writers wait until the peer makes room.
+A datagram is accepted whole or not at all, preserves empty payloads, and must fit the configured socket buffers.
 A short datagram receive discards the remaining payload, `MSG_PEEK` preserves the message, and `MSG_TRUNC` reports its complete length.
 `MSG_DONTWAIT` applies per call, while `O_NONBLOCK` belongs to the shared open file description.
 `MSG_NOSIGNAL` suppresses `SIGPIPE` on a broken stream write, and the other unsupported message flags return `EOPNOTSUPP`.
@@ -406,7 +406,7 @@ Interpreter scripts may nest up to four levels.
 The compatibility service keeps a service-wide table of System V shared memory segments keyed by identifier and by non-private key.
 `shmget` accepts `IPC_PRIVATE`, `IPC_CREAT`, `IPC_EXCL`, and the low nine mode bits, and reports `EEXIST`, `ENOENT`, `EINVAL`, `EACCES`, or `ENOMEM` for the corresponding failure cases.
 A private segment is never reachable by key. An existing key returns its current identifier when the requested size does not exceed the segment size.
-Segments are limited to 4096 entries and 1 GiB each.
+Segment identifiers and sizes use the Linux integer representations; actual allocation depends on available memory.
 
 Segment page frames are allocated when the first `shmat` attaches the segment and are retained by the segment record.
 Every attachment of a segment maps the same frames, so writes through one attachment are visible through the others and through forked processes.
@@ -483,8 +483,8 @@ Supplementary group lists are maintained per process (up to `65536` entries), in
 File access checks (`openat`, `faccessat`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat`, `utimensat`, directory search in `Walk`, `chdir`, `fchdir`, and `execve`) as well as System V shared memory and POSIX message queue permissions honor supplementary group membership.
 
 `prlimit64` queries and updates the soft and hard limits of the calling process.
-The `RLIMIT_NOFILE` soft limit bounds descriptor allocation, `RLIMIT_FSIZE` truncates writes at the limit and reports `EFBIG` afterwards, `RLIMIT_AS` rejects mappings and heap growth beyond the limit, and `RLIMIT_STACK` bounds the initial stack allowance of an executed image.
-The loader reserves up to 1 MiB for this allowance, mapping the initial top pages eagerly and faulting lower pages on demand. Arguments and environment data occupy additional space.
+The `RLIMIT_NOFILE` soft limit bounds descriptor allocation, `RLIMIT_FSIZE` truncates writes at the limit and reports `EFBIG` afterwards, `RLIMIT_AS` rejects mappings and heap growth beyond the limit, and `RLIMIT_STACK` bounds stack growth, including changes made after execution.
+The loader initially reserves up to 8 MiB, maps the top pages eagerly, and grows downward on demand up to `RLIMIT_STACK`. Limit changes apply to further growth. Arguments and environment data occupy additional space.
 `RLIMIT_CPU` sends `SIGXCPU` at the soft limit and `SIGKILL` at the hard limit.
 Requests for another process return `ESRCH`.
 Other resource kinds are recorded without enforcement.
@@ -492,10 +492,7 @@ Other resource kinds are recorded without enforcement.
 ## Scheduling, Affinity, and Memory Barriers
 
 A Linux thread's policy and nice value control its weight and wake-up behavior in the kernel's CFS scheduler.
-`sched_setscheduler` accepts `SCHED_OTHER`, `SCHED_BATCH`, and `SCHED_IDLE`, and `sched_getscheduler` reports the stored policy.
-Real-time `SCHED_FIFO` and `SCHED_RR` requests return `EINVAL` because the kernel does not provide static real-time priority bands yet, and the reset-on-fork policy flag is not supported.
-The policy calls validate the target thread and the `struct sched_param` pointer; non-real-time policies require a zero `sched_priority`.
-`sched_getparam` writes that zero priority, and `sched_setparam` accepts only a zero priority.
+`sched_setscheduler` accepts `SCHED_OTHER`, `SCHED_BATCH`, `SCHED_IDLE`, `SCHED_FIFO`, and `SCHED_RR`; `sched_getscheduler` reports the stored policy. FIFO and round-robin priorities range from 1 to 99 and respect `RLIMIT_RTPRIO` for unprivileged callers. Round-robin threads rotate after a 10 ms CPU quantum. Non-real-time policies require a zero `sched_priority`. The reset-on-fork policy flag is not supported.
 `SCHED_BATCH` omits the normal wake-up credit.
 `SCHED_IDLE` uses a fixed minimal fair weight.
 

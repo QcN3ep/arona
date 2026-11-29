@@ -14,6 +14,7 @@ The two kinds of records use the same record encoding and can be read and output
 Their sequence numbers and cursors belong to their sources.
 
 Each record contains a sequence number, an optional monotonic timestamp, a level, a target, a message, and a truncation flag.
+Long formatted messages are sent as consecutive records, split at UTF-8 character boundaries. A blocking write acknowledges every part and returns the first sequence number.
 The timestamp of a user record is read when the service receives it.
 Serial text contains the time, level, source, and target; early kernel records display an early-time marker.
 

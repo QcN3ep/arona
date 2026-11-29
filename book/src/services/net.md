@@ -30,7 +30,7 @@ For UDP, `Connect` sets or replaces the default peer and `Disconnect` removes it
 `Send` without a default UDP peer returns `NotConnected`.
 Options include address reuse, TCP_NODELAY, keepalive and its idle/interval/count parameters, and buffer capacity queries.
 `SetOption` takes an integer value. Boolean options accept zero or one.
-UDP receive capacity is adjustable, while TCP capacities and send capacities are fixed.
+TCP and UDP send and receive capacities are adjustable per socket. Accepted TCP sockets inherit the listener capacities; reducing a buffer preserves already queued data.
 Linux I/O timeouts stay in the Linux service because native operations make one nonblocking attempt.
 `Socket::kind` reports the socket type, and `Socket::family` reports its address family.
 `TakeError` reads and clears the pending connection error.
@@ -42,7 +42,7 @@ The reply carries fixed-width records in one page-frame handle, so callers decod
 
 The service performs a nonblocking attempt for each socket operation.
 It returns `WouldBlock` when that attempt cannot make progress and `InProgress` when a connection is still being established.
-A TCP attempt transfers at most 64 KiB and reports its actual byte count.
+A TCP attempt accepts the requested length and reports the byte count admitted by the configured socket buffer.
 A UDP send contains one datagram with at most 65,507 bytes for IPv4 or 65,487 bytes for IPv6.
 The IPv6 limit accounts for the IP header within lwIP's 16-bit packet length.
 `ReceiveDatagram` returns the whole datagram and its source endpoint, including empty datagrams.

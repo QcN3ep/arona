@@ -41,7 +41,7 @@ Each entry in `env` is encoded as `KEY=VALUE` and passed to the execution servic
 A program can mount and unmount in-memory volumes only when `mount = true` is set for it and it still has root credentials; without the grant both calls report `EPERM`.
 The grant is inherited by forks and retained across exec.
 File-service administration requires the target to resolve through an existing mount.
-All in-memory volumes, including startup mounts, share a 256 MiB capacity budget.
+In-memory mounts allocate storage on demand. An optional `size=` mount argument sets a quota for an individual volume.
 
 The configuration parser rejects unknown fields, duplicate or empty application names, non-absolute program paths, and NUL bytes in arguments and environment variables.
 Environment variable names are non-empty strings that do not contain `=`.

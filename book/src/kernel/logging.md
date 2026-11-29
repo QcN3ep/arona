@@ -12,7 +12,7 @@ Each record contains an incrementing sequence number, an optional timestamp, a l
 
 The buffer is a statically allocated 64 KiB ring buffer that stores and evicts whole records.
 When space runs short, the oldest complete records are dropped to make room for new ones.
-Text is truncated at UTF-8 character boundaries, and the truncation state is recorded.
+Long messages are emitted as consecutive records split at UTF-8 character boundaries. Formatting does not allocate memory.
 
 Logging can occur in interrupt context or while other logging is in progress, so the write path tries to take the lock; if the lock is held, this record is not stored and execution continues.
 This leaves a gap in the sequence numbers, which lets readers detect that content is missing between two records.
