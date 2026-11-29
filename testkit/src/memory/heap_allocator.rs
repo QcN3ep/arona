@@ -243,10 +243,11 @@ fn pressure() {
         .allocate(
             FrameOwner::Kernel,
             FramePurpose::Data,
-            manager.stats().kernel.free_frames,
+            manager.stats().kernel.free_frames + manager.stats().user.free_frames,
         )
         .unwrap();
     let before = manager.heap_stats();
+    let held_memory = manager.stats();
     let layout = Layout::from_size_align(8 * PAGE_SIZE, PAGE_SIZE).unwrap();
     assert!(matches!(
         manager.allocate_heap(layout),
@@ -254,7 +255,7 @@ fn pressure() {
     ));
     assert_eq!(manager.heap_stats(), before);
     assert_eq!(read(&live), 73);
-    assert_eq!(manager.stats().user, initial.user);
+    assert_eq!(manager.stats(), held_memory);
     drop(held);
     let recovered = manager.allocate_heap(layout).unwrap();
     write(&recovered, 91);

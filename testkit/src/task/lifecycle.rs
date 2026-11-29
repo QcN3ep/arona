@@ -249,7 +249,7 @@ fn allocation_failure() {
                 .unwrap();
             let child = parent.create_child().unwrap();
             manager.reclaim_heap();
-            let free = manager.stats().kernel.free_frames;
+            let free = manager.stats().kernel.free_frames + manager.stats().user.free_frames;
             let occupied = manager
                 .allocate(FrameOwner::Kernel, FramePurpose::Data, free)
                 .unwrap();

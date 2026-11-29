@@ -14,6 +14,7 @@ const END: u64 = u64::MAX;
 const WORDS: usize = 13;
 const FLAGS_WORD: usize = 2;
 const DIRECT_WRITABLE: u64 = 1 << 32;
+const BORROWED: u64 = 1 << 33;
 const REFERENCES_WORD: usize = 4;
 const ALLOCATION_WORD: usize = 7;
 const WRITERS_WORD: usize = 8;
@@ -92,6 +93,7 @@ struct FrameRecord {
     owner: u64,
     state: FrameState,
     pool: FramePool,
+    borrowed: bool,
     purpose: FramePurpose,
     frames: u64,
     order: u64,
@@ -180,15 +182,21 @@ impl FrameAllocator {
             return Err(MemoryError::InvalidRequest);
         }
         let pool = owner.pool();
-        if frames > self.pools[pool as usize].free_frames {
+        if frames > self.available(pool) {
             return Err(MemoryError::NoMemory);
         }
         let mut head = END;
         let mut tail = END;
         let mut remaining = frames;
         while remaining != 0 {
-            let Some((block, order)) = self.take_frames(pool, remaining) else {
-                self.free_chain(head, pool);
+            let source = if pool == FramePool::Kernel && self.pools[pool as usize].free_frames == 0
+            {
+                FramePool::User
+            } else {
+                pool
+            };
+            let Some((block, order)) = self.take_frames(source, remaining) else {
+                self.free_chain(head);
                 return Err(MemoryError::NoMemory);
             };
             let count = 1u64 << order;
@@ -208,6 +216,7 @@ impl FrameAllocator {
                     FrameOwner::User(id) => id,
                 };
                 record.purpose = purpose;
+                record.borrowed = source != pool;
                 record.previous = count - offset;
                 if index == head {
                     record.frames = frames;
@@ -215,7 +224,7 @@ impl FrameAllocator {
                 }
                 self.metadata.write(index, record);
             }
-            self.pools[pool as usize].free_frames -= count;
+            self.charge(pool, source, count);
             tail = block + count - 1;
             remaining -= count;
         }
@@ -249,22 +258,27 @@ impl FrameAllocator {
             return Err(MemoryError::InvalidRequest);
         }
         let pool = owner.pool();
-        if frames > self.pools[pool as usize].free_frames {
+        if frames > self.available(pool) {
             return Err(MemoryError::NoMemory);
         }
         let mut block = None;
-        for candidate in required..ORDERS {
-            if let Some((region, head)) = self.take_block(pool, candidate) {
-                block = Some((region, head, candidate));
+        for source in [pool, FramePool::User] {
+            for candidate in required..ORDERS {
+                if let Some((region, head)) = self.take_block(source, candidate) {
+                    block = Some((region, head, candidate, source));
+                    break;
+                }
+            }
+            if block.is_some() || pool == FramePool::User {
                 break;
             }
         }
-        let Some((region, head, mut current)) = block else {
+        let Some((region, head, mut current, source)) = block else {
             return Err(MemoryError::NoMemory);
         };
         while current > order {
             current -= 1;
-            self.insert_free(region, pool, current, head + (1u64 << current));
+            self.insert_free(region, source, current, head + (1u64 << current));
         }
         for offset in 0..frames {
             let mut record = FrameRecord::new(FrameState::Owned, pool);
@@ -279,12 +293,13 @@ impl FrameAllocator {
                 FrameOwner::User(id) => id,
             };
             record.purpose = purpose;
+            record.borrowed = source != pool;
             record.previous = frames - offset;
             record.frames = if offset == 0 { frames } else { 0 };
             record.order = if offset == 0 { order as u64 } else { 0 };
             self.metadata.write(head + offset, record);
         }
-        self.pools[pool as usize].free_frames -= frames;
+        self.charge(pool, source, frames);
         Ok(head)
     }
 
@@ -464,25 +479,58 @@ impl FrameAllocator {
         }
     }
 
+    fn available(&self, pool: FramePool) -> u64 {
+        self.pools[pool as usize].free_frames
+            + if pool == FramePool::Kernel {
+                self.pools[FramePool::User as usize].free_frames
+            } else {
+                0
+            }
+    }
+
+    fn charge(&mut self, pool: FramePool, source: FramePool, frames: u64) {
+        self.pools[source as usize].free_frames -= frames;
+        if source != pool {
+            self.pools[source as usize].total_frames -= frames;
+            self.pools[pool as usize].total_frames += frames;
+        }
+    }
+
+    fn return_frames(&mut self, record: FrameRecord, frames: u64) -> FramePool {
+        let pool = if record.borrowed {
+            self.pools[FramePool::Kernel as usize].total_frames -= frames;
+            self.pools[FramePool::User as usize].total_frames += frames;
+            FramePool::User
+        } else {
+            record.pool
+        };
+        self.pools[pool as usize].free_frames += frames;
+        pool
+    }
+
     fn recycle(&mut self, head: u64) {
         let record = self.metadata.read(head);
-        let pool = record.pool;
         if record.order != 0 {
             let frames = 1u64 << record.order;
+            let pool = self.return_frames(record, frames);
             for offset in 0..frames {
                 self.metadata
                     .write(head + offset, FrameRecord::new(FrameState::Interior, pool));
             }
             self.free_block(head, record.order as usize, pool);
-            self.pools[pool as usize].free_frames += frames;
         } else {
-            self.free_chain(head, pool);
+            self.free_chain(head);
         }
     }
 
-    fn free_chain(&mut self, mut index: u64, pool: FramePool) {
+    fn free_chain(&mut self, mut index: u64) {
         while index != END {
             let record = self.metadata.read(index);
+            let pool = if record.borrowed {
+                FramePool::User
+            } else {
+                record.pool
+            };
             let mut next = record.next;
             let mut count = 1;
             if next == index + 1 {
@@ -490,13 +538,17 @@ impl FrameAllocator {
                 let end = region.first + region.frame_count();
                 while next == index + count && next < end {
                     let current = next;
-                    next = self.metadata.read(current).next;
+                    let following = self.metadata.read(current);
+                    if following.borrowed != record.borrowed {
+                        break;
+                    }
+                    next = following.next;
                     self.metadata
                         .write(current, FrameRecord::new(FrameState::Interior, pool));
                     count += 1;
                 }
             }
-            self.pools[pool as usize].free_frames += count;
+            self.return_frames(record, count);
             // Return contiguous runs as aligned blocks, including chains changed by merge or detach.
             let mut remaining = count;
             while remaining != 0 {
@@ -843,6 +895,7 @@ impl FrameRecord {
             owner: 0,
             state,
             pool,
+            borrowed: false,
             purpose: FramePurpose::Data,
             frames: 0,
             order: 0,
@@ -872,7 +925,8 @@ impl FrameRecord {
             self.state as u64
                 | (self.pool as u64) << 8
                 | (self.purpose as u64) << 16
-                | (self.order & 0xff) << 24,
+                | (self.order & 0xff) << 24
+                | if self.borrowed { BORROWED } else { 0 },
             self.frames,
             self.references[0],
             self.references[1],
@@ -906,6 +960,7 @@ impl FrameRecord {
             owner: words[12],
             state,
             pool,
+            borrowed: words[FLAGS_WORD] & BORROWED != 0,
             purpose,
             frames: words[3],
             order: (words[2] >> 24) & 0xff,

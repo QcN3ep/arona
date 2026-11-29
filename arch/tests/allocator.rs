@@ -171,7 +171,7 @@ fn run_allocations(manager: &MemoryManager) {
         .allocate(
             FrameOwner::Kernel,
             FramePurpose::Data,
-            manager.stats().kernel.free_frames,
+            manager.stats().kernel.free_frames + manager.stats().user.free_frames,
         )
         .unwrap();
     assert!(matches!(

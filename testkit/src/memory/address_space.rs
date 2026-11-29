@@ -478,7 +478,7 @@ fn extent_split_exhaustion() {
         .allocate(
             FrameOwner::Kernel,
             FramePurpose::Data,
-            manager.stats().kernel.free_frames,
+            manager.stats().kernel.free_frames + manager.stats().user.free_frames,
         )
         .unwrap();
     loop {
@@ -968,7 +968,7 @@ fn exhaustion() {
         .allocate(
             FrameOwner::Kernel,
             FramePurpose::Data,
-            manager.stats().kernel.free_frames - 1,
+            manager.stats().kernel.free_frames + manager.stats().user.free_frames - 1,
         )
         .unwrap();
     let initial = manager.stats();

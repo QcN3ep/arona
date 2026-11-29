@@ -33,7 +33,7 @@ pub fn run() {
     let manager = memory::manager();
     manager.reclaim_heap();
     let before = manager.heap_stats();
-    let frames = manager.stats().kernel.free_frames;
+    let frames = manager.stats().kernel.free_frames + manager.stats().user.free_frames;
     round_trips();
     receivers_close();
     senders_close();
@@ -47,7 +47,10 @@ pub fn run() {
     assert!(TRANSFER_RECEIVER.lock().is_none());
     manager.reclaim_heap();
     assert_eq!(manager.heap_stats(), before);
-    assert_eq!(manager.stats().kernel.free_frames, frames);
+    assert_eq!(
+        manager.stats().kernel.free_frames + manager.stats().user.free_frames,
+        frames
+    );
 }
 
 fn round_trips() {
@@ -791,7 +794,7 @@ fn receive_allocation_failure(source: Task, target: Task, sender: Handle, receiv
         .allocate(
             FrameOwner::Kernel,
             FramePurpose::Data,
-            manager.stats().kernel.free_frames,
+            manager.stats().kernel.free_frames + manager.stats().user.free_frames,
         )
         .unwrap();
     loop {

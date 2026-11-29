@@ -35,7 +35,7 @@ The addresses obtained from iteration locate page frames; the allocation itself 
 An allocation record also contains a `FrameOwner`, a `FramePurpose`, and mapping, DMA, and temporary reference counts.
 
 The allocator maintains separate free page frame pools for Kernel and User.
-At initialization, up to 32 MiB is set aside from allocatable memory for the Kernel pool, and the rest goes to the User pool.
+At initialization, 32 MiB is reserved for kernel allocations. The kernel can borrow additional free user frames; borrowed frames return to the user pool when released.
 Within each pool, free page frames are grouped into buddy blocks per managed physical region and block order.
 A block of order `n` covers `2^n` physically contiguous page frames aligned to its size.
 Allocation splits a block into smaller orders, and release merges a block with its buddy when both are free, so contiguous blocks form again after fragmentation.

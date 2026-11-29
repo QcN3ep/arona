@@ -18,14 +18,17 @@ pub fn run() {
     let manager = memory::manager();
     manager.reclaim_heap();
     let heap = manager.heap_stats();
-    let frames = manager.stats().kernel.free_frames;
+    let frames = manager.stats().kernel.free_frames + manager.stats().user.free_frames;
     thread_lifecycle();
     transfer_lifecycle();
     channel_lifecycle();
     allocation_failure();
     manager.reclaim_heap();
     assert_eq!(manager.heap_stats(), heap);
-    assert_eq!(manager.stats().kernel.free_frames, frames);
+    assert_eq!(
+        manager.stats().kernel.free_frames + manager.stats().user.free_frames,
+        frames
+    );
 }
 
 fn thread_lifecycle() {
@@ -392,7 +395,7 @@ fn exhaust_memory(pressure: &HandleTable, object: Object) -> FrameAllocation {
         .allocate(
             FrameOwner::Kernel,
             FramePurpose::Data,
-            manager.stats().kernel.free_frames,
+            manager.stats().kernel.free_frames + manager.stats().user.free_frames,
         )
         .unwrap();
     loop {

@@ -12,6 +12,7 @@ pub(super) fn run(regions: &[MemoryRegion]) {
     reserved(regions);
     requests();
     pools(regions);
+    kernel_growth();
     fragmented();
     contiguous();
 }
@@ -222,6 +223,53 @@ fn pools(regions: &[MemoryRegion]) {
         Err(MemoryError::NoMemory)
     ));
     drop(user);
+    assert_eq!(manager.stats(), initial);
+}
+
+fn kernel_growth() {
+    let manager = memory::manager();
+    let initial = manager.stats();
+    let extra = 16;
+    let allocation = manager
+        .allocate(
+            FrameOwner::Kernel,
+            FramePurpose::Data,
+            initial.kernel.free_frames + extra,
+        )
+        .unwrap();
+    assert_eq!(allocation.info().owner, FrameOwner::Kernel);
+    assert_eq!(
+        manager.stats().user.free_frames,
+        initial.user.free_frames - extra
+    );
+    assert_eq!(
+        manager.stats().kernel.total_frames,
+        initial.kernel.total_frames + extra
+    );
+    drop(allocation);
+    assert_eq!(manager.stats(), initial);
+
+    let reserve = manager
+        .allocate(
+            FrameOwner::Kernel,
+            FramePurpose::Data,
+            initial.kernel.free_frames,
+        )
+        .unwrap();
+    let borrowed = manager
+        .allocate_contiguous(FrameOwner::Kernel, FramePurpose::Stack, extra, extra * PAGE)
+        .unwrap();
+    assert_eq!(borrowed.info().owner, FrameOwner::Kernel);
+    assert!(
+        first_frame(&borrowed)
+            .address()
+            .is_multiple_of(extra * PAGE)
+    );
+    assert_eq!(
+        manager.stats().user.free_frames,
+        initial.user.free_frames - extra
+    );
+    drop((borrowed, reserve));
     assert_eq!(manager.stats(), initial);
 }
 
