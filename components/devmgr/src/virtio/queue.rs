@@ -11,7 +11,6 @@ use runtime::{
 use super::{Notification, Transport};
 use crate::Error;
 
-pub(crate) const MAX_SIZE: usize = 256;
 const PAGE_SIZE: usize = 4096;
 
 pub(crate) struct Queue<'a> {
@@ -51,7 +50,6 @@ impl<'a> Queue<'a> {
         if maximum == 0 || !maximum.is_power_of_two() {
             return Err(Error::InvalidConfiguration);
         }
-        let maximum = maximum.min(MAX_SIZE as u16);
         // Legacy MMIO requires descriptors and the available ring to be adjacent,
         // followed by a page-aligned used ring in the same physical allocation.
         // REFERENCE: https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html#x1-1500002.7.2
