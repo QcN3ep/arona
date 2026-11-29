@@ -11,9 +11,6 @@ use runtime::{
 
 use crate::syscall::abi::{EIO, ENODEV, EOVERFLOW, Errno};
 
-// The kernel ring holds 64 KiB of encoded records.
-const MAX_TEXT: usize = 1024 * 1024;
-
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Cursor {
     sequence: u64,
@@ -59,7 +56,7 @@ impl Log {
     }
 
     pub(crate) fn size_unread(&self) -> Result<usize, Errno> {
-        self.scan(self.consumed.get(), MAX_TEXT)
+        self.scan(self.consumed.get(), usize::MAX)
             .map(|(bytes, _)| bytes.len())
     }
 
@@ -77,7 +74,7 @@ impl Log {
             sequence: self.floor.get(),
             offset: 0,
         };
-        let (text, next) = self.scan(start, MAX_TEXT)?;
+        let (text, next) = self.scan(start, usize::MAX)?;
         let start = text.len().saturating_sub(length);
         Ok((text[start..].to_vec(), next.sequence))
     }
@@ -94,7 +91,6 @@ impl Log {
 
     fn scan(&self, mut cursor: Cursor, length: usize) -> Result<(Vec<u8>, Cursor), Errno> {
         let kernel = self.kernel.as_ref().ok_or(ENODEV)?;
-        let length = length.min(MAX_TEXT);
         let mut text = Vec::new();
         let mut bytes = [0; MAX_RECORD_SIZE];
         while text.len() < length {
