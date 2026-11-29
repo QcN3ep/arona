@@ -128,6 +128,11 @@ system_basics:
     addi t0, t0, 1
     bltu t0, t1, .Lrandom_bytes
     beqz t2, system_failure
+    la a0, large_random
+    li a1, 8193
+    li a2, 0
+    invoke 278
+    expect 8193
     li a0, 1
     li a1, 0
     invoke 278
@@ -621,3 +626,6 @@ hwclock_paths:
     .quad hwclock_misc
 
 .section .note.GNU-stack,"",@progbits
+
+.section .bss
+large_random: .zero 8193

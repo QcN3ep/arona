@@ -8,7 +8,7 @@ use crate::{
     process::Process,
     syscall::{
         Outcome,
-        abi::{EFAULT, EINVAL, EIO, EOPNOTSUPP, SyscallResult},
+        abi::{EFAULT, EINTR, EINVAL, EIO, EOPNOTSUPP, Errno, SyscallResult},
     },
 };
 use runtime::{Call, Handle};
@@ -16,6 +16,8 @@ use runtime::{Call, Handle};
 pub(in crate::syscall) struct Pending {
     request: devmgr::rng::PendingRead,
     address: usize,
+    length: usize,
+    transferred: usize,
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/getrandom.2.html
@@ -37,20 +39,33 @@ pub(super) fn start<'a>(
     if services.entropy.is_none() {
         return Outcome::Complete((|| {
             let mut bytes = alloc::vec![0; length.min(devmgr::rng::MAX_BYTES)];
-            services
-                .generator
-                .as_ref()
-                .ok_or(EOPNOTSUPP)?
-                .random(&mut bytes)
-                .map_err(|error| match error {
-                    runtime::Error::Kernel(runtime::KernelError::InvalidState) => EOPNOTSUPP,
-                    _ => EIO,
-                })?;
-            process
-                .address_space
-                .write(address, &bytes)
-                .map_err(|_| EFAULT)?;
-            Ok(bytes.len())
+            let generator = services.generator.as_ref().ok_or(EOPNOTSUPP)?;
+            let mut transferred = 0;
+            while transferred < length {
+                let count = bytes.len().min(length - transferred);
+                let result = generator
+                    .random(&mut bytes[..count])
+                    .map_err(|error| match error {
+                        runtime::Error::Kernel(runtime::KernelError::InvalidState) => EOPNOTSUPP,
+                        _ => EIO,
+                    })
+                    .and_then(|()| {
+                        let target = address.checked_add(transferred).ok_or(EFAULT)?;
+                        process
+                            .address_space
+                            .write(target, &bytes[..count])
+                            .map_err(|_| EFAULT)
+                    });
+                if let Err(error) = result {
+                    return if transferred == 0 {
+                        Err(error)
+                    } else {
+                        Ok(transferred)
+                    };
+                }
+                transferred += count;
+            }
+            Ok(transferred)
         })());
     }
     outcome((|| {
@@ -60,6 +75,8 @@ pub(super) fn start<'a>(
                 .start_read(length.min(devmgr::rng::MAX_BYTES))
                 .map_err(|_| EIO)?,
             address,
+            length,
+            transferred: 0,
         }))
     })())
 }
@@ -68,20 +85,58 @@ impl Pending {
     pub fn call(&self) -> &Handle<Call> {
         self.request.call()
     }
-    pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
-        let bytes = match self.request.try_complete() {
-            Err(devmgr::Error::Runtime(runtime::Error::Kernel(
-                runtime::KernelError::WouldBlock,
-            ))) => return None,
-            Err(_) => return Some(Err(EIO)),
-            Ok(bytes) => bytes,
-        };
-        Some(
-            process
-                .address_space
-                .write(self.address, &bytes)
-                .map(|()| bytes.len())
-                .map_err(|_| EFAULT),
-        )
+    pub fn interrupt(&self) -> Option<SyscallResult> {
+        (self.length > 256).then(|| self.result(EINTR))
+    }
+
+    fn result(&self, error: Errno) -> SyscallResult {
+        if self.transferred == 0 {
+            Err(error)
+        } else {
+            Ok(self.transferred)
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        process: &Process<'_>,
+        services: &Services<'_>,
+    ) -> Option<SyscallResult> {
+        loop {
+            let bytes = match self.request.try_complete() {
+                Err(devmgr::Error::Runtime(runtime::Error::Kernel(
+                    runtime::KernelError::WouldBlock,
+                ))) => return None,
+                Err(_) => return Some(self.result(EIO)),
+                Ok(bytes) if !bytes.is_empty() => bytes,
+                Ok(_) => return Some(self.result(EIO)),
+            };
+            let result = self
+                .address
+                .checked_add(self.transferred)
+                .ok_or(EFAULT)
+                .and_then(|address| {
+                    process
+                        .address_space
+                        .write(address, &bytes)
+                        .map_err(|_| EFAULT)
+                });
+            if let Err(error) = result {
+                return Some(self.result(error));
+            }
+            self.transferred += bytes.len();
+            if self.transferred == self.length {
+                return Some(Ok(self.transferred));
+            }
+            self.request = match services
+                .entropy
+                .as_ref()
+                .unwrap()
+                .start_read((self.length - self.transferred).min(devmgr::rng::MAX_BYTES))
+            {
+                Ok(request) => request,
+                Err(_) => return Some(self.result(EIO)),
+            };
+        }
     }
 }

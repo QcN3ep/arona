@@ -99,7 +99,7 @@ impl Pending {
                 }
                 Err(abi::EINTR)
             })()),
-            Self::Random(_) => None,
+            Self::Random(random) => random.interrupt(),
         }
     }
 
@@ -111,9 +111,13 @@ impl Pending {
             Self::Sleep { deadline, .. } => deadline.waits(items),
         }
     }
-    pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
+    pub fn poll(
+        &mut self,
+        process: &Process<'_>,
+        services: &Services<'_>,
+    ) -> Option<SyscallResult> {
         match self {
-            Self::Random(random) => random.poll(process),
+            Self::Random(random) => random.poll(process, services),
             Self::Sleep { deadline, .. } => match deadline.expired() {
                 Ok(true) => Some(Ok(0)),
                 Ok(false) => None,

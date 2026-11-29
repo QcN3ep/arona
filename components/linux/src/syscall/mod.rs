@@ -126,7 +126,7 @@ impl<'a> Operation<'a> {
             Self::Futex(operation) => operation.poll(process),
             Self::File(operation) => operation.poll(process, index, files, services),
             Self::Socket(operation) => operation.poll(process),
-            Self::System(operation) => operation.poll(process),
+            Self::System(operation) => operation.poll(process, services),
             Self::Mqueue(operation) => operation.poll(process),
             Self::Memory(operation) => operation.poll(process),
         }
