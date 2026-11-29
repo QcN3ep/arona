@@ -88,7 +88,7 @@ impl Checksum {
             let limit = usize::from(half(bytes, offset));
             let count = usize::from(half(bytes, offset + 2));
             let tail = offset + limit * 8;
-            if count == 0 || count > limit || tail + 8 != bytes.len() || word(bytes, tail) != 0 {
+            if count == 0 || count > limit || tail + 8 != bytes.len() {
                 return Err(Error::InvalidData);
             }
             let crc = crc32c(seed, &bytes[..offset + count * 8]);
