@@ -6,9 +6,9 @@ use alloc::{collections::BTreeMap, rc::Rc};
 use runtime::{FrameAllocation, Handle};
 
 /// Segment limit reported by `IPC_INFO` and enforced on creation.
-pub(crate) const MAX_SEGMENTS: usize = 4096;
+pub(crate) const MAX_SEGMENTS: usize = i32::MAX as usize;
 /// Maximum segment size accepted by `shmget`, matching the reported `shmmax`.
-pub(crate) const MAX_SIZE: usize = 1 << 30;
+pub(crate) const MAX_SIZE: usize = (isize::MAX as usize) & !4095;
 
 pub(crate) struct Table {
     segments: BTreeMap<usize, Segment>,

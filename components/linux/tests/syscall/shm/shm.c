@@ -24,7 +24,7 @@ void *memcpy(void *destination, const void *source, unsigned long length) {
 #define CHECK(condition) do { if (!(condition)) shm_fail(__LINE__); } while (0)
 
 #define PAGE 4096L
-#define SHMMAX (1L << 30)
+#define SHMMAX (0x7fffffffffffffffL & ~4095L)
 
 #define IPC_CREAT 0x200
 #define IPC_EXCL 0x400
