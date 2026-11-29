@@ -27,7 +27,7 @@ impl FileData for Bytes {
     const MAGIC: u64 = 0x0102_1994;
     type Config = ();
     const DIRECTORY_SIZE: u64 = 0;
-    const SYMLINK_LIMIT: usize = 255;
+    const SYMLINK_LIMIT: usize = 4095;
 
     fn symlink_charge(_size: usize) -> usize {
         0

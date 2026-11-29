@@ -376,3 +376,11 @@ fn large_file_offsets() {
     file.truncate(0).unwrap();
     assert_eq!(file.len(), 0);
 }
+
+#[test]
+fn long_symlink_targets() {
+    let filesystem = Tmpfs::new().unwrap();
+    let target = vec![b'x'; 4095];
+    filesystem.symlink(&target, b"/link").unwrap();
+    assert_eq!(filesystem.read_link(b"/link").unwrap(), target);
+}
