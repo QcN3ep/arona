@@ -27,8 +27,8 @@ use crate::{
 };
 
 // REFERENCE: https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html
-pub const MAX_REQUESTS: usize = 16;
-pub const MAX_TRANSFER: usize = 64 * 1024;
+pub const MAX_REQUESTS: usize = (1 << 15) / 3;
+pub const MAX_TRANSFER: usize = (u32::MAX as usize) & !4095;
 pub const MAX_ACKNOWLEDGEMENTS: usize = runtime::ipc::MESSAGE_WORDS / 2;
 const READ_ONLY: u64 = 1 << 5;
 const BLOCK_SIZE: u64 = 1 << 6;
@@ -84,10 +84,11 @@ pub struct Block<'a> {
     interrupt: InterruptBinding<'a>,
     queue: Queue<'a>,
     headers: DmaBuffer<'a>,
-    buffers: Vec<DmaBuffer<'a>>,
+    buffers: Vec<Option<DmaBuffer<'a>>>,
     requests: Vec<Option<Pending>>,
     domain: &'a Handle<DmaDomain>,
     info: Info,
+    task: &'a Handle<Task>,
     partitions: [Option<Partition>; 4],
     state: DriverState,
     next_order: u64,
@@ -140,25 +141,20 @@ impl<'a> Block<'a> {
         grant: &'a Handle<Device>,
         domain: &'a Handle<DmaDomain>,
         event: &'a Handle<Event>,
-        task: &Handle<Task>,
+        task: &'a Handle<Task>,
     ) -> Result<Self, Error> {
         let mut transport = Transport::open(configuration.transport, grant)?;
         let features = transport.negotiate(SUPPORTED_FEATURES)?;
         let queue = Queue::new(domain, task, &mut transport, 0)?;
-        let count = MAX_REQUESTS.min(queue.size() / 3);
+        let count = queue.size() / 3;
         if count == 0 {
             return Err(Error::InvalidConfiguration);
         }
         let info = configuration_info(&mut transport, features, count)?;
-        let headers = domain.allocate(task, 1, DmaDirection::Bidirectional)?;
-        let mut buffers = Vec::with_capacity(count);
-        for _ in 0..count {
-            buffers.push(domain.allocate_contiguous(
-                task,
-                (MAX_TRANSFER / 4096) as u64,
-                DmaDirection::Bidirectional,
-            )?);
-        }
+        let header_pages = (count * HEADER_STRIDE).div_ceil(4096).next_power_of_two() as u64;
+        let headers =
+            domain.allocate_contiguous(task, header_pages, DmaDirection::Bidirectional)?;
+        let buffers = (0..count).map(|_| None).collect();
         let interrupt = virtio::bind_interrupt(grant, configuration.id, event)?;
         let mut block = Self {
             transport,
@@ -169,6 +165,7 @@ impl<'a> Block<'a> {
             requests: (0..count).map(|_| None).collect(),
             domain,
             info,
+            task,
             partitions: [None; 4],
             state: DriverState::Stopped,
             next_order: 0,
@@ -263,9 +260,14 @@ impl<'a> Block<'a> {
     ) -> Result<(), Error> {
         self.validate(offset, input, buffer_offset, length, true)?;
         let index = self.free(id)?;
-        let mut bytes = alloc::vec![0; length];
+        self.ensure_buffer(index, length)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| runtime::Error::Kernel(runtime::KernelError::NoMemory))?;
+        bytes.resize(length, 0);
         input.read(buffer_offset, &mut bytes)?;
-        self.buffers[index].write(0, &bytes)?;
+        self.buffers[index].as_mut().unwrap().write(0, &bytes)?;
         self.insert(id, offset, length, Kind::Write)
     }
 
@@ -317,7 +319,10 @@ impl<'a> Block<'a> {
                     writable: false,
                 },
                 Descriptor {
-                    address: self.buffers[index].bus_address().unwrap(),
+                    address: self.buffers[index]
+                        .as_ref()
+                        .map_or(Some(0), |buffer| buffer.bus_address())
+                        .unwrap(),
                     length: request.length as u32,
                     writable: matches!(request.kind, Kind::Read { .. }),
                 },
@@ -391,7 +396,7 @@ impl<'a> Block<'a> {
                         return Err(Error::DeviceFault);
                     }
                     let mut data = alloc::vec![0; bytes];
-                    self.buffers[index].read(0, &mut data)?;
+                    self.buffers[index].as_ref().unwrap().read(0, &mut data)?;
                     if output.write(*offset, &data).is_err() {
                         completion.status = Status::Io;
                     } else {
@@ -572,8 +577,25 @@ impl<'a> Block<'a> {
             .ok_or(Error::Busy)
     }
 
+    fn ensure_buffer(&mut self, index: usize, length: usize) -> Result<(), Error> {
+        if length != 0
+            && self.buffers[index]
+                .as_ref()
+                .is_none_or(|buffer| buffer.len() < length as u64)
+        {
+            let pages = length.div_ceil(4096).next_power_of_two() as u64;
+            self.buffers[index] = Some(self.domain.allocate_contiguous(
+                self.task,
+                pages,
+                DmaDirection::Bidirectional,
+            )?);
+        }
+        Ok(())
+    }
+
     fn insert(&mut self, id: u64, offset: u64, length: usize, kind: Kind) -> Result<(), Error> {
         let index = self.free(id)?;
+        self.ensure_buffer(index, length)?;
         let next_order = self.next_order.checked_add(1).ok_or(Error::Unavailable)?;
         let operation = match kind {
             Kind::Read { .. } => 0u32,

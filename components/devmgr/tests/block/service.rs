@@ -224,7 +224,7 @@ fn exercise(session: &Session) -> block::Info {
 }
 
 fn bulk_transfers(session: &Session) {
-    let length = block::MAX_TRANSFER;
+    let length = 128 * 1024;
     let mut input = process::task()
         .allocate(
             (length / 4096 + 1) as u64,
@@ -241,7 +241,7 @@ fn bulk_transfers(session: &Session) {
     input.write(4096, &bytes).unwrap();
     output.write(0, &[0x23; 4096]).unwrap();
     assert_eq!(
-        session.write(4000, 65536, &input, 0, length + 512),
+        session.write(4000, 65536, &input, 0, length + 4096 + 512),
         Err(Error::InvalidRequest)
     );
     assert_eq!(session.try_acknowledge(4000), Err(Error::NotFound));

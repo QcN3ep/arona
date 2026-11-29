@@ -96,6 +96,7 @@ fn exercise(disk: &Rc<Disk>) {
         read_only(disk);
     } else if disk.capacity() == SLICE {
         if !persisted(disk) {
+            large_disk_request(disk);
             read_volume(disk);
             write_volume(disk);
             metadata_volume(disk);
@@ -136,6 +137,18 @@ fn exercise(disk: &Rc<Disk>) {
             );
         }
     }
+}
+
+fn large_disk_request(disk: &Disk) {
+    let mut bytes = alloc::vec![0; 68 * 1024];
+    disk.read(0, &mut bytes).unwrap();
+    let mut tail = [0; 4096];
+    disk.read(64 * 1024, &mut tail).unwrap();
+    assert_eq!(&bytes[64 * 1024..], &tail);
+    disk.write(0, &bytes).unwrap();
+    let mut result = alloc::vec![0; bytes.len()];
+    disk.read(0, &mut result).unwrap();
+    assert_eq!(bytes, result);
 }
 
 fn volume_length(disk: &Disk) -> u64 {

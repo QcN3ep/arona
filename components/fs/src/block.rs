@@ -39,7 +39,8 @@ impl Disk {
     pub fn new(task: &Handle<Task>, session: Session) -> Result<Self, Error> {
         let info = session.info()?;
         let batch = info.max_requests.min(devmgr::block::MAX_ACKNOWLEDGEMENTS);
-        let pages = (info.max_transfer * batch).div_ceil(4096) as u64;
+        let transfer = info.max_transfer.min(64 * 1024);
+        let pages = (transfer * batch).div_ceil(4096) as u64;
         let buffer = task.allocate(
             pages,
             Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER | Rights::MAP,
@@ -50,7 +51,7 @@ impl Disk {
                 session,
                 buffer,
                 mapping,
-                transfer: info.max_transfer,
+                transfer,
                 batch,
                 next: 1,
                 failed: false,
@@ -119,14 +120,22 @@ impl Disk {
         if state.failed {
             return Err(Error::Unavailable);
         }
-        state.mapping.write(0, input)?;
-        let id = state.next;
-        state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
-        state.failed = true;
-        state
-            .session
-            .write(id, offset, &state.buffer, 0, input.len())?;
-        state.complete(id, input.len())
+        let transfer = state.transfer;
+        for (index, chunk) in input.chunks(transfer).enumerate() {
+            state.mapping.write(0, chunk)?;
+            let id = state.next;
+            state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
+            state.failed = true;
+            state.session.write(
+                id,
+                offset + (index * transfer) as u64,
+                &state.buffer,
+                0,
+                chunk.len(),
+            )?;
+            state.complete(id, chunk.len())?;
+        }
+        Ok(())
     }
 
     pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<(), Error> {
@@ -135,14 +144,21 @@ impl Disk {
         if state.failed {
             return Err(Error::Unavailable);
         }
-        let id = state.next;
-        state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
-        state.failed = true;
-        state
-            .session
-            .read(id, offset, &state.buffer, 0, output.len())?;
-        state.complete(id, output.len())?;
-        state.mapping.read(0, output)?;
+        let transfer = state.transfer;
+        for (index, chunk) in output.chunks_mut(transfer).enumerate() {
+            let id = state.next;
+            state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
+            state.failed = true;
+            state.session.read(
+                id,
+                offset + (index * transfer) as u64,
+                &state.buffer,
+                0,
+                chunk.len(),
+            )?;
+            state.complete(id, chunk.len())?;
+            state.mapping.read(0, chunk)?;
+        }
         Ok(())
     }
 
@@ -168,13 +184,16 @@ impl Disk {
         }
         let mut merged: Vec<(u64, Vec<u8>)> = Vec::new();
         for &(offset, bytes) in writes {
-            if let Some((previous, data)) = merged.last_mut()
-                && *previous + data.len() as u64 == offset
-                && data.len() + bytes.len() <= state.transfer
-            {
-                data.extend_from_slice(bytes);
-            } else {
-                merged.push((offset, bytes.to_vec()));
+            for (index, bytes) in bytes.chunks(state.transfer).enumerate() {
+                let offset = offset + (index * state.transfer) as u64;
+                if let Some((previous, data)) = merged.last_mut()
+                    && *previous + data.len() as u64 == offset
+                    && data.len() + bytes.len() <= state.transfer
+                {
+                    data.extend_from_slice(bytes);
+                } else {
+                    merged.push((offset, bytes.to_vec()));
+                }
             }
         }
         for batch in merged.chunks(state.batch) {
@@ -222,7 +241,6 @@ impl Disk {
 
     fn validate(&self, offset: u64, length: usize) -> Result<(), Error> {
         if length == 0
-            || length > self.state.borrow().transfer
             || !offset.is_multiple_of(self.block_size)
             || !(length as u64).is_multiple_of(self.block_size)
             || offset
