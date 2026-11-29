@@ -109,11 +109,11 @@ files_pipe:
     li a1, 1031
     li a2, 2097152
     invoke 25
-    expect -1
+    expect 2097152
     mv a0, s0
     li a1, 1032
     invoke 25
-    expect 8192
+    expect 2097152
     mv a0, s0
     li a1, 1031
     li a2, 65536

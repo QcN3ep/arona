@@ -12,7 +12,7 @@ static NEXT_PIPE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) const PIPE_BUF: usize = 4096;
 pub(crate) const DEFAULT_CAPACITY: usize = 16 * PIPE_BUF;
-pub(crate) const MAX_CAPACITY: usize = 1024 * 1024;
+pub(crate) const MAX_CAPACITY: usize = i32::MAX as usize;
 const PAGE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy, Eq, PartialEq)]

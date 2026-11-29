@@ -108,11 +108,11 @@ files_pipe:
     li.d $a1, 1031
     li.d $a2, 2097152
     invoke 25
-    expect -1
+    expect 2097152
     move $a0, $s0
     li.d $a1, 1032
     invoke 25
-    expect 8192
+    expect 2097152
     move $a0, $s0
     li.d $a1, 1031
     li.d $a2, 65536
