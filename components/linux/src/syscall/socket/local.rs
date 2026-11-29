@@ -6,7 +6,7 @@ use super::{DONTWAIT, MAX_STREAM, NOSIGNAL, Output, check_flags, message, peer_o
 use crate::{
     file::{
         Descriptor, O_NONBLOCK, OpenFileDescription,
-        socketpair::{MAX_DATAGRAM, SendError, SocketPair},
+        socketpair::{SendError, SocketPair},
     },
     process::Process,
     syscall::{
@@ -234,7 +234,7 @@ fn send(
     match pair.kind() {
         crate::file::socketpair::Kind::Datagram => {
             let total = buffers.total_length();
-            if total > MAX_DATAGRAM {
+            if total > pair.send_capacity() {
                 return Err(EMSGSIZE);
             }
             let bytes = buffers.gather(process, total)?;
@@ -294,7 +294,22 @@ fn options<'a>(
         );
     }
     if write {
-        return Err(EOPNOTSUPP);
+        if level != 1 || !matches!(name, 7 | 8) {
+            return Err(EOPNOTSUPP);
+        }
+        if args[4] < 4 {
+            return Err(EINVAL);
+        }
+        let bytes = wait::read_bytes(process, args[3], 4)?;
+        let value = i32::from_le_bytes(bytes.try_into().unwrap());
+        if value < 0 {
+            return Err(EINVAL);
+        }
+        let capacity = (value as usize)
+            .saturating_mul(2)
+            .clamp(if name == 7 { 4608 } else { 256 }, i32::MAX as usize);
+        pair.set_capacity(name == 8, capacity).map_err(|_| ENOMEM)?;
+        return Ok(super::Pending::Done);
     }
     let value = match (level, name) {
         (1, 3) => match pair.kind() {
@@ -302,7 +317,8 @@ fn options<'a>(
             crate::file::socketpair::Kind::Datagram => 2,
         },
         (1, 4) => 0,
-        (1, 7 | 8) => pair.capacity(),
+        (1, 7) => pair.send_capacity(),
+        (1, 8) => pair.capacity(),
         _ => return Err(ENOPROTOOPT),
     };
     Ok(super::Pending::Value(
@@ -386,7 +402,7 @@ fn send_attempt(
         }
         crate::file::socketpair::Kind::Datagram => {
             let length = bytes.len();
-            if length > pair.capacity() {
+            if length > pair.send_capacity() {
                 return Some(Err(EMSGSIZE));
             }
             match pair.send_message(bytes) {

@@ -265,7 +265,10 @@ static void datagram(void) {
     CHECK(SC(206, pair[0], P(buffer), 64, DONTWAIT, 0, 0) == -11);
     CHECK(SC(207, pair[1], P(buffer), 65536, 0, 0, 0) == 65507);
     CHECK(same(buffer, payload, 65507));
-    CHECK(SC(206, pair[0], P(payload), 65508, DONTWAIT, 0, 0) == -90);
+    CHECK(SC(206, pair[0], P(payload), 65508, DONTWAIT, 0, 0) == 65508);
+    CHECK(SC(207, pair[1], P(buffer), 65536, 0, 0, 0) == 65508);
+    CHECK(same(buffer, payload, 65508));
+    CHECK(SC(206, pair[0], P(payload), sizeof(payload), DONTWAIT, 0, 0) == -90);
     // An unnamed peer reports a zero-length source address.
     CHECK(SC(206, pair[0], P("x"), 1, 0, 0, 0) == 1);
     unsigned length = 16;

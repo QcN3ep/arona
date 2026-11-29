@@ -10,7 +10,6 @@ use core::{
 };
 
 const CAPACITY: usize = 64 * 1024;
-pub(crate) const MAX_DATAGRAM: usize = 65507;
 
 static NEXT_PAIR: AtomicU64 = AtomicU64::new(1);
 
@@ -117,6 +116,34 @@ impl SocketPair {
             .borrow()
             .local(self.endpoint.index)
             .capacity
+    }
+
+    pub fn send_capacity(&self) -> usize {
+        self.endpoint
+            .pair
+            .borrow()
+            .peer(self.endpoint.index)
+            .capacity
+    }
+
+    pub fn set_capacity(&self, receive: bool, capacity: usize) -> Result<(), ()> {
+        let mut pair = self.endpoint.pair.borrow_mut();
+        let kind = pair.kind;
+        let index = if receive {
+            self.endpoint.index
+        } else {
+            1 - self.endpoint.index
+        };
+        let direction = pair.local_mut(index);
+        if kind == Kind::Stream {
+            direction
+                .stream
+                .try_reserve(capacity.saturating_sub(direction.stream.len()))
+                .map_err(|_| ())?;
+        }
+        direction.capacity = capacity;
+        direction.write_epoch = direction.write_epoch.wrapping_add(1);
+        Ok(())
     }
 
     pub fn has_data(&self) -> bool {
@@ -266,7 +293,7 @@ impl SocketPair {
         let index = self.endpoint.index;
         let mut pair = self.endpoint.pair.borrow_mut();
         let peer = pair.peer_mut(index);
-        if bytes.len() > MAX_DATAGRAM {
+        if bytes.len() > peer.capacity {
             return Err(SendError::TooLarge);
         }
         let size = bytes.len().max(1);
@@ -335,7 +362,7 @@ impl Direction {
     }
 
     fn free(&self) -> usize {
-        self.capacity - self.used
+        self.capacity.saturating_sub(self.used)
     }
 }
 
