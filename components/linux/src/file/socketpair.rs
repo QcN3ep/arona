@@ -156,13 +156,6 @@ impl SocketPair {
         pair.local(self.endpoint.index).available(pair.kind)
     }
 
-    /// Space in the peer's receive queue, which bounds this endpoint's sends.
-    pub fn free(&self) -> usize {
-        let pair = self.endpoint.pair.borrow();
-        pair.peer(self.endpoint.index).free()
-    }
-
-    /// The local read side has been shut down, so reads return zero.
     pub fn read_closed(&self) -> bool {
         let pair = self.endpoint.pair.borrow();
         pair.local(self.endpoint.index).read_shutdown

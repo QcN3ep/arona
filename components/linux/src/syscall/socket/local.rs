@@ -2,7 +2,7 @@
 
 //! Unix socket pair creation and local stream or datagram I/O.
 
-use super::{DONTWAIT, MAX_STREAM, NOSIGNAL, Output, check_flags, message, peer_output};
+use super::{DONTWAIT, NOSIGNAL, Output, check_flags, message, peer_output};
 use crate::{
     file::{
         Descriptor, O_NONBLOCK, OpenFileDescription,
@@ -27,7 +27,7 @@ pub(crate) struct Operation<'a> {
 }
 
 enum LocalAction {
-    Send { bytes: Vec<u8> },
+    Send(message::Send),
     Receive(Receive),
 }
 
@@ -241,11 +241,11 @@ fn send(
             if bytes.len() != total {
                 return Err(EFAULT);
             }
-            Ok(LocalAction::Send { bytes })
+            Ok(LocalAction::Send(message::Send::snapshot(bytes)))
         }
-        crate::file::socketpair::Kind::Stream => Ok(LocalAction::Send {
-            bytes: buffers.gather(process, MAX_STREAM)?,
-        }),
+        crate::file::socketpair::Kind::Stream => {
+            Ok(LocalAction::Send(message::Send::stream(process, buffers)?))
+        }
     }
 }
 
@@ -340,7 +340,7 @@ impl<'a> Operation<'a> {
         } else {
             match action {
                 LocalAction::Receive(_) => pair.receive_timeout.get(),
-                LocalAction::Send { .. } => pair.send_timeout.get(),
+                LocalAction::Send(_) => pair.send_timeout.get(),
             }
         };
         Ok(Self {
@@ -352,66 +352,67 @@ impl<'a> Operation<'a> {
     }
 
     pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
-        Some((self.deadline.deadline().is_none(), Err(EINTR)))
+        Some((self.deadline.deadline().is_none(), self.failure(EINTR)))
     }
 
     pub fn waits<'b>(&'b self, items: &mut Vec<WaitItem<'b>>) {
         self.deadline.waits(items);
     }
 
+    fn failure(&self, error: Errno) -> SyscallResult {
+        match &self.action {
+            LocalAction::Send(send) => send.result(error),
+            _ => Err(error),
+        }
+    }
+
     pub(super) fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
         let pair = SocketPair::state(&self.description);
         let nonblocking = self.nonblocking || self.description.flags() & O_NONBLOCK != 0;
-        let attempt = match &mut self.action {
-            LocalAction::Send { bytes } => send_attempt(pair, bytes, nonblocking),
-            LocalAction::Receive(receive) => receive.attempt(process, pair),
-        };
-        if let Some(result) = attempt {
-            return Some(result);
-        }
-        if nonblocking {
-            return Some(Err(EAGAIN));
-        }
-        match self.deadline.expired() {
-            Ok(true) => Some(Err(EAGAIN)),
-            Ok(false) => None,
-            Err(error) => Some(Err(error)),
-        }
-    }
-}
-
-fn send_attempt(
-    pair: &SocketPair,
-    bytes: &mut Vec<u8>,
-    nonblocking: bool,
-) -> Option<SyscallResult> {
-    if bytes.is_empty() && pair.kind() == crate::file::socketpair::Kind::Stream {
-        return Some(Ok(0));
-    }
-    if pair.write_broken() {
-        return Some(Err(EPIPE));
-    }
-    match pair.kind() {
-        crate::file::socketpair::Kind::Stream => {
-            let free = pair.free();
-            if free == 0 && nonblocking {
-                return Some(Err(EAGAIN));
+        loop {
+            let attempt = match &mut self.action {
+                LocalAction::Send(send) => {
+                    if pair.write_broken() {
+                        Some(Err(EPIPE))
+                    } else if pair.kind() == crate::file::socketpair::Kind::Stream {
+                        let count = pair.send_stream(&send.bytes[send.offset..]);
+                        if count == 0 && send.offset != send.bytes.len() {
+                            None
+                        } else {
+                            match send.advance(process, count) {
+                                Ok(true) => Some(Ok(send.transferred)),
+                                Ok(false) if nonblocking => Some(Ok(send.transferred)),
+                                Ok(false) => continue,
+                                Err(error) => Some(Err(error)),
+                            }
+                        }
+                    } else {
+                        let length = send.bytes.len();
+                        if length > pair.send_capacity() {
+                            Some(Err(EMSGSIZE))
+                        } else {
+                            match pair.send_message(&mut send.bytes) {
+                                Ok(()) => Some(Ok(length)),
+                                Err(SendError::WouldBlock) => None,
+                                Err(SendError::TooLarge) => Some(Err(EMSGSIZE)),
+                                Err(SendError::NoMemory) => Some(Err(ENOMEM)),
+                            }
+                        }
+                    }
+                }
+                LocalAction::Receive(receive) => receive.attempt(process, pair),
+            };
+            if let Some(result) = attempt {
+                return Some(result.or_else(|error| self.failure(error)));
             }
-            let count = pair.send_stream(bytes);
-            (count != 0).then_some(Ok(count))
-        }
-        crate::file::socketpair::Kind::Datagram => {
-            let length = bytes.len();
-            if length > pair.send_capacity() {
-                return Some(Err(EMSGSIZE));
+            if nonblocking {
+                return Some(self.failure(EAGAIN));
             }
-            match pair.send_message(bytes) {
-                Ok(()) => Some(Ok(length)),
-                Err(SendError::WouldBlock) if nonblocking => Some(Err(EAGAIN)),
-                Err(SendError::WouldBlock) => None,
-                Err(SendError::TooLarge) => Some(Err(EMSGSIZE)),
-                Err(SendError::NoMemory) => Some(Err(ENOMEM)),
-            }
+            return match self.deadline.expired() {
+                Ok(true) => Some(self.failure(EAGAIN)),
+                Ok(false) => None,
+                Err(error) => Some(self.failure(error)),
+            };
         }
     }
 }

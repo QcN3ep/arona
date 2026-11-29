@@ -115,7 +115,7 @@ static void client(void) {
         struct iovec input[] = {{payload + offset, remaining / 2}, {payload + offset + remaining / 2, remaining - remaining / 2}};
         struct message message = {0, 0, 0, input, 2, 0, 0, 0, 0};
         long count = offset == 0 ? SC(211, fd, P(&message), 0x4000) : SC(66, fd, P(input), 2);
-        CHECK(count > 0 && count <= 65536);
+        CHECK(count == remaining);
         offset += count;
     }
     CHECK(SC(210, fd, 1) == 0);

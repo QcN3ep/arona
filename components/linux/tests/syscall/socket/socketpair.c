@@ -75,8 +75,8 @@ static void stream_io(void) {
     // A zero-length write does not publish a byte.
     CHECK(SC(64, pair[0], P(payload), 0) == 0);
     CHECK(poll_now(pair[1], 1) == 0);
-    // Streaming boundaries are short transfers, not lost data.
-    CHECK(SC(64, pair[0], P(payload), 70000) == 65536);
+    // Nonblocking sends stop when the configured socket buffer fills.
+    CHECK(SC(206, pair[0], P(payload), 70000, DONTWAIT, 0, 0) == 65536);
     CHECK(SC(63, pair[1], P(buffer), 1000) == 1000);
     CHECK(same(buffer, payload, 1000));
     CHECK(SC(63, pair[1], P(buffer), 65536) == 64536);
@@ -216,6 +216,13 @@ static void stream_fork(void) {
         close_fd(pair[0]);
         close_fd(copy);
         pause_ns(50000000);
+        unsigned long received = 0;
+        while (received < sizeof(payload)) {
+            long count = SC(63, pair[1], P(scratch), sizeof(scratch));
+            CHECK(count > 0 && (unsigned long)count <= sizeof(payload) - received);
+            CHECK(same(scratch, payload + received, count));
+            received += count;
+        }
         CHECK(SC(64, pair[1], P("K"), 1) == 1);
         close_fd(pair[1]);
         SC(94, 0);
@@ -223,6 +230,7 @@ static void stream_fork(void) {
     }
     close_fd(pair[1]);
     close_fd(copy);
+    CHECK(SC(64, pair[0], P(payload), sizeof(payload)) == sizeof(payload));
     short events = poll_wait(pair[0], 1, 2);
     CHECK(events & 1);
     unsigned char buffer[8];

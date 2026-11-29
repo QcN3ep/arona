@@ -16,6 +16,65 @@ use crate::{
 pub(super) const PEEK: usize = 2;
 pub(super) const TRUNC: usize = 0x20;
 
+pub(super) struct Send {
+    pub bytes: alloc::vec::Vec<u8>,
+    pub offset: usize,
+    pub transferred: usize,
+    buffers: Option<IoVectors>,
+}
+
+impl Send {
+    pub fn snapshot(bytes: alloc::vec::Vec<u8>) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            transferred: 0,
+            buffers: None,
+        }
+    }
+
+    pub fn stream(process: &Process<'_>, buffers: IoVectors) -> Result<Self, Errno> {
+        let bytes = buffers.gather(process, MAX_STREAM)?;
+        Ok(Self {
+            bytes,
+            offset: 0,
+            transferred: 0,
+            buffers: Some(buffers),
+        })
+    }
+
+    pub fn advance(&mut self, process: &Process<'_>, count: usize) -> Result<bool, Errno> {
+        if count > self.bytes.len() - self.offset {
+            return Err(EIO);
+        }
+        self.offset += count;
+        self.transferred += count;
+        if count == 0 {
+            return Ok(true);
+        }
+        if self.offset < self.bytes.len() {
+            return Ok(false);
+        }
+        let Some(buffers) = &self.buffers else {
+            return Ok(true);
+        };
+        if self.transferred == buffers.total_length() {
+            return Ok(true);
+        }
+        self.bytes = buffers.gather_at(process, self.transferred, MAX_STREAM)?;
+        self.offset = 0;
+        Ok(self.bytes.is_empty())
+    }
+
+    pub fn result(&self, error: Errno) -> SyscallResult {
+        if self.transferred == 0 {
+            Err(error)
+        } else {
+            Ok(self.transferred)
+        }
+    }
+}
+
 pub(super) struct Receive {
     pub buffers: IoVectors,
     pub peer: Option<Output>,
@@ -154,13 +213,21 @@ pub(super) fn send(
     if datagram && length > maximum {
         return Err(EMSGSIZE);
     }
-    let bytes = buffers.gather(process, if datagram { maximum } else { MAX_STREAM })?;
+    let bytes = if datagram {
+        buffers.gather(process, maximum)?
+    } else {
+        alloc::vec::Vec::new()
+    };
     // A datagram is submitted only after every input byte has been copied.
     if datagram && bytes.len() != length {
         return Err(EFAULT);
     }
     Ok(Action::Send {
-        bytes,
+        send: if datagram {
+            Send::snapshot(bytes)
+        } else {
+            Send::stream(process, buffers)?
+        },
         peer: if datagram { peer } else { None },
     })
 }

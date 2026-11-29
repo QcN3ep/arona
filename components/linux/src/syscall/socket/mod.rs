@@ -245,7 +245,10 @@ impl<'a> Stream<'a> {
         description: Rc<OpenFileDescription<'a>>,
         bytes: alloc::vec::Vec<u8>,
     ) -> Result<Self, Errno> {
-        let action = Action::Send { bytes, peer: None };
+        let action = Action::Send {
+            send: message::Send::snapshot(bytes),
+            peer: None,
+        };
         Ok(Self {
             operation: Box::new(Operation::new(description, action, false, process)?),
         })

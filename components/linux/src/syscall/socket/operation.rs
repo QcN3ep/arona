@@ -51,7 +51,7 @@ pub(super) enum Action {
         flags: u32,
     },
     Send {
-        bytes: Vec<u8>,
+        send: super::message::Send,
         peer: Option<net::Endpoint>,
     },
     Receive(Receive),
@@ -81,7 +81,10 @@ impl<'a> Pending<'a> {
             Self::Value(output, value) => Some(output.value(process, *value)),
             Self::Bytes(output, bytes) => Some(output.bytes(process, bytes)),
             Self::Done => Some(Ok(0)),
-            Self::Operation(operation) => operation.poll(process).transpose(),
+            Self::Operation(operation) => match operation.poll(process) {
+                Err(error) => Some(operation.action.failure(error)),
+                Ok(value) => value.map(Ok),
+            },
             Self::Local(operation) => operation.poll(process),
             Self::Create { native, flags } => match native.as_mut().unwrap().try_complete() {
                 Err(net::Error::WouldBlock) if native.as_ref().unwrap().has_pending() => None,
@@ -118,7 +121,7 @@ impl<'a> Pending<'a> {
         Some((
             !matches!(operation.action, Action::Connect { .. })
                 && operation.deadline.deadline().is_none(),
-            Err(EINTR),
+            operation.action.failure(EINTR),
         ))
     }
 
@@ -157,6 +160,13 @@ impl<'a> Operation<'a> {
 }
 
 impl Action {
+    fn failure(&self, error: Errno) -> SyscallResult {
+        match self {
+            Self::Send { send, .. } => send.result(error),
+            _ => Err(error),
+        }
+    }
+
     fn waitable(&self) -> bool {
         matches!(
             self,
@@ -188,9 +198,9 @@ impl Action {
             }
             | Self::GetOption { name: None, .. } => net::Request::TakeError,
             Self::Accept { .. } => net::Request::Accept,
-            Self::Send { bytes, peer } => match peer {
-                Some(peer) => net::Request::SendTo(bytes, *peer),
-                None => net::Request::Send(bytes),
+            Self::Send { send, peer } => match peer {
+                Some(peer) => net::Request::SendTo(&send.bytes[send.offset..], *peer),
+                None => net::Request::Send(&send.bytes[send.offset..]),
             },
             Self::Receive(receive) => receive.request(kind),
             Self::Endpoint { peer, .. } => {
@@ -240,6 +250,11 @@ impl<'a> Operation<'a> {
     }
 
     pub(super) fn poll(&mut self, process: &mut Process<'a>) -> Result<Option<usize>, Errno> {
+        self.poll_inner(process)
+            .or_else(|error| self.action.failure(error).map(Some))
+    }
+
+    fn poll_inner(&mut self, process: &mut Process<'a>) -> Result<Option<usize>, Errno> {
         loop {
             if let Action::Receive(receive) = &self.action
                 && let Some(count) = receive.buffered(process, Socket::state(&self.description))?
@@ -453,7 +468,14 @@ impl<'a> Operation<'a> {
                     Some(Received { data, offset: 0 });
                 return Ok(None);
             }
-            (Action::Send { .. }, net::Completion::Count(count)) => count,
+            (Action::Send { send, .. }, net::Completion::Count(count)) => {
+                let finished = send.advance(process, count)?;
+                if !finished && !self.nonblocking && self.description.flags() & O_NONBLOCK == 0 {
+                    self.waiting = false;
+                    return Ok(None);
+                }
+                send.transferred
+            }
             (Action::SetOption(net::OptionName::Ipv6Only, value), net::Completion::Done) => {
                 Socket::state(&self.description).ipv6_only.set(*value != 0);
                 0
