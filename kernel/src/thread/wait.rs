@@ -75,7 +75,6 @@ pub fn prepare_wait() -> Result<Wait, ThreadError> {
         data.wait = Some(WaitState {
             generation,
             outcome: None,
-            deadline_index: None,
             exit: None,
         });
         Ok(Wait {
@@ -282,10 +281,10 @@ impl Drop for Wait {
             {
                 return;
             }
-            let index = data.wait.as_ref().unwrap().deadline_index;
+            let queued = data.deadline.queued;
             drop(data);
-            if let Some(index) = index {
-                scheduler.deadlines.remove(index);
+            if queued {
+                scheduler.deadlines.remove(&self.thread);
             }
             scheduler.remove_exit_wait(&self.thread);
             self.thread.0.data.lock().wait = None;
@@ -338,13 +337,13 @@ impl Scheduler {
 
     pub fn cancel_wait(&mut self, thread: &Thread) {
         let data = thread.0.data.lock();
-        let Some(wait) = &data.wait else {
+        let Some(_) = &data.wait else {
             return;
         };
-        let index = wait.deadline_index;
+        let queued = data.deadline.queued;
         drop(data);
-        if let Some(index) = index {
-            self.deadlines.remove(index);
+        if queued {
+            self.deadlines.remove(thread);
         }
         self.remove_exit_wait(thread);
         thread.0.data.lock().wait = None;
@@ -361,7 +360,7 @@ impl Scheduler {
         outcome: WaitOutcome,
         enqueue: bool,
     ) -> bool {
-        let index = {
+        let queued = {
             let mut data = thread.0.data.lock();
             let Some(wait) = data.wait.as_mut() else {
                 return false;
@@ -370,10 +369,10 @@ impl Scheduler {
                 return false;
             }
             wait.outcome = Some(outcome);
-            wait.deadline_index
+            data.deadline.queued
         };
-        if let Some(index) = index {
-            self.deadlines.remove(index);
+        if queued {
+            self.deadlines.remove(thread);
         }
         self.remove_exit_wait(thread);
         let mut data = thread.0.data.lock();

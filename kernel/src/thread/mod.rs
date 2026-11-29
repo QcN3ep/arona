@@ -28,7 +28,6 @@ pub(crate) use user::handle_trap;
 pub(crate) use wait::{Handoff, WaiterQueue, finish_task_exit, wait_for_task, wake_one_waiter};
 pub use wait::{Wait, WaitOutcome, Waker, prepare_wait, sleep_until};
 
-pub const MAX_THREADS: usize = 4096;
 // Debug frames are large, and a system call can nest heap growth and mapping bookkeeping.
 const STACK_SIZE: usize = 64 * 1024;
 static THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -101,6 +100,7 @@ struct ThreadData {
     state: ThreadState,
     resources: Option<ThreadResources>,
     ready: ready::Links,
+    deadline: deadline::Links,
     fair: scheduler::Entity,
     scheduling: abi::thread::Scheduling,
     rr_remaining: u64,
@@ -126,7 +126,6 @@ struct ThreadResources {
 struct WaitState {
     generation: u64,
     outcome: Option<WaitOutcome>,
-    deadline_index: Option<usize>,
     exit: Option<ExitWait>,
 }
 
@@ -216,6 +215,7 @@ impl Thread {
                     executed: false,
                 }),
                 ready: ready::Links::default(),
+                deadline: deadline::Links::default(),
                 fair: scheduler::Entity::new(),
                 scheduling: abi::thread::Scheduling::fair(1024),
                 rr_remaining: abi::thread::ROUND_ROBIN_QUANTUM_NS,
@@ -336,7 +336,7 @@ impl ThreadCapacity {
     fn reserve() -> Result<Self, ThreadError> {
         THREADS
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < MAX_THREADS).then_some(count + 1)
+                count.checked_add(1)
             })
             .map_err(|_| ThreadError::Capacity)?;
         Ok(Self)
