@@ -40,7 +40,7 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
     while !state.readable {
         state = received.wait(state, until()).unwrap();
     }
-    accepted.start(Request::Receive(8)).unwrap();
+    accepted.start(Request::Receive(128 * 1024)).unwrap();
     accepted.forget_reply();
     let data = match accepted.complete(until()).unwrap() {
         Completion::Data(data) => data,
