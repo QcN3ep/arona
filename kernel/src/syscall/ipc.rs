@@ -240,28 +240,22 @@ pub(super) fn mode(deadline: u64) -> WaitMode {
 
 fn port_wait(caller: &Task, port: &PortReference, args: [u64; 5]) -> Result<Return, CallError> {
     let capacity = usize::try_from(args[1]).map_err(|_| Error::InvalidArgument)?;
-    if capacity == 0 || capacity > crate::ipc::MAX_PORT_PACKETS {
+    if capacity == 0 {
         return Err(Error::InvalidArgument.into());
     }
-    caller.check_user_memory(
-        args[0] as usize,
-        capacity * abi::ipc::PortPacket::SIZE,
-        true,
-    )?;
+    let bytes = capacity
+        .checked_mul(abi::ipc::PortPacket::SIZE)
+        .ok_or(Error::InvalidArgument)?;
+    caller.check_user_memory(args[0] as usize, bytes, true)?;
     let space = caller.user_address_space()?;
     let written = port.wait_deliver(capacity, mode(args[2]), |first, second| {
         space
-            .with_user_memory(
-                args[0] as usize,
-                capacity * abi::ipc::PortPacket::SIZE,
-                true,
-                |output| {
-                    for (index, packet) in first.iter().chain(second).enumerate() {
-                        output.write(index * abi::ipc::PortPacket::SIZE, &packet.encode())?;
-                    }
-                    Ok(())
-                },
-            )
+            .with_user_memory(args[0] as usize, bytes, true, |output| {
+                for (index, packet) in first.iter().chain(second).enumerate() {
+                    output.write(index * abi::ipc::PortPacket::SIZE, &packet.encode())?;
+                }
+                Ok(())
+            })
             .map_err(|error| crate::ipc::PortError::Memory(error.into_memory_error()))
     })?;
     Ok(Return::success([written as u64, 0]))

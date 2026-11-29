@@ -18,8 +18,6 @@ use crate::{
 };
 pub use abi::ipc::{PORT_ONCE, PortPacket};
 
-pub(crate) const MAX_PORT_PACKETS: usize = 4096;
-
 static PORTS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn active_ports() -> usize {
@@ -68,7 +66,7 @@ struct SubscriptionInner {
 struct PortState {
     credits: usize,
     closed: bool,
-    // Cardinality of (keys in bindings) union (keys in queue), bounded by MAX_PORT_PACKETS.
+    // Cardinality of (keys in bindings) union (keys in queue).
     reserved_keys: usize,
     observers: Observers,
     waiters: WaiterQueue,
@@ -209,9 +207,6 @@ impl PortReference {
         let existing = state.bindings.iter().position(|entry| entry.0.key == key);
         let in_queue = state.queue.iter().any(|packet| packet.key == key);
         let next_reserved = state.reserved_keys + usize::from(existing.is_none() && !in_queue);
-        if next_reserved > MAX_PORT_PACKETS {
-            return Err(PortError::Memory(MemoryError::NoMemory));
-        }
         if existing.is_none() {
             state
                 .bindings
@@ -488,9 +483,6 @@ impl PortState {
             return Ok(());
         }
         if from_user && !self.has_binding(key) {
-            if self.reserved_keys >= MAX_PORT_PACKETS {
-                return Err(PortError::Memory(MemoryError::NoMemory));
-            }
             let next_reserved = self.reserved_keys + 1;
             let queue_needed = next_reserved - self.queue.len();
             self.queue

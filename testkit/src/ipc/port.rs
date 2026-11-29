@@ -9,7 +9,7 @@ use kernel::{
         Channel, Event, Message, PEER_CLOSED, Port, PortError, PortReference, READABLE, WaitItem,
         active_ports,
     },
-    memory::{self, MappingOptions},
+    memory::MappingOptions,
     task::{Object, Rights, Task},
     thread::{self, Thread, ThreadState},
 };
@@ -128,18 +128,11 @@ fn capacity_and_batches(_: usize) -> usize {
     let rx_handle = task
         .insert(Object::Channel(receiver), Rights::WAIT)
         .unwrap();
-    for key in 1..=4096u64 {
+    for key in 1..=4100u64 {
         port.bind(&task, rx_handle, key, READABLE, PORT_ONCE)
             .unwrap();
     }
-    assert_eq!(
-        port.bind(&task, rx_handle, 4097, READABLE, PORT_ONCE),
-        Err(PortError::Memory(memory::MemoryError::NoMemory))
-    );
-    assert_eq!(
-        port.queue(4097, 1),
-        Err(PortError::Memory(memory::MemoryError::NoMemory))
-    );
+    port.queue(4101, 1).unwrap();
     port.bind(&task, rx_handle, 4096, READABLE, PORT_ONCE)
         .unwrap();
     let mut batch = [PortPacket::default(); 40];
@@ -155,13 +148,9 @@ fn capacity_and_batches(_: usize) -> usize {
     let idle = Event::new().unwrap();
     let idle_handle = task.insert(Object::Event(idle), Rights::WAIT).unwrap();
     let full = Port::new().unwrap();
-    for key in 1..=4096u64 {
+    for key in 1..=4100u64 {
         full.bind(&task, idle_handle, key, 1, 0).unwrap();
     }
-    assert_eq!(
-        full.bind(&task, idle_handle, 4097, 1, 0),
-        Err(PortError::Memory(memory::MemoryError::NoMemory))
-    );
     full.bind(&task, idle_handle, 1, 2, 0).unwrap();
     task.terminate(0);
     0
