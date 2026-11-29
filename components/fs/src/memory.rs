@@ -13,7 +13,7 @@ use runtime::{FrameAllocation, Handle};
 
 pub(crate) const BLOCK_SIZE: u64 = 4096;
 pub(crate) const MAX_FILE_SIZE: u64 = i64::MAX as u64;
-const DEFAULT_LIMIT: usize = 64 * 1024 * 1024;
+const DEFAULT_LIMIT: usize = (i64::MAX as usize) & !4095;
 const NAME_LENGTH: u64 = 255;
 const ROOT_INODE: u64 = 1;
 
@@ -273,11 +273,6 @@ impl<F: FileData> Inode<F> {
 }
 
 impl<F: FileData> MemoryVolume<F> {
-    /// Volume capacity counted against the namespace's global memory budget.
-    pub(crate) fn limit(&self) -> usize {
-        self.volume.borrow().limit
-    }
-
     pub(crate) fn new(config: F::Config) -> Result<Self, Error> {
         Self::with_capacity(config, DEFAULT_LIMIT)
     }
@@ -875,10 +870,6 @@ impl<F: FileData> Volume<F> {
 }
 
 impl<F: FileData + 'static> crate::backend::Backend for MemoryVolume<F> {
-    fn memory_limit(&self) -> usize {
-        self.limit()
-    }
-
     fn statistics(&self) -> Result<Statistics, Error> {
         let mut volume = self.volume.borrow_mut();
         volume.reclaim_retired();

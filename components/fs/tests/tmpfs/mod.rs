@@ -271,7 +271,7 @@ fn capacity_limits_writes_and_reports_free_space() {
 
 #[test]
 fn statistics_describe_the_mount() {
-    let tmpfs = Tmpfs::new().unwrap();
+    let tmpfs = Tmpfs::with_capacity(64 * 1024 * 1024).unwrap();
     let statistics = tmpfs.statistics().unwrap();
     assert_eq!(statistics.block_size, 4096);
     assert_eq!(statistics.blocks, 16384);
@@ -363,7 +363,7 @@ fn unmount_waits_for_open_files() {
 
 #[test]
 fn large_file_offsets() {
-    let filesystem = Tmpfs::with_capacity(1usize << 34).unwrap();
+    let filesystem = Tmpfs::new().unwrap();
     let file = filesystem.create(b"/large").unwrap();
     let offset = (1usize << 32) + 123;
     file.write_at(offset, b"large file").unwrap();

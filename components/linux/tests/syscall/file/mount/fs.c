@@ -188,7 +188,7 @@ static void errors(void) {
     // truncated into a supported flag.
     CHECK(SC(40, P("tmpfs"), P("/tmp/arona-plain"), P("tmpfs"), 0x100000000L, 0) == -EINVAL);
     CHECK(SC(40, P("tmpfs"), P("/tmp/arona-plain"), P("tmpfs"), 4096, 0) == -EINVAL);
-    CHECK(SC(40, P("tmpfs"), P("/tmp/arona-plain"), P("tmpfs"), 0, P("size=1m")) == -EINVAL);
+    CHECK(SC(40, P("tmpfs"), P("/tmp/arona-plain"), P("tmpfs"), 0, P("unknown=1m")) == -EINVAL);
     // Umounting a directory that is not a mount point is invalid.
     CHECK(SC(39, P("/tmp/arona-plain"), 0) == -EINVAL);
     CHECK(SC(39, P("/tmp/arona-missing"), 0) == -ENOENT);
@@ -492,7 +492,7 @@ static void huge_release_accounting(void) {
     const char *point = "/tmp/arona-huge-release";
     const char *file = "/tmp/arona-huge-release/file";
     CHECK(SC(34, AT_FDCWD, P(point), 0755) == 0);
-    CHECK(SC(40, P("none"), P(point), P("hugetlbfs"), 0, 0) == 0);
+    CHECK(SC(40, P("none"), P(point), P("hugetlbfs"), 0, P("size=64m")) == 0);
 
     long addresses[40];
     long stats[15];
@@ -589,13 +589,12 @@ static void memory_budget(void) {
     for (int index = 0; index < 3; ++index) {
         CHECK(SC(34, AT_FDCWD, P(points[index]), 0755) == 0);
     }
-    // The startup /tmp and /dev/hugepages volumes already reserve half of the
-    // global 256 MiB budget, so only two more 64 MiB volumes fit.
     CHECK(SC(40, P("none"), P(points[0]), P("tmpfs"), 0, 0) == 0);
     CHECK(SC(40, P("none"), P(points[1]), P("tmpfs"), 0, 0) == 0);
-    CHECK(SC(40, P("none"), P(points[2]), P("tmpfs"), 0, 0) == -ENOSPC);
-    CHECK(SC(39, P(points[1]), 0) == 0);
     CHECK(SC(40, P("none"), P(points[2]), P("tmpfs"), 0, 0) == 0);
+    CHECK(SC(39, P(points[1]), 0) == 0);
+    CHECK(SC(40, P("none"), P(points[1]), P("tmpfs"), 0, 0) == 0);
+    CHECK(SC(39, P(points[1]), 0) == 0);
     CHECK(SC(39, P(points[0]), 0) == 0);
     CHECK(SC(39, P(points[2]), 0) == 0);
     for (int index = 0; index < 3; ++index) {

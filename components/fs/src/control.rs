@@ -65,7 +65,19 @@ impl<'a> Control<'a> {
     /// The mount-control channel cannot remove this volume; the administrative control
     /// channel and namespace shutdown still unmount it.
     pub fn mount_hugepages(&self, path: &[u8], deadline: u64) -> Result<(), Error> {
-        let mut request = Message::new(protocol::MOUNT_HUGEPAGES, &[path.len() as u64])?;
+        self.mount_hugepages_with_capacity(path, 0, deadline)
+    }
+
+    pub fn mount_hugepages_with_capacity(
+        &self,
+        path: &[u8],
+        capacity: usize,
+        deadline: u64,
+    ) -> Result<(), Error> {
+        let mut request = Message::new(
+            protocol::MOUNT_HUGEPAGES,
+            &[path.len() as u64, capacity as u64],
+        )?;
         transfer(&mut request, self.path(path)?, Rights::READ)?;
         empty(call(&self.channel, &mut request, deadline)?)
     }
@@ -157,13 +169,33 @@ impl<'a> MountControl<'a> {
     }
 
     pub fn start_mount_tmpfs(&self, path: &[u8]) -> Result<Pending<()>, Error> {
-        let mut request = Message::new(protocol::MOUNT_TMPFS, &[path.len() as u64])?;
+        self.start_mount_tmpfs_with_capacity(path, 0)
+    }
+
+    pub fn start_mount_tmpfs_with_capacity(
+        &self,
+        path: &[u8],
+        capacity: usize,
+    ) -> Result<Pending<()>, Error> {
+        let mut request =
+            Message::new(protocol::MOUNT_TMPFS, &[path.len() as u64, capacity as u64])?;
         transfer(&mut request, path_frames(self.task, path)?, Rights::READ)?;
         empty_call(&self.channel, request)
     }
 
     pub fn start_mount_hugepages(&self, path: &[u8]) -> Result<Pending<()>, Error> {
-        let mut request = Message::new(protocol::MOUNT_HUGEPAGES, &[path.len() as u64])?;
+        self.start_mount_hugepages_with_capacity(path, 0)
+    }
+
+    pub fn start_mount_hugepages_with_capacity(
+        &self,
+        path: &[u8],
+        capacity: usize,
+    ) -> Result<Pending<()>, Error> {
+        let mut request = Message::new(
+            protocol::MOUNT_HUGEPAGES,
+            &[path.len() as u64, capacity as u64],
+        )?;
         transfer(&mut request, path_frames(self.task, path)?, Rights::READ)?;
         empty_call(&self.channel, request)
     }

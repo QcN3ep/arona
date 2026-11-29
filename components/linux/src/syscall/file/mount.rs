@@ -37,7 +37,11 @@ enum Request {
 }
 
 enum Operation {
-    Mount { kind: MountKind, source: Vec<u8> },
+    Mount {
+        kind: MountKind,
+        source: Vec<u8>,
+        capacity: usize,
+    },
     Unmount,
 }
 
@@ -124,10 +128,23 @@ fn start<'a>(
                 if flags & !SUPPORTED_FLAGS != 0 {
                     return Err(EINVAL);
                 }
-                if !optional_string(process, arguments[4])?.is_empty() {
-                    return Err(EINVAL);
-                }
-                (target, Operation::Mount { kind, source })
+                let data = optional_string(process, arguments[4])?;
+                let capacity = if data.is_empty() {
+                    0
+                } else {
+                    if !matches!(kind, MountKind::Tmpfs | MountKind::Hugepages) {
+                        return Err(EINVAL);
+                    }
+                    capacity_option(&data)?
+                };
+                (
+                    target,
+                    Operation::Mount {
+                        kind,
+                        source,
+                        capacity,
+                    },
+                )
             }
             Request::Unmount => {
                 let target = open::path_bytes(process, arguments[0])?;
@@ -236,6 +253,36 @@ impl<'a> Mount<'a> {
     }
 }
 
+fn capacity_option(data: &[u8]) -> Result<usize, Errno> {
+    let mut value = data.strip_prefix(b"size=").ok_or(EINVAL)?;
+    let factor = match value.last() {
+        Some(b'k' | b'K') => 1024,
+        Some(b'm' | b'M') => 1024 * 1024,
+        Some(b'g' | b'G') => 1024 * 1024 * 1024,
+        _ => 1,
+    };
+    if factor != 1 {
+        value = &value[..value.len() - 1];
+    }
+    if value.is_empty() {
+        return Err(EINVAL);
+    }
+    let size = value
+        .iter()
+        .try_fold(0usize, |size, byte| {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            size.checked_mul(10)?.checked_add((byte - b'0') as usize)
+        })
+        .and_then(|size| size.checked_mul(factor))
+        .ok_or(EINVAL)?;
+    if size == 0 {
+        return Err(EINVAL);
+    }
+    size.checked_next_multiple_of(4096).ok_or(EINVAL)
+}
+
 fn submit_mount<'a>(
     mounts: &fs::MountControl<'a>,
     operation: &Operation,
@@ -247,15 +294,22 @@ fn submit_mount<'a>(
         Operation::Mount { .. } if !mount_target_allowed(path) => Err(EPERM),
         Operation::Mount {
             kind: MountKind::Tmpfs,
+            capacity,
             ..
-        } => mounts.start_mount_tmpfs(path).map_err(filesystem_error),
+        } => mounts
+            .start_mount_tmpfs_with_capacity(path, *capacity)
+            .map_err(filesystem_error),
         Operation::Mount {
             kind: MountKind::Hugepages,
+            capacity,
             ..
-        } => mounts.start_mount_hugepages(path).map_err(filesystem_error),
+        } => mounts
+            .start_mount_hugepages_with_capacity(path, *capacity)
+            .map_err(filesystem_error),
         Operation::Mount {
             kind: kind @ (MountKind::Ext4 | MountKind::Fat32),
             source,
+            ..
         } => {
             let blocks = services.blocks.as_ref().ok_or(ENODEV)?;
             let (session, start, length) =

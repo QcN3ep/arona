@@ -67,11 +67,6 @@ pub(crate) trait Backend {
     fn read_dir(&self, _path: &[u8]) -> Result<Vec<DirEntry>, Error> {
         Err(Error::Unsupported)
     }
-
-    /// Capacity this filesystem reserves from the global in-memory volume budget.
-    fn memory_limit(&self) -> usize {
-        0
-    }
 }
 
 pub trait File: crate::ReadAt {

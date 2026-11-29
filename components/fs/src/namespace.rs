@@ -17,17 +17,11 @@ use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
 use runtime::Handle;
 
-/// Total capacity of all tmpfs and huge page volumes mounted in the namespace.
-///
-/// Client mounts use a 64 MiB default. The total includes administrative capacities.
-const MAX_MEMORY_MOUNT_BYTES: usize = 256 * 1024 * 1024;
-
 pub struct Namespace {
     archive: Archive,
     cache: crate::cache::Cache,
     next_directory: Cell<u64>,
     mounts: RefCell<BTreeMap<Vec<u8>, MountEntry>>,
-    memory_mount_bytes: Cell<usize>,
 }
 
 /// A mount table entry and who created it.
@@ -174,7 +168,6 @@ impl Namespace {
             cache: crate::cache::Cache::default(),
             next_directory: Cell::new(1),
             mounts: RefCell::new(BTreeMap::new()),
-            memory_mount_bytes: Cell::new(0),
         }
     }
 
@@ -239,10 +232,23 @@ impl Namespace {
         self.install(path, Box::new(volume), MountOwner::Service)
     }
 
-    pub(crate) fn mount_tmpfs_user(&self, path: &[u8], channel: u64) -> Result<(), Error> {
+    pub(crate) fn mount_tmpfs_user(
+        &self,
+        path: &[u8],
+        channel: u64,
+        capacity: usize,
+    ) -> Result<(), Error> {
         let path = self.check_mount_point(path)?;
         let path = self.check_user_mount_target(path)?;
-        self.install(&path, Box::new(Tmpfs::new()?), MountOwner::User(channel))
+        self.install(
+            &path,
+            Box::new(if capacity == 0 {
+                Tmpfs::new()?
+            } else {
+                Tmpfs::with_capacity(capacity)?
+            }),
+            MountOwner::User(channel),
+        )
     }
 
     pub(crate) fn mount_hugepages(
@@ -250,13 +256,22 @@ impl Namespace {
         task: &'static Handle<runtime::Task>,
         path: &[u8],
         owner: MountOwner,
+        capacity: usize,
     ) -> Result<(), Error> {
         let path = self.check_mount_point(path)?;
         let path = match owner {
             MountOwner::User(_) => self.check_user_mount_target(path)?,
             MountOwner::Service => path,
         };
-        self.install(&path, Box::new(Hugepages::new(task)?), owner)
+        self.install(
+            &path,
+            Box::new(if capacity == 0 {
+                Hugepages::new(task)?
+            } else {
+                Hugepages::with_capacity(task, capacity)?
+            }),
+            owner,
+        )
     }
 
     fn check_mount_point(&self, path: &[u8]) -> Result<Vec<u8>, Error> {
@@ -293,14 +308,6 @@ impl Namespace {
     fn install(&self, path: &[u8], filesystem: Mounted, owner: MountOwner) -> Result<(), Error> {
         let path = normalize(path)?;
         self.check_install(&path)?;
-        let limit = filesystem.memory_limit();
-        let total = self
-            .memory_mount_bytes
-            .get()
-            .checked_add(limit)
-            .filter(|total| *total <= MAX_MEMORY_MOUNT_BYTES)
-            .ok_or(Error::NoSpace)?;
-        self.memory_mount_bytes.set(total);
         self.mounts
             .borrow_mut()
             .insert(path, MountEntry { filesystem, owner });
@@ -329,11 +336,6 @@ impl Namespace {
                     self.cache.forget_device(metadata.device);
                 }
                 let _ = entry.filesystem.unmount();
-                self.memory_mount_bytes.set(
-                    self.memory_mount_bytes
-                        .get()
-                        .saturating_sub(entry.filesystem.memory_limit()),
-                );
             }
         }
     }
@@ -363,11 +365,7 @@ impl Namespace {
                 .release_device(entry.filesystem.metadata(b"/")?.device)?;
             entry.filesystem.unmount()?;
         }
-        if let Some(entry) = self.mounts.borrow_mut().remove(&path) {
-            let limit = entry.filesystem.memory_limit();
-            self.memory_mount_bytes
-                .set(self.memory_mount_bytes.get().saturating_sub(limit));
-        }
+        self.mounts.borrow_mut().remove(&path);
         Ok(())
     }
 

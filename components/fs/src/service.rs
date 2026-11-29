@@ -457,9 +457,14 @@ fn admin(
             let disk = Rc::new(Disk::new(task, session)?);
             namespace.mount(&path, disk, *start, *size)?;
         }
-        (protocol::MOUNT_HUGEPAGES, [length, inline @ ..]) => {
+        (protocol::MOUNT_HUGEPAGES, [length, capacity, inline @ ..]) => {
             let path = decode_path(&mut request, *length, inline, 0)?;
-            namespace.mount_hugepages(task, &path, MountOwner::Service)?;
+            namespace.mount_hugepages(
+                task,
+                &path,
+                MountOwner::Service,
+                usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?,
+            )?;
         }
         (protocol::TMPFS, [length, capacity, inline @ ..]) => {
             let capacity = usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?;
@@ -483,13 +488,22 @@ fn mount_admin(
 ) -> Result<Message, Error> {
     let words = request.words().to_vec();
     match (request.tag, words.as_slice()) {
-        (protocol::MOUNT_HUGEPAGES, [length, inline @ ..]) => {
+        (protocol::MOUNT_HUGEPAGES, [length, capacity, inline @ ..]) => {
             let path = decode_path(&mut request, *length, inline, 0)?;
-            namespace.mount_hugepages(task, &path, MountOwner::User(channel))?;
+            namespace.mount_hugepages(
+                task,
+                &path,
+                MountOwner::User(channel),
+                usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?,
+            )?;
         }
-        (protocol::MOUNT_TMPFS, [length, inline @ ..]) => {
+        (protocol::MOUNT_TMPFS, [length, capacity, inline @ ..]) => {
             let path = decode_path(&mut request, *length, inline, 0)?;
-            namespace.mount_tmpfs_user(&path, channel)?;
+            namespace.mount_tmpfs_user(
+                &path,
+                channel,
+                usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?,
+            )?;
         }
         (protocol::MOUNT_BLOCK, [length, start, size, kind, inline @ ..])
             if request.handles().len() == 2 =>

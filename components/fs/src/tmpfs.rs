@@ -11,7 +11,7 @@ use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
 
 const BLOCK_SIZE: usize = 4096;
-const DEFAULT_CAPACITY: usize = 64 * 1024 * 1024;
+const DEFAULT_CAPACITY: usize = (i64::MAX as usize) & !4095;
 
 pub struct Tmpfs {
     inner: MemoryVolume<Bytes>,
@@ -151,9 +151,6 @@ impl Tmpfs {
             inner: MemoryVolume::with_capacity((), capacity)?,
         })
     }
-    pub(crate) fn limit(&self) -> usize {
-        self.inner.limit()
-    }
     pub fn statistics(&self) -> Result<Statistics, Error> {
         self.inner.statistics()
     }
@@ -263,10 +260,6 @@ impl crate::backend::Backend for Tmpfs {
 
     fn statistics(&self) -> Result<crate::Statistics, Error> {
         Tmpfs::statistics(self)
-    }
-
-    fn memory_limit(&self) -> usize {
-        self.limit()
     }
 
     fn unmount(&self) -> Result<(), Error> {

@@ -56,7 +56,7 @@ fn main() {
         .mount_tmpfs(b"/tmp", 64 * 1024, service::deadline())
         .unwrap();
     mounts
-        .mount_hugepages(b"/dev/hugepages", service::deadline())
+        .mount_hugepages_with_capacity(b"/dev/hugepages", 64 * 1024 * 1024, service::deadline())
         .unwrap();
     mounts
         .mount_tmpfs(b"/dev/shm", 2 * 1024 * 1024, service::deadline())
