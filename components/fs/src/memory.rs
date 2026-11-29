@@ -12,7 +12,7 @@ use core::cell::RefCell;
 use runtime::{FrameAllocation, Handle};
 
 pub(crate) const BLOCK_SIZE: u64 = 4096;
-pub(crate) const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 const DEFAULT_LIMIT: usize = 64 * 1024 * 1024;
 const NAME_LENGTH: u64 = 255;
 const ROOT_INODE: u64 = 1;

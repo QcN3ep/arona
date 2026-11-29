@@ -67,7 +67,9 @@ pub(super) fn complete_open<'a>(
     })
 }
 
-fn complete_frame(response: &mut ReceivedMessage) -> Result<Handle<FrameAllocation>, Error> {
+pub(super) fn complete_frame(
+    response: &mut ReceivedMessage,
+) -> Result<Handle<FrameAllocation>, Error> {
     response
         .take_handle(0)
         .ok_or(Error::InvalidData)?

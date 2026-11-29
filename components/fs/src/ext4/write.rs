@@ -10,7 +10,7 @@ impl Volume {
     pub fn write(&mut self, number: u32, offset: usize, input: &[u8]) -> Result<usize, Error> {
         let end = offset
             .checked_add(input.len())
-            .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
+            .filter(|end| *end <= (u32::MAX as usize) * self.block_size)
             .ok_or(Error::FileTooLarge)?;
         let inode = self.inode(number)?;
         if inode.directory() {
@@ -187,7 +187,7 @@ impl Volume {
     }
 
     pub fn truncate(&mut self, number: u32, size: usize) -> Result<(), Error> {
-        if size > 2 * 1024 * 1024 * 1024 {
+        if size > (u32::MAX as usize) * self.block_size {
             return Err(Error::FileTooLarge);
         }
         let mut inode = self.inode(number)?;

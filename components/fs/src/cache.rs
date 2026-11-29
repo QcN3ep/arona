@@ -87,21 +87,27 @@ fn write_status(
 }
 
 impl State {
-    fn complete(&self, mut length: usize, epoch: u64, reset: bool) -> Result<usize, Error> {
+    fn complete(&mut self, mut length: usize, epoch: u64, reset: bool) -> Result<usize, Error> {
+        let retire = epoch != self.window_epoch || reset;
         for writer in &self.completion {
             let mut old = writer.load_u64(0).ok_or(Error::InvalidData)?;
             loop {
-                if !reset && old >> 32 == self.window_epoch {
-                    length = length.max((old as u32 as usize).min(self.reserved));
+                if !reset && old != u64::MAX {
+                    length = length.max((old as usize).min(self.reserved));
                 }
+                // Sealing the old record makes concurrent publishers retry with a fresh grant.
+                let value = if retire { u64::MAX } else { length as u64 };
                 let observed = writer
-                    .compare_exchange_u64(0, old, (epoch << 32) | length as u64)
+                    .compare_exchange_u64(0, old, value)
                     .ok_or(Error::InvalidData)?;
                 if observed == old {
                     break;
                 }
                 old = observed;
             }
+        }
+        if retire {
+            self.completion.clear();
         }
         Ok(length)
     }
@@ -408,9 +414,9 @@ impl Cached {
             .completion
             .iter()
             .filter_map(|writer| writer.load_u64(0))
-            .filter(|word| word >> 32 == state.window_epoch)
+            .filter(|word| *word != u64::MAX)
             .fold(floor, |length, word| {
-                length.max((word as u32 as usize).min(state.reserved))
+                length.max((word as usize).min(state.reserved))
             })
     }
 
@@ -432,7 +438,8 @@ impl Cached {
             self.file.len()
         };
         state.reserved = state.reserved.max(length);
-        let length = state.complete(length, state.window_epoch, truncated)?;
+        let epoch = state.window_epoch;
+        let length = state.complete(length, epoch, truncated)?;
         state.publish_status(length, self.metadata.get(), self.metadata_unit);
         Ok(())
     }
@@ -442,7 +449,6 @@ impl Cached {
         let epoch = state
             .window_epoch
             .checked_add(1)
-            .filter(|epoch| *epoch <= u32::MAX as u64)
             .ok_or(Error::Unavailable)?;
         let length = state.complete(self.content.borrow().len(), epoch, false)?;
         state.window_epoch = epoch;
@@ -542,7 +548,7 @@ impl Cached {
         }
         offset
             .checked_add(bytes.len())
-            .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
+            .filter(|end| *end <= i64::MAX as usize)
             .ok_or(Error::FileTooLarge)?;
         self.file.check_writable()?;
         self.invalidate_windows()?;
@@ -721,7 +727,6 @@ impl backend::File for Rc<Cached> {
             let epoch = state
                 .window_epoch
                 .checked_add(1)
-                .filter(|epoch| *epoch <= u32::MAX as u64)
                 .ok_or(Error::Unavailable)?;
             let length = state.complete(self.content.borrow().len(), epoch, false)?;
             state.window_epoch = epoch;
@@ -734,7 +739,8 @@ impl backend::File for Rc<Cached> {
         let epoch = state.window_epoch;
         let (record, fresh) = pool.record(&mut state.completion, kind)?;
         if fresh {
-            record.store_u64(0, (epoch << 32) | self.content.borrow().len() as u64);
+            record.store_u64(0, self.content.borrow().len() as u64);
+            record.store_u64(1, epoch);
         }
         record.grant()
     }
@@ -750,7 +756,6 @@ impl backend::File for Rc<Cached> {
         let first = (offset - base) / PAGE_SIZE;
         if pages == 0
             || !offset.is_multiple_of(PAGE_SIZE)
-            || offset >= 2 * 1024 * 1024 * 1024
             || pages > BLOCK_SIZE / PAGE_SIZE - first
             || (!writable
                 && (offset >= self.length()

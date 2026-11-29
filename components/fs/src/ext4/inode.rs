@@ -44,7 +44,7 @@ impl Inode {
             || word(bytes, 20) != 0 && half(bytes, 26) != 0
             || word(bytes, 104) != 0
             || half(bytes, 118) != 0
-            || size > 2 * 1024 * 1024 * 1024
+            || size > i64::MAX as u64
             || bytes.len() == 256 && half(bytes, 128) > 128
         {
             return Err(Error::InvalidData);

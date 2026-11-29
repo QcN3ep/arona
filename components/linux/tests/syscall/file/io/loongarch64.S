@@ -106,9 +106,16 @@ files_write:
     invoke 46
     expect -22
     move $a0, $s0
-    li.d $a1, 2147483649
+    li.d $a1, 4294967297
     invoke 46
-    expect -27
+    expect 0
+    move $a0, $s0
+    move $a1, $sp
+    invoke 80
+    expect 0
+    ld.d $t0, $sp, 48
+    li.d $t1, 4294967297
+    bne $t0, $t1, io_failure
     move $a0, $s0
     li.d $a1, 4
     invoke 46

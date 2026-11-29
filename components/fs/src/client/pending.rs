@@ -44,13 +44,17 @@ pub type PendingBytes = Pending<Vec<u8>, (ScratchBuffer, usize, ScratchHold)>;
 pub enum PendingMetadata {
     Ready(Option<Metadata>),
     Rpc(Pending<Metadata, ScratchHold>),
+    Refresh(Pending<Metadata, MetadataRefresh>),
 }
+
+pub struct MetadataRefresh(Rc<super::window::DataCache>);
 
 impl PendingMetadata {
     pub fn call(&self) -> Option<&Handle<runtime::Call>> {
         match self {
             Self::Ready(_) => None,
             Self::Rpc(request) => Some(request.call()),
+            Self::Refresh(request) => Some(request.call()),
         }
     }
 
@@ -58,6 +62,7 @@ impl PendingMetadata {
         match self {
             Self::Ready(_) => Ok(()),
             Self::Rpc(request) => request.cancel(),
+            Self::Refresh(request) => request.cancel(),
         }
     }
 
@@ -67,6 +72,7 @@ impl PendingMetadata {
                 .take()
                 .ok_or_else(|| runtime::Error::Kernel(runtime::KernelError::InvalidState).into()),
             Self::Rpc(request) => request.try_complete(),
+            Self::Refresh(request) => request.try_complete(),
         }
     }
 
@@ -74,6 +80,7 @@ impl PendingMetadata {
         match self {
             Self::Ready(_) => self.try_complete(),
             Self::Rpc(request) => request.wait(mode),
+            Self::Refresh(request) => request.wait(mode),
         }
     }
 }
@@ -259,6 +266,26 @@ impl<'a> File<'a> {
     pub fn start_metadata(&self) -> Result<PendingMetadata, Error> {
         if let Some(metadata) = self.local_metadata()? {
             return Ok(PendingMetadata::Ready(Some(metadata)));
+        }
+        if let Some(data) = self.data.borrow().as_ref().filter(|data| data.has_status()) {
+            return Ok(PendingMetadata::Refresh(Pending::new(
+                self.channel
+                    .start_call(&mut Message::new(protocol::MAPPING_INFO, &[])?)?,
+                MetadataRefresh(Rc::clone(data)),
+                |MetadataRefresh(data), response| {
+                    let mut response = protocol::response_status(response)?;
+                    let [granule, _, _, status, completion] = *response.words() else {
+                        return Err(Error::InvalidData);
+                    };
+                    if response.handles().len() != 2 || !matches!(granule, 0 | 2097152) {
+                        return Err(Error::InvalidData);
+                    }
+                    let state = super::response::complete_frame(&mut response)?;
+                    let completed = super::response::complete_frame(&mut response)?;
+                    data.install_status(&state, status as usize, &completed, completion as usize)?;
+                    data.metadata()?.ok_or(Error::InvalidData)
+                },
+            )));
         }
         metadata_call(
             &self.channel,

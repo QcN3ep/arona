@@ -853,7 +853,7 @@ fn file_operation(
             }
             offset
                 .checked_add(length)
-                .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
+                .filter(|end| *end <= i64::MAX as usize)
                 .ok_or(Error::FileTooLarge)?;
             let input = take_frames(&mut request, Rights::READ)?;
             if length as u64 > input.frames()?.saturating_mul(PAGE_SIZE as u64) {

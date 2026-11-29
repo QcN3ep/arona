@@ -101,6 +101,7 @@ fn exercise(disk: &Rc<Disk>) {
             write_volume(disk);
             metadata_volume(disk);
             large_write(disk);
+            large_sparse_file(disk);
             persistence(disk);
         }
     } else if matches!(disk.capacity() / SLICE, 2 | 3 | 5) {
@@ -137,6 +138,25 @@ fn exercise(disk: &Rc<Disk>) {
             );
         }
     }
+}
+
+fn large_sparse_file(disk: &Rc<Disk>) {
+    let filesystem = Ext4::mount(Rc::clone(disk), 0, SLICE).unwrap();
+    let file = filesystem.create(b"/sparse-large").unwrap();
+    let offset = (1usize << 32) + 4093;
+    file.write_at(offset, b"large file").unwrap();
+    assert_eq!(file.len(), offset + 10);
+    let mut bytes = [0; 11];
+    file.read_at(offset - 1, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"\0large file");
+    file.truncate(offset + 20).unwrap();
+    file.fsync().unwrap();
+    drop(file);
+    let file = filesystem.open_bytes(b"/sparse-large").unwrap();
+    assert_eq!(file.len(), offset + 20);
+    file.truncate(0).unwrap();
+    drop(file);
+    filesystem.unlink(b"/sparse-large").unwrap();
 }
 
 fn large_disk_request(disk: &Disk) {
@@ -600,8 +620,15 @@ fn service_metadata(client: &fs::Client<'_>) {
         attributes
     );
     let mut current = file.start_metadata().unwrap();
-    assert!(current.call().is_none());
-    assert_eq!(current.try_complete().unwrap().attributes(), attributes);
+    assert!(current.call().is_some());
+    assert_eq!(
+        current
+            .wait(WaitMode::Until(deadline()))
+            .unwrap()
+            .attributes(),
+        attributes
+    );
+    assert!(file.start_metadata().unwrap().call().is_none());
     service_links(client, directory, file);
 }
 
@@ -715,9 +742,11 @@ fn service_unlink(
             .links,
         0
     );
-    let mut unlinked = other.start_metadata().unwrap();
-    assert!(unlinked.call().is_none());
-    let info = unlinked.try_complete().unwrap();
+    let info = other
+        .start_metadata()
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
     assert_eq!((info.links, info.size), (0, 11));
     let mut bytes = [0; 11];
     file.read_at(0, &mut bytes, deadline()).unwrap();
@@ -1654,7 +1683,7 @@ fn session_authority(control: &fs::Control<'_>, client: &fs::Client<'_>) {
         .open("/var/cache-quota/authority", deadline())
         .unwrap();
     file.write_at(1024, &[0x62; 1024], deadline()).unwrap();
-    assert_eq!(alias.cached_size().unwrap(), Some(2048));
+    assert_eq!(alias.metadata(deadline()).unwrap().size, 2048);
     let readonly = client
         .start_open_at(
             None,
@@ -1714,7 +1743,7 @@ fn session_authority(control: &fs::Control<'_>, client: &fs::Client<'_>) {
     executable.read(0, &mut bytes).unwrap();
     assert_eq!(&bytes, b"executable");
     file.truncate(1500, deadline()).unwrap();
-    assert_eq!(alias.cached_size().unwrap(), Some(1500));
+    assert_eq!(alias.metadata(deadline()).unwrap().size, 1500);
     drop(executable);
     drop(page);
     drop(source);
@@ -1966,19 +1995,33 @@ fn shared_windows(client: &fs::Client<'_>) {
     alias.read_at(2047, &mut observed, deadline()).unwrap();
     assert_eq!(&observed, b"btail");
     file.truncate(1025, deadline()).unwrap();
-    let mut metadata = alias.start_metadata().unwrap();
-    assert!(metadata.call().is_none());
-    assert_eq!(metadata.try_complete().unwrap().size, 1025);
+    assert_eq!(
+        alias
+            .start_metadata()
+            .unwrap()
+            .wait(WaitMode::Until(deadline()))
+            .unwrap()
+            .size,
+        1025
+    );
     file.write_at(4096, b"end", deadline()).unwrap();
     let mut hole = [1; 3071];
-    alias.read_at(1025, &mut hole, deadline()).unwrap();
+    assert_eq!(
+        alias.read_at(1025, &mut hole, deadline()).unwrap(),
+        hole.len()
+    );
     assert_eq!(hole, [0; 3071]);
     let mut attributes = file.metadata(deadline()).unwrap().attributes();
     attributes.permissions = 0o444;
     alias.set_attributes(attributes, deadline()).unwrap();
-    let mut metadata = file.start_metadata().unwrap();
-    assert!(metadata.call().is_none());
-    assert_eq!(metadata.try_complete().unwrap().attributes(), attributes);
+    assert_eq!(
+        file.start_metadata()
+            .unwrap()
+            .wait(WaitMode::Until(deadline()))
+            .unwrap()
+            .attributes(),
+        attributes
+    );
     assert_eq!(alias.size(deadline()).unwrap(), 4099);
     attributes.permissions = 0o644;
     alias.set_attributes(attributes, deadline()).unwrap();

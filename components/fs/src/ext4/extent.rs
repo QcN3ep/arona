@@ -116,7 +116,6 @@ impl Volume {
                 if length == 0
                     || half(bytes, offset + 6) != 0
                     || end > bounds.end
-                    || end > 2 * 1024 * 1024 * 1024 / self.block_size as u64
                     || physical
                         .checked_add(length)
                         .is_none_or(|limit| limit > self.blocks)

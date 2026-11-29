@@ -360,3 +360,19 @@ fn unmount_waits_for_open_files() {
     drop(file);
     tmpfs.unmount().unwrap();
 }
+
+#[test]
+fn large_file_offsets() {
+    let filesystem = Tmpfs::with_capacity(1usize << 34).unwrap();
+    let file = filesystem.create(b"/large").unwrap();
+    let offset = (1usize << 32) + 123;
+    file.write_at(offset, b"large file").unwrap();
+    assert_eq!(file.len(), offset + 10);
+    let mut bytes = [0; 11];
+    file.read_at(offset - 1, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"\0large file");
+    file.truncate(offset + 20).unwrap();
+    assert_eq!(file.len(), offset + 20);
+    file.truncate(0).unwrap();
+    assert_eq!(file.len(), 0);
+}

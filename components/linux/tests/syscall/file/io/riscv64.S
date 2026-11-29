@@ -107,9 +107,16 @@ files_write:
     invoke 46
     expect -22
     mv a0, s0
-    li a1, 2147483649
+    li a1, 4294967297
     invoke 46
-    expect -27
+    expect 0
+    mv a0, s0
+    mv a1, sp
+    invoke 80
+    expect 0
+    ld t0, 48(sp)
+    li t1, 4294967297
+    bne t0, t1, io_failure
     mv a0, s0
     li a1, 4
     invoke 46

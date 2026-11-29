@@ -281,8 +281,7 @@ impl File<'_> {
         if let Some(metadata) = self.local_metadata()? {
             return Ok(metadata);
         }
-        let mut request = Message::new(protocol::METADATA, &[])?;
-        response::complete_metadata(call_with_reply(&self.channel, &mut request, deadline)?)
+        self.start_metadata()?.wait(WaitMode::Until(deadline))
     }
 
     pub fn set_attributes(
@@ -505,7 +504,33 @@ pub struct MappingSource {
 impl MappingSource {
     /// Returns the byte length and truncation generation of the file.
     pub fn state(&self) -> Result<(usize, u64), Error> {
-        self.data.mapping_state()
+        if let Some(state) = self.data.mapping_state()? {
+            return Ok(state);
+        }
+        let mut response = protocol::response_status(
+            self.channel
+                .call(&mut Message::new(protocol::MAPPING_INFO, &[])?, None)
+                .map_err(Error::Call)?,
+        )?;
+        let [granule, device, inode, status_offset, completion_offset] = *response.words() else {
+            return Err(Error::InvalidData);
+        };
+        if response.handles().len() != 2
+            || granule != self.granule as u64
+            || device != self.device
+            || inode != self.inode
+        {
+            return Err(Error::InvalidData);
+        }
+        let status = response::complete_frame(&mut response)?;
+        let completion = response::complete_frame(&mut response)?;
+        self.data.install_status(
+            &status,
+            status_offset as usize,
+            &completion,
+            completion_offset as usize,
+        )?;
+        self.data.mapping_state()?.ok_or(Error::Unavailable)
     }
 
     pub fn start_map(

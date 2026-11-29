@@ -22,7 +22,7 @@ impl Volume {
         self.check_writable()?;
         let end = offset
             .checked_add(length)
-            .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
+            .filter(|end| *end <= (u32::MAX as usize) * self.block_size)
             .ok_or(Error::FileTooLarge)?;
         let inode = self.inode(number)?;
         if inode.directory() {

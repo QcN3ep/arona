@@ -74,9 +74,14 @@ impl DataCache {
         record_code(1 | ((completion_offset as u64) << 8), 1, COMPLETION_WORDS)?;
         let status = AtomicPageReader::new(status)?;
         let completion = AtomicPageReader::new(completion)?;
+        self.publisher.borrow_mut().take();
         *self.status.borrow_mut() = Some((status, status_offset));
         *self.completion.borrow_mut() = Some((completion, completion_offset));
         Ok(())
+    }
+
+    pub fn has_status(&self) -> bool {
+        self.status.borrow().is_some()
     }
 
     pub fn metadata(&self) -> Result<Option<crate::Metadata>, Error> {
@@ -138,12 +143,17 @@ impl DataCache {
         let policy = status
             .load_u64(*offset + protocol::STATUS_METADATA_POLICY)
             .ok_or(Error::InvalidData)?;
+        let mut stale = false;
         if let Some((completion, offset)) = self.completion.borrow().as_ref() {
             let word = completion.load_u64(*offset).ok_or(Error::InvalidData)?;
-            if word >> 32 != epoch {
-                return Ok(None);
+            stale = word == u64::MAX || completion.load_u64(*offset + 1) != Some(epoch);
+            if !stale {
+                size = size.max((word as usize).min(limit));
             }
-            size = size.max((word as u32 as usize).min(limit));
+        }
+        if stale {
+            self.observe_epoch(epoch);
+            return Ok(None);
         }
         if status.load_u64(*offset) != Some(sequence) {
             return Ok(None);
@@ -157,17 +167,16 @@ impl DataCache {
         }))
     }
 
-    pub fn mapping_state(&self) -> Result<(usize, u64), Error> {
+    pub fn mapping_state(&self) -> Result<Option<(usize, u64)>, Error> {
         loop {
             let status = self.status.borrow();
             let (status, offset) = status.as_ref().ok_or(Error::InvalidData)?;
             let first = status.load_u64(*offset).ok_or(Error::InvalidData)?;
-            if first & 1 == 0
-                && let Some(state) = self.state()?
-            {
+            if first & 1 == 0 {
+                let state = self.state()?;
                 let generation = status.load_u64(*offset + 2).ok_or(Error::InvalidData)?;
                 if status.load_u64(*offset) == Some(first) {
-                    return Ok((state.size, generation));
+                    return Ok(state.map(|state| (state.size, generation)));
                 }
             }
             core::hint::spin_loop();
@@ -307,12 +316,12 @@ impl DataCache {
         };
         let mut old = publisher.load_u64(*offset).ok_or(Error::InvalidData)?;
         loop {
-            if old >> 32 != epoch {
+            if old == u64::MAX || publisher.load_u64(*offset + 1) != Some(epoch) {
                 return Ok(false);
             }
-            let size = (old as u32 as usize).max(end);
+            let size = (old as usize).max(end);
             let observed = publisher
-                .compare_exchange_u64(*offset, old, (epoch << 32) | size as u64)
+                .compare_exchange_u64(*offset, old, size as u64)
                 .ok_or(Error::InvalidData)?;
             if observed == old {
                 self.length.store(size, Ordering::Relaxed);
@@ -328,6 +337,10 @@ impl DataCache {
         length: usize,
         writable: bool,
     ) -> Result<runtime::ipc::Message, Error> {
+        if self.state()?.is_none() {
+            self.publisher.borrow_mut().take();
+            self.completion.borrow_mut().take();
+        }
         Ok(runtime::ipc::Message::new(
             protocol::WINDOW,
             &[
@@ -356,7 +369,7 @@ impl DataCache {
         };
         offset
             .checked_add(length)
-            .filter(|end| !writable || *end <= 2 * 1024 * 1024 * 1024)
+            .filter(|end| !writable || *end <= i64::MAX as usize)
             .ok_or(Error::FileTooLarge)?;
         if writable && !state.can_grow && offset + length > state.size {
             return Ok(None);
@@ -441,7 +454,7 @@ impl DataCache {
             protocol::WINDOW,
             &[
                 words[0],
-                words[1].min((2 * 1024 * 1024 * 1024 - offset) as u64),
+                words[1].min((i64::MAX as usize).saturating_sub(offset) as u64),
                 words[2] | 2,
                 words[3],
                 words[4],

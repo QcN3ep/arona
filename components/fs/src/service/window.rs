@@ -34,7 +34,7 @@ pub(super) fn acquire(
     let length = usize::try_from(length).map_err(|_| Error::InvalidRequest)?;
     offset
         .checked_add(length)
-        .filter(|end| *end <= 2 * 1024 * 1024 * 1024)
+        .filter(|end| *end <= i64::MAX as usize)
         .ok_or(Error::FileTooLarge)?;
     let writable = mode & 1 != 0;
     let persistent = mode & 2 != 0;
