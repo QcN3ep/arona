@@ -159,7 +159,7 @@ fn restart_persistent(
             .unwrap();
         assert_eq!(record.sequence, sequence);
         assert_eq!(record.target, "recovery");
-        assert!(record.truncated);
+        assert!(!record.truncated);
         assert!(long.starts_with(record.message));
     }
     let record = logger
@@ -299,9 +299,21 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
     let record = control.read(next, &mut bytes, deadline()).unwrap().unwrap();
     assert_eq!(record.sequence, next);
     assert_eq!(record.level, Level::Warn);
-    assert!(record.truncated);
+    assert!(!record.truncated);
     assert!(record.message.len() > 900);
-    assert!(long.starts_with(record.message));
+    let mut restored = alloc::string::String::from(record.message);
+    let mut cursor = record.sequence + 1;
+    while restored.len() < long.len() {
+        let part = control
+            .read(cursor, &mut bytes, deadline())
+            .unwrap()
+            .unwrap();
+        assert_eq!(part.target, "long");
+        assert!(!part.truncated);
+        restored.push_str(part.message);
+        cursor = part.sequence + 1;
+    }
+    assert_eq!(restored, long);
     let channel = client.try_clone().unwrap().into_channel();
     for (tag, words) in [
         (16, &[0, 1024][..]),
@@ -334,7 +346,6 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
     }
     sequences.sort_unstable();
     assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
-    let mut cursor = next + 1;
     for sequence in sequences {
         let record = control
             .read(cursor, &mut bytes, deadline())

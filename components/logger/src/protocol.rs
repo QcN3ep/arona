@@ -85,6 +85,67 @@ impl Submission {
         this
     }
 
+    pub fn for_each(
+        level: log::Level,
+        mut target: &str,
+        message: fmt::Arguments<'_>,
+        mut emit: impl FnMut(&Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        while target.len() > MAX_TEXT / 2 {
+            let take = floor_char_boundary(target, MAX_TEXT / 2);
+            emit(&Self::new(level, &target[..take], format_args!("")))?;
+            target = &target[take..];
+        }
+        struct Chunks<'a, F> {
+            submission: Submission,
+            target: &'a str,
+            emit: F,
+            error: Option<Error>,
+            emitted: bool,
+        }
+        impl<F: FnMut(&Submission) -> Result<(), Error>> Chunks<'_, F> {
+            fn flush(&mut self) -> fmt::Result {
+                if let Err(error) = (self.emit)(&self.submission) {
+                    self.error = Some(error);
+                    return Err(fmt::Error);
+                }
+                self.emitted = true;
+                self.submission.text.clear();
+                self.submission.text.push_str(self.target);
+                Ok(())
+            }
+        }
+        impl<F: FnMut(&Submission) -> Result<(), Error>> Write for Chunks<'_, F> {
+            fn write_str(&mut self, mut text: &str) -> fmt::Result {
+                while !text.is_empty() {
+                    let take = floor_char_boundary(text, MAX_TEXT - self.submission.text.len());
+                    self.submission.text.push_str(&text[..take]);
+                    text = &text[take..];
+                    if !text.is_empty() {
+                        self.flush()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut chunks = Chunks {
+            submission: Self::new(level, target, format_args!("")),
+            target,
+            emit,
+            error: None,
+            emitted: false,
+        };
+        if fmt::write(&mut chunks, message).is_err() {
+            return Err(chunks.error.unwrap_or(Error::InvalidRequest));
+        }
+        if chunks.submission.text.len() > chunks.target.len() || !chunks.emitted {
+            chunks
+                .flush()
+                .map_err(|_| chunks.error.unwrap_or(Error::InvalidRequest))?;
+        }
+        Ok(())
+    }
+
     pub fn encode(&self, task: &Handle<Task>) -> Result<Message, Error> {
         let header = self.level as u64
             | u64::from(self.truncated) << 3

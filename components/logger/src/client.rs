@@ -54,9 +54,11 @@ impl<'a> Client<'a> {
         target: &str,
         message: fmt::Arguments<'_>,
     ) -> Result<(), Error> {
-        let mut request = Submission::new(level, target, message).encode(self.task)?;
-        self.channel.send(&mut request, WaitMode::Poll)?;
-        Ok(())
+        Submission::for_each(level, target, message, |submission| {
+            let mut request = submission.encode(self.task)?;
+            self.channel.send(&mut request, WaitMode::Poll)?;
+            Ok(())
+        })
     }
 
     /// Wait for the log to enter the memory buffer and return its sequence number.
@@ -77,12 +79,19 @@ impl<'a> Client<'a> {
         message: fmt::Arguments<'_>,
         deadline_ns: u64,
     ) -> Result<u64, Error> {
-        let mut request = Submission::new(level, target, message).encode(self.task)?;
-        let reply = call(&self.channel, &mut request, deadline_ns)?;
-        match reply.words() {
-            [sequence] if *sequence != 0 && *sequence != u64::MAX => Ok(*sequence),
-            _ => Err(Error::InvalidRequest),
-        }
+        let mut first = None;
+        Submission::for_each(level, target, message, |submission| {
+            let mut request = submission.encode(self.task)?;
+            let reply = call(&self.channel, &mut request, deadline_ns)?;
+            match reply.words() {
+                [sequence] if *sequence != 0 && *sequence != u64::MAX => {
+                    first.get_or_insert(*sequence);
+                    Ok(())
+                }
+                _ => Err(Error::InvalidRequest),
+            }
+        })?;
+        first.ok_or(Error::InvalidRequest)
     }
 
     /// Complete the output of prior logs and synchronize the log file.

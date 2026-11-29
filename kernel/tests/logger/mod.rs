@@ -221,7 +221,7 @@ fn buffered_records_survive_failed_reads_and_overwrite_as_whole_records() {
             assert!(record.sequence > cursor);
         }
         assert!(record.sequence >= cursor);
-        assert!(record.truncated);
+        assert!(!record.truncated);
         assert!(message.starts_with(record.message));
         assert!(!record.message.is_empty());
         assert_eq!(other.read(cursor, &mut snapshot), Ok(length));
@@ -229,8 +229,8 @@ fn buffered_records_survive_failed_reads_and_overwrite_as_whole_records() {
         cursor = record.sequence + 1;
         count += 1;
     }
-    assert_eq!(cursor, 130);
-    assert!(count > 1 && count < 128);
+    assert!(cursor > 130);
+    assert!(count > 1);
     assert_eq!(ALLOCATIONS.replace(None), Some(0));
 }
 
