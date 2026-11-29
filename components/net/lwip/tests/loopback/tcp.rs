@@ -83,6 +83,10 @@ fn transfer(socket: &mut Socket, offset: u8, receive: bool) {
     let mut total = 0;
     while total < LENGTH {
         let size = bytes.len().min(LENGTH - total);
+        if receive && total != 0 && total.is_multiple_of(16384) {
+            socket.set_option(OptionName::ReceiveBuffer, 1024).unwrap();
+            socket.set_option(OptionName::ReceiveBuffer, 65536).unwrap();
+        }
         let count = if receive {
             let count =
                 super::readiness::attempt(&mut changes, || socket.receive(&mut bytes[..size]));

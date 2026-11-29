@@ -350,6 +350,7 @@ pub fn status(value: u64) -> Result<(), Error> {
         14 => Error::TimedOut,
         15 => Error::Unsupported,
         16 => Error::Io,
+        17 => Error::MessageTooLarge,
         _ => Error::InvalidRequest,
     })
 }

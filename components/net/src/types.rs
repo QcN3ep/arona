@@ -266,6 +266,7 @@ pub enum Error {
     NotConnected,
     BrokenPipe,
     TimedOut,
+    MessageTooLarge,
     Unsupported,
     Io,
     Runtime(RuntimeError),

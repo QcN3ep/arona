@@ -43,6 +43,16 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
         udp.perform(Request::ReceiveDatagram, until()),
         Err(Error::WouldBlock)
     ));
+    sender
+        .perform(Request::SetOption(OptionName::SendBuffer, 256), until())
+        .unwrap();
+    assert!(matches!(
+        sender.perform(Request::SendTo(&[0; 257], target), until()),
+        Err(Error::MessageTooLarge)
+    ));
+    sender
+        .perform(Request::SetOption(OptionName::SendBuffer, 65536), until())
+        .unwrap();
     options(client, &mut sender, output);
     output
         .write_all(b"Network request: UDP disconnect\n")

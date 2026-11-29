@@ -160,6 +160,7 @@ fn error(error: lwip::Error) -> Error {
         lwip::Error::NoMemory => Error::NoMemory,
         lwip::Error::InvalidArgument => Error::InvalidRequest,
         lwip::Error::Runtime(error) => error.into(),
+        lwip::Error::Other(90) => Error::MessageTooLarge,
         lwip::Error::Other(32) => Error::BrokenPipe,
         lwip::Error::Other(110) => Error::TimedOut,
         lwip::Error::Other(95 | 92) => Error::Unsupported,
@@ -199,6 +200,7 @@ pub fn code(error: Error) -> u64 {
         Error::BrokenPipe => 13,
         Error::TimedOut => 14,
         Error::Unsupported => 15,
+        Error::MessageTooLarge => 17,
         Error::Io | Error::Runtime(_) => 16,
     }
 }

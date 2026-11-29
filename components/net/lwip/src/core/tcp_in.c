@@ -535,9 +535,8 @@ tcp_input(struct pbuf *p, struct netif *inp)
           } else {
             /* correct rcv_wnd as the application won't call tcp_recved()
                for the FIN's seqno */
-            if (pcb->rcv_wnd != TCP_WND_MAX(pcb)) {
-              pcb->rcv_wnd++;
-            }
+            pcb->rcv_buf_used -= LWIP_MIN(pcb->rcv_buf_used, 1);
+            pcb->rcv_wnd = TCP_WND_MAX(pcb) - LWIP_MIN(TCP_WND_MAX(pcb), pcb->rcv_buf_used);
             TCP_EVENT_CLOSED(pcb, err);
             if (err == ERR_ABRT) {
               goto aborted;
@@ -1551,6 +1550,7 @@ tcp_receive(struct tcp_pcb *pcb)
         /* Update the receiver's (our) window. */
         LWIP_ASSERT("tcp_receive: tcplen > rcv_wnd", pcb->rcv_wnd >= tcplen);
         pcb->rcv_wnd -= tcplen;
+        pcb->rcv_buf_used += tcplen;
 
         tcp_update_rcv_ann_wnd(pcb);
 
@@ -1588,6 +1588,7 @@ tcp_receive(struct tcp_pcb *pcb)
           LWIP_ASSERT("tcp_receive: ooseq tcplen > rcv_wnd",
                       pcb->rcv_wnd >= TCP_TCPLEN(cseg));
           pcb->rcv_wnd -= TCP_TCPLEN(cseg);
+          pcb->rcv_buf_used += TCP_TCPLEN(cseg);
 
           tcp_update_rcv_ann_wnd(pcb);
 
@@ -1982,7 +1983,7 @@ tcp_parseopt(struct tcp_pcb *pcb)
             if (pcb->snd_scale > 14U) {
               pcb->snd_scale = 14U;
             }
-            pcb->rcv_scale = TCP_RCV_SCALE;
+            pcb->rcv_scale = tcp_receive_scale(pcb);
             tcp_set_flags(pcb, TF_WND_SCALE);
             /* window scaling is enabled, we can use the full receive window */
             LWIP_ASSERT("window not at default value", pcb->rcv_wnd == TCPWND_MIN16(pcb->rcv_buf_limit));

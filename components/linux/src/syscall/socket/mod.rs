@@ -346,6 +346,7 @@ pub(crate) fn error(error: net::Error) -> Errno {
         net::Error::NotConnected => ENOTCONN,
         net::Error::BrokenPipe | net::Error::Closed => EPIPE,
         net::Error::TimedOut => ETIMEDOUT,
+        net::Error::MessageTooLarge => EMSGSIZE,
         net::Error::Unsupported => EOPNOTSUPP,
         net::Error::Unavailable | net::Error::Io | net::Error::Runtime(_) => EIO,
     }

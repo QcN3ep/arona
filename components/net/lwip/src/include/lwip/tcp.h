@@ -326,9 +326,10 @@ struct tcp_pcb {
   tcpwnd_size_t snd_wnd_max; /* the maximum sender window announced by the remote host */
 
   tcpwnd_size_t snd_buf;   /* Available buffer space for sending (in bytes). */
+  tcpwnd_size_t rcv_buf_used; /* Received bytes retained across receive-buffer resizing. */
   tcpwnd_size_t snd_buf_used; /* Queued bytes, including bytes above a reduced limit. */
-#define TCP_SNDQUEUELEN_OVERFLOW (0xffffU-3)
-  u16_t snd_queuelen; /* Number of pbufs currently in the send buffer. */
+#define TCP_SNDQUEUELEN_OVERFLOW (0xffffffffU-3)
+  u32_t snd_queuelen; /* Number of pbufs currently in the send buffer. */
 
 #if TCP_OVERSIZE
   /* Extra bytes available at the end of the last pbuf in unsent. */
@@ -440,6 +441,9 @@ void             tcp_poll    (struct tcp_pcb *pcb, tcp_poll_fn poll, u8_t interv
 #define tcp_sndqueuelowat(pcb) LWIP_MAX(2U, tcp_sndqueuelen_max(pcb) / 2)
 void tcp_set_send_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size);
 void tcp_set_receive_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size);
+#if LWIP_WND_SCALE
+u8_t tcp_receive_scale(const struct tcp_pcb *pcb);
+#endif
 #define          tcp_sndbuf(pcb)          (TCPWND16((pcb)->snd_buf))
 /** @ingroup tcp_raw */
 #define          tcp_sndqueuelen(pcb)     ((pcb)->snd_queuelen)

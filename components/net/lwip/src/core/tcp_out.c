@@ -395,7 +395,7 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
   struct pbuf *concat_p = NULL;
   struct tcp_seg *last_unsent = NULL, *seg = NULL, *prev_seg = NULL, *queue = NULL;
   u16_t pos = 0; /* position in 'arg' data */
-  u16_t queuelen;
+  u32_t queuelen;
   u8_t optlen;
   u8_t optflags = 0;
 #if TCP_OVERSIZE
@@ -1221,12 +1221,12 @@ tcp_build_sack_option(const struct tcp_pcb *pcb, u32_t *opts, u8_t num_sacks)
  * @param opts option pointer where to store the window scale option
  */
 static void
-tcp_build_wnd_scale_option(u32_t *opts)
+tcp_build_wnd_scale_option(u32_t *opts, u8_t scale)
 {
   LWIP_ASSERT("tcp_build_wnd_scale_option: invalid opts", opts != NULL);
 
   /* Pad with one NOP option to make everything nicely aligned */
-  opts[0] = PP_HTONL(0x01030300 | TCP_RCV_SCALE);
+  opts[0] = PP_HTONL(0x01030300 | scale);
 }
 #endif
 
@@ -1519,7 +1519,7 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
 #endif
 #if LWIP_WND_SCALE
   if (seg->flags & TF_SEG_OPTS_WND_SCALE) {
-    tcp_build_wnd_scale_option(opts);
+    tcp_build_wnd_scale_option(opts, pcb->rcv_scale);
     opts += 1;
   }
 #endif

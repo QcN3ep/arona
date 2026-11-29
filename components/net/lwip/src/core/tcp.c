@@ -984,14 +984,9 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
   LWIP_ASSERT("don't call tcp_recved for listen-pcbs",
               pcb->state != LISTEN);
 
-  rcv_wnd = (tcpwnd_size_t)(pcb->rcv_wnd + len);
-  if ((rcv_wnd > TCP_WND_MAX(pcb)) || (rcv_wnd < pcb->rcv_wnd)) {
-    /* window got too big or tcpwnd_size_t overflow */
-    LWIP_DEBUGF(TCP_DEBUG, ("tcp_recved: window got too big or tcpwnd_size_t overflow\n"));
-    pcb->rcv_wnd = TCP_WND_MAX(pcb);
-  } else  {
-    pcb->rcv_wnd = rcv_wnd;
-  }
+  pcb->rcv_buf_used -= LWIP_MIN(pcb->rcv_buf_used, len);
+  rcv_wnd = TCP_WND_MAX(pcb) - LWIP_MIN(TCP_WND_MAX(pcb), pcb->rcv_buf_used);
+  pcb->rcv_wnd = rcv_wnd;
 
   wnd_inflation = tcp_update_rcv_ann_wnd(pcb);
 
@@ -1577,9 +1572,8 @@ tcp_process_refused_data(struct tcp_pcb *pcb)
          ) {
         /* correct rcv_wnd as the application won't call tcp_recved()
            for the FIN's seqno */
-        if (pcb->rcv_wnd != TCP_WND_MAX(pcb)) {
-          pcb->rcv_wnd++;
-        }
+        pcb->rcv_buf_used -= LWIP_MIN(pcb->rcv_buf_used, 1);
+        pcb->rcv_wnd = TCP_WND_MAX(pcb) - LWIP_MIN(TCP_WND_MAX(pcb), pcb->rcv_buf_used);
         TCP_EVENT_CLOSED(pcb, err);
         if (err == ERR_ABRT) {
           return ERR_ABRT;
@@ -1897,6 +1891,9 @@ tcp_alloc(u8_t prio)
     pcb->prio = prio;
     pcb->snd_buf = pcb->snd_buf_limit = TCP_SND_BUF;
     pcb->rcv_buf_limit = TCP_WND;
+#if LWIP_WND_SCALE
+    pcb->rcv_scale = tcp_receive_scale(pcb);
+#endif
     /* Start with a window that does not need scaling. When window scaling is
        enabled and used, the window is enlarged when both sides agree on scaling. */
     pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(pcb->rcv_buf_limit);
@@ -2710,11 +2707,12 @@ tcp_set_send_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size)
 void
 tcp_set_receive_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size)
 {
-  tcpwnd_size_t previous = pcb->rcv_buf_limit;
   pcb->rcv_buf_limit = size;
   if (pcb->state != LISTEN) {
-    tcpwnd_size_t used = previous - LWIP_MIN(previous, pcb->rcv_wnd);
-    pcb->rcv_wnd = TCP_WND_MAX(pcb) - LWIP_MIN(TCP_WND_MAX(pcb), used);
+#if LWIP_WND_SCALE
+    if (pcb->state == CLOSED) { pcb->rcv_scale = tcp_receive_scale(pcb); }
+#endif
+    pcb->rcv_wnd = TCP_WND_MAX(pcb) - LWIP_MIN(TCP_WND_MAX(pcb), pcb->rcv_buf_used);
     if (pcb->state == ESTABLISHED || pcb->state == CLOSE_WAIT) {
       tcp_update_rcv_ann_wnd(pcb);
       tcp_ack_now(pcb);
@@ -2724,3 +2722,15 @@ tcp_set_receive_buffer(struct tcp_pcb *pcb, tcpwnd_size_t size)
     }
   }
 }
+
+#if LWIP_WND_SCALE
+u8_t
+tcp_receive_scale(const struct tcp_pcb *pcb)
+{
+  u8_t scale = 0;
+  while (scale < 14 && ((u64_t)0xffff << scale) < pcb->rcv_buf_limit) {
+    scale++;
+  }
+  return scale;
+}
+#endif
