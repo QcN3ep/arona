@@ -10,11 +10,14 @@ pub(super) struct Links {
     red: bool,
     queued: bool,
     sequence: u64,
+    cached_key: (u8, i128, u64),
 }
 
 pub(super) struct ReadyQueue {
     root: Option<Thread>,
     first: Option<Thread>,
+    first_key: Option<(u8, i128, u64)>,
+    min_fair_vruntime: Option<i128>,
     pub count: usize,
     pub weight: u64,
     pub fair_count: usize,
@@ -26,6 +29,8 @@ impl ReadyQueue {
         Self {
             root: None,
             first: None,
+            first_key: None,
+            min_fair_vruntime: None,
             count: 0,
             weight: 0,
             fair_count: 0,
@@ -35,6 +40,10 @@ impl ReadyQueue {
 
     pub fn first(&self) -> Option<&Thread> {
         self.first.as_ref()
+    }
+
+    pub fn first_fair_vruntime(&self) -> Option<i128> {
+        self.min_fair_vruntime
     }
 
     pub fn first_fair(&self) -> Option<Thread> {
@@ -73,15 +82,23 @@ impl ReadyQueue {
             if data.scheduling.priority == 0 {
                 self.weight += u64::from(data.fair.weight());
                 self.fair_count += 1;
+                let vruntime = data.fair.vruntime;
+                self.min_fair_vruntime = Some(
+                    self.min_fair_vruntime
+                        .map_or(vruntime, |min| min.min(vruntime)),
+                );
             }
-            key(&data)
+            let k = key(&data);
+            data.ready.cached_key = k;
+            k
         };
         if self
-            .first
+            .first_key
             .as_ref()
-            .is_none_or(|first| key < node_key(first))
+            .is_none_or(|first_key| key < *first_key)
         {
             self.first = Some(thread.clone());
+            self.first_key = Some(key);
         }
         self.root = Some(insert(self.root.take(), thread, key));
         set_red(self.root.as_ref().unwrap(), false);
@@ -100,11 +117,17 @@ impl ReadyQueue {
             set_red(root, false);
         }
         self.first = self.root.clone().map(minimum);
+        self.first_key = self.first.as_ref().map(node_key);
         self.count -= 1;
         let mut data = thread.0.data.lock();
         if data.scheduling.priority == 0 {
             self.weight -= u64::from(data.fair.weight());
             self.fair_count -= 1;
+            if self.fair_count == 0 {
+                self.min_fair_vruntime = None;
+            } else if Some(data.fair.vruntime) == self.min_fair_vruntime {
+                self.min_fair_vruntime = self.first_fair().map(|t| t.0.data.lock().fair.vruntime);
+            }
         }
         data.ready.children = [None, None];
         data.ready.queued = false;
@@ -134,7 +157,7 @@ fn key(data: &super::ThreadData) -> (u8, i128, u64) {
 }
 
 fn node_key(thread: &Thread) -> (u8, i128, u64) {
-    key(&thread.0.data.lock())
+    thread.0.data.lock().ready.cached_key
 }
 
 fn child(thread: &Thread, direction: usize) -> Option<Thread> {

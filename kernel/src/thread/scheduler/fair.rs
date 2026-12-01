@@ -88,10 +88,7 @@ impl Scheduler {
             let data = thread.0.data.lock();
             (data.scheduling.priority == 0).then_some(data.fair.vruntime)
         });
-        let queued = self
-            .ready
-            .first_fair()
-            .map(|thread| thread.0.data.lock().fair.vruntime);
+        let queued = self.ready.first_fair_vruntime();
         let minimum = match (running, queued) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
