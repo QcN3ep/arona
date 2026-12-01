@@ -11,20 +11,21 @@ use crate::hardware::{self, mmu::PAGE_SIZE};
 pub(super) const KERNEL_POOL_FRAMES: u64 = 32 * 1024 * 1024 / PAGE_SIZE as u64;
 
 const END: u64 = u64::MAX;
-const WORDS: usize = 14;
+const WORDS: usize = 8;
 const FLAGS_WORD: usize = 2;
 const DIRECT_WRITABLE: u64 = 1 << 32;
 const BORROWED: u64 = 1 << 33;
-const REFERENCES_WORD: usize = 4;
-const ALLOCATION_WORD: usize = 7;
-const WRITERS_WORD: usize = 8;
-const EXECUTORS_WORD: usize = 11;
-const HEAP_TAG_WORD: usize = 13;
 const RUN_LENGTH_WORD: usize = 1;
+const ALLOC_FRAMES_WORD: usize = 3;
+const REFS_01_WORD: usize = 4;
+const REF2_EXEC_WORD: usize = 5;
+const WRITERS_WORD: usize = 6;
+const OWNER_TAG_WORD: usize = 7;
+const MAX_WRITERS: u64 = 0x1f_ffff;
 const REGION_WORDS: usize = 6;
 const REGIONS_PER_FRAME: usize = PAGE_SIZE / (REGION_WORDS * size_of::<u64>());
 const DIRECTORY_FRAMES: usize = MAX_MEMORY_REGIONS.div_ceil(REGIONS_PER_FRAME);
-const RECORDS_PER_FRAME: u64 = (PAGE_SIZE / (WORDS * size_of::<u64>())) as u64;
+const RECORDS_PER_FRAME: u64 = 64;
 const PAGE_BITS: usize = PAGE_SIZE.trailing_zeros() as usize;
 const ORDERS: usize = u64::BITS as usize - PAGE_BITS;
 const POOLS: usize = 2;
@@ -330,14 +331,36 @@ impl FrameAllocator {
     }
 
     pub fn frame_count(&self, head: u64) -> u64 {
-        self.metadata.read_words::<1>(head, 3)[0]
+        self.metadata.read_words::<1>(head, ALLOC_FRAMES_WORD)[0] >> 32
     }
 
     pub fn reference(&mut self, head: u64, kind: ReferenceKind) -> Result<(), MemoryError> {
-        let offset = REFERENCES_WORD + kind as usize;
-        let count = self.metadata.read_words::<1>(head, offset)[0];
-        let count = count.checked_add(1).ok_or(MemoryError::ReferenceOverflow)?;
-        self.metadata.write_words(head, offset, &[count]);
+        let k = kind as usize;
+        if k < 2 {
+            let word = self.metadata.read_words::<1>(head, REFS_01_WORD)[0];
+            let mut r0 = word & 0xffff_ffff;
+            let mut r1 = word >> 32;
+            if k == 0 {
+                r0 = r0.checked_add(1).ok_or(MemoryError::ReferenceOverflow)?;
+            } else {
+                r1 = r1.checked_add(1).ok_or(MemoryError::ReferenceOverflow)?;
+            }
+            if r0 > u32::MAX as u64 || r1 > u32::MAX as u64 {
+                return Err(MemoryError::ReferenceOverflow);
+            }
+            self.metadata
+                .write_words(head, REFS_01_WORD, &[r0 | (r1 << 32)]);
+        } else {
+            let word = self.metadata.read_words::<1>(head, REF2_EXEC_WORD)[0];
+            let mut r2 = word & 0xffff_ffff;
+            let executors = word >> 32;
+            r2 = r2.checked_add(1).ok_or(MemoryError::ReferenceOverflow)?;
+            if r2 > u32::MAX as u64 {
+                return Err(MemoryError::ReferenceOverflow);
+            }
+            self.metadata
+                .write_words(head, REF2_EXEC_WORD, &[r2 | (executors << 32)]);
+        }
         Ok(())
     }
 
@@ -351,8 +374,10 @@ impl FrameAllocator {
         let index = self.metadata.index(frame.address())?;
         let flags = self.metadata.read_words::<1>(index, FLAGS_WORD)[0];
         let state = FrameState::from_word(flags);
-        let fields = self.metadata.read_words::<5>(index, ALLOCATION_WORD);
-        if !matches!(state, FrameState::Owned | FrameState::Referenced) || fields[0] != head {
+        let word3 = self.metadata.read_words::<1>(index, ALLOC_FRAMES_WORD)[0];
+        let alloc = word3 & 0xffff_ffff;
+        let alloc_head = if alloc == 0xffff_ffff { END } else { alloc };
+        if !matches!(state, FrameState::Owned | FrameState::Referenced) || alloc_head != head {
             return Err(MemoryError::InvalidFrame);
         }
         if access == FrameAccess::Read {
@@ -360,40 +385,78 @@ impl FrameAllocator {
         }
         let data = FramePurpose::Data as u64 == (flags >> 16) & 0xff;
         let user_data = data && FramePool::User as u64 == (flags >> 8) & 0xff;
-        // User data can contain instructions and mutable data in the same page.
-        // Kernel frames retain exclusive write/execute access, and DMA writers
-        // cannot share an executable frame.
-        if access.writable() && fields[4] != 0 && (!user_data || kind == ReferenceKind::Dma)
+        let word5 = self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0];
+        let word6 = self.metadata.read_words::<1>(index, WRITERS_WORD)[0];
+        let executors = word5 >> 32;
+        let w0 = word6 & 0x1f_ffff;
+        let w1 = (word6 >> 21) & 0x1f_ffff;
+        let w2 = (word6 >> 42) & 0x1f_ffff;
+        if access.writable() && executors != 0 && (!user_data || kind == ReferenceKind::Dma)
             || access.executable()
                 && (kind != ReferenceKind::Mapping
                     || !data
-                    || fields[1 + ReferenceKind::Dma as usize] != 0
-                    || !user_data && (access.writable() || fields[1..4] != [0; 3]))
+                    || w1 != 0
+                    || !user_data && (access.writable() || (w0 != 0 || w1 != 0 || w2 != 0)))
         {
             return Err(MemoryError::AccessConflict);
         }
+        self.apply_access_reservation(index, kind, access, (w0, w1, w2), executors)
+    }
+
+    fn apply_access_reservation(
+        &mut self,
+        index: u64,
+        kind: ReferenceKind,
+        access: FrameAccess,
+        writers: (u64, u64, u64),
+        executors: u64,
+    ) -> Result<(), MemoryError> {
+        let (w0, w1, w2) = writers;
         let writer = access
             .writable()
             .then(|| {
-                fields[1 + kind as usize]
-                    .checked_add(1)
-                    .ok_or(MemoryError::ReferenceOverflow)
+                let w = match kind {
+                    ReferenceKind::Mapping => w0,
+                    ReferenceKind::Dma => w1,
+                    ReferenceKind::Temporary => w2,
+                };
+                let next_w = w.checked_add(1).ok_or(MemoryError::ReferenceOverflow)?;
+                if next_w > MAX_WRITERS {
+                    return Err(MemoryError::ReferenceOverflow);
+                }
+                Ok(next_w)
             })
             .transpose()?;
         let executor = access
             .executable()
             .then(|| {
-                fields[4]
+                let next_e = executors
                     .checked_add(1)
-                    .ok_or(MemoryError::ReferenceOverflow)
+                    .ok_or(MemoryError::ReferenceOverflow)?;
+                if next_e > u32::MAX as u64 {
+                    return Err(MemoryError::ReferenceOverflow);
+                }
+                Ok(next_e)
             })
             .transpose()?;
-        if let Some(count) = writer {
-            self.metadata
-                .write_words(index, WRITERS_WORD + kind as usize, &[count]);
+        if let Some(w) = writer {
+            let (mut nw0, mut nw1, mut nw2) = (w0, w1, w2);
+            match kind {
+                ReferenceKind::Mapping => nw0 = w,
+                ReferenceKind::Dma => nw1 = w,
+                ReferenceKind::Temporary => nw2 = w,
+            }
+            self.metadata.write_words(
+                index,
+                WRITERS_WORD,
+                &[(nw0 & 0x1f_ffff) | ((nw1 & 0x1f_ffff) << 21) | ((nw2 & 0x1f_ffff) << 42)],
+            );
         }
-        if let Some(count) = executor {
-            self.metadata.write_words(index, EXECUTORS_WORD, &[count]);
+        if let Some(e) = executor {
+            let word5 = self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0];
+            let r2 = word5 & 0xffff_ffff;
+            self.metadata
+                .write_words(index, REF2_EXEC_WORD, &[r2 | (e << 32)]);
         }
         Ok(())
     }
@@ -403,7 +466,7 @@ impl FrameAllocator {
             .metadata
             .index(frame.address())
             .expect("unmanaged heap tag frame");
-        self.metadata.write_words(index, HEAP_TAG_WORD, &[tag]);
+        self.metadata.write_words(index, OWNER_TAG_WORD, &[tag]);
     }
 
     pub fn heap_tag(&self, frame: Frame) -> u64 {
@@ -411,12 +474,18 @@ impl FrameAllocator {
             .metadata
             .index(frame.address())
             .expect("unmanaged heap tag frame");
-        self.metadata.read_words::<1>(index, HEAP_TAG_WORD)[0]
+        self.metadata.read_words::<1>(index, OWNER_TAG_WORD)[0]
     }
 
     pub fn allocation_head(&self, frame: Frame) -> Option<u64> {
         let index = self.metadata.index(frame.address()).ok()?;
-        Some(self.metadata.read_words::<1>(index, ALLOCATION_WORD)[0])
+        let word3 = self.metadata.read_words::<1>(index, ALLOC_FRAMES_WORD)[0];
+        let alloc = word3 & 0xffff_ffff;
+        if alloc == 0xffff_ffff {
+            Some(END)
+        } else {
+            Some(alloc)
+        }
     }
 
     /// The direct-map PTE state survives ownership, free-list, and pool transitions.
@@ -441,13 +510,13 @@ impl FrameAllocator {
     pub fn has_executors(&self, frame: Frame) -> bool {
         self.metadata
             .index(frame.address())
-            .is_ok_and(|index| self.metadata.read_words::<1>(index, EXECUTORS_WORD)[0] != 0)
+            .is_ok_and(|index| (self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0] >> 32) != 0)
     }
 
     pub fn has_writers(&self, frame: Frame) -> bool {
         self.metadata
             .index(frame.address())
-            .is_ok_and(|index| self.metadata.read_words::<3>(index, WRITERS_WORD) != [0; 3])
+            .is_ok_and(|index| self.metadata.read_words::<1>(index, WRITERS_WORD)[0] != 0)
     }
 
     pub fn release_access(&mut self, frame: Frame, kind: ReferenceKind, access: FrameAccess) {
@@ -458,17 +527,29 @@ impl FrameAllocator {
             .metadata
             .index(frame.address())
             .expect("unmanaged frame access");
-        for offset in [
-            access.writable().then_some(WRITERS_WORD + kind as usize),
-            access.executable().then_some(EXECUTORS_WORD),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let count = self.metadata.read_words::<1>(index, offset)[0]
-                .checked_sub(1)
-                .expect("frame access count underflow");
-            self.metadata.write_words(index, offset, &[count]);
+        if access.writable() {
+            let word6 = self.metadata.read_words::<1>(index, WRITERS_WORD)[0];
+            let mut w0 = word6 & 0x1f_ffff;
+            let mut w1 = (word6 >> 21) & 0x1f_ffff;
+            let mut w2 = (word6 >> 42) & 0x1f_ffff;
+            match kind {
+                ReferenceKind::Mapping => w0 = w0.checked_sub(1).expect("writer count underflow"),
+                ReferenceKind::Dma => w1 = w1.checked_sub(1).expect("writer count underflow"),
+                ReferenceKind::Temporary => w2 = w2.checked_sub(1).expect("writer count underflow"),
+            }
+            self.metadata.write_words(
+                index,
+                WRITERS_WORD,
+                &[(w0 & 0x1f_ffff) | ((w1 & 0x1f_ffff) << 21) | ((w2 & 0x1f_ffff) << 42)],
+            );
+        }
+        if access.executable() {
+            let word5 = self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0];
+            let r2 = word5 & 0xffff_ffff;
+            let executors = word5 >> 32;
+            let next_e = executors.checked_sub(1).expect("executor count underflow");
+            self.metadata
+                .write_words(index, REF2_EXEC_WORD, &[r2 | (next_e << 32)]);
         }
     }
 
@@ -488,16 +569,21 @@ impl FrameAllocator {
     }
 
     pub fn release_reference(&mut self, head: u64, kind: ReferenceKind) {
-        let mut fields = self.metadata.read_words::<5>(head, FLAGS_WORD);
-        fields[2 + kind as usize] = fields[2 + kind as usize]
+        let k = kind as usize;
+        let word4 = self.metadata.read_words::<1>(head, REFS_01_WORD)[0];
+        let word5 = self.metadata.read_words::<1>(head, REF2_EXEC_WORD)[0];
+        let mut refs = [word4 & 0xffff_ffff, word4 >> 32, word5 & 0xffff_ffff];
+        let executors = word5 >> 32;
+        refs[k] = refs[k]
             .checked_sub(1)
             .expect("frame reference count underflow");
-        self.metadata.write_words(
-            head,
-            REFERENCES_WORD + kind as usize,
-            &[fields[2 + kind as usize]],
-        );
-        if FrameState::from_word(fields[0]) == FrameState::Referenced && fields[2..] == [0; 3] {
+        self.metadata
+            .write_words(head, REFS_01_WORD, &[refs[0] | (refs[1] << 32)]);
+        self.metadata
+            .write_words(head, REF2_EXEC_WORD, &[refs[2] | (executors << 32)]);
+
+        let flags = self.metadata.read_words::<1>(head, FLAGS_WORD)[0];
+        if FrameState::from_word(flags) == FrameState::Referenced && refs == [0; 3] {
             self.recycle(head);
         }
     }
@@ -862,7 +948,9 @@ impl FrameAllocator {
             if record.state != FrameState::Reserved {
                 return Err(MemoryError::InvalidFrame);
             }
-            if record.references[ReferenceKind::Temporary as usize] == u64::MAX {
+            let word5 = self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0];
+            let r2 = word5 & 0xffff_ffff;
+            if r2 == u32::MAX as u64 {
                 return Err(MemoryError::ReferenceOverflow);
             }
         }
@@ -943,6 +1031,24 @@ impl FrameRecord {
 
     #[inline(always)]
     fn words(self) -> [u64; WORDS] {
+        let alloc32 = if self.allocation == END {
+            0xffff_ffff
+        } else {
+            assert!(self.allocation <= u32::MAX as u64);
+            self.allocation as u32
+        };
+        let frames32 = self.frames as u32;
+        assert!(self.references[0] <= u32::MAX as u64);
+        assert!(self.references[1] <= u32::MAX as u64);
+        assert!(self.references[2] <= u32::MAX as u64);
+        assert!(self.executors <= u32::MAX as u64);
+        assert!(self.writers[0] <= MAX_WRITERS);
+        assert!(self.writers[1] <= MAX_WRITERS);
+        assert!(self.writers[2] <= MAX_WRITERS);
+        let owner_tag = match self.pool {
+            FramePool::Kernel => self.heap_tag,
+            FramePool::User => self.owner,
+        };
         [
             self.next,
             self.previous,
@@ -951,49 +1057,64 @@ impl FrameRecord {
                 | (self.purpose as u64) << 16
                 | (self.order & 0xff) << 24
                 | if self.borrowed { BORROWED } else { 0 },
-            self.frames,
-            self.references[0],
-            self.references[1],
-            self.references[2],
-            self.allocation,
-            self.writers[0],
-            self.writers[1],
-            self.writers[2],
-            self.executors,
-            self.owner,
-            self.heap_tag,
+            (alloc32 as u64) | ((frames32 as u64) << 32),
+            self.references[0] | (self.references[1] << 32),
+            self.references[2] | (self.executors << 32),
+            (self.writers[0] & 0x1f_ffff)
+                | ((self.writers[1] & 0x1f_ffff) << 21)
+                | ((self.writers[2] & 0x1f_ffff) << 42),
+            owner_tag,
         ]
     }
 
     #[inline(always)]
     fn from_words(words: [u64; WORDS]) -> Self {
-        let state = FrameState::from_word(words[FLAGS_WORD]);
-        let pool = match (words[2] >> 8) & 0xff {
+        let flags = words[2];
+        let state = FrameState::from_word(flags);
+        let pool = match (flags >> 8) & 0xff {
             0 => FramePool::Kernel,
             1 => FramePool::User,
             _ => panic!("invalid frame pool"),
         };
-        let purpose = match (words[2] >> 16) & 0xff {
+        let purpose = match (flags >> 16) & 0xff {
             0 => FramePurpose::Data,
             1 => FramePurpose::PageTable,
             2 => FramePurpose::Stack,
             _ => panic!("invalid frame purpose"),
         };
+        let alloc32 = words[3] & 0xffff_ffff;
+        let allocation = if alloc32 == 0xffff_ffff { END } else { alloc32 };
+        let frames = words[3] >> 32;
+        let references = [
+            words[4] & 0xffff_ffff,
+            words[4] >> 32,
+            words[5] & 0xffff_ffff,
+        ];
+        let executors = words[5] >> 32;
+        let w0 = words[6] & 0x1f_ffff;
+        let w1 = (words[6] >> 21) & 0x1f_ffff;
+        let w2 = (words[6] >> 42) & 0x1f_ffff;
+        let writers = [w0, w1, w2];
+        let owner_tag = words[7];
+        let (owner, heap_tag) = match pool {
+            FramePool::Kernel => (0, owner_tag),
+            FramePool::User => (owner_tag, 0),
+        };
         Self {
             next: words[0],
-            allocation: words[7],
-            owner: words[12],
+            previous: words[1],
+            allocation,
+            owner,
             state,
             pool,
-            borrowed: words[FLAGS_WORD] & BORROWED != 0,
+            borrowed: flags & BORROWED != 0,
             purpose,
-            frames: words[3],
-            order: (words[2] >> 24) & 0xff,
-            references: [words[4], words[5], words[6]],
-            writers: [words[8], words[9], words[10]],
-            executors: words[11],
-            heap_tag: words[13],
-            previous: words[RUN_LENGTH_WORD],
+            frames,
+            order: (flags >> 24) & 0xff,
+            references,
+            writers,
+            executors,
+            heap_tag,
         }
     }
 }
@@ -1274,8 +1395,8 @@ impl FrameMetadata {
     }
 
     fn location(&self, index: u64) -> (u64, usize) {
-        let frame = self.directory_frames + self.list_frames + index / RECORDS_PER_FRAME;
-        let offset = (index % RECORDS_PER_FRAME) as usize * WORDS;
+        let frame = self.directory_frames + self.list_frames + (index >> 6);
+        let offset = ((index & 63) as usize) << 3;
         if let Some((cached_frame, address)) = self.cached_page.get()
             && cached_frame == frame
         {
