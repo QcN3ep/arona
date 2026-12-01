@@ -40,7 +40,7 @@ pub(super) fn clone(
     }
     // REFERENCE: https://git.musl-libc.org/cgit/musl/tree/src/thread/pthread_create.c?h=v1.2.2#n289
     // musl 1.2.x aligns the initial thread stack to `sizeof(uintptr_t)` rather than 16 bytes.
-    if stack == 0 || !stack.is_multiple_of(core::mem::size_of::<usize>()) {
+    if stack == 0 || !stack.is_multiple_of(size_of::<usize>()) {
         return Err(EINVAL);
     }
     process.threads.try_reserve(1).map_err(|_| ENOMEM)?;

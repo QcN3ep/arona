@@ -62,7 +62,7 @@ impl Options {
                     options.filter = arguments
                         .next()
                         .and_then(|value| value.into_string().ok())
-                        .ok_or("--filter requires a UTF-8 test name")?
+                        .ok_or("--filter requires a UTF-8 test name")?;
                 }
                 Some("--timeout") => {
                     let seconds = arguments
@@ -94,7 +94,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), Strin
             "--workspace",
             "--tests",
             "--features",
-            "arona-fs/host-tests",
+            "arona-devmgr/host-tests,arona-fs/host-tests",
         ]);
         if options.release {
             command.arg("--release");

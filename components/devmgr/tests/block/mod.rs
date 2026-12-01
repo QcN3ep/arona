@@ -108,28 +108,7 @@ fn requests(block: &mut Block<'_>, event: &Handle<Event>) {
     let mut input = frames();
     input.write(0, &[0x5a; 4096]).unwrap();
     let output = frames();
-    assert_eq!(
-        block.read(1, 1, copy(&output), 0, 512),
-        Err(Error::InvalidRequest)
-    );
-    assert_eq!(
-        block.read(1, 0, copy(&output), 0, 513),
-        Err(Error::InvalidRequest)
-    );
-    assert_eq!(
-        block.read(1, block.info().capacity, copy(&output), 0, 512),
-        Err(Error::InvalidRequest)
-    );
-    assert_eq!(
-        block.read(1, u64::MAX - 511, copy(&output), 0, 512),
-        Err(Error::InvalidRequest)
-    );
-    assert_eq!(
-        block.read(1, 0, copy(&output), 4096, 512),
-        Err(Error::InvalidRequest)
-    );
-    let denied = output.try_clone(Rights::READ).unwrap();
-    assert_eq!(block.read(1, 0, denied, 0, 512), Err(Error::InvalidRequest));
+    assert_invalid_read_requests(block, &output);
     block.write(1, 0, &input, 0, 4096).unwrap();
     input.write(0, &[0xa5; 4096]).unwrap();
     block.flush(2).unwrap();
@@ -242,4 +221,29 @@ fn success(bytes: usize) -> Completion {
         status: Status::Success,
         bytes,
     }
+}
+
+fn assert_invalid_read_requests(block: &mut Block<'_>, output: &Handle<FrameAllocation>) {
+    assert_eq!(
+        block.read(1, 1, copy(output), 0, 512),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        block.read(1, 0, copy(output), 0, 513),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        block.read(1, block.info().capacity, copy(output), 0, 512),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        block.read(1, u64::MAX - 511, copy(output), 0, 512),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        block.read(1, 0, copy(output), 4096, 512),
+        Err(Error::InvalidRequest)
+    );
+    let denied = output.try_clone(Rights::READ).unwrap();
+    assert_eq!(block.read(1, 0, denied, 0, 512), Err(Error::InvalidRequest));
 }

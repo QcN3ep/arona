@@ -464,11 +464,11 @@ impl<'a> OpenFileDescription<'a> {
     }
 
     pub fn position(self: &Rc<Self>) -> Option<FilePosition<'a>> {
-        let busy = match self.as_ref() {
-            Self::Regular { busy, .. }
-            | Self::Directory { busy, .. }
-            | Self::VirtualDirectory { busy, .. } => busy,
-            _ => return None,
+        let (Self::Regular { busy, .. }
+        | Self::Directory { busy, .. }
+        | Self::VirtualDirectory { busy, .. }) = self.as_ref()
+        else {
+            return None;
         };
         if busy.replace(true) {
             return None;
@@ -481,21 +481,21 @@ impl<'a> OpenFileDescription<'a> {
 
 impl FilePosition<'_> {
     pub fn get(&self) -> usize {
-        let offset = match self.description.as_ref() {
-            OpenFileDescription::Regular { offset, .. }
-            | OpenFileDescription::Directory { offset, .. }
-            | OpenFileDescription::VirtualDirectory { offset, .. } => offset,
-            _ => unreachable!(),
+        let (OpenFileDescription::Regular { offset, .. }
+        | OpenFileDescription::Directory { offset, .. }
+        | OpenFileDescription::VirtualDirectory { offset, .. }) = self.description.as_ref()
+        else {
+            unreachable!()
         };
         offset.get()
     }
 
     pub fn set(&self, position: usize) {
-        let offset = match self.description.as_ref() {
-            OpenFileDescription::Regular { offset, .. }
-            | OpenFileDescription::Directory { offset, .. }
-            | OpenFileDescription::VirtualDirectory { offset, .. } => offset,
-            _ => unreachable!(),
+        let (OpenFileDescription::Regular { offset, .. }
+        | OpenFileDescription::Directory { offset, .. }
+        | OpenFileDescription::VirtualDirectory { offset, .. }) = self.description.as_ref()
+        else {
+            unreachable!()
         };
         offset.set(position);
         if position == 0
@@ -509,11 +509,11 @@ impl FilePosition<'_> {
 
 impl Drop for FilePosition<'_> {
     fn drop(&mut self) {
-        let busy = match self.description.as_ref() {
-            OpenFileDescription::Regular { busy, .. }
-            | OpenFileDescription::Directory { busy, .. }
-            | OpenFileDescription::VirtualDirectory { busy, .. } => busy,
-            _ => unreachable!(),
+        let (OpenFileDescription::Regular { busy, .. }
+        | OpenFileDescription::Directory { busy, .. }
+        | OpenFileDescription::VirtualDirectory { busy, .. }) = self.description.as_ref()
+        else {
+            unreachable!()
         };
         busy.set(false);
     }

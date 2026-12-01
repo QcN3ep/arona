@@ -635,9 +635,8 @@ pub(crate) fn unlink_path(
             if flags & AT_REMOVEDIR != 0 {
                 return Some(Err(abi::ENOTDIR));
             }
-            let queue = match process.namespace.mqueues.get(name) {
-                Some(queue) => queue,
-                None => return Some(Err(ENOENT)),
+            let Some(queue) = process.namespace.mqueues.get(name) else {
+                return Some(Err(ENOENT));
             };
             if process.credentials.euid != 0 && process.credentials.euid != queue.uid() {
                 return Some(Err(EACCES));
@@ -669,9 +668,8 @@ pub(crate) fn path_metadata(
             ..fs::Metadata::default()
         }),
         Some(name) => {
-            let queue = match process.namespace.mqueues.get(name) {
-                Some(queue) => queue,
-                None => return Some(Err(ENOENT)),
+            let Some(queue) = process.namespace.mqueues.get(name) else {
+                return Some(Err(ENOENT));
             };
             Ok(fs::Metadata {
                 inode: queue.inode(),

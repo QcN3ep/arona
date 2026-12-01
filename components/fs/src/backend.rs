@@ -134,7 +134,7 @@ pub trait File: crate::ReadAt {
     /// Grants a bounded contiguous slice, retaining shared mmap backing when requested.
     fn map_pages(
         &self,
-        _task: &'static runtime::Handle<runtime::Task>,
+        _task: &'static Handle<runtime::Task>,
         _offset: usize,
         _pages: usize,
         _writable: bool,

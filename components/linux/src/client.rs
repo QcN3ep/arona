@@ -301,7 +301,7 @@ impl<'a> Control<'a> {
         let strings = core::iter::once(program.path)
             .chain(program.arguments.iter().copied())
             .chain(program.environment.iter().copied());
-        let mut bytes = alloc::vec::Vec::new();
+        let mut bytes = Vec::new();
         for string in strings {
             if string.contains(&0) {
                 return Err(Error::InvalidRequest);

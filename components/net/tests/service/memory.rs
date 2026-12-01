@@ -9,9 +9,9 @@ pub fn run(client: &Client<'_>) {
     receiver
         .perform(Request::Bind(Endpoint::loopback(0)), until())
         .unwrap();
-    let target = match receiver.perform(Request::LocalEndpoint, until()).unwrap() {
-        Completion::Endpoint(target) => target,
-        _ => panic!("missing address"),
+    let Completion::Endpoint(target) = receiver.perform(Request::LocalEndpoint, until()).unwrap()
+    else {
+        panic!("missing address");
     };
     let mut sender = client.socket(SocketKind::Udp, until()).unwrap();
     sender

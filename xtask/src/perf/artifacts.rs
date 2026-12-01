@@ -98,7 +98,7 @@ fn validate_manifest(manifest: &Value, options: &Options, root: &Path) -> Result
     if manifest["machine_arguments"] != json!(machine_arguments(options.target, root)) {
         return Err("saved artifacts use an unsupported QEMU machine configuration".to_owned());
     }
-    if manifest["files"].as_object().map(|files| files.len())
+    if manifest["files"].as_object().map(serde_json::Map::len)
         != Some(
             filenames(options.target, options.case).len()
                 + system::image_files(manifest)?.len()

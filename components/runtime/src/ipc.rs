@@ -59,7 +59,7 @@ impl Message {
     pub fn push(&mut self, transfer: Transfer) -> Result<(), Transfer> {
         self.transfers
             .try_push(transfer)
-            .map_err(|error| error.element())
+            .map_err(arrayvec::CapacityError::element)
     }
     pub fn pop(&mut self) -> Option<Transfer> {
         self.transfers.pop()

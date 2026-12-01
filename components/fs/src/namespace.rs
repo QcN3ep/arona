@@ -475,7 +475,7 @@ impl Namespace {
         })
     }
     pub fn read_dir(&self, path: &[u8]) -> Result<Vec<crate::DirEntry>, Error> {
-        let path = crate::path::normalize(path)?;
+        let path = normalize(path)?;
         let mounts = self.mounts.borrow();
         if let Some((prefix, filesystem)) = mounted_at(&mounts, &path) {
             return filesystem.read_dir(relative(&path, prefix));
@@ -514,8 +514,8 @@ impl Namespace {
         Ok(entries)
     }
     pub fn rename(&self, source: &[u8], target: &[u8]) -> Result<(), Error> {
-        let source = crate::path::normalize(source)?;
-        let target = crate::path::normalize(target)?;
+        let source = normalize(source)?;
+        let target = normalize(target)?;
         if source.is_empty()
             || target.is_empty()
             || self.mounts.borrow().contains_key(&source)

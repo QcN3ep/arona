@@ -18,8 +18,8 @@ pub(super) struct Device {
     mtu: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<Device>() == 18);
-const _: () = assert!(core::mem::align_of::<Device>() == 2);
+const _: () = assert!(size_of::<Device>() == 18);
+const _: () = assert!(align_of::<Device>() == 2);
 
 impl Device {
     pub(super) fn empty() -> Self {
@@ -53,8 +53,8 @@ pub(super) struct Endpoint {
     family: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<Endpoint>() == 20);
-const _: () = assert!(core::mem::align_of::<Endpoint>() == 2);
+const _: () = assert!(size_of::<Endpoint>() == 20);
+const _: () = assert!(align_of::<Endpoint>() == 2);
 
 impl From<crate::Endpoint> for Endpoint {
     fn from(value: crate::Endpoint) -> Self {

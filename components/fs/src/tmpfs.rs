@@ -253,12 +253,12 @@ impl ReadAt for File {
     }
 }
 
-impl crate::backend::Backend for Tmpfs {
+impl Backend for Tmpfs {
     fn open_path(&self, path: &[u8]) -> Result<Box<dyn crate::backend::File>, Error> {
         Tmpfs::open_path(self, path).map(|file| Box::new(file) as Box<dyn crate::backend::File>)
     }
 
-    fn statistics(&self) -> Result<crate::Statistics, Error> {
+    fn statistics(&self) -> Result<Statistics, Error> {
         Tmpfs::statistics(self)
     }
 
@@ -284,7 +284,7 @@ impl crate::backend::Backend for Tmpfs {
             .map(|file| Box::new(file) as Box<dyn crate::backend::File>)
     }
 
-    fn metadata(&self, path: &[u8]) -> Result<crate::Metadata, Error> {
+    fn metadata(&self, path: &[u8]) -> Result<Metadata, Error> {
         Tmpfs::metadata(self, path)
     }
 
@@ -312,7 +312,7 @@ impl crate::backend::Backend for Tmpfs {
         Tmpfs::rename(self, source, target)
     }
 
-    fn read_dir(&self, path: &[u8]) -> Result<Vec<crate::DirEntry>, Error> {
+    fn read_dir(&self, path: &[u8]) -> Result<Vec<DirEntry>, Error> {
         Tmpfs::read_dir(self, path)
     }
 }
@@ -324,7 +324,7 @@ impl crate::backend::File for File {
     fn shared_content(&self) -> Option<Rc<RefCell<Content>>> {
         self.inner.shared_content()
     }
-    fn statistics(&self) -> Result<crate::Statistics, Error> {
+    fn statistics(&self) -> Result<Statistics, Error> {
         File::statistics(self)
     }
 
@@ -336,19 +336,19 @@ impl crate::backend::File for File {
         File::check_writable(self)
     }
 
-    fn read_dir(&self) -> Result<Vec<crate::DirEntry>, Error> {
+    fn read_dir(&self) -> Result<Vec<DirEntry>, Error> {
         File::read_dir(self)
     }
 
-    fn metadata(&self) -> Result<crate::Metadata, Error> {
+    fn metadata(&self) -> Result<Metadata, Error> {
         File::metadata(self)
     }
 
-    fn parent_metadata(&self) -> Result<Option<crate::Metadata>, Error> {
+    fn parent_metadata(&self) -> Result<Option<Metadata>, Error> {
         File::parent_metadata(self)
     }
 
-    fn set_attributes(&self, attributes: crate::Attributes) -> Result<(), Error> {
+    fn set_attributes(&self, attributes: Attributes) -> Result<(), Error> {
         File::set_attributes(self, attributes)
     }
 

@@ -107,10 +107,10 @@ impl Volume {
                     bytes[30..32].copy_from_slice(&sum.to_le_bytes());
                 }
                 Seal::Inode(number) => {
-                    checksum.seal_inode(number, &mut bytes[offset..offset + self.inode_size])
+                    checksum.seal_inode(number, &mut bytes[offset..offset + self.inode_size]);
                 }
                 Seal::Directory(number, generation) => {
-                    checksum.seal_directory(number, generation, &mut bytes[..self.block_size])
+                    checksum.seal_directory(number, generation, &mut bytes[..self.block_size]);
                 }
                 Seal::Extent(seed) => checksum.seal_extent(seed, &mut bytes[..self.block_size]),
                 Seal::Bitmap(..) => {}

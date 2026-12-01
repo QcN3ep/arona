@@ -1287,7 +1287,7 @@ fn malformed(linux: &Control<'_>, output: &impl Fn() -> devmgr::uart::Session) {
 fn terminal(
     linux: &Control<'_>,
     output: &impl Fn() -> devmgr::uart::Session,
-    service: &runtime::Handle<runtime::Channel>,
+    service: &Handle<runtime::Channel>,
     console: u32,
 ) {
     let input = devmgr::uart::Session::open(

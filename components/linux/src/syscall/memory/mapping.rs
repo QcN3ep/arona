@@ -286,12 +286,11 @@ impl<'a> FileMapping<'a> {
             if next == count {
                 return Some(self.finish_huge(process));
             }
-            let chunk_offset = match next
+            let Some(chunk_offset) = next
                 .checked_mul(HUGE_PAGE_SIZE)
                 .and_then(|chunk| chunk.checked_add(offset))
-            {
-                Some(chunk) => chunk,
-                None => return self.fail(ENOMEM),
+            else {
+                return self.fail(ENOMEM);
             };
             if (chunk_offset as u64) < size {
                 let file = self.file.as_ref()?;

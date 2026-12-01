@@ -26,7 +26,7 @@ fn main() {
     let devices = startup
         .take_handle(0)
         .unwrap()
-        .downcast::<runtime::DeviceSet>()
+        .downcast::<DeviceSet>()
         .unwrap();
     let mut cursor = 0;
     let console = loop {

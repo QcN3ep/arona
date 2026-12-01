@@ -10,9 +10,9 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
         .perform(Request::Bind(Endpoint::loopback(0)), until())
         .unwrap();
     listener.perform(Request::Listen(512), until()).unwrap();
-    let address = match listener.perform(Request::LocalEndpoint, until()).unwrap() {
-        Completion::Endpoint(address) => address,
-        _ => panic!("missing address"),
+    let Completion::Endpoint(address) = listener.perform(Request::LocalEndpoint, until()).unwrap()
+    else {
+        panic!("missing address");
     };
     let (incoming, mut state) = listener.subscribe(launch::deadline()).unwrap();
     let mut peer = client.socket(SocketKind::Tcp, until()).unwrap();
@@ -31,9 +31,12 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
     .unwrap();
     let _ = listener.call().unwrap().cancel();
     listener.forget_reply();
-    let mut accepted = match listener.complete(until()).unwrap() {
-        Completion::Accepted { socket, .. } => socket,
-        _ => panic!("lost accepted socket"),
+    let Completion::Accepted {
+        socket: mut accepted,
+        ..
+    } = listener.complete(until()).unwrap()
+    else {
+        panic!("lost accepted socket");
     };
     let (received, mut state) = accepted.subscribe(launch::deadline()).unwrap();
     peer.perform(Request::Send(b"retained"), until()).unwrap();
@@ -42,9 +45,8 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
     }
     accepted.start(Request::Receive(128 * 1024)).unwrap();
     accepted.forget_reply();
-    let data = match accepted.complete(until()).unwrap() {
-        Completion::Data(data) => data,
-        _ => panic!("lost received bytes"),
+    let Completion::Data(data) = accepted.complete(until()).unwrap() else {
+        panic!("lost received bytes");
     };
     let mut bytes = [0; 8];
     data.read(0, &mut bytes).unwrap();

@@ -382,7 +382,7 @@ impl State {
             *byte = self.receive.get(index);
         }
         let encoded = session::encode(&bytes[..count]);
-        let mut words = [0; runtime::ipc::MESSAGE_WORDS];
+        let mut words = [0; ipc::MESSAGE_WORDS];
         words[0] = count as u64;
         words[1] = self.errors;
         words[2..2 + count.div_ceil(8)].copy_from_slice(&encoded[1..1 + count.div_ceil(8)]);

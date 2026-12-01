@@ -106,7 +106,7 @@ impl Pending {
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
         match self {
             Self::Random(random) => {
-                items.push(WaitItem::new(random.call(), runtime::ipc::READABLE))
+                items.push(WaitItem::new(random.call(), runtime::ipc::READABLE));
             }
             Self::Sleep { deadline, .. } => deadline.waits(items),
         }

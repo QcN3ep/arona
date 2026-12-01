@@ -102,21 +102,7 @@ fn exercise(session: &Session) -> block::Info {
         .wait(WaitMode::Until(deadline().unwrap()))
         .unwrap();
     if info.read_only {
-        let input = super::frames();
-        assert_eq!(
-            session.write(1, 0, &input, 0, info.block_size as usize),
-            Err(Error::ReadOnly)
-        );
-        assert_eq!(
-            session
-                .start_write(2, 0, &input, 0, info.block_size as usize)
-                .unwrap()
-                .wait(WaitMode::Until(deadline().unwrap())),
-            Err(Error::ReadOnly)
-        );
-        assert_eq!(session.try_acknowledge(1), Err(Error::NotFound));
-        assert_eq!(session.try_acknowledge(2), Err(Error::NotFound));
-        assert_eq!(session.info().unwrap(), info);
+        exercise_read_only(session, info);
         return info;
     }
     bulk_transfers(session);
@@ -273,4 +259,22 @@ fn bulk_transfers(session: &Session) {
     output.read(0, &mut prefix).unwrap();
     assert_eq!(prefix, [0x23; 4096]);
     assert_eq!(session.try_acknowledge(4000), Err(Error::NotFound));
+}
+
+fn exercise_read_only(session: &Session, info: block::Info) {
+    let input = super::frames();
+    assert_eq!(
+        session.write(1, 0, &input, 0, info.block_size as usize),
+        Err(Error::ReadOnly)
+    );
+    assert_eq!(
+        session
+            .start_write(2, 0, &input, 0, info.block_size as usize)
+            .unwrap()
+            .wait(WaitMode::Until(deadline().unwrap())),
+        Err(Error::ReadOnly)
+    );
+    assert_eq!(session.try_acknowledge(1), Err(Error::NotFound));
+    assert_eq!(session.try_acknowledge(2), Err(Error::NotFound));
+    assert_eq!(session.info().unwrap(), info);
 }

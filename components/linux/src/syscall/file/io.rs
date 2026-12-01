@@ -580,9 +580,8 @@ pub(in crate::syscall) fn seek<'a>(
             Ok(0)
         });
     }
-    let descriptor = match fd(fd_raw).ok().and_then(|fd| process.files.get(fd)) {
-        Some(descriptor) => descriptor,
-        None => return Outcome::Complete(Err(EBADF)),
+    let Some(descriptor) = fd(fd_raw).ok().and_then(|fd| process.files.get(fd)) else {
+        return Outcome::Complete(Err(EBADF));
     };
     match descriptor.description.as_ref() {
         OpenFileDescription::MqueueFile {

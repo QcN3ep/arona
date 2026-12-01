@@ -428,8 +428,8 @@ impl<'a> Reading<'a> {
         Ok(Self {
             file,
             key,
-            bytes,
             pending,
+            bytes,
         })
     }
 

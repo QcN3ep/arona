@@ -391,6 +391,6 @@ fn error(error: Error) -> Errno {
         Error::NoMemory
         | Error::Runtime(runtime::Error::Kernel(runtime::KernelError::NoMemory)) => ENOMEM,
         Error::Filesystem(error) => filesystem_error(error),
-        _ => crate::syscall::abi::EIO,
+        _ => EIO,
     }
 }

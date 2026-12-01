@@ -29,7 +29,7 @@ use crate::{
 // REFERENCE: https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html
 pub const MAX_REQUESTS: usize = (1 << 15) / 3;
 pub const MAX_TRANSFER: usize = (u32::MAX as usize) & !4095;
-pub const MAX_ACKNOWLEDGEMENTS: usize = runtime::ipc::MESSAGE_WORDS / 2;
+pub const MAX_ACKNOWLEDGEMENTS: usize = ipc::MESSAGE_WORDS / 2;
 const READ_ONLY: u64 = 1 << 5;
 const BLOCK_SIZE: u64 = 1 << 6;
 const FLUSH: u64 = 1 << 9;
@@ -321,7 +321,7 @@ impl<'a> Block<'a> {
                 Descriptor {
                     address: self.buffers[index]
                         .as_ref()
-                        .map_or(Some(0), |buffer| buffer.bus_address())
+                        .map_or(Some(0), DmaBuffer::bus_address)
                         .unwrap(),
                     length: request.length as u32,
                     writable: matches!(request.kind, Kind::Read { .. }),
@@ -528,11 +528,7 @@ impl<'a> Block<'a> {
         length: usize,
         write: bool,
     ) -> Result<(), Error> {
-        let rights = if write {
-            runtime::Rights::READ
-        } else {
-            runtime::Rights::WRITE
-        };
+        let rights = if write { Rights::READ } else { Rights::WRITE };
         if !frames.info()?.rights.contains(rights) {
             return Err(Error::InvalidRequest);
         }

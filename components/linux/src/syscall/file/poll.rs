@@ -428,7 +428,7 @@ impl Poll<'_> {
         if self.timeout != 0 {
             wait::write_duration(process, self.timeout, self.deadline.remaining()?.unwrap())?;
         }
-        Err(crate::syscall::abi::EINTR)
+        Err(EINTR)
     }
 
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {

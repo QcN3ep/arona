@@ -156,7 +156,7 @@ pub(in crate::syscall) fn openat<'a>(
                 return Err(EROFS);
             }
             let read = super::mounts::Read::new(files, resolved.info.ok_or(ENOENT)?.inode, flags)?;
-            return Ok(super::outcome(Ok(Pending::MountTable(read))));
+            return Ok(outcome(Ok(Pending::MountTable(read))));
         }
         if name.starts_with(b"/proc/") || name.starts_with(b"/sys/") {
             return open_snapshot(process, services, &name, flags)

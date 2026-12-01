@@ -533,12 +533,8 @@ impl MappingSource {
         self.data.mapping_state()?.ok_or(Error::Unavailable)
     }
 
-    pub fn start_map(
-        &self,
-        offset: usize,
-        writable: bool,
-    ) -> Result<pending::PendingPageMap, Error> {
-        Ok(pending::Pending::new(
+    pub fn start_map(&self, offset: usize, writable: bool) -> Result<PendingPageMap, Error> {
+        Ok(Pending::new(
             self.channel.start_call(&mut Message::new(
                 protocol::MAP_PAGE,
                 &[offset as u64, u64::from(writable)],

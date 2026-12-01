@@ -62,7 +62,7 @@ fn exercise_device(devices: &Handle<DeviceSet>, id: u32) -> bool {
     true
 }
 
-fn exercise_driver(rng: &mut Rng<'_>, event: &runtime::Handle<runtime::Event>) {
+fn exercise_driver(rng: &mut Rng<'_>, event: &Handle<runtime::Event>) {
     let mut bytes = [0; 128];
     assert_eq!(rng.request(0), Err(Error::InvalidRequest));
     assert_eq!(rng.request(rng::MAX_BYTES + 1), Err(Error::InvalidRequest));
@@ -89,9 +89,9 @@ fn exercise_driver(rng: &mut Rng<'_>, event: &runtime::Handle<runtime::Event>) {
 fn exercise_service(
     configuration: rng::Configuration,
     id: u32,
-    grant: runtime::Handle<runtime::Device>,
-    domain: runtime::Handle<runtime::DmaDomain>,
-    event: runtime::Handle<runtime::Event>,
+    grant: Handle<runtime::Device>,
+    domain: Handle<runtime::DmaDomain>,
+    event: Handle<runtime::Event>,
 ) {
     let rights = Rights::READ_WRITE | Rights::WAIT;
     let (control, server) = process::task().channel(rights, rights).unwrap();

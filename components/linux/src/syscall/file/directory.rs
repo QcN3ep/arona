@@ -99,10 +99,10 @@ impl ReadDirectory<'_> {
             self.position = Some(self.description.position()?);
         }
         let description = Rc::clone(&self.description);
-        let cache = match description.as_ref() {
-            OpenFileDescription::Directory { entries, .. }
-            | OpenFileDescription::VirtualDirectory { entries, .. } => entries,
-            _ => return Some(Err(ENOTDIR)),
+        let (OpenFileDescription::Directory { entries: cache, .. }
+        | OpenFileDescription::VirtualDirectory { entries: cache, .. }) = description.as_ref()
+        else {
+            return Some(Err(ENOTDIR));
         };
         if cache.borrow().is_none() {
             match self.load(process, files, services)? {

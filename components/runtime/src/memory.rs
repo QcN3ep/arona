@@ -168,7 +168,7 @@ impl Handle<Task> {
         permissions: Permissions,
         level: u64,
     ) -> Result<Mapping<'_>, Error> {
-        let mode = abi::memory::MapMode {
+        let mode = MapMode {
             permissions,
             leaf_level: u8::try_from(level)
                 .map_err(|_| Error::Kernel(abi::Error::InvalidArgument))?,

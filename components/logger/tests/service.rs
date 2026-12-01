@@ -269,8 +269,21 @@ fn verify_uart_failure(
 
 fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
     let mut bytes = [0; MAX_RECORD_SIZE];
-    assert_eq!(control.read(0, &mut bytes, deadline()), Ok(None));
-    assert_eq!(control.read_kernel(0, &mut bytes, deadline()), Ok(None));
+    let mut cursor = exercise_basic_and_long_records(control, client, &mut bytes);
+    exercise_invalid_requests(client);
+    cursor = exercise_concurrent_and_levels(control, client, &mut bytes, cursor);
+    assert_eq!(control.read(cursor, &mut bytes, deadline()), Ok(None));
+    client.flush(deadline()).unwrap();
+    cursor
+}
+
+fn exercise_basic_and_long_records(
+    control: &Control<'_>,
+    client: &Client<'static>,
+    bytes: &mut [u8; MAX_RECORD_SIZE],
+) -> u64 {
+    assert_eq!(control.read(0, bytes, deadline()), Ok(None));
+    assert_eq!(control.read_kernel(0, bytes, deadline()), Ok(None));
     assert_eq!(control.print_kernel(0, deadline()).unwrap(), None);
     assert_eq!(control.print_kernel(u64::MAX, deadline()).unwrap(), None);
     let first = client
@@ -280,7 +293,7 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
         control.read(0, &mut [], deadline()),
         Err(Error::BufferTooSmall)
     );
-    let record = control.read(0, &mut bytes, deadline()).unwrap().unwrap();
+    let record = control.read(0, bytes, deadline()).unwrap().unwrap();
     assert_eq!(record.sequence, first);
     assert_eq!(record.target, "logger::test");
     assert_eq!(record.message, "first record");
@@ -296,7 +309,7 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
     let next = client
         .write(log::Level::Warn, "long", &long, deadline())
         .unwrap();
-    let record = control.read(next, &mut bytes, deadline()).unwrap().unwrap();
+    let record = control.read(next, bytes, deadline()).unwrap().unwrap();
     assert_eq!(record.sequence, next);
     assert_eq!(record.level, Level::Warn);
     assert!(!record.truncated);
@@ -304,16 +317,17 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
     let mut restored = alloc::string::String::from(record.message);
     let mut cursor = record.sequence + 1;
     while restored.len() < long.len() {
-        let part = control
-            .read(cursor, &mut bytes, deadline())
-            .unwrap()
-            .unwrap();
+        let part = control.read(cursor, bytes, deadline()).unwrap().unwrap();
         assert_eq!(part.target, "long");
         assert!(!part.truncated);
         restored.push_str(part.message);
         cursor = part.sequence + 1;
     }
     assert_eq!(restored, long);
+    cursor
+}
+
+fn exercise_invalid_requests(client: &Client<'static>) {
     let channel = client.try_clone().unwrap().into_channel();
     for (tag, words) in [
         (16, &[0, 1024][..]),
@@ -327,13 +341,21 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
         assert!(response.words().is_empty());
         assert!(response.handles().is_empty());
     }
-    let client = Arc::new(client.try_clone().unwrap());
+}
+
+fn exercise_concurrent_and_levels(
+    control: &Control<'_>,
+    client: &Client<'static>,
+    bytes: &mut [u8; MAX_RECORD_SIZE],
+    mut cursor: u64,
+) -> u64 {
+    let shared = Arc::new(client.try_clone().unwrap());
     let mut workers = Vec::new();
     for _ in 0..2 {
-        let client = Arc::clone(&client);
+        let shared = Arc::clone(&shared);
         workers.push(
             thread::spawn(move || {
-                client
+                shared
                     .write(log::Level::Info, "worker", "concurrent record", deadline())
                     .unwrap()
             })
@@ -347,10 +369,7 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
     sequences.sort_unstable();
     assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
     for sequence in sequences {
-        let record = control
-            .read(cursor, &mut bytes, deadline())
-            .unwrap()
-            .unwrap();
+        let record = control.read(cursor, bytes, deadline()).unwrap().unwrap();
         assert_eq!(record.sequence, sequence);
         assert_eq!(record.message, "concurrent record");
         cursor = record.sequence + 1;
@@ -365,16 +384,11 @@ fn exercise(control: &Control<'_>, client: &Client<'static>) -> u64 {
         let sequence = client
             .write(level, "levels", "log level", deadline())
             .unwrap();
-        let record = control
-            .read(cursor, &mut bytes, deadline())
-            .unwrap()
-            .unwrap();
+        let record = control.read(cursor, bytes, deadline()).unwrap().unwrap();
         assert_eq!(record.sequence, sequence);
         assert_eq!(record.level, expected);
         cursor = sequence + 1;
     }
-    assert_eq!(control.read(cursor, &mut bytes, deadline()), Ok(None));
-    client.flush(deadline()).unwrap();
     cursor
 }
 
@@ -632,9 +646,7 @@ fn shared_console(control: &Handle<Channel>, id: u32, logger: &RunningLogger) {
         assert_eq!(&bytes, expected);
     })
     .unwrap();
-    entered
-        .wait(runtime::ipc::WaitMode::Until(deadline()))
-        .unwrap();
+    entered.wait(WaitMode::Until(deadline())).unwrap();
     logger
         .client
         .write(

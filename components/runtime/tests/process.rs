@@ -191,7 +191,7 @@ fn supervised() {
 }
 
 fn check_trap_resumption(
-    port: &runtime::Handle<runtime::TrapPort>,
+    port: &Handle<runtime::TrapPort>,
     trap: &mut runtime::trap::Trap,
     entry: usize,
     id: u64,

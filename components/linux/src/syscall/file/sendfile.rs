@@ -221,7 +221,10 @@ impl<'a> Sendfile<'a> {
                             Err(error) => return Err(filesystem_error(error)),
                         }
                     } else {
-                        let position = self.destination_position.as_ref().map_or(0, |p| p.get());
+                        let position = self
+                            .destination_position
+                            .as_ref()
+                            .map_or(0, FilePosition::get);
                         match file.start_write_at(position, pending) {
                             Ok(request) => Write::File(request),
                             Err(error) => return Err(filesystem_error(error)),
@@ -245,7 +248,9 @@ impl<'a> Sendfile<'a> {
                 self.write = None;
                 let (offset, count) = match result {
                     WriteResult::At(count) => (
-                        self.destination_position.as_ref().map_or(0, |p| p.get()),
+                        self.destination_position
+                            .as_ref()
+                            .map_or(0, FilePosition::get),
                         count,
                     ),
                     WriteResult::Append(result) => result,

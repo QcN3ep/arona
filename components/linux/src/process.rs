@@ -120,8 +120,8 @@ pub(crate) struct Process<'a> {
     pub has_exited_threads: bool,
     pub waits_dirty: bool,
     pub files: FileTable<'a>,
-    pub terminal: alloc::rc::Rc<crate::file::terminal::Terminal>,
-    pub cwd: Option<alloc::rc::Rc<crate::file::OpenFileDescription<'a>>>,
+    pub terminal: Rc<crate::file::terminal::Terminal>,
+    pub cwd: Option<Rc<crate::file::OpenFileDescription<'a>>>,
     pub program: Vec<u8>,
     pub argv: Vec<Vec<u8>>,
     /// Peak resident bytes reached by this process.
@@ -228,7 +228,7 @@ impl<'a> Process<'a> {
         port: &Rc<Handle<TrapPort>>,
         images: &ImageSet<'_>,
         arguments: &Arguments,
-        terminal: alloc::rc::Rc<crate::file::terminal::Terminal>,
+        terminal: Rc<crate::file::terminal::Terminal>,
         options: StartOptions<'_>,
         shared: &Shared,
     ) -> Result<Self, Error> {
@@ -265,7 +265,7 @@ impl<'a> Process<'a> {
             &[],
         )?;
         let native = Rc::new(native);
-        let files = FileTable::new(alloc::rc::Rc::clone(&terminal));
+        let files = FileTable::new(Rc::clone(&terminal));
         if let Err(error) = namespace.watch_thread(id, &native) {
             native.terminate_with_snapshot(0)?;
             return Err(error.into());

@@ -41,7 +41,7 @@ fn spawn<'a>(
 ) -> Result<(usize, Option<Rc<Vfork>>), Errno> {
     let [flags, stack, parent_tid, _, child_tid] = super::thread::arguments(process.machine, args);
     let vfork = validate(flags)?;
-    if stack != 0 && !stack.is_multiple_of(core::mem::size_of::<usize>()) {
+    if stack != 0 && !stack.is_multiple_of(size_of::<usize>()) {
         // The entry stack must be word-aligned, as in the thread clone path.
         return Err(EINVAL);
     }

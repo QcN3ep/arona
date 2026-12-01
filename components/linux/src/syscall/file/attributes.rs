@@ -393,9 +393,8 @@ impl SetAttributes<'_> {
                     Err(error) => return Some(Err(error)),
                 };
                 if let Some(clock) = services.clock.as_ref() {
-                    let request = match clock.start_now() {
-                        Ok(request) => request,
-                        Err(_) => return Some(Err(EIO)),
+                    let Ok(request) = clock.start_now() else {
+                        return Some(Err(EIO));
                     };
                     self.phase = Phase::Clock {
                         request,

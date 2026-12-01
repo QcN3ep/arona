@@ -181,12 +181,12 @@ impl TlsBlock {
         // SAFETY: The current thread must exclusively own its TP, and the new TLS must be fully initialized.
         #[cfg(target_arch = "riscv64")]
         unsafe {
-            core::arch::asm!("mv tp, {}", in(reg) self.pointer.as_ptr(), options(nostack))
+            core::arch::asm!("mv tp, {}", in(reg) self.pointer.as_ptr(), options(nostack));
         };
         // SAFETY: The current thread must exclusively own its TP, and the new TLS must be fully initialized.
         #[cfg(target_arch = "loongarch64")]
         unsafe {
-            core::arch::asm!("move $tp, {}", in(reg) self.pointer.as_ptr(), options(nostack))
+            core::arch::asm!("move $tp, {}", in(reg) self.pointer.as_ptr(), options(nostack));
         };
     }
 }

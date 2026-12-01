@@ -61,7 +61,7 @@ impl Resources {
         match suite {
             "dma" | "dma_drop" | "dma_revoke" => resources.dma(build.target),
             "device" | "pci_firmware" | "pci_exhausted" | "pci_rollback" => {
-                resources.pci(build.target, suite)
+                resources.pci(build.target, suite);
             }
             "block" => resources.block(directory, build.target)?,
             "fs" => {
@@ -109,7 +109,7 @@ impl Resources {
                 ]
                 .into_iter()
                 .map(|(marker, input)| (marker.as_bytes().to_vec(), input.as_bytes().to_vec()))
-                .collect()
+                .collect();
             }
             "net" => resources.network(build, directory)?,
             "rng" => {

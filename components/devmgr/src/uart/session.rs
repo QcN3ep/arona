@@ -15,7 +15,7 @@ pub(super) const WRITE: u64 = 4;
 pub(super) const FLUSH: u64 = 5;
 pub(super) const CONFIGURE: u64 = 6;
 pub(super) const SET_ACCESS: u64 = 7;
-pub const MAX_BYTES: usize = (runtime::ipc::MESSAGE_WORDS - 2) * 8;
+pub const MAX_BYTES: usize = (ipc::MESSAGE_WORDS - 2) * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
@@ -214,8 +214,8 @@ impl Session {
     }
 }
 
-pub(super) fn encode(bytes: &[u8]) -> [u64; runtime::ipc::MESSAGE_WORDS] {
-    let mut words = [0; runtime::ipc::MESSAGE_WORDS];
+pub(super) fn encode(bytes: &[u8]) -> [u64; ipc::MESSAGE_WORDS] {
+    let mut words = [0; ipc::MESSAGE_WORDS];
     words[0] = bytes.len() as u64;
     for (index, byte) in bytes.iter().enumerate() {
         words[1 + index / 8] |= u64::from(*byte) << ((index % 8) * 8);

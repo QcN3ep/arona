@@ -938,7 +938,7 @@ fn file_operation(
             let mut response = Message::new(protocol::SUCCESS, &[slice.first, slice.pages])?;
             protocol::transfer(
                 &mut response,
-                alloc::rc::Rc::try_unwrap(slice.frames).map_err(|_| Error::InvalidData)?,
+                Rc::try_unwrap(slice.frames).map_err(|_| Error::InvalidData)?,
                 rights,
             )?;
             Ok(response)

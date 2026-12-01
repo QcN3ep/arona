@@ -227,7 +227,7 @@ impl Read<'_> {
         self.received = received;
         self.deadline
             .as_ref()
-            .map_or(Ok(false), |deadline| deadline.expired())
+            .map_or(Ok(false), super::super::wait::Deadline::expired)
     }
 
     pub fn waits<'a>(&'a self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'a>>) {

@@ -65,9 +65,7 @@ pub fn resources(
         mounts: None,
         devices: Some(
             service
-                .try_clone(
-                    runtime::Rights::READ_WRITE | runtime::Rights::WAIT | runtime::Rights::TRANSFER,
-                )
+                .try_clone(Rights::READ_WRITE | Rights::WAIT | Rights::TRANSFER)
                 .unwrap(),
         ),
         reserved,

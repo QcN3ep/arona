@@ -365,7 +365,7 @@ fn restore<'a>(process: &mut Process<'a>, index: usize, context: &mut Context) -
             Outcome::Restored
         }
         Err(_) => {
-            let _ = crate::process::signal::delivery::terminate(process, 11);
+            let _ = signal::delivery::terminate(process, 11);
             Outcome::Terminated
         }
     }

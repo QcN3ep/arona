@@ -12,11 +12,36 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
     let mut udp = client.socket(SocketKind::Udp, until()).unwrap();
     udp.perform(Request::Bind(Endpoint::loopback(0)), until())
         .unwrap();
-    let target = match udp.perform(Request::LocalEndpoint, until()).unwrap() {
-        Completion::Endpoint(value) => value,
-        _ => panic!("missing local endpoint"),
+    let Completion::Endpoint(target) = udp.perform(Request::LocalEndpoint, until()).unwrap() else {
+        panic!("missing local endpoint");
     };
     let mut sender = client.socket(SocketKind::Udp, until()).unwrap();
+    datagram_and_buffers(&mut udp, &mut sender, target, output);
+    options(client, &mut sender, output);
+    udp_disconnect(&mut udp, &mut sender, target, output);
+    output
+        .write_all(b"Network request: raw protocol\n")
+        .unwrap();
+    raw(client, target);
+    assert!(
+        matches!(udp.perform(Request::ReceiveDatagram, until()).unwrap(), Completion::Data(data) if data.len() == 3)
+    );
+    assert!(matches!(
+        udp.perform(Request::ReceiveDatagram, until()),
+        Err(Error::WouldBlock)
+    ));
+    output.write_all(b"Network request: cleanup\n").unwrap();
+    for socket in [&mut sender, &mut udp] {
+        socket.perform(Request::Close, until()).unwrap();
+    }
+}
+
+fn datagram_and_buffers(
+    udp: &mut net::Socket<'_>,
+    sender: &mut net::Socket<'_>,
+    target: Endpoint,
+    output: &devmgr::uart::Session,
+) {
     sender
         .start(Request::SendTo(b"one datagram", target))
         .unwrap();
@@ -32,9 +57,8 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
         sender.complete(until()).unwrap(),
         Completion::Count(12)
     ));
-    let data = match udp.perform(Request::ReceiveDatagram, until()).unwrap() {
-        Completion::Data(data) => data,
-        _ => panic!("missing datagram"),
+    let Completion::Data(data) = udp.perform(Request::ReceiveDatagram, until()).unwrap() else {
+        panic!("missing datagram");
     };
     let mut bytes = [0; 12];
     data.read(0, &mut bytes).unwrap();
@@ -53,7 +77,14 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
     sender
         .perform(Request::SetOption(OptionName::SendBuffer, 65536), until())
         .unwrap();
-    options(client, &mut sender, output);
+}
+
+fn udp_disconnect(
+    udp: &mut net::Socket<'_>,
+    sender: &mut net::Socket<'_>,
+    target: Endpoint,
+    output: &devmgr::uart::Session,
+) {
     output
         .write_all(b"Network request: UDP disconnect\n")
         .unwrap();
@@ -76,21 +107,6 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
         udp.perform(Request::ReceiveDatagram, until()).unwrap(),
         Completion::Data(data) if data.is_empty()
     ));
-    output
-        .write_all(b"Network request: raw protocol\n")
-        .unwrap();
-    raw(client, target);
-    assert!(
-        matches!(udp.perform(Request::ReceiveDatagram, until()).unwrap(), Completion::Data(data) if data.len() == 3)
-    );
-    assert!(matches!(
-        udp.perform(Request::ReceiveDatagram, until()),
-        Err(Error::WouldBlock)
-    ));
-    output.write_all(b"Network request: cleanup\n").unwrap();
-    for socket in [&mut sender, &mut udp] {
-        socket.perform(Request::Close, until()).unwrap();
-    }
 }
 
 fn raw(client: &Client<'_>, target: Endpoint) {
@@ -157,7 +173,7 @@ fn raw(client: &Client<'_>, target: Endpoint) {
     // Cancel may observe either the unexecuted attempt or its retained result.
     submit(6, p::BIND, &p::endpoint(Endpoint::loopback(0)), None);
     let canceled = call(&mut Message::new(p::CANCEL, &[6]).unwrap());
-    assert!(matches!(canceled.words(), [0] | [1]));
+    assert!(matches!(canceled.words(), [0 | 1]));
     let result = call(&mut Message::new(p::RESULT, &[6]).unwrap());
     assert_eq!(
         result.words(),

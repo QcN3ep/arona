@@ -35,7 +35,7 @@ impl<'a> Control<'a> {
         )?;
         match entropy {
             EntropySource::Device(entropy) => {
-                p::push(&mut request, entropy.into_channel(), p::CHANNEL)?
+                p::push(&mut request, entropy.into_channel(), p::CHANNEL)?;
             }
             EntropySource::Kernel(entropy) => request
                 .push(runtime::ipc::Transfer {

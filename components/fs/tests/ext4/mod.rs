@@ -773,9 +773,28 @@ fn write_volume(disk: &Rc<Disk>) {
         before.free_files
     );
     let other = filesystem.open("/work/file").unwrap();
+    let bytes = exercise_sparse_writes(&filesystem, &file, &other, before.free_blocks);
+    exercise_nospace_and_unlink(&filesystem, file, other, &bytes, before);
+    filesystem.unlink(b"/work/child").unwrap();
+    filesystem.unlink(b"/work").unwrap();
+    let tree = filesystem.open("/data/tree").unwrap();
+    tree.write_at(4096 * 4 + 3, b"tree").unwrap();
+    let mut text = [0; 4];
+    tree.read_exact_at(4096 * 4 + 3, &mut text).unwrap();
+    assert_eq!(&text, b"tree");
+    drop(tree);
+    filesystem.unmount().unwrap();
+}
+
+fn exercise_sparse_writes(
+    filesystem: &Ext4,
+    file: &<Ext4 as FileSystem>::File<'_>,
+    other: &<Ext4 as FileSystem>::File<'_>,
+    before_free_blocks: u64,
+) -> alloc::vec::Vec<u8> {
     let data: alloc::vec::Vec<u8> = (0..9000).map(|index| (index % 239) as u8).collect();
     assert_eq!(file.write_at(4090, &data).unwrap(), data.len());
-    assert!(filesystem.statistics().unwrap().free_blocks < before.free_blocks);
+    assert!(filesystem.statistics().unwrap().free_blocks < before_free_blocks);
     assert_eq!(other.len(), 13090);
     let mut bytes = alloc::vec![1; other.len()];
     other.read_exact_at(0, &mut bytes).unwrap();
@@ -795,8 +814,18 @@ fn write_volume(disk: &Rc<Disk>) {
         other.read_exact_at(index * 8192, &mut byte).unwrap();
         assert_eq!(byte, [index as u8 + 1]);
     }
-    let allocated = filesystem.statistics().unwrap();
     other.read_exact_at(0, &mut bytes).unwrap();
+    bytes
+}
+
+fn exercise_nospace_and_unlink(
+    filesystem: &Ext4,
+    file: <Ext4 as FileSystem>::File<'_>,
+    other: <Ext4 as FileSystem>::File<'_>,
+    bytes: &[u8],
+    before: fs::Statistics,
+) {
+    let allocated = filesystem.statistics().unwrap();
     let previous_metadata = other.metadata().unwrap();
     assert_eq!(
         file.write_at(0, &alloc::vec![0; SLICE as usize]),
@@ -832,15 +861,6 @@ fn write_volume(disk: &Rc<Disk>) {
     drop(file);
     drop(other);
     assert_eq!(filesystem.statistics().unwrap(), before);
-    filesystem.unlink(b"/work/child").unwrap();
-    filesystem.unlink(b"/work").unwrap();
-    let tree = filesystem.open("/data/tree").unwrap();
-    tree.write_at(4096 * 4 + 3, b"tree").unwrap();
-    let mut text = [0; 4];
-    tree.read_exact_at(4096 * 4 + 3, &mut text).unwrap();
-    assert_eq!(&text, b"tree");
-    drop(tree);
-    filesystem.unmount().unwrap();
 }
 
 fn metadata_volume(disk: &Rc<Disk>) {
@@ -1914,6 +1934,13 @@ fn shared_windows(client: &fs::Client<'_>) {
         client.statfs(b"/var", deadline()).unwrap().free_blocks,
         before
     );
+    shared_window_io(client, &file, &bytes);
+    shared_window_reservation(client, &file);
+    drop(file);
+    client.unlink("/var/window-file", deadline()).unwrap();
+}
+
+fn shared_window_io(client: &fs::Client<'_>, file: &fs::File<'_>, bytes: &[u8]) {
     let mut read = file.start_read_at(0, bytes.len()).unwrap();
     assert_eq!(read.wait(WaitMode::Until(deadline())).unwrap(), bytes);
     assert_eq!(
@@ -1930,8 +1957,7 @@ fn shared_windows(client: &fs::Client<'_>) {
     let mut ready = file.start_read_at(0, output.len()).unwrap();
     assert!(ready.call().is_none());
     assert_eq!(ready.try_complete().unwrap(), output);
-    let pending = file.start_write_at(0, b"shared").unwrap();
-    let mut pending = pending;
+    let mut pending = file.start_write_at(0, b"shared").unwrap();
     assert_eq!(pending.wait(WaitMode::Until(deadline())).unwrap(), 6);
     let mut ready = file.start_write_at(0, b"stored").unwrap();
     assert!(ready.call().is_none());
@@ -1966,6 +1992,9 @@ fn shared_windows(client: &fs::Client<'_>) {
         alloc::vec![0; 4096]
     );
     file.truncate(0, deadline()).unwrap();
+}
+
+fn shared_window_reservation(client: &fs::Client<'_>, file: &fs::File<'_>) {
     let alias = client.open("/var/window-file", deadline()).unwrap();
     let mut reserve = Message::new(WINDOW, &[0, 1024, 1, 0, 0]).unwrap();
     let reservation = file.channel().call(&mut reserve, Some(deadline())).unwrap();
@@ -2028,8 +2057,6 @@ fn shared_windows(client: &fs::Client<'_>) {
     drop(alias);
     drop(local);
     drop(first);
-    drop(file);
-    client.unlink("/var/window-file", deadline()).unwrap();
 }
 
 fn window_grants(file: &fs::File<'_>) {

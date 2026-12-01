@@ -120,9 +120,8 @@ fn image_location(pc: u64, code: &str, headers: &[Value], bytes: &[u8]) -> Optio
         if segment["Type"]["Value"] != 1 || segment["Flags"]["Value"].as_u64()? & 1 == 0 {
             continue;
         }
-        let offset = match pc.checked_sub(segment["VirtualAddress"].as_u64()?) {
-            Some(offset) => offset,
-            None => continue,
+        let Some(offset) = pc.checked_sub(segment["VirtualAddress"].as_u64()?) else {
+            continue;
         };
         let size = u64::try_from(code.len() / 2).ok()?;
         if offset.checked_add(size)? > segment["FileSize"].as_u64()? {

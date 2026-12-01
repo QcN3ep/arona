@@ -118,7 +118,7 @@ impl AddressSpace {
         if vma
             .origin
             .as_ref()
-            .is_some_and(|origin| alloc::rc::Rc::ptr_eq(origin, &self.stack_origin))
+            .is_some_and(|origin| Rc::ptr_eq(origin, &self.stack_origin))
             && state.find_span(page).is_none()
             && page
                 < state

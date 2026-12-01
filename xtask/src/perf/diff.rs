@@ -145,7 +145,7 @@ fn validate_artifacts(directory: &Path, metadata: &Value, manifest: &Value) -> R
         .map(str::to_owned)
         .collect::<Vec<_>>();
     files.extend(system::image_files(manifest)?);
-    if manifest["files"].as_object().map(|files| files.len()) != Some(files.len()) {
+    if manifest["files"].as_object().map(serde_json::Map::len) != Some(files.len()) {
         return Err("unexpected performance artifact files".to_owned());
     }
     for name in files {

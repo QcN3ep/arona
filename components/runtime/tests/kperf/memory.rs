@@ -30,13 +30,13 @@ fn copy<const SIZE: usize, const OFFSET: usize>(perf: &mut Perf, write: bool) {
     if write {
         perf.iter(|| {
             task.write_memory(address, core::hint::black_box(&input))
-                .unwrap()
+                .unwrap();
         });
         task.read_memory(address, &mut output).unwrap();
     } else {
         perf.iter(|| {
             task.read_memory(address, core::hint::black_box(&mut output))
-                .unwrap()
+                .unwrap();
         });
     }
     assert_eq!(output, input);

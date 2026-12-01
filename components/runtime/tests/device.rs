@@ -20,7 +20,7 @@ fn main() {
     let pci = scenario(startup);
     bootstrap
         .send(
-            &mut runtime::ipc::Message::new(73, &[2, pci[0], pci[1], pci[2]]).unwrap(),
+            &mut ipc::Message::new(73, &[2, pci[0], pci[1], pci[2]]).unwrap(),
             WaitMode::Forever,
         )
         .unwrap();
@@ -234,7 +234,7 @@ fn assert_revoke(
     id: u32,
     group: u32,
     grant: &runtime::Handle<runtime::Device>,
-    mut binding: Option<runtime::device::InterruptBinding>,
+    mut binding: Option<runtime::device::InterruptBinding<'_>>,
     start: usize,
 ) {
     if let Some(binding) = binding.as_mut() {

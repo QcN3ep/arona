@@ -68,7 +68,7 @@ pub fn start_logger(
     devmgr: &Handle<Channel>,
     kernel_log: &Handle<KernelLog>,
     persistent_log: Option<fs::File<'static>>,
-) -> Result<(Service, logger::Control<'static>, logger::Client<'static>), crate::InitError> {
+) -> Result<(Service, logger::Control<'static>, logger::Client<'static>), InitError> {
     let console = console(devices)?;
     let output = devmgr::uart::Session::open(
         process::task(),

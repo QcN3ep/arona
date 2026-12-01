@@ -148,7 +148,7 @@ fn main() {
         runtime::process::task().info().unwrap().kind,
         runtime::ObjectType::Task as u64
     );
-    runtime::thread::yield_now().unwrap();
+    thread::yield_now().unwrap();
     if mode == 4 {
         let dropped = Arc::new(AtomicUsize::new(0));
         let capture = CountDrop(dropped.clone());

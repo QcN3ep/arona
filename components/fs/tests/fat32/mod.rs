@@ -91,6 +91,40 @@ fn exercise(disk: &Rc<Disk>) {
         Fat32::mount(Rc::clone(disk), 0, SIZE),
         Err(Error::Busy)
     ));
+    verify_initial_read(&filesystem);
+    if !disk.read_only() {
+        verify_cold_hole(&filesystem);
+    }
+    let stats = filesystem.statistics().unwrap();
+    assert_eq!(stats.kind, 0x4d44);
+    assert!(stats.free_blocks > 0 && stats.free_blocks < stats.blocks);
+    if disk.read_only() {
+        assert_eq!(filesystem.create(b"/denied").err(), Some(Error::ReadOnly));
+        assert_eq!(
+            filesystem
+                .open_bytes(b"/data/Short.bin")
+                .unwrap()
+                .write_at(0, b"x"),
+            Err(Error::ReadOnly)
+        );
+    } else {
+        write_volume(&filesystem);
+    }
+    filesystem.unmount().unwrap();
+    let remounted = Fat32::mount(Rc::clone(disk), 0, SIZE).unwrap();
+    drop(filesystem);
+    let filesystem = remounted;
+    verify_remount(disk, &filesystem);
+    filesystem.unmount().unwrap();
+    drop(filesystem);
+    if !disk.read_only() {
+        no_space(disk);
+        active_fat(disk, stats.free_blocks);
+        wide_sectors(disk);
+    }
+}
+
+fn verify_initial_read(filesystem: &Fat32) {
     assert_eq!(
         filesystem.open_bytes(b"/data").err(),
         Some(Error::IsDirectory)
@@ -130,37 +164,22 @@ fn exercise(disk: &Rc<Disk>) {
             .iter()
             .any(|entry| entry.name == "Long filename café.txt".as_bytes())
     );
-    if !disk.read_only() {
-        let cold = filesystem.create(b"/initial-capacity").unwrap();
-        let bytes = alloc::vec![0x72; 65536 + 4096];
-        assert_eq!(cold.write_at(0, &bytes).unwrap(), bytes.len());
-        cold.truncate(512).unwrap();
-        cold.write_at(65536, b"tail").unwrap();
-        let mut hole = alloc::vec![1; 65536 - 512];
-        cold.read_exact_at(512, &mut hole).unwrap();
-        assert!(hole.iter().all(|byte| *byte == 0));
-        drop(cold);
-        filesystem.unlink(b"/initial-capacity").unwrap();
-    }
-    let stats = filesystem.statistics().unwrap();
-    assert_eq!(stats.kind, 0x4d44);
-    assert!(stats.free_blocks > 0 && stats.free_blocks < stats.blocks);
-    if disk.read_only() {
-        assert_eq!(filesystem.create(b"/denied").err(), Some(Error::ReadOnly));
-        assert_eq!(
-            filesystem
-                .open_bytes(b"/data/Short.bin")
-                .unwrap()
-                .write_at(0, b"x"),
-            Err(Error::ReadOnly)
-        );
-    } else {
-        write_volume(&filesystem);
-    }
-    filesystem.unmount().unwrap();
-    let remounted = Fat32::mount(Rc::clone(disk), 0, SIZE).unwrap();
-    drop(filesystem);
-    let filesystem = remounted;
+}
+
+fn verify_cold_hole(filesystem: &Fat32) {
+    let cold = filesystem.create(b"/initial-capacity").unwrap();
+    let bytes = alloc::vec![0x72; 65536 + 4096];
+    assert_eq!(cold.write_at(0, &bytes).unwrap(), bytes.len());
+    cold.truncate(512).unwrap();
+    cold.write_at(65536, b"tail").unwrap();
+    let mut hole = alloc::vec![1; 65536 - 512];
+    cold.read_exact_at(512, &mut hole).unwrap();
+    assert!(hole.iter().all(|byte| *byte == 0));
+    drop(cold);
+    filesystem.unlink(b"/initial-capacity").unwrap();
+}
+
+fn verify_remount(disk: &Rc<Disk>, filesystem: &Fat32) {
     assert!(matches!(
         Fat32::mount(Rc::clone(disk), 0, SIZE),
         Err(Error::Busy)
@@ -185,17 +204,16 @@ fn exercise(disk: &Rc<Disk>) {
                 .all(|(index, byte)| *byte == (index % 251) as u8)
         );
     }
-    filesystem.unmount().unwrap();
-    drop(filesystem);
-    if !disk.read_only() {
-        no_space(disk);
-        active_fat(disk, stats.free_blocks);
-        wide_sectors(disk);
-    }
 }
 
 fn write_volume(filesystem: &Fat32) {
     let free = filesystem.statistics().unwrap().free_blocks;
+    write_work_directory(filesystem, free);
+    write_directory_renames(filesystem);
+    write_many_entries_and_persist(filesystem, free);
+}
+
+fn write_work_directory(filesystem: &Fat32, free: u64) {
     filesystem.mkdir(b"/work").unwrap();
     let first = filesystem.create("/work/straße".as_bytes()).unwrap();
     let second = filesystem.create(b"/work/strasse").unwrap();
@@ -270,7 +288,9 @@ fn write_volume(filesystem: &Fat32) {
     drop(file);
     filesystem.unlink(b"/work").unwrap();
     assert_eq!(filesystem.statistics().unwrap().free_blocks, free);
+}
 
+fn write_directory_renames(filesystem: &Fat32) {
     filesystem.mkdir(b"/a").unwrap();
     filesystem.mkdir(b"/a/b").unwrap();
     let child = filesystem.open_directory(b"/a/b").unwrap();
@@ -310,7 +330,9 @@ fn write_volume(filesystem: &Fat32) {
     );
     filesystem.unlink(b"/TARGET").unwrap();
     drop(source);
+}
 
+fn write_many_entries_and_persist(filesystem: &Fat32, free: u64) {
     filesystem.mkdir(b"/many").unwrap();
     for index in 0..20 {
         drop(
@@ -507,6 +529,18 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
         client.metadata(b"/var/link", deadline()),
         Err(Error::NotFound)
     );
+    service_cached_attributes(&client);
+    service_directory_and_unicode(&client);
+    drop(file);
+    client.sync(deadline()).unwrap();
+    control.unmount(b"/var", deadline()).unwrap();
+    mount_control_block(&control, &client, device, id);
+    drop(client);
+    drop(control);
+    worker.join().unwrap();
+}
+
+fn service_cached_attributes(client: &fs::Client<'_>) {
     let cached = client.create("/var/cached-attributes", deadline()).unwrap();
     let alias = client.open("/var/cached-attributes", deadline()).unwrap();
     let mut metadata = cached.start_metadata().unwrap();
@@ -584,6 +618,9 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     attributes.permissions = 0o644;
     short.set_attributes(attributes, deadline()).unwrap();
     drop(short);
+}
+
+fn service_directory_and_unicode(client: &fs::Client<'_>) {
     client.mkdir("/var/service", deadline()).unwrap();
     let directory = client.open_directory(b"/var/service", deadline()).unwrap();
     client
@@ -618,13 +655,6 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
     unicode.read_at(0, &mut data, deadline()).unwrap();
     assert_eq!(&data, b"unicode");
     drop(unicode);
-    drop(file);
-    client.sync(deadline()).unwrap();
-    control.unmount(b"/var", deadline()).unwrap();
-    mount_control_block(&control, &client, device, id);
-    drop(client);
-    drop(control);
-    worker.join().unwrap();
 }
 
 fn mount_control_block(
