@@ -34,12 +34,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings --force-warn clippy::too_many_lines
-      - run: cargo test --locked --workspace --features arona-fs/host-tests
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p arona-kernel --target riscv64gc-unknown-none-elf
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p arona-kernel --target loongarch64-unknown-none
+      - run: cargo xtask check --host
 
   build:
     name: Build (${{ matrix.target }})
@@ -59,33 +54,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo xtask build ${{ matrix.target }}
-      - name: Clippy bare-metal libraries and binaries
+      - name: Clippy bare-metal targets
         env:
           ARONA_INITRAMFS: ${{ github.workspace }}/target/${{ matrix.triple }}/debug/initramfs.cpio
-        run: >-
-          cargo clippy --locked --workspace --exclude xtask --lib --bins
-          --target ${{ matrix.triple }}
-          --features arona-arch/baremetal,arona-arch/embedded-initramfs,arona-runtime/program,arona-init/baremetal,arona-devmgr/baremetal,arona-logger/baremetal,arona-fs/baremetal,arona-linux/baremetal,arona-lwip/baremetal,arona-net/baremetal
-          -Zbuild-std=core,alloc,compiler_builtins
-          -Zbuild-std-features=compiler-builtins-mem
-          -- -D warnings --force-warn clippy::too_many_lines
-      - name: Clippy architecture tests
-        run: >-
-          cargo clippy --locked -p arona-arch --features baremetal
-          --test paging --test allocator --test trap --test execution --test timer --test interrupt --test kperf --test perf
-          --target ${{ matrix.triple }}
-          -Zbuild-std=core,alloc,compiler_builtins
-          -Zbuild-std-features=compiler-builtins-mem
-          -- -D warnings --force-warn clippy::too_many_lines
-      - name: Clippy user-space tests
-        run: >-
-          cargo clippy --locked --tests
-          -p arona-runtime -p arona-devmgr -p arona-logger -p arona-fs -p arona-linux -p arona-lwip -p arona-net
-          --features arona-runtime/program,arona-devmgr/baremetal,arona-logger/baremetal,arona-fs/baremetal,arona-linux/baremetal,arona-lwip/baremetal,arona-net/baremetal
-          --target ${{ matrix.triple }}
-          -Zbuild-std=core,alloc,compiler_builtins
-          -Zbuild-std-features=compiler-builtins-mem
-          -- -D warnings --force-warn clippy::too_many_lines
+        run: cargo xtask check --baremetal ${{ matrix.target }}
       - run: cargo xtask build ${{ matrix.target }} --release
       - name: Link native network service scenarios
         run: |

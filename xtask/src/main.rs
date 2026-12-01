@@ -3,6 +3,7 @@
 // TODO: Integrate compatibility verification for real Linux applications such as libc and coreutils.
 // TODO: Integrate performance benchmarks for IPC, scheduling, file I/O, and networking, along with Linux comparisons.
 
+mod check;
 mod linux_test;
 mod net_test;
 mod perf;
@@ -70,6 +71,7 @@ fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         "build" => build(arguments, false),
         "run" => build(arguments, true),
         "book" => book(arguments),
+        "check" => check::run(arguments),
         "perf" => perf::run(arguments),
         "test" => test::run(arguments),
         "package-init" => package_init(&BuildOptions::parse(arguments)?, None).map(|_| ()),
@@ -421,5 +423,5 @@ fn execute(mut command: Command) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask <build|run|package-init|package-linux-test|package-net-test> <riscv64|loongarch64> [--release] [--initramfs embedded|external] [--rootfs PATH] [--net]\n       cargo xtask test <host|riscv64|loongarch64> [--release] [--filter NAME] [--list] [--timeout SECONDS]\n       cargo xtask perf run <riscv64|loongarch64> [--case kperf|runtime|fs|linux|calibration|system] [--mode count|profile] [--filter NAME] [--list] [--iterations N] [--kernel ELF --initramfs CPIO --start SYMBOL --end SYMBOL --success TEXT --workload NAME --units N] [--image ARCHIVE_PATH=ELF] [--disk PATH] [--release] [--artifacts DIRECTORY] [--timeout SECONDS]\n       cargo xtask perf report DIRECTORY\n       cargo xtask perf diff BEFORE AFTER\n       cargo xtask book [build|serve] [OPTIONS]".to_owned()
+    "usage: cargo xtask <build|run|package-init|package-linux-test|package-net-test> <riscv64|loongarch64> [--release] [--initramfs embedded|external] [--rootfs PATH] [--net]\n       cargo xtask check <--host|--baremetal <riscv64|loongarch64>>\n       cargo xtask test <host|riscv64|loongarch64> [--release] [--filter NAME] [--list] [--timeout SECONDS]\n       cargo xtask perf run <riscv64|loongarch64> [--case kperf|runtime|fs|linux|calibration|system] [--mode count|profile] [--filter NAME] [--list] [--iterations N] [--kernel ELF --initramfs CPIO --start SYMBOL --end SYMBOL --success TEXT --workload NAME --units N] [--image ARCHIVE_PATH=ELF] [--disk PATH] [--release] [--artifacts DIRECTORY] [--timeout SECONDS]\n       cargo xtask perf report DIRECTORY\n       cargo xtask perf diff BEFORE AFTER\n       cargo xtask book [build|serve] [OPTIONS]".to_owned()
 }

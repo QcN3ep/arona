@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 baremetal = ["runtime/program"]
+host-tests = []
 
 [lib]
 name = "devmgr"
@@ -20,6 +21,7 @@ bench = false
 [[test]]
 name = "mbr"
 path = "tests/mbr/mod.rs"
+required-features = ["host-tests"]
 
 [[bin]]
 name = "devmgr"
