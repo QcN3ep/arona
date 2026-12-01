@@ -8,6 +8,8 @@ mod fair;
 pub(super) use fair::Entity;
 pub(super) use fair::Placement;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use spin::{Mutex, Once};
 
 use super::{
@@ -21,6 +23,7 @@ use crate::hardware::{
     timer::TimerError,
 };
 
+static EXIT_CHECK_NEEDED: AtomicBool = AtomicBool::new(false);
 static DISPATCHER: Once<Context> = Once::new();
 static STATE: Mutex<Scheduler> = Mutex::new(Scheduler {
     ready: ReadyQueue::new(),
@@ -128,6 +131,7 @@ pub(crate) fn start(thread: &Thread) -> Result<(), ThreadError> {
     scheduler.live = Some(thread.clone());
     scheduler.change_runnable(true);
     scheduler.enqueue(thread.clone(), Placement::New);
+    scheduler.sync_exit_check();
     Ok(())
 }
 
@@ -217,23 +221,31 @@ pub fn set_preemption_deadline(deadline_ns: Option<u64>) -> Result<(), ThreadErr
 }
 
 pub(super) fn preempt_if_requested() -> Result<(), ThreadError> {
+    if !EXIT_CHECK_NEEDED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let _interrupts = InterruptGuard::new();
     let requested = {
         let now = hardware::timer().now_ns()?;
         let mut scheduler = STATE.lock();
         scheduler.account_current(now);
-        scheduler.arm_timer_at(now)?;
-        if !scheduler.preemption_requested
+        let arm_result = scheduler.arm_timer_at(now);
+        if let Err(error) = arm_result {
+            scheduler.sync_exit_check();
+            return Err(error);
+        }
+        let requested = if !scheduler.preemption_requested
             || !scheduler.current.as_ref().is_some_and(|thread| {
                 matches!(thread.0.kind, ThreadKind::User(_))
                     && thread.0.data.lock().state == ThreadState::Running
-            })
-        {
+            }) {
             false
         } else {
             scheduler.preemption_requested = false;
             true
-        }
+        };
+        scheduler.sync_exit_check();
+        requested
     };
     if requested && let Err(error) = suspend(SuspendReason::Preempt) {
         with_scheduler(|scheduler| scheduler.preemption_requested = true);
@@ -403,6 +415,7 @@ fn rollback_prepared_switch(previous: ThreadState, executed: bool) {
     scheduler.ready.restore(thread);
     scheduler.quantum_deadline = None;
     let _ = scheduler.arm_timer();
+    scheduler.sync_exit_check();
 }
 
 #[cold]
@@ -413,6 +426,7 @@ fn abort_to_departing(departing_id: u64, ready: bool, was_runnable: bool, now: u
         let task = departing.task();
         scheduler.current = Some(departing);
         let _ = scheduler.arm_timer_at(now);
+        scheduler.sync_exit_check();
         task
     };
     if let Some(task) = task {
@@ -483,7 +497,9 @@ pub(crate) fn timer_interrupt() -> Result<(), ThreadError> {
         scheduler.quantum_deadline = None;
         scheduler.preemption_requested = true;
     }
-    scheduler.arm_timer_at(now)
+    let result = scheduler.arm_timer_at(now);
+    scheduler.sync_exit_check();
+    result
 }
 
 pub(crate) fn refresh_timer() -> Result<(), ThreadError> {
@@ -609,7 +625,9 @@ pub(super) fn with_scheduler<T>(action: impl FnOnce(&mut Scheduler) -> T) -> T {
     if let Ok(now) = hardware::timer().now_ns() {
         scheduler.account_current(now);
     }
-    action(&mut scheduler)
+    let result = action(&mut scheduler);
+    scheduler.sync_exit_check();
+    result
 }
 
 impl Scheduler {
@@ -876,8 +894,10 @@ impl Scheduler {
             drop(data);
             self.ready.restore(thread);
             self.quantum_deadline = None;
+            self.sync_exit_check();
             return Err(error);
         }
+        self.sync_exit_check();
         Ok(PreparedSwitch {
             activate_task,
             target,
@@ -909,12 +929,16 @@ impl Scheduler {
         };
         // Do not rearm for the same target, to avoid clearing an already-pending timer interrupt.
         if target == self.timer_target {
+            self.sync_exit_check();
             return Ok(());
         }
         let Some(target) = target else {
-            timer.cancel()?;
-            self.timer_target = None;
-            return Ok(());
+            let result = timer.cancel();
+            if result.is_ok() {
+                self.timer_target = None;
+            }
+            self.sync_exit_check();
+            return result.map_err(Into::into);
         };
         let mut deadline = target.max(now);
         loop {
@@ -924,8 +948,11 @@ impl Scheduler {
                     deadline = now + (deadline - now) / 2;
                 }
                 result => {
+                    if result.is_ok() {
+                        self.timer_target = Some(target);
+                    }
+                    self.sync_exit_check();
                     result?;
-                    self.timer_target = Some(target);
                     return Ok(());
                 }
             }
@@ -954,6 +981,13 @@ impl Scheduler {
 }
 
 impl Scheduler {
+    fn sync_exit_check(&self) {
+        let needed = self.preemption_requested
+            || self.preemption_deadline.is_some()
+            || (self.ready.count > 0 && self.quantum_deadline.is_none());
+        EXIT_CHECK_NEEDED.store(needed, Ordering::Release);
+    }
+
     fn account_runnable(&mut self, now: u64) {
         let elapsed = now.saturating_sub(self.runnable.sample_ns);
         self.runnable.integral = self

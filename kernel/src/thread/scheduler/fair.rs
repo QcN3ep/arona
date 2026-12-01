@@ -38,6 +38,17 @@ impl Entity {
     }
 
     fn account(&mut self, elapsed: u64) {
+        if self.weight == NORMAL_WEIGHT as u32 && self.remainder == 0 {
+            self.vruntime = self.vruntime.saturating_add(i128::from(elapsed));
+            return;
+        }
+        if elapsed <= (u64::MAX - u64::from(u32::MAX)) / NORMAL_WEIGHT {
+            let num64 = elapsed * NORMAL_WEIGHT + u64::from(self.remainder);
+            let w64 = u64::from(self.weight);
+            self.vruntime = self.vruntime.saturating_add(i128::from(num64 / w64));
+            self.remainder = (num64 % w64) as u32;
+            return;
+        }
         let numerator =
             u128::from(elapsed) * u128::from(NORMAL_WEIGHT) + u128::from(self.remainder);
         let weight = u128::from(self.weight());
