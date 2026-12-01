@@ -204,6 +204,64 @@ impl MemoryManager {
         Ok(allocation)
     }
 
+    pub fn clone_frames(
+        &self,
+        owner: FrameOwner,
+        source: &FrameAllocation,
+        source_offset: u64,
+        frames: u64,
+        alignment: u64,
+    ) -> Result<FrameAllocation, MemoryError> {
+        if frames == 0
+            || source_offset
+                .checked_add(frames)
+                .is_none_or(|end| end > source.info().frames)
+        {
+            return Err(MemoryError::InvalidRequest);
+        }
+        let head = if alignment == 0 {
+            self.allocator()
+                .lock()
+                .allocate(owner, FramePurpose::Data, frames)?
+        } else {
+            self.allocator().lock().allocate_contiguous(
+                owner,
+                FramePurpose::Data,
+                frames,
+                alignment,
+            )?
+        };
+        let destination = FrameAllocation::new(head);
+        let mmu = crate::hardware::mmu();
+        let src_frames = source
+            .frames()
+            .skip(source_offset as usize)
+            .take(frames as usize);
+        let dst_frames = destination.frames();
+        for (src_frame, dst_frame) in src_frames.zip(dst_frames) {
+            let _reader = source.access(src_frame, ReferenceKind::Temporary, FrameAccess::Read)?;
+            if self.direct_map.is_active() {
+                let dst_kva = {
+                    let alloc = self.allocator().lock();
+                    self.direct_map.set_writable(&alloc, dst_frame, true)?;
+                    self.direct_map
+                        .active_address(dst_frame)
+                        .ok_or(MemoryError::InvalidFrame)?
+                };
+                let src_kva = self
+                    .direct_map
+                    .active_address(src_frame)
+                    .ok_or(MemoryError::InvalidFrame)?;
+                mmu.copy_mapped_bytes(src_kva, 0, dst_kva, 0, crate::hardware::mmu::PAGE_SIZE)?;
+            } else {
+                let mut bytes = [0; crate::hardware::mmu::PAGE_SIZE];
+                mmu.read_frame_bytes(src_frame.address(), 0, &mut bytes)?;
+                mmu.write_frame_bytes(dst_frame.address(), 0, &bytes)?;
+            }
+        }
+        Ok(destination)
+    }
+
     fn zero_allocation(&self, allocation: &FrameAllocation) -> Result<(), MemoryError> {
         let mmu = crate::hardware::mmu();
         if self.direct_map.is_active() {

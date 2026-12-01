@@ -342,10 +342,10 @@ impl AddressSpace {
         mapped_permissions: Permissions,
         permissions: Permissions,
     ) -> Result<bool, runtime::Error> {
-        let mut bytes = [0; PAGE_SIZE];
-        source.read(frame_index as usize * PAGE_SIZE, &mut bytes)?;
-        let mut replacement = self.native.task().allocate(1, FRAME_RIGHTS)?;
-        replacement.write(0, &bytes)?;
+        let replacement =
+            self.native
+                .task()
+                .clone_frames(source, frame_index, 1, FRAME_RIGHTS, 0)?;
         let replacement = Rc::new(replacement);
         self.tasks
             .unmap_range(&self.state, page..page + PAGE_SIZE)?;
@@ -494,11 +494,12 @@ pub(super) fn copy_huge_frames(
     source: &Handle<FrameAllocation>,
     source_offset: u64,
 ) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
-    let mut frames = task.allocate_contiguous(HUGE_FRAMES, HUGE_PAGE_SIZE, HUGE_RIGHTS)?;
-    let mut bytes = [0; PAGE_SIZE];
-    for index in 0..HUGE_FRAMES {
-        source.read((source_offset + index) as usize * PAGE_SIZE, &mut bytes)?;
-        frames.write(index as usize * PAGE_SIZE, &bytes)?;
-    }
+    let frames = task.clone_frames(
+        source,
+        source_offset,
+        HUGE_FRAMES,
+        HUGE_RIGHTS,
+        HUGE_PAGE_SIZE,
+    )?;
     Ok(Rc::new(frames))
 }

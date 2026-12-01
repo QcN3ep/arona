@@ -136,6 +136,31 @@ impl Handle<Task> {
         Ok(unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) })
     }
 
+    pub fn clone_frames(
+        &self,
+        source: &Handle<FrameAllocation>,
+        source_offset: u64,
+        frames: u64,
+        rights: Rights,
+        alignment: usize,
+    ) -> Result<Handle<FrameAllocation>, Error> {
+        // SAFETY: CLONE_FRAMES takes only handles and scalar values, with no local buffers.
+        let [raw, _] = unsafe {
+            self.borrow().invoke(
+                task::CLONE_FRAMES,
+                [
+                    source.borrow().raw().raw(),
+                    source_offset,
+                    frames,
+                    rights.bits(),
+                    alignment as u64,
+                ],
+            )
+        }?;
+        // SAFETY: A successful CLONE_FRAMES must deliver an exclusive page frame allocation handle.
+        Ok(unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) })
+    }
+
     pub fn map(
         &self,
         frames: &Handle<FrameAllocation>,

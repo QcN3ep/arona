@@ -57,6 +57,31 @@ impl SupervisedTask {
         &self.task
     }
 
+    pub fn allocate(&self, frames: u64, rights: Rights) -> Result<Handle<FrameAllocation>, Error> {
+        self.task.allocate(frames, rights)
+    }
+
+    pub fn allocate_contiguous(
+        &self,
+        frames: u64,
+        alignment: usize,
+        rights: Rights,
+    ) -> Result<Handle<FrameAllocation>, Error> {
+        self.task.allocate_contiguous(frames, alignment, rights)
+    }
+
+    pub fn clone_frames(
+        &self,
+        source: &Handle<FrameAllocation>,
+        source_offset: u64,
+        frames: u64,
+        rights: Rights,
+        alignment: usize,
+    ) -> Result<Handle<FrameAllocation>, Error> {
+        self.task
+            .clone_frames(source, source_offset, frames, rights, alignment)
+    }
+
     pub fn map(
         &self,
         frames: &Handle<FrameAllocation>,

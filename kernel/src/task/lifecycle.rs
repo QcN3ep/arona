@@ -696,6 +696,29 @@ impl Task {
         )?)
     }
 
+    pub fn clone_frames(
+        &self,
+        source: &FrameAllocation,
+        source_offset: u64,
+        frames: u64,
+        alignment: u64,
+    ) -> Result<FrameAllocation, TaskError> {
+        if alignment != 0
+            && (alignment < crate::hardware::mmu::PAGE_SIZE as u64 || !alignment.is_power_of_two())
+        {
+            return Err(MemoryError::InvalidRequest.into());
+        }
+        let _interrupts = InterruptGuard::new();
+        self.ensure_live()?;
+        Ok(memory::manager().clone_frames(
+            memory::FrameOwner::User(self.0.id),
+            source,
+            source_offset,
+            frames,
+            alignment,
+        )?)
+    }
+
     pub fn map(
         &self,
         allocation: &FrameAllocation,

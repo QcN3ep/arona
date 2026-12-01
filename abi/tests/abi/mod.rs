@@ -113,6 +113,14 @@ fn method_rights_and_argument_counts() {
         Some(5)
     );
     assert_eq!(
+        method::argument_count(ObjectType::Task, method::task::CLONE_FRAMES),
+        Some(5)
+    );
+    assert_eq!(
+        method::required_rights(ObjectType::Task, method::task::CLONE_FRAMES, 0),
+        Some(Rights::FRAME_ALLOCATE)
+    );
+    assert_eq!(
         method::argument_count(ObjectType::SystemInfo, method::task::MAP),
         None
     );

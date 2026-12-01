@@ -52,6 +52,7 @@ pub(super) fn task(
 ) -> Result<[u64; 2], CallError> {
     match method {
         task::ALLOCATE => allocate(caller, target, args),
+        task::CLONE_FRAMES => clone_frames(caller, target, args),
         task::READ_MEMORY | task::WRITE_MEMORY => copy_task_memory(caller, target, method, args),
         task::ATOMIC_COMPARE_EXCHANGE => atomic_compare_exchange(caller, target, args),
         task::MAP => map(caller, target, args),
@@ -144,6 +145,31 @@ fn allocate(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], Ca
         } else {
             target.allocate_frames_aligned(args[0], args[2])?
         };
+        Ok([Object::frame_allocation(
+            mm::manager().allocate_arc(allocation)?,
+        )?])
+    })?;
+    Ok([handle.raw(), 0])
+}
+
+fn clone_frames(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {
+    let handle_rights = Rights::from_bits(args[3]).ok_or(Error::InvalidArgument)?;
+    if !ObjectType::FrameAllocation
+        .supported_rights()
+        .contains(handle_rights)
+    {
+        return Err(Error::InvalidArgument.into());
+    }
+    let source_handle = Handle::from_raw(args[0]);
+    let (object, rights) = caller.with_handles(|table| table.lookup(source_handle))??;
+    if !rights.contains(Rights::READ) {
+        return Err(Error::Denied.into());
+    }
+    let ObjectReference::FrameAllocation(source) = object else {
+        return Err(Error::WrongType.into());
+    };
+    let [handle] = super::object::create(caller, [handle_rights], || {
+        let allocation = target.clone_frames(&source, args[1], args[2], args[4])?;
         Ok([Object::frame_allocation(
             mm::manager().allocate_arc(allocation)?,
         )?])

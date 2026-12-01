@@ -281,23 +281,26 @@ fn copy_at(
     first: usize,
     length: usize,
 ) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
-    let mut frames = if length == HUGE_PAGE_SIZE {
+    let frames = if length == HUGE_PAGE_SIZE {
         let rights = FRAME_RIGHTS
             .union(Rights::DUPLICATE)
             .union(Rights::TRANSFER);
-        native
-            .task()
-            .allocate_contiguous((length / PAGE_SIZE) as u64, HUGE_PAGE_SIZE, rights)?
+        native.clone_frames(
+            source,
+            (first / PAGE_SIZE) as u64,
+            (length / PAGE_SIZE) as u64,
+            rights,
+            HUGE_PAGE_SIZE,
+        )?
     } else {
-        native
-            .task()
-            .allocate((length / PAGE_SIZE) as u64, FRAME_RIGHTS)?
+        native.clone_frames(
+            source,
+            (first / PAGE_SIZE) as u64,
+            (length / PAGE_SIZE) as u64,
+            FRAME_RIGHTS,
+            0,
+        )?
     };
-    let mut bytes = [0; PAGE_SIZE];
-    for offset in (0..length).step_by(PAGE_SIZE) {
-        source.read(first + offset, &mut bytes)?;
-        frames.write(offset, &bytes)?;
-    }
     Ok(Rc::new(frames))
 }
 

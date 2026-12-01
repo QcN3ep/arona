@@ -109,6 +109,10 @@ methods!(task {
     /// execution; each Task capability requires WRITE_MEMORY. Optional bad
     /// addresses are skipped; capability errors always fail.
     SPAWN_THREAD = 43 => CREATE_THREAD (request_address, words_address, words_count);
+    /// Returns a new cloned allocation handle from a source allocation.
+    /// The source requires READ rights. Zero alignment allows scattered frames.
+    /// Nonzero alignment requests contiguous frames. Failure retains no frames or handle.
+    CLONE_FRAMES = 44 => FRAME_ALLOCATE (source_allocation, source_offset, frame_count, handle_rights, alignment);
 });
 methods!(memory {
     /// Copies bytes from the allocation to caller memory without changing ownership.
