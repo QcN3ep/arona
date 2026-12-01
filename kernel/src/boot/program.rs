@@ -3,7 +3,7 @@
 //! Segment description of the boot program and creation of the first Task.
 
 use abi::process::ProcessStart;
-use alloc::vec;
+use arrayvec::ArrayVec;
 
 use crate::{
     device::DeviceSet,
@@ -225,28 +225,48 @@ fn bootstrap(
             WaitMode::NonBlocking,
             false,
             || {
-                Ok(vec![
-                    HandleEntry {
+                let mut entries = ArrayVec::new();
+                entries
+                    .try_push(HandleEntry {
                         object: Object::frame_allocation(frames.clone())?,
                         rights: Rights::READ | Rights::MAP | Rights::TRANSFER,
-                    },
-                    HandleEntry {
+                    })
+                    .map_err(|_| {
+                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
+                    })?;
+                entries
+                    .try_push(HandleEntry {
                         object: Object::DeviceSet(devices.clone()),
                         rights: ObjectType::DeviceSet.supported_rights(),
-                    },
-                    HandleEntry {
+                    })
+                    .map_err(|_| {
+                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
+                    })?;
+                entries
+                    .try_push(HandleEntry {
                         object: Object::KernelLog(crate::logger::LOGGER.kernel_log()),
                         rights: ObjectType::KernelLog.supported_rights(),
-                    },
-                    HandleEntry {
+                    })
+                    .map_err(|_| {
+                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
+                    })?;
+                entries
+                    .try_push(HandleEntry {
                         object: Object::SystemInfo(crate::task::SystemInfo),
                         rights: ObjectType::SystemInfo.supported_rights(),
-                    },
-                    HandleEntry {
+                    })
+                    .map_err(|_| {
+                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
+                    })?;
+                entries
+                    .try_push(HandleEntry {
                         object: Object::Entropy(crate::task::Entropy),
                         rights: ObjectType::Entropy.supported_rights(),
-                    },
-                ])
+                    })
+                    .map_err(|_| {
+                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
+                    })?;
+                Ok(entries)
             },
         )
         .map_err(|_| "failed to send bootstrap archive")?;

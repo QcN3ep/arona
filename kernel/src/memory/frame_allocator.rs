@@ -8,6 +8,17 @@ use super::{
 };
 use crate::hardware::{self, mmu::PAGE_SIZE};
 
+pub(super) static DUAL_WX_FRAMES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn has_dual_wx_frames() -> bool {
+    DUAL_WX_FRAMES.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+fn is_dual_wx(writers_word: u64, executors: u64) -> bool {
+    writers_word != 0 && executors != 0
+}
+
 pub(super) const KERNEL_POOL_FRAMES: u64 = 32 * 1024 * 1024 / PAGE_SIZE as u64;
 
 const END: u64 = u64::MAX;
@@ -108,6 +119,7 @@ struct FrameRecord {
 impl FrameAllocator {
     pub fn new(regions: &[MemoryRegion]) -> Result<Self, MemoryError> {
         let metadata = FrameMetadata::new(regions)?;
+        DUAL_WX_FRAMES.store(0, core::sync::atomic::Ordering::Release);
         let mut allocator = Self {
             metadata,
             pools: [PoolStats::default(); 2],
@@ -439,8 +451,10 @@ impl FrameAllocator {
                 Ok(next_e)
             })
             .transpose()?;
+        let mut nw0 = w0;
+        let mut nw1 = w1;
+        let mut nw2 = w2;
         if let Some(w) = writer {
-            let (mut nw0, mut nw1, mut nw2) = (w0, w1, w2);
             match kind {
                 ReferenceKind::Mapping => nw0 = w,
                 ReferenceKind::Dma => nw1 = w,
@@ -452,11 +466,19 @@ impl FrameAllocator {
                 &[(nw0 & 0x1f_ffff) | ((nw1 & 0x1f_ffff) << 21) | ((nw2 & 0x1f_ffff) << 42)],
             );
         }
+        let next_executors = executor.unwrap_or(executors);
         if let Some(e) = executor {
             let word5 = self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0];
             let r2 = word5 & 0xffff_ffff;
             self.metadata
                 .write_words(index, REF2_EXEC_WORD, &[r2 | (e << 32)]);
+        }
+        let old_dual = is_dual_wx(w0 | w1 | w2, executors);
+        let new_dual = is_dual_wx(nw0 | nw1 | nw2, next_executors);
+        if !old_dual && new_dual {
+            DUAL_WX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Release);
+        } else if old_dual && !new_dual {
+            DUAL_WX_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
@@ -527,29 +549,48 @@ impl FrameAllocator {
             .metadata
             .index(frame.address())
             .expect("unmanaged frame access");
+        let word6 = self.metadata.read_words::<1>(index, WRITERS_WORD)[0];
+        let w0 = word6 & 0x1f_ffff;
+        let w1 = (word6 >> 21) & 0x1f_ffff;
+        let w2 = (word6 >> 42) & 0x1f_ffff;
+        let word5 = self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0];
+        let executors = word5 >> 32;
+        let old_dual = is_dual_wx(w0 | w1 | w2, executors);
+
+        let mut next_w0 = w0;
+        let mut next_w1 = w1;
+        let mut next_w2 = w2;
+        let mut next_executors = executors;
+
         if access.writable() {
-            let word6 = self.metadata.read_words::<1>(index, WRITERS_WORD)[0];
-            let mut w0 = word6 & 0x1f_ffff;
-            let mut w1 = (word6 >> 21) & 0x1f_ffff;
-            let mut w2 = (word6 >> 42) & 0x1f_ffff;
             match kind {
-                ReferenceKind::Mapping => w0 = w0.checked_sub(1).expect("writer count underflow"),
-                ReferenceKind::Dma => w1 = w1.checked_sub(1).expect("writer count underflow"),
-                ReferenceKind::Temporary => w2 = w2.checked_sub(1).expect("writer count underflow"),
+                ReferenceKind::Mapping => {
+                    next_w0 = w0.checked_sub(1).expect("writer count underflow")
+                }
+                ReferenceKind::Dma => next_w1 = w1.checked_sub(1).expect("writer count underflow"),
+                ReferenceKind::Temporary => {
+                    next_w2 = w2.checked_sub(1).expect("writer count underflow")
+                }
             }
             self.metadata.write_words(
                 index,
                 WRITERS_WORD,
-                &[(w0 & 0x1f_ffff) | ((w1 & 0x1f_ffff) << 21) | ((w2 & 0x1f_ffff) << 42)],
+                &[(next_w0 & 0x1f_ffff)
+                    | ((next_w1 & 0x1f_ffff) << 21)
+                    | ((next_w2 & 0x1f_ffff) << 42)],
             );
         }
         if access.executable() {
-            let word5 = self.metadata.read_words::<1>(index, REF2_EXEC_WORD)[0];
             let r2 = word5 & 0xffff_ffff;
-            let executors = word5 >> 32;
-            let next_e = executors.checked_sub(1).expect("executor count underflow");
+            next_executors = executors.checked_sub(1).expect("executor count underflow");
             self.metadata
-                .write_words(index, REF2_EXEC_WORD, &[r2 | (next_e << 32)]);
+                .write_words(index, REF2_EXEC_WORD, &[r2 | (next_executors << 32)]);
+        }
+        let new_dual = is_dual_wx(next_w0 | next_w1 | next_w2, next_executors);
+        if !old_dual && new_dual {
+            DUAL_WX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Release);
+        } else if old_dual && !new_dual {
+            DUAL_WX_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Release);
         }
     }
 

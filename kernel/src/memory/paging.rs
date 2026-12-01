@@ -417,13 +417,11 @@ impl PageTableState {
             PageTableEntry::Table(next) => self.release_mappings(next, level - 1)?,
             PageTableEntry::Mapping(mapping) => {
                 let pages = 1u64 << (layout.index_bits * level as u32);
-                for index in 0..pages {
-                    let frame = Frame::new(mapping.physical_address + index * PAGE_SIZE as u64)
-                        .ok_or(MemoryError::InvalidFrame)?;
-                    if manager().is_managed(frame.address()) {
-                        manager().release_mapping(frame, mapping.attributes.permissions.into())?;
-                    }
-                }
+                manager().release_mapping_range(
+                    mapping.physical_address,
+                    pages,
+                    mapping.attributes.permissions.into(),
+                )?;
             }
         }
         Ok(())
@@ -443,10 +441,27 @@ impl PageTableState {
                 let count = words.len().min(limit - base);
                 // SAFETY: Allocated page table frames remain mapped in the direct map until `PageTableState` drops `backing`.
                 mmu.read_mapped_frame(mapped, base, &mut words[..count])?;
-                for (offset, &raw) in words[..count].iter().enumerate() {
-                    if raw != 0 {
-                        let entry = mmu.read_mapped_entry(mapped, base + offset, level)?;
-                        self.release_entry(entry, level, layout)?;
+                if level == 0 {
+                    let mut batch = arrayvec::ArrayVec::<(Frame, super::FrameAccess), 64>::new();
+                    for (offset, &raw) in words[..count].iter().enumerate() {
+                        if raw != 0
+                            && let PageTableEntry::Mapping(mapping) =
+                                mmu.read_mapped_entry(mapped, base + offset, 0)?
+                        {
+                            let frame = Frame::new(mapping.physical_address)
+                                .ok_or(MemoryError::InvalidFrame)?;
+                            batch.push((frame, mapping.attributes.permissions.into()));
+                        }
+                    }
+                    if !batch.is_empty() {
+                        manager().release_mappings_batch(&batch)?;
+                    }
+                } else {
+                    for (offset, &raw) in words[..count].iter().enumerate() {
+                        if raw != 0 {
+                            let entry = mmu.read_mapped_entry(mapped, base + offset, level)?;
+                            self.release_entry(entry, level, layout)?;
+                        }
                     }
                 }
             }

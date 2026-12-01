@@ -432,6 +432,37 @@ impl MemoryManager {
         Ok(())
     }
 
+    fn release_mapping_range(
+        &self,
+        start: u64,
+        pages: u64,
+        access: FrameAccess,
+    ) -> Result<(), MemoryError> {
+        let mut allocator = self.allocator().lock();
+        for index in 0..pages {
+            let frame = Frame::new(start + index * crate::hardware::mmu::PAGE_SIZE as u64)
+                .ok_or(MemoryError::InvalidFrame)?;
+            if allocator.is_managed(frame.address()) {
+                let head = allocator.allocation_of(frame)?;
+                allocator.release_access(frame, ReferenceKind::Mapping, access);
+                allocator.release_reference(head, ReferenceKind::Mapping);
+            }
+        }
+        Ok(())
+    }
+
+    fn release_mappings_batch(&self, entries: &[(Frame, FrameAccess)]) -> Result<(), MemoryError> {
+        let mut allocator = self.allocator().lock();
+        for &(frame, access) in entries {
+            if allocator.is_managed(frame.address()) {
+                let head = allocator.allocation_of(frame)?;
+                allocator.release_access(frame, ReferenceKind::Mapping, access);
+                allocator.release_reference(head, ReferenceKind::Mapping);
+            }
+        }
+        Ok(())
+    }
+
     fn frame_run(&self, index: u64) -> (u64, u64, u64) {
         self.allocator().lock().frame_run(index)
     }
