@@ -2,3 +2,6 @@
 
 check-private-items = true
 too-many-lines-threshold = 80
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 7
+type-complexity-threshold = 250

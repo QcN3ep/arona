@@ -26,13 +26,30 @@ edition = "2024"
 license = "MPL-2.0 OR GPL-3.0-or-later"
 
 [workspace.lints.rust]
+elided_lifetimes_in_paths = "warn"
 unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -2 }
 correctness = { level = "deny", priority = -1 }
+cloned_instead_of_copied = "warn"
+cognitive_complexity = "warn"
+explicit_iter_loop = "warn"
+flat_map_option = "warn"
+implicit_clone = "warn"
+inconsistent_struct_constructor = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+missing_safety_doc = "deny"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+semicolon_if_nothing_returned = "warn"
 too_many_lines = "warn"
-undocumented_unsafe_blocks = "warn"
+transmute_ptr_to_ptr = "warn"
+undocumented_unsafe_blocks = "deny"
+uninlined_format_args = "warn"
+unnested_or_patterns = "warn"
 
 [profile.dev]
 panic = "abort"
