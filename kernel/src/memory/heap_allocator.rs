@@ -64,7 +64,8 @@ enum HeapStorage {
 struct SlabAllocator {
     partial: [u64; CLASSES],
     empty: [u64; CLASSES],
-    cached_slots: Option<(u64, SlabSlots)>,
+    cached_slots: [Option<(u64, SlabSlots)>; CLASSES],
+    page_cache: [(usize, u8, u64); 512],
     free_records: u64,
     frames: usize,
     metadata_frames: usize,
@@ -138,6 +139,67 @@ impl HeapAllocator {
         Ok(allocation)
     }
 
+    pub fn allocate_raw(&self, layout: Layout) -> Result<usize, MemoryError> {
+        self.allocate(layout).map(|a| {
+            let addr = a.address;
+            core::mem::forget(a);
+            addr
+        })
+    }
+
+    pub fn deallocate_raw(&self, address: usize, layout: Layout) {
+        if layout.size() == 0 {
+            return;
+        }
+        if let Some(class) = size_class(layout) {
+            let page_addr = address & !(PAGE_SIZE - 1);
+            let cache_idx = cache_index(page_addr);
+            let mut state = self.state.lock();
+            let record = if state.slabs.page_cache[cache_idx].0 == page_addr
+                && state.slabs.page_cache[cache_idx].2 != NIL
+            {
+                state.slabs.page_cache[cache_idx].2
+            } else {
+                drop(state);
+                let frame = manager()
+                    .direct_map
+                    .frame_for_address(page_addr)
+                    .expect("invalid slab address");
+                let tag = manager().allocator().lock().heap_tag(frame);
+                state = self.state.lock();
+                state.slabs.page_cache[cache_idx] = (page_addr, class as u8, tag);
+                tag
+            };
+            state.slabs.release_in_class(class, address, record);
+            state.allocations -= 1;
+            state.requested_bytes -= layout.size();
+            state.allocated_bytes -= class_size(class);
+            return;
+        }
+        let capacity = layout.size().next_multiple_of(PAGE_SIZE);
+        let mut state = self.state.lock();
+        if let Some(frame) = manager().direct_map.frame_for_address(address) {
+            let head = manager()
+                .allocator()
+                .lock()
+                .allocation_head(frame)
+                .expect("missing direct heap backing");
+            release_direct_backing(head);
+        } else {
+            manager()
+                .kernel_address_space()
+                .unmap_owned_range(super::VirtRange {
+                    start: address,
+                    end: address + capacity,
+                })
+                .expect("failed to unmap heap allocation");
+        }
+        state.mapped_frames -= capacity / PAGE_SIZE;
+        state.allocations -= 1;
+        state.requested_bytes -= layout.size();
+        state.allocated_bytes -= capacity;
+    }
+
     pub fn stats(&self) -> HeapStats {
         let state = self.state.lock();
         HeapStats {
@@ -165,20 +227,13 @@ impl HeapAllocator {
         }
         let mut state = self.state.lock();
         match &allocation.storage {
-            HeapStorage::Slab(record) => state.slabs.release(&SlabAllocation {
-                address: allocation.address,
-                record: *record,
-            }),
+            HeapStorage::Slab(record) => state.slabs.release_in_class(
+                size_class(allocation.layout).unwrap(),
+                allocation.address,
+                *record,
+            ),
             HeapStorage::Direct(head) => {
-                let backing = FrameAllocation::new(*head);
-                for frame in backing.frames() {
-                    manager().allocator().lock().release_access(
-                        frame,
-                        ReferenceKind::Temporary,
-                        FrameAccess::Write,
-                    );
-                }
-                drop(backing);
+                release_direct_backing(*head);
                 state.mapped_frames -= allocation.capacity() / PAGE_SIZE;
             }
             HeapStorage::Mapped(generation) => {
@@ -299,7 +354,8 @@ impl SlabAllocator {
         Self {
             partial: [NIL; CLASSES],
             empty: [NIL; CLASSES],
-            cached_slots: None,
+            cached_slots: [None; CLASSES],
+            page_cache: [(0, 0, NIL); 512],
             free_records: NIL,
             frames: 0,
             metadata_frames: 0,
@@ -312,7 +368,7 @@ impl SlabAllocator {
         } else {
             self.partial[class]
         };
-        let mut slab = self.slots(record);
+        let mut slab = self.slots(class, record);
         let word = slab
             .bitmap
             .iter()
@@ -323,12 +379,12 @@ impl SlabAllocator {
         slab.bitmap[word] |= 1 << bit;
         slab.used += 1;
         let address = slab.address + slot * class_size(class);
-        self.cached_slots = Some((record, slab));
+        self.cached_slots[class] = Some((record, slab));
         if self.empty[class] == record {
             self.empty[class] = NIL;
         }
         if slab.used == PAGE_SIZE / class_size(class) {
-            self.unlink_partial(record);
+            self.unlink_partial(class, record);
         }
         Ok(SlabAllocation { address, record })
     }
@@ -362,25 +418,26 @@ impl SlabAllocator {
         // The record retains the page owner and one write reference until the slab is released.
         core::mem::forget((backing, access));
         self.frames += 1;
-        self.link_partial(record);
+        manager().allocator().lock().set_heap_tag(frame, record);
+        self.page_cache[cache_index(address)] = (address, class as u8, record);
+        self.link_partial(class, record);
         Ok(record)
     }
 
-    fn release(&mut self, allocation: &SlabAllocation) {
-        let record = allocation.record;
-        let mut slab = self.slots(record);
-        let size = class_size(slab.class);
-        let slot = (allocation.address - slab.address) / size;
+    fn release_in_class(&mut self, class: usize, address: usize, record: u64) {
+        let mut slab = self.slots(class, record);
+        let size = class_size(class);
+        let slot = (address - slab.address) / size;
         let was_full = slab.used == PAGE_SIZE / size;
         slab.bitmap[slot / 64] &= !(1 << (slot % 64));
         slab.used -= 1;
-        self.cached_slots = Some((record, slab));
+        self.cached_slots[class] = Some((record, slab));
         if was_full {
-            self.link_partial(record);
+            self.link_partial(class, record);
         }
         if slab.used == 0 {
-            if self.empty[slab.class] == NIL {
-                self.empty[slab.class] = record;
+            if self.empty[class] == NIL {
+                self.empty[class] = record;
             } else {
                 self.release_slab(record);
             }
@@ -397,8 +454,8 @@ impl SlabAllocator {
         before - self.frames - self.metadata_frames
     }
 
-    fn slots(&mut self, record: u64) -> SlabSlots {
-        if let Some((cached, slots)) = self.cached_slots.take() {
+    fn slots(&mut self, class: usize, record: u64) -> SlabSlots {
+        if let Some((cached, slots)) = self.cached_slots[class].take() {
             if cached == record {
                 return slots;
             }
@@ -407,18 +464,24 @@ impl SlabAllocator {
         SlabSlots::read(record)
     }
 
-    fn flush_slots(&mut self) {
-        if let Some((record, slots)) = self.cached_slots.take() {
+    fn flush_class(&mut self, class: usize) {
+        if let Some((record, slots)) = self.cached_slots[class].take() {
             slots.write_usage(record);
         }
     }
 
     fn release_slab(&mut self, record: u64) {
-        self.flush_slots();
         let slab = Slab::read(record);
-        self.unlink_partial(record);
-        if self.empty[slab.slots.class] == record {
-            self.empty[slab.slots.class] = NIL;
+        let class = slab.slots.class;
+        if self.cached_slots[class].is_some_and(|(cached, _)| cached == record) {
+            self.cached_slots[class] = None;
+        }
+        self.unlink_partial(class, record);
+        if self.empty[class] == record {
+            self.empty[class] = NIL;
+        }
+        if self.page_cache[cache_index(slab.slots.address)].0 == slab.slots.address {
+            self.page_cache[cache_index(slab.slots.address)] = (0, 0, NIL);
         }
         {
             let mut allocator = manager().allocator().lock();
@@ -430,25 +493,25 @@ impl SlabAllocator {
         self.release_record(record);
     }
 
-    fn link_partial(&mut self, record: u64) {
-        self.flush_slots();
+    fn link_partial(&mut self, class: usize, record: u64) {
+        self.flush_class(class);
         let mut slab = Slab::read(record);
         slab.previous = NIL;
-        slab.next = self.partial[slab.slots.class];
+        slab.next = self.partial[class];
         if slab.next != NIL {
             let mut next = Slab::read(slab.next);
             next.previous = record;
             next.write(slab.next);
         }
-        self.partial[slab.slots.class] = record;
+        self.partial[class] = record;
         slab.write(record);
     }
 
-    fn unlink_partial(&mut self, record: u64) {
-        self.flush_slots();
+    fn unlink_partial(&mut self, class: usize, record: u64) {
+        self.flush_class(class);
         let mut slab = Slab::read(record);
         if slab.previous == NIL {
-            self.partial[slab.slots.class] = slab.next;
+            self.partial[class] = slab.next;
         } else {
             let mut previous = Slab::read(slab.previous);
             previous.next = slab.next;
@@ -637,4 +700,21 @@ fn size_class(layout: Layout) -> Option<usize> {
 
 const fn class_size(class: usize) -> usize {
     MIN_SIZE << class
+}
+
+#[inline(always)]
+const fn cache_index(page_addr: usize) -> usize {
+    (((page_addr >> 12) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) & 511
+}
+
+fn release_direct_backing(head: u64) {
+    let backing = FrameAllocation::new(head);
+    for frame in backing.frames() {
+        manager().allocator().lock().release_access(
+            frame,
+            ReferenceKind::Temporary,
+            FrameAccess::Write,
+        );
+    }
+    drop(backing);
 }

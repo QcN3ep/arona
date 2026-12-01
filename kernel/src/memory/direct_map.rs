@@ -84,6 +84,20 @@ impl DirectMap {
         self.active.load(Ordering::Acquire)
     }
 
+    /// Returns the Frame corresponding to a direct-mapped address if active.
+    #[inline(always)]
+    pub fn frame_for_address(&self, address: usize) -> Option<Frame> {
+        if !self.is_active() {
+            return None;
+        }
+        let layout = self.layout.get()?;
+        if address < layout.range.start || address >= layout.range.end {
+            return None;
+        }
+        let offset = (address - layout.range.start) as u64;
+        Frame::new((layout.physical_start + offset) & !(PAGE_SIZE as u64 - 1))
+    }
+
     /// Returns the direct-map address of an allocated frame or a reserved metadata page.
     #[inline(always)]
     pub fn active_address(&self, frame: Frame) -> Option<usize> {

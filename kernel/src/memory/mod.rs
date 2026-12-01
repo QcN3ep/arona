@@ -138,6 +138,14 @@ impl MemoryManager {
         self.allocator().lock().stats()
     }
 
+    pub fn allocate_raw_heap(&self, layout: Layout) -> Result<usize, MemoryError> {
+        self.heap_allocator.allocate_raw(layout)
+    }
+
+    pub fn deallocate_raw_heap(&self, address: usize, layout: Layout) {
+        self.heap_allocator.deallocate_raw(address, layout)
+    }
+
     pub fn allocate_heap(&self, layout: Layout) -> Result<HeapAllocation, MemoryError> {
         self.heap_allocator.allocate(layout)
     }
@@ -198,13 +206,28 @@ impl MemoryManager {
 
     fn zero_allocation(&self, allocation: &FrameAllocation) -> Result<(), MemoryError> {
         let mmu = crate::hardware::mmu();
-        for frame in allocation.frames() {
-            if let Some(address) = self.direct_map.active_address(frame) {
-                let allocator = self.allocator().lock();
-                self.direct_map.set_writable(&allocator, frame, true)?;
-                // SAFETY: The new allocation is unpublished and has no access references.
-                mmu.zero_mapped_frame(address)?;
-            } else {
+        if self.direct_map.is_active() {
+            let allocator = self.allocator().lock();
+            let mut remaining = allocator.frame_count(allocation.head);
+            let mut next = allocation.head;
+            while remaining != 0 {
+                let (base, length, after) = allocator.frame_run(next);
+                let count = length.min(remaining);
+                for offset in 0..count {
+                    let frame = Frame::new(base + offset * crate::hardware::mmu::PAGE_SIZE as u64)
+                        .expect("allocated frame must be valid");
+                    self.direct_map.set_writable(&allocator, frame, true)?;
+                    let address = self
+                        .direct_map
+                        .active_address(frame)
+                        .expect("direct map must cover allocated frame");
+                    mmu.zero_mapped_frame(address)?;
+                }
+                remaining -= count;
+                next = after;
+            }
+        } else {
+            for frame in allocation.frames() {
                 mmu.zero_frame(frame.address())?;
             }
         }

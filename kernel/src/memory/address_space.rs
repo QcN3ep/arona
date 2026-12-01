@@ -760,6 +760,22 @@ impl AddressSpace {
         self.unmap_inner(mapping.range, Some(mapping.generation))
     }
 
+    pub(super) fn unmap_owned_range(&self, range: VirtRange) -> Result<(), MemoryError> {
+        self.validate_range(range)?;
+        let generation = {
+            let state = self.state.lock();
+            let record = state
+                .mappings
+                .get(range.start)
+                .ok_or(MemoryError::NotMapped)?;
+            if record.kind != MappingKind::Owned {
+                return Err(MemoryError::InUse);
+            }
+            record.generation
+        };
+        self.unmap_inner(range, Some(generation))
+    }
+
     fn unmap_inner(&self, range: VirtRange, owner: Option<u64>) -> Result<(), MemoryError> {
         self.validate_range(range)?;
         let mut state = self.state.lock();

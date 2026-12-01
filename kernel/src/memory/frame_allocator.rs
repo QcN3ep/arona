@@ -11,7 +11,7 @@ use crate::hardware::{self, mmu::PAGE_SIZE};
 pub(super) const KERNEL_POOL_FRAMES: u64 = 32 * 1024 * 1024 / PAGE_SIZE as u64;
 
 const END: u64 = u64::MAX;
-const WORDS: usize = 13;
+const WORDS: usize = 14;
 const FLAGS_WORD: usize = 2;
 const DIRECT_WRITABLE: u64 = 1 << 32;
 const BORROWED: u64 = 1 << 33;
@@ -19,6 +19,7 @@ const REFERENCES_WORD: usize = 4;
 const ALLOCATION_WORD: usize = 7;
 const WRITERS_WORD: usize = 8;
 const EXECUTORS_WORD: usize = 11;
+const HEAP_TAG_WORD: usize = 13;
 const RUN_LENGTH_WORD: usize = 1;
 const REGION_WORDS: usize = 6;
 const REGIONS_PER_FRAME: usize = PAGE_SIZE / (REGION_WORDS * size_of::<u64>());
@@ -100,6 +101,7 @@ struct FrameRecord {
     references: [u64; 3],
     writers: [u64; 3],
     executors: u64,
+    heap_tag: u64,
 }
 
 impl FrameAllocator {
@@ -394,6 +396,27 @@ impl FrameAllocator {
             self.metadata.write_words(index, EXECUTORS_WORD, &[count]);
         }
         Ok(())
+    }
+
+    pub fn set_heap_tag(&mut self, frame: Frame, tag: u64) {
+        let index = self
+            .metadata
+            .index(frame.address())
+            .expect("unmanaged heap tag frame");
+        self.metadata.write_words(index, HEAP_TAG_WORD, &[tag]);
+    }
+
+    pub fn heap_tag(&self, frame: Frame) -> u64 {
+        let index = self
+            .metadata
+            .index(frame.address())
+            .expect("unmanaged heap tag frame");
+        self.metadata.read_words::<1>(index, HEAP_TAG_WORD)[0]
+    }
+
+    pub fn allocation_head(&self, frame: Frame) -> Option<u64> {
+        let index = self.metadata.index(frame.address()).ok()?;
+        Some(self.metadata.read_words::<1>(index, ALLOCATION_WORD)[0])
     }
 
     /// The direct-map PTE state survives ownership, free-list, and pool transitions.
@@ -902,6 +925,7 @@ impl FrameRecord {
             references: [0; 3],
             writers: [0; 3],
             executors: 0,
+            heap_tag: 0,
         }
     }
 
@@ -937,6 +961,7 @@ impl FrameRecord {
             self.writers[2],
             self.executors,
             self.owner,
+            self.heap_tag,
         ]
     }
 
@@ -967,6 +992,7 @@ impl FrameRecord {
             references: [words[4], words[5], words[6]],
             writers: [words[8], words[9], words[10]],
             executors: words[11],
+            heap_tag: words[13],
             previous: words[RUN_LENGTH_WORD],
         }
     }
