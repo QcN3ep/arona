@@ -9,6 +9,8 @@ use kernel::hardware::mmu::{
 
 use kernel::memory::Frame;
 
+use spin::Mutex;
+
 use crate::paging::{self, AsidState, Format, TlbFlush};
 
 // REFERENCE: https://docs.riscv.org/reference/isa/priv/supervisor.html
@@ -38,8 +40,7 @@ crate::declare_hardware!(
 
 pub struct Sv39;
 
-// Like trap entry state, this belongs to the boot processor; secondary CPUs are not started.
-static mut ASIDS: AsidState = AsidState::new();
+static ASIDS: Mutex<AsidState> = Mutex::new(AsidState::new());
 
 impl Format for Sv39 {
     const LEVELS: usize = 3;
@@ -143,9 +144,7 @@ impl Format for Sv39 {
             invalidate_address(address);
             return;
         };
-        let _access = paging::lock_memory();
-        // SAFETY: The memory lock serializes ASID state, and local interrupts are disabled.
-        let state = unsafe { &*core::ptr::addr_of!(ASIDS) };
+        let state = ASIDS.lock();
         if state.max_asid == 0 {
             invalidate_address(address);
         } else if let Some(asid) = state.current(tag) {
@@ -162,9 +161,7 @@ impl Format for Sv39 {
             self.invalidate_all();
             return;
         };
-        let _access = paging::lock_memory();
-        // SAFETY: The memory lock serializes ASID state, and local interrupts are disabled.
-        let state = unsafe { &*core::ptr::addr_of!(ASIDS) };
+        let state = ASIDS.lock();
         if state.max_asid == 0 {
             self.invalidate_all();
         } else if let Some(asid) = state.current(tag) {
@@ -177,9 +174,7 @@ impl Format for Sv39 {
 
     fn switch_root(&self, root: Frame, tag: Option<&TlbTag>) -> Result<(), MmuError> {
         paging::validate_physical::<Self>(root.address())?;
-        let _access = paging::lock_memory();
-        // SAFETY: Only the boot processor runs, with interrupts disabled and the memory lock held.
-        let state = unsafe { &mut *core::ptr::addr_of_mut!(ASIDS) };
+        let mut state = ASIDS.lock();
         let first = !state.initialized;
         if first {
             state.max_asid = probe_asids(root);

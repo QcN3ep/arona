@@ -15,6 +15,12 @@ mod execution;
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 mod interrupt;
 
+#[cfg(all(
+    target_os = "none",
+    any(target_arch = "riscv64", target_arch = "loongarch64")
+))]
+mod mem;
+
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 mod paging;
 

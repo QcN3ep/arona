@@ -27,6 +27,8 @@ pub mod trap;
 
 #[cfg(all(feature = "program", target_os = "none"))]
 mod heap;
+#[cfg(all(feature = "program", target_os = "none"))]
+mod mem;
 pub mod process;
 #[cfg(all(feature = "program", target_os = "none"))]
 mod start;

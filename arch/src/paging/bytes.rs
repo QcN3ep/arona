@@ -2,9 +2,7 @@
 
 //! Byte copies through retained normal-memory mappings and the physical access window.
 
-use super::{
-    Format, Mmu, MmuError, PAGE_SIZE, PagePermissions, lock_memory, validate_mapped_frame,
-};
+use super::{Format, Mmu, MmuError, PAGE_SIZE, PagePermissions, validate_mapped_frame};
 
 fn check(offset: usize, length: usize) -> Result<(), MmuError> {
     if offset > PAGE_SIZE || length > PAGE_SIZE - offset {
@@ -69,7 +67,6 @@ pub(super) fn read_mapped(
     if bytes.is_empty() {
         return Ok(());
     }
-    let _access = lock_memory();
     // SAFETY: The caller retains readable normal memory and excludes conflicting references. The destination is an exclusive, disjoint kernel buffer.
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -92,7 +89,6 @@ pub(super) fn write_mapped(
     if bytes.is_empty() {
         return Ok(());
     }
-    let _access = lock_memory();
     // SAFETY: The caller retains writable normal memory and excludes conflicting references. The source is a disjoint kernel buffer.
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), (address + offset) as *mut u8, bytes.len());
@@ -115,7 +111,6 @@ pub(super) fn copy_mapped(
     if length == 0 || (source == destination && source_offset == destination_offset) {
         return Ok(());
     }
-    let _access = lock_memory();
     let src = (source + source_offset) as *const u8;
     let dst = (destination + destination_offset) as *mut u8;
     if source == destination {

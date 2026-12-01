@@ -9,6 +9,8 @@ use kernel::hardware::mmu::{
 
 use kernel::memory::Frame;
 
+use spin::Mutex;
+
 use crate::paging::{self, AsidState, Format, TlbFlush};
 
 // REFERENCE: https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html
@@ -51,8 +53,7 @@ crate::declare_hardware!(
 
 pub struct LoongArchMmu;
 
-// Like trap entry state, this belongs to the boot processor; secondary CPUs are not started.
-static mut ASIDS: AsidState = AsidState::new();
+static ASIDS: Mutex<AsidState> = Mutex::new(AsidState::new());
 
 impl Format for LoongArchMmu {
     const LEVELS: usize = 4;
@@ -182,9 +183,7 @@ impl Format for LoongArchMmu {
             invalidate_address(address);
             return;
         };
-        let _access = paging::lock_memory();
-        // SAFETY: The memory lock serializes ASID state, and local interrupts are disabled.
-        let state = unsafe { &*core::ptr::addr_of!(ASIDS) };
+        let state = ASIDS.lock();
         if state.max_asid == 0 {
             invalidate_address(address);
         } else if let Some(asid) = state.current(tag) {
@@ -201,9 +200,7 @@ impl Format for LoongArchMmu {
             self.invalidate_all();
             return;
         };
-        let _access = paging::lock_memory();
-        // SAFETY: The memory lock serializes ASID state, and local interrupts are disabled.
-        let state = unsafe { &*core::ptr::addr_of!(ASIDS) };
+        let state = ASIDS.lock();
         if state.max_asid == 0 {
             self.invalidate_all();
         } else if let Some(asid) = state.current(tag) {
@@ -220,9 +217,7 @@ impl Format for LoongArchMmu {
         if root.address() == 0 {
             return Err(MmuError::InvalidTable);
         }
-        let _access = paging::lock_memory();
-        // SAFETY: Only the boot processor runs, with interrupts disabled and the memory lock held.
-        let state = unsafe { &mut *core::ptr::addr_of_mut!(ASIDS) };
+        let mut state = ASIDS.lock();
         let first = !state.initialized;
         if first {
             state.max_asid = initialize_mmu();
