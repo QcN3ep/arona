@@ -67,7 +67,7 @@ unsafe extern "C" {
 /// May only be called by the test entry point when the boot mapping and stack are valid and local interrupts are disabled; the arguments must be the values delivered by the firmware.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __wrap__start_native(first: usize, second: usize) -> ! {
-    let start = core::ptr::addr_of!(_sbss) as *mut u8;
+    let start = core::ptr::addr_of!(_sbss).cast_mut();
     let length = core::ptr::addr_of!(_ebss) as usize - start as usize;
     // SAFETY: The range must be exclusive writable BSS not yet used by the boot entry point.
     unsafe { start.write_bytes(0, length) };
@@ -303,7 +303,7 @@ fn logger() {
 #[cfg(feature = "runtime-tests")]
 fn run_program(
     suite: &str,
-    program: Option<kernel::memory::PhysRange>,
+    program: Option<memory::PhysRange>,
     devices: kernel::device::DeviceSet,
 ) {
     if matches!(
@@ -631,12 +631,12 @@ fn uart_interrupt(enabled: bool) {
     #[cfg(target_arch = "riscv64")]
     // SAFETY: The execution environment must permit executing an I/O barrier.
     unsafe {
-        core::arch::asm!("fence iorw, iorw", options(nostack))
+        core::arch::asm!("fence iorw, iorw", options(nostack));
     };
     #[cfg(target_arch = "loongarch64")]
     // SAFETY: The execution environment must permit executing an I/O barrier.
     unsafe {
-        core::arch::asm!("dbar 0", options(nostack))
+        core::arch::asm!("dbar 0", options(nostack));
     };
 }
 

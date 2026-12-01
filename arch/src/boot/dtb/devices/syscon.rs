@@ -97,7 +97,7 @@ fn parse(hardware: &HardwareInfo, device: &HardwareDeviceInfo) -> Result<SysconI
 fn operation(
     hardware: &HardwareInfo,
     node: &HardwareDeviceInfo,
-) -> Result<(kernel::HardwareDeviceInstanceId, RegisterWrite)> {
+) -> Result<(HardwareDeviceInstanceId, RegisterWrite)> {
     let device = if let Some(phandle) = attribute::<u32>(hardware, node, "regmap")? {
         resolve(hardware, phandle)?
     } else {

@@ -199,6 +199,19 @@ fn buffered_records_survive_failed_reads_and_overwrite_as_whole_records() {
     assert_eq!(&snapshot[..length], &bytes[..length]);
     assert_eq!(reader.read(2, &mut bytes), Ok(0));
 
+    assert_whole_record_overwrite(&LOGGER, &reader, &other);
+    assert_eq!(ALLOCATIONS.replace(None), Some(0));
+}
+
+fn assert_whole_record_overwrite(
+    target: &Logger,
+    reader: &logger::KernelLog,
+    other: &logger::KernelLog,
+) {
+    use abi::logger::{MAX_RECORD_SIZE, Record as BufferedRecord};
+
+    let mut bytes = [0; MAX_RECORD_SIZE];
+    let mut snapshot = [0; MAX_RECORD_SIZE];
     let mut message = ArrayString::<4096>::new();
     for _ in 0..1000 {
         message.push_str("日志");
@@ -207,7 +220,7 @@ fn buffered_records_survive_failed_reads_and_overwrite_as_whole_records() {
         }
     }
     for _ in 0..128 {
-        emit(&LOGGER, &message);
+        emit(target, &message);
     }
     let mut cursor = 2;
     let mut count = 0;
@@ -231,7 +244,6 @@ fn buffered_records_survive_failed_reads_and_overwrite_as_whole_records() {
     }
     assert!(cursor > 130);
     assert!(count > 1);
-    assert_eq!(ALLOCATIONS.replace(None), Some(0));
 }
 
 #[test]

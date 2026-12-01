@@ -268,40 +268,12 @@ fn scenario(_: usize) -> usize {
     let task = Task::new().unwrap();
     let other = Task::new().unwrap();
     let range = reference.map(&task, console.id, 0).unwrap();
-    let info = task.query(range.start).unwrap().unwrap();
-    let mapping = info.mapping.unwrap();
-    assert!(mapping.attributes.user_accessible);
-    assert_eq!(
-        mapping.attributes.memory_type,
-        hardware::mmu().device_memory_type()
-    );
-    assert_eq!(mapping.attributes.permissions, PagePermissions::ReadWrite);
-    assert_eq!(
-        task.protect(info.range, PagePermissions::ReadExecute),
-        Err(TaskError::Memory(MemoryError::AccessConflict))
-    );
-    assert_eq!(
-        task.unmap(info.range),
-        Err(TaskError::Memory(MemoryError::InUse))
-    );
+    let info = verify_device_mapping_permissions(&task, range.start);
     assert_eq!(reference.map(&task, reserved, 0), Err(DeviceError::Denied));
     assert_eq!(
         reference.map(&task, console.id, console.mmio_regions),
         Err(DeviceError::InvalidArgument)
     );
-    for permissions in [
-        PagePermissions::ReadOnly,
-        PagePermissions::NoAccess,
-        PagePermissions::ReadWrite,
-    ] {
-        task.protect(info.range, permissions).unwrap();
-        let protected = task.query(range.start).unwrap().unwrap();
-        assert_eq!(
-            protected.mapping.unwrap().attributes.permissions,
-            permissions
-        );
-        assert_eq!(protected.generation, info.generation);
-    }
     let alias = reference.map(&task, console.id, 0).unwrap();
     assert_eq!(alias, range);
     reference.unmap(&task, alias.start).unwrap();
@@ -383,4 +355,34 @@ fn shared_pages(
         }
         cursor = id;
     }
+}
+
+fn verify_device_mapping_permissions(task: &Task, start: usize) -> kernel::memory::MappingInfo {
+    let info = task.query(start).unwrap().unwrap();
+    let mapping = info.mapping.unwrap();
+    assert!(mapping.attributes.user_accessible);
+    assert_eq!(
+        mapping.attributes.memory_type,
+        hardware::mmu().device_memory_type()
+    );
+    assert_eq!(mapping.attributes.permissions, PagePermissions::ReadWrite);
+    assert_eq!(
+        task.protect(info.range, PagePermissions::ReadExecute),
+        Err(TaskError::Memory(MemoryError::AccessConflict))
+    );
+    assert_eq!(
+        task.unmap(info.range),
+        Err(TaskError::Memory(MemoryError::InUse))
+    );
+    for permissions in [
+        PagePermissions::ReadOnly,
+        PagePermissions::NoAccess,
+        PagePermissions::ReadWrite,
+    ] {
+        task.protect(info.range, permissions).unwrap();
+        let updated = task.query(start).unwrap().unwrap();
+        assert_eq!(updated.mapping.unwrap().attributes.permissions, permissions);
+        assert_eq!(updated.generation, info.generation);
+    }
+    info
 }

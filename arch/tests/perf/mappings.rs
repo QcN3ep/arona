@@ -38,7 +38,7 @@ impl Space {
                     template as *const u8,
                     self.code.0.as_mut_ptr().cast(),
                     12,
-                )
+                );
             };
         }
     }

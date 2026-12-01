@@ -20,7 +20,7 @@ pub fn floating(enabled: bool) {
             mask = in(reg) 0x6000usize,
             value = in(reg) if enabled { 0x4000usize } else { 0 },
             options(nostack),
-        )
+        );
     };
 }
 
@@ -39,7 +39,7 @@ pub fn clobber_floating() {
             out("ft0") _,
             out("fa0") _,
             options(nostack),
-        )
+        );
     };
 }
 

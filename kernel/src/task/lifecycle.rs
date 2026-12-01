@@ -683,7 +683,7 @@ impl Task {
         frames: u64,
         alignment: u64,
     ) -> Result<FrameAllocation, TaskError> {
-        if alignment < crate::hardware::mmu::PAGE_SIZE as u64 || !alignment.is_power_of_two() {
+        if alignment < hardware::mmu::PAGE_SIZE as u64 || !alignment.is_power_of_two() {
             return Err(MemoryError::InvalidRequest.into());
         }
         let _interrupts = InterruptGuard::new();
@@ -716,26 +716,26 @@ impl Task {
         address: usize,
         length: usize,
         write: bool,
-    ) -> Result<crate::memory::MemoryBuffer, crate::memory::UserMemoryError> {
+    ) -> Result<memory::MemoryBuffer, memory::UserMemoryError> {
         let _interrupts = InterruptGuard::new();
         let space = self
             .active_space()
-            .map_err(|_| crate::memory::UserMemoryError(MemoryError::NotMapped))?;
+            .map_err(|_| memory::UserMemoryError(MemoryError::NotMapped))?;
         space.pin_user_memory(address, length, write)
     }
 
     pub(crate) fn user_address_space(
         &self,
-    ) -> Result<HeapArc<AddressSpace>, crate::memory::UserMemoryError> {
+    ) -> Result<HeapArc<AddressSpace>, memory::UserMemoryError> {
         self.address_space()
-            .map_err(|_| crate::memory::UserMemoryError(MemoryError::NotMapped))
+            .map_err(|_| memory::UserMemoryError(MemoryError::NotMapped))
     }
 
     pub(crate) fn read_user(
         &self,
         address: usize,
         bytes: &mut [u8],
-    ) -> Result<(), crate::memory::UserMemoryError> {
+    ) -> Result<(), memory::UserMemoryError> {
         self.user_address_space()?.read_user(address, bytes)
     }
 
@@ -744,7 +744,7 @@ impl Task {
         address: usize,
         length: usize,
         write: bool,
-    ) -> Result<(), crate::memory::UserMemoryError> {
+    ) -> Result<(), memory::UserMemoryError> {
         self.user_address_space()?
             .with_user_memory(address, length, write, |_| Ok(()))
     }
@@ -796,7 +796,7 @@ impl Task {
         alignment: usize,
         address: Option<usize>,
     ) -> Result<VirtRange, TaskError> {
-        if alignment < crate::hardware::mmu::PAGE_SIZE
+        if alignment < hardware::mmu::PAGE_SIZE
             || !alignment.is_power_of_two()
             || address.is_some_and(|address| !address.is_multiple_of(alignment))
         {
@@ -945,10 +945,7 @@ impl Task {
 }
 
 impl ReservedHandles {
-    fn publish_received(
-        &mut self,
-        entries: &mut alloc::vec::Vec<super::HandleEntry>,
-    ) -> Result<(), TaskError> {
+    fn publish_received(&mut self, entries: &mut Vec<super::HandleEntry>) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
         self.task
             .active_resources()?

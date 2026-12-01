@@ -69,7 +69,7 @@ pub(super) fn run(devices: &DeviceSet) {
     }
 }
 
-fn wx(domain: &kernel::device::dma::DmaDomain, allocation: &kernel::memory::FrameAllocation) {
+fn wx(domain: &kernel::device::dma::DmaDomain, allocation: &memory::FrameAllocation) {
     let space = AddressSpace::new().unwrap();
     assert!(matches!(
         space.map(

@@ -88,7 +88,7 @@ unsafe extern "C" {
 /// The boot image and stack must already be mapped into the higher half, the test RAM must be exclusive, and local interrupts must be disabled.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __wrap__start_native(_cpu: usize, firmware: usize) -> ! {
-    let start = core::ptr::addr_of!(_sbss) as *mut u8;
+    let start = core::ptr::addr_of!(_sbss).cast_mut();
     let length = core::ptr::addr_of!(_ebss) as usize - start as usize;
     // SAFETY: The range must be exclusive BSS not yet used by the boot entry point.
     unsafe {
@@ -300,7 +300,7 @@ impl testkit::Platform for Platform {
         // SAFETY: The test code must exclusively occupy a complete, readable kernel code page.
         unsafe {
             core::slice::from_raw_parts(
-                isa::syscall_user_code as *const () as *const u64,
+                (isa::syscall_user_code as *const ()).cast::<u64>(),
                 PAGE_SIZE / 8,
             )
         }
@@ -314,7 +314,7 @@ impl testkit::Platform for Platform {
         // SAFETY: The test code must exclusively occupy a complete, readable kernel code page.
         unsafe {
             core::slice::from_raw_parts(
-                isa::task_user_code as *const () as *const u64,
+                (isa::task_user_code as *const ()).cast::<u64>(),
                 PAGE_SIZE / 8,
             )
         }

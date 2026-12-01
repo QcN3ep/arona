@@ -322,12 +322,8 @@ pub(crate) fn compare_exchange_u32(
     let pointer = (address + byte_offset) as *const core::sync::atomic::AtomicU32;
     // SAFETY: The direct-mapped normal page stays valid while the frame access
     // reference is held, and the offset is checked to be one aligned word.
-    let result = unsafe { &*pointer }.compare_exchange(
-        expected,
-        new,
-        core::sync::atomic::Ordering::AcqRel,
-        core::sync::atomic::Ordering::Acquire,
-    );
+    let result =
+        unsafe { &*pointer }.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire);
     Ok(result.ok())
 }
 
@@ -345,10 +341,7 @@ pub(crate) fn is_canonical(address: usize, bits: u32) -> bool {
     (((address as i64) << (64 - bits)) >> (64 - bits)) as usize == address
 }
 
-pub(crate) fn validate_code_range(
-    range: &core::ops::Range<usize>,
-    bits: u32,
-) -> Result<(), MmuError> {
+pub(crate) fn validate_code_range(range: &Range<usize>, bits: u32) -> Result<(), MmuError> {
     if range.start > range.end {
         return Err(MmuError::InvalidRange);
     }
@@ -660,7 +653,7 @@ pub(crate) struct MmuBackend<F>(pub F);
 
 impl<F: Format> Mmu for MmuBackend<F> {
     fn layout(&self) -> PageTableLayout {
-        crate::paging::layout::<F>()
+        layout::<F>()
     }
 
     fn read_entry(
@@ -669,11 +662,11 @@ impl<F: Format> Mmu for MmuBackend<F> {
         index: usize,
         level: usize,
     ) -> Result<PageTableEntry, MmuError> {
-        crate::paging::read_entry(&self.0, table, index, level)
+        read_entry(&self.0, table, index, level)
     }
 
     fn copy_kernel_entries(&self, source: Frame, destination: Frame) -> Result<(), MmuError> {
-        crate::paging::copy_kernel_entries(&self.0, source, destination)
+        copy_kernel_entries(&self.0, source, destination)
     }
 
     fn walk_mapped(
@@ -683,7 +676,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         physical_start: u64,
         mapping: Range<usize>,
     ) -> Result<PageWalk, MmuError> {
-        crate::paging::walk_mapped(&self.0, root, address, physical_start, mapping)
+        walk_mapped(&self.0, root, address, physical_start, mapping)
     }
 
     fn write_entry(
@@ -693,11 +686,11 @@ impl<F: Format> Mmu for MmuBackend<F> {
         level: usize,
         entry: PageTableEntry,
     ) -> Result<(), MmuError> {
-        crate::paging::write_entry(&self.0, table, index, level, entry)
+        write_entry(&self.0, table, index, level, entry)
     }
 
     fn table_is_empty(&self, table: Frame, level: usize) -> Result<bool, MmuError> {
-        crate::paging::table_is_empty(&self.0, table, level)
+        table_is_empty(&self.0, table, level)
     }
 
     fn read_mapped_entry(
@@ -706,7 +699,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         index: usize,
         level: usize,
     ) -> Result<PageTableEntry, MmuError> {
-        crate::paging::read_mapped_entry(&self.0, table, index, level)
+        read_mapped_entry(&self.0, table, index, level)
     }
 
     fn write_mapped_entry(
@@ -716,11 +709,11 @@ impl<F: Format> Mmu for MmuBackend<F> {
         level: usize,
         entry: PageTableEntry,
     ) -> Result<(), MmuError> {
-        crate::paging::write_mapped_entry(&self.0, table, index, level, entry)
+        write_mapped_entry(&self.0, table, index, level, entry)
     }
 
     fn mapped_table_is_empty(&self, table: usize, level: usize) -> Result<bool, MmuError> {
-        crate::paging::mapped_table_is_empty(&self.0, table, level)
+        mapped_table_is_empty(&self.0, table, level)
     }
 
     fn copy_mapped_kernel_entries(
@@ -728,7 +721,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         source: usize,
         destination: usize,
     ) -> Result<(), MmuError> {
-        crate::paging::copy_mapped_kernel_entries(&self.0, source, destination)
+        copy_mapped_kernel_entries(&self.0, source, destination)
     }
 
     fn read_frame(
@@ -737,7 +730,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &mut [u64],
     ) -> Result<(), MmuError> {
-        crate::paging::read_frame(&self.0, physical_address, offset, words)
+        read_frame(&self.0, physical_address, offset, words)
     }
 
     fn write_frame(
@@ -746,7 +739,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &[u64],
     ) -> Result<(), MmuError> {
-        crate::paging::write_frame(&self.0, physical_address, offset, words)
+        write_frame(&self.0, physical_address, offset, words)
     }
 
     fn read_frame_bytes(
@@ -755,7 +748,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         bytes: &mut [u8],
     ) -> Result<(), MmuError> {
-        crate::paging::bytes::read_frame(&self.0, physical, offset, bytes)
+        bytes::read_frame(&self.0, physical, offset, bytes)
     }
 
     fn write_frame_bytes(
@@ -764,7 +757,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), MmuError> {
-        crate::paging::bytes::write_frame(&self.0, physical, offset, bytes)
+        bytes::write_frame(&self.0, physical, offset, bytes)
     }
 
     fn read_mapped_bytes(
@@ -773,7 +766,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         bytes: &mut [u8],
     ) -> Result<(), MmuError> {
-        crate::paging::bytes::read_mapped(self, address, offset, bytes)
+        bytes::read_mapped(self, address, offset, bytes)
     }
 
     fn write_mapped_bytes(
@@ -782,7 +775,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), MmuError> {
-        crate::paging::bytes::write_mapped(self, address, offset, bytes)
+        bytes::write_mapped(self, address, offset, bytes)
     }
 
     fn copy_mapped_bytes(
@@ -793,7 +786,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         destination_offset: usize,
         length: usize,
     ) -> Result<(), MmuError> {
-        crate::paging::bytes::copy_mapped(
+        bytes::copy_mapped(
             self,
             source,
             source_offset,
@@ -804,19 +797,16 @@ impl<F: Format> Mmu for MmuBackend<F> {
     }
 
     fn zero_frame(&self, physical_address: u64) -> Result<(), MmuError> {
-        self.0.with_frame(
-            physical_address,
-            PagePermissions::ReadWrite,
-            crate::paging::zero_page,
-        )
+        self.0
+            .with_frame(physical_address, PagePermissions::ReadWrite, zero_page)
     }
 
     fn zero_mapped_frame(&self, address: usize) -> Result<(), MmuError> {
-        crate::paging::zero_mapped_frame(self, address)
+        zero_mapped_frame(self, address)
     }
 
     fn mapped_atomic_words(&self, address: usize) -> Result<&[AtomicU64; PAGE_WORDS], MmuError> {
-        crate::paging::mapped_atomic_words(self, address)
+        mapped_atomic_words(self, address)
     }
 
     fn read_mapped_frame(
@@ -825,7 +815,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &mut [u64],
     ) -> Result<(), MmuError> {
-        crate::paging::read_mapped_frame(self, address, offset, words)
+        read_mapped_frame(self, address, offset, words)
     }
 
     fn write_mapped_frame(
@@ -834,7 +824,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &[u64],
     ) -> Result<(), MmuError> {
-        crate::paging::write_mapped_frame(self, address, offset, words)
+        write_mapped_frame(self, address, offset, words)
     }
 
     fn compare_exchange_u32(
@@ -844,7 +834,7 @@ impl<F: Format> Mmu for MmuBackend<F> {
         expected: u32,
         new: u32,
     ) -> Result<Option<u32>, MmuError> {
-        crate::paging::compare_exchange_u32(self, address, byte_offset, expected, new)
+        compare_exchange_u32(self, address, byte_offset, expected, new)
     }
 
     fn device_memory_type(&self) -> MemoryType {

@@ -108,7 +108,7 @@ pub(crate) fn wait_for_task(
 
 pub(crate) fn finish_task_exit(task: &Task, status: usize) {
     scheduler::with_scheduler(|scheduler| {
-        scheduler.finish_target_exit(ExitTarget::Task(task.clone()), status)
+        scheduler.finish_target_exit(ExitTarget::Task(task.clone()), status);
     });
     task.wake_waiters();
 }
@@ -328,7 +328,7 @@ impl Scheduler {
                 drop(data);
                 self.change_runnable(true);
                 if enqueue {
-                    self.enqueue(thread.clone(), super::scheduler::Placement::Wake);
+                    self.enqueue(thread.clone(), scheduler::Placement::Wake);
                 }
                 true
             }
@@ -381,7 +381,7 @@ impl Scheduler {
             drop(data);
             self.change_runnable(true);
             if enqueue {
-                self.enqueue(thread.clone(), super::scheduler::Placement::Wake);
+                self.enqueue(thread.clone(), scheduler::Placement::Wake);
             }
         }
         true

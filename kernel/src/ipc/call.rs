@@ -248,7 +248,7 @@ impl CallState {
         match self.deadline {
             Some(deadline) => Ok(hardware::timer()
                 .now_ns()
-                .map_err(crate::thread::ThreadError::from)?
+                .map_err(thread::ThreadError::from)?
                 >= deadline),
             None => Ok(false),
         }

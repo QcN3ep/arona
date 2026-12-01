@@ -37,9 +37,8 @@ fn handle(trap: Trap) -> UserAction {
     if let ThreadState::Dying(status) = thread.state() {
         return UserAction::Exit(status);
     }
-    let port = match thread.task().unwrap().forwarding_port() {
-        Ok(port) => port,
-        Err(_) => return UserAction::Exit(FAULT_STATUS),
+    let Ok(port) = thread.task().unwrap().forwarding_port() else {
+        return UserAction::Exit(FAULT_STATUS);
     };
     if let Some(port) = &port
         && let Some(info) = forwarded_info(trap)

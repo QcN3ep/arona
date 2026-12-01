@@ -98,7 +98,7 @@ fn scenario(_: usize) -> usize {
     0
 }
 
-fn create_user(child: &Task) -> (kernel::thread::Thread, usize) {
+fn create_user(child: &Task) -> (thread::Thread, usize) {
     let code = child.allocate_frames(1).unwrap();
     code.access(
         code.frames().next().unwrap(),
@@ -148,7 +148,7 @@ fn create_user(child: &Task) -> (kernel::thread::Thread, usize) {
 fn forward_syscalls(
     owner: &Task,
     child: &Task,
-    user: &kernel::thread::Thread,
+    user: &thread::Thread,
     port: &TrapPort,
     handle: Handle,
 ) {

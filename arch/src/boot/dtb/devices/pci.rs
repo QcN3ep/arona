@@ -55,7 +55,7 @@ pub(super) fn parse(walk: &Nodes<'_>) -> Result<HardwareDeviceLocation> {
     let mut windows = ArrayVec::new();
     for entry in ranges(node)?
         .into_iter()
-        .flat_map(|ranges| ranges.iter::<PciAddress, u64, u64>())
+        .flat_map(fdt::properties::ranges::Ranges::iter::<PciAddress, u64, u64>)
     {
         let entry = entry?;
         let space = match entry.child_bus_address.hi.address_space() {

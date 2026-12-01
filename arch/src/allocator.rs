@@ -33,7 +33,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
             pointer
                 .add(offset)
                 .cast::<HeapAllocation>()
-                .write(allocation)
+                .write(allocation);
         };
         pointer
     }

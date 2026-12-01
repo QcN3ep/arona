@@ -31,5 +31,5 @@ pub(crate) fn next_timer_deadline() -> Option<u64> {
 }
 
 pub(crate) fn timer_interrupt(now: u64) {
-    timer::interrupt(now)
+    timer::interrupt(now);
 }

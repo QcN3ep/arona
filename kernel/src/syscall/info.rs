@@ -103,7 +103,7 @@ pub(super) fn output(
 
 fn address_space(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {
     use abi::memory::{AddressMode, AddressQuery, AddressRegion, RegionKind};
-    let query = AddressQuery::decode(&self::query(caller, args[1], args[2])?)?;
+    let query = AddressQuery::decode(&query(caller, args[1], args[2])?)?;
     let region = match query.mode {
         AddressMode::Bounds => {
             let range = target.address_space()?.bounds();

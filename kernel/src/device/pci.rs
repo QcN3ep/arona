@@ -162,7 +162,7 @@ impl Enumerator<'_> {
 
     fn visit_function(
         &mut self,
-        host: &PciHost,
+        host: &PciHost<'_>,
         buses: &mut [BusFrame],
         mapping: &HeapArc<DeviceMapping>,
         used_buses: &mut [bool; 256],
@@ -240,7 +240,7 @@ impl Enumerator<'_> {
 
     fn record(
         &mut self,
-        host: &PciHost,
+        host: &PciHost<'_>,
         parent: HardwareDeviceInstanceId,
         address: FunctionAddress,
         info: FunctionInfo,
@@ -534,7 +534,7 @@ fn write_subordinate(
     write_config(mapping, slot, function, 0x18, buses)
 }
 
-fn bus_mapping(host: &PciHost, bus: u8) -> Result<HeapArc<DeviceMapping>, DeviceError> {
+fn bus_mapping(host: &PciHost<'_>, bus: u8) -> Result<HeapArc<DeviceMapping>, DeviceError> {
     let offset = u64::from(bus - host.first_bus) * BUS_SIZE;
     let start = host
         .ecam

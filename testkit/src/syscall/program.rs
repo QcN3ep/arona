@@ -211,7 +211,7 @@ fn run_cases(
                 "reclaim failed scenario={mode} resources={resources_reclaimed} memory={memory:?}/{before:?} heap={:?}/{heap:?}",
                 manager.heap_stats(),
             );
-            kernel::thread::scheduler::run_ready().unwrap();
+            thread::scheduler::run_ready().unwrap();
             core::hint::spin_loop();
         }
     }
@@ -398,43 +398,7 @@ fn managed_service(task: &Task, user: &Thread, control: Channel) {
     assert_eq!(status, 3);
     client.close(unused).unwrap();
 
-    let mut sessions = Vec::new();
-    let mut cursor = 0;
-    while let Some(id) = devices.next(cursor).unwrap() {
-        cursor = id;
-        let info = devices.describe(id).unwrap();
-        if !(0..info.identities).any(|index| {
-            devices
-                .read(id, abi::info::device::IDENTITY_NAMESPACE, index)
-                .unwrap()
-                == b"devicetree"
-                && matches!(
-                    devices
-                        .read(id, abi::info::device::IDENTITY, index)
-                        .unwrap(),
-                    b"ns16550" | b"ns16550a"
-                )
-        }) {
-            continue;
-        }
-        let (status, channel) = open_session(&client, control, id);
-        assert_eq!(status, 0, "UART {id} did not start");
-        assert_eq!(service_call(&client, channel, 7, &[1]).tag, 0);
-        let (status, unused) = open_session(&client, control, id);
-        assert_eq!(status, 0);
-        assert_eq!(service_call(&client, unused, 7, &[1]).tag, 2);
-        assert_eq!(service_call(&client, unused, 7, &[2]).tag, 0);
-        assert_eq!(service_call(&client, unused, 3, &[1]).tag, 7);
-        assert_eq!(service_call(&client, unused, 7, &[1]).tag, 7);
-        assert_eq!(service_call(&client, unused, 5, &[]).tag, 0);
-        client.close(unused).unwrap();
-        assert_eq!(
-            service_call(&client, channel, 3, &[1]),
-            Message::new(0, &[0, 0]).unwrap()
-        );
-        sessions.push((id, channel, info.group.unwrap()));
-    }
-    assert!(!sessions.is_empty());
+    let mut sessions = open_uart_sessions(devices, &client, control);
     let (id, channel, group) = sessions.pop().unwrap();
     client.close(channel).unwrap();
     let channel = reconnect_uart(&client, control, id);
@@ -480,6 +444,51 @@ fn managed_service(task: &Task, user: &Thread, control: Channel) {
         drop(devices.claim_group(group).unwrap());
     }
     client.terminate(0);
+}
+
+fn open_uart_sessions(
+    devices: &DeviceSet,
+    client: &Task,
+    control: abi::Handle,
+) -> Vec<(u32, abi::Handle, u32)> {
+    let mut sessions = Vec::new();
+    let mut cursor = 0;
+    while let Some(id) = devices.next(cursor).unwrap() {
+        cursor = id;
+        let info = devices.describe(id).unwrap();
+        if !(0..info.identities).any(|index| {
+            devices
+                .read(id, abi::info::device::IDENTITY_NAMESPACE, index)
+                .unwrap()
+                == b"devicetree"
+                && matches!(
+                    devices
+                        .read(id, abi::info::device::IDENTITY, index)
+                        .unwrap(),
+                    b"ns16550" | b"ns16550a"
+                )
+        }) {
+            continue;
+        }
+        let (status, channel) = open_session(client, control, id);
+        assert_eq!(status, 0, "UART {id} did not start");
+        assert_eq!(service_call(client, channel, 7, &[1]).tag, 0);
+        let (status, unused) = open_session(client, control, id);
+        assert_eq!(status, 0);
+        assert_eq!(service_call(client, unused, 7, &[1]).tag, 2);
+        assert_eq!(service_call(client, unused, 7, &[2]).tag, 0);
+        assert_eq!(service_call(client, unused, 3, &[1]).tag, 7);
+        assert_eq!(service_call(client, unused, 7, &[1]).tag, 7);
+        assert_eq!(service_call(client, unused, 5, &[]).tag, 0);
+        client.close(unused).unwrap();
+        assert_eq!(
+            service_call(client, channel, 3, &[1]),
+            Message::new(0, &[0, 0]).unwrap()
+        );
+        sessions.push((id, channel, info.group.unwrap()));
+    }
+    assert!(!sessions.is_empty());
+    sessions
 }
 
 fn discover_rng(client: &Task, control: abi::Handle) {
@@ -581,23 +590,7 @@ fn init_lifecycle(task: &Task, user: &Thread, mode: u64) {
     }
     let devices = DEVICES.get().unwrap();
     let group = console_group();
-    loop {
-        let busy = matches!(devices.claim_group(group), Err(DeviceError::Busy));
-        let children = SERVICES.lock().clone();
-        let active = children.len() == 5
-            && children
-                .iter()
-                .all(|child| child.state() == TaskState::Active);
-        if SUPERVISING.load(Ordering::Relaxed)
-            && user.state() == ThreadState::Blocked
-            && busy
-            && active
-        {
-            break;
-        }
-        assert_eq!(task.state(), TaskState::Active);
-        thread::yield_now().unwrap();
-    }
+    wait_for_supervising(task, user, devices, group);
     let children = SERVICES.lock().clone();
     assert_eq!(children.len(), 5);
     for (index, child) in children.iter().enumerate() {
@@ -629,6 +622,26 @@ fn init_lifecycle(task: &Task, user: &Thread, mode: u64) {
         };
         assert_eq!(child.wait().unwrap(), expected);
         assert_eq!(child.state(), TaskState::Dead(expected));
+    }
+}
+
+fn wait_for_supervising(task: &Task, user: &Thread, devices: &DeviceSet, group: u32) {
+    loop {
+        let busy = matches!(devices.claim_group(group), Err(DeviceError::Busy));
+        let children = SERVICES.lock().clone();
+        let active = children.len() == 5
+            && children
+                .iter()
+                .all(|child| child.state() == TaskState::Active);
+        if SUPERVISING.load(Ordering::Relaxed)
+            && user.state() == ThreadState::Blocked
+            && busy
+            && active
+        {
+            break;
+        }
+        assert_eq!(task.state(), TaskState::Active);
+        thread::yield_now().unwrap();
     }
 }
 

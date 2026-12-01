@@ -64,7 +64,7 @@ unsafe extern "C" {
 /// The boot mapping and stack must be valid, with interrupts disabled and BSS exclusively writable.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __wrap__start_native(cpu: usize, firmware: usize) -> ! {
-    let start = core::ptr::addr_of!(_sbss) as *mut u8;
+    let start = core::ptr::addr_of!(_sbss).cast_mut();
     let length = core::ptr::addr_of!(_ebss) as usize - start as usize;
     // SAFETY: BSS is exclusively writable and has not been used since boot.
     unsafe { start.write_bytes(0, length) };

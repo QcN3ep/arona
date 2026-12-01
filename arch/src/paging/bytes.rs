@@ -31,7 +31,7 @@ pub(super) fn read_frame<F: Format>(
                 (address + offset) as *const u8,
                 bytes.as_mut_ptr(),
                 bytes.len(),
-            )
+            );
         };
     })
 }
@@ -53,7 +53,7 @@ pub(super) fn write_frame<F: Format>(
                 bytes.as_ptr(),
                 (address + offset) as *mut u8,
                 bytes.len(),
-            )
+            );
         };
     })
 }
@@ -76,7 +76,7 @@ pub(super) fn read_mapped(
             (address + offset) as *const u8,
             bytes.as_mut_ptr(),
             bytes.len(),
-        )
+        );
     };
     Ok(())
 }
@@ -95,7 +95,7 @@ pub(super) fn write_mapped(
     let _access = lock_memory();
     // SAFETY: The caller retains writable normal memory and excludes conflicting references. The source is a disjoint kernel buffer.
     unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), (address + offset) as *mut u8, bytes.len())
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), (address + offset) as *mut u8, bytes.len());
     };
     Ok(())
 }

@@ -637,7 +637,7 @@ fn publish_code(mmu: &dyn Mmu, tables: &Tables) {
     ] {
         // SAFETY: source must point to the two-instruction test function, and CODE must be an exclusively writable page.
         unsafe {
-            core::ptr::copy_nonoverlapping(source, core::ptr::addr_of_mut!(CODE).cast::<u8>(), 8)
+            core::ptr::copy_nonoverlapping(source, core::ptr::addr_of_mut!(CODE).cast::<u8>(), 8);
         };
         if expected == 42 {
             mmu.synchronize_frame(Frame::new(physical(address)).unwrap())

@@ -165,9 +165,7 @@ impl AddressSpace {
             .stack_pointer
             .checked_sub(1)
             .ok_or(ExecutionError::InvalidStack)?;
-        if !entry
-            .stack_pointer
-            .is_multiple_of(core::mem::size_of::<usize>())
+        if !entry.stack_pointer.is_multiple_of(size_of::<usize>())
             || !permissions(stack)?.is_some_and(PagePermissions::writable)
         {
             return Err(ExecutionError::InvalidStack);
@@ -1117,18 +1115,18 @@ impl AddressSpace {
         address: usize,
         length: usize,
         write: bool,
-    ) -> Result<super::MemoryBuffer, super::UserMemoryError> {
+    ) -> Result<super::MemoryBuffer, UserMemoryError> {
         if length == 0 {
-            return super::MemoryBuffer::new(0, 0).map_err(super::UserMemoryError);
+            return super::MemoryBuffer::new(0, 0).map_err(UserMemoryError);
         }
         let end = address
             .checked_add(length)
-            .ok_or(super::UserMemoryError(MemoryError::InvalidRequest))?;
+            .ok_or(UserMemoryError(MemoryError::InvalidRequest))?;
         if !self.table.is_user() || address < self.bounds.start || end > self.bounds.end {
-            return Err(super::UserMemoryError(MemoryError::InvalidRequest));
+            return Err(UserMemoryError(MemoryError::InvalidRequest));
         }
-        let mut buffer = super::MemoryBuffer::new(address % PAGE_SIZE, length)
-            .map_err(super::UserMemoryError)?;
+        let mut buffer =
+            super::MemoryBuffer::new(address % PAGE_SIZE, length).map_err(UserMemoryError)?;
         let access = if write {
             FrameAccess::Write
         } else {
@@ -1172,7 +1170,7 @@ impl AddressSpace {
                 }
                 Ok(())
             })
-            .map_err(super::UserMemoryError)?;
+            .map_err(UserMemoryError)?;
         Ok(buffer)
     }
 

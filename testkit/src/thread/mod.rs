@@ -65,6 +65,23 @@ pub fn run<P: crate::Platform>() {
     assert_eq!(first.start(), Err(ThreadError::InvalidState));
     assert!(!WAKER.lock().as_ref().unwrap().wake());
     assert!(thread::current().is_none());
+    verify_stack_reclamation(manager, before.allocations);
+    *WAKER.lock() = None;
+    drop(first);
+    drop(second);
+    Thread::new(|_| 0, 0).unwrap().start().unwrap();
+    scheduler::run_ready().unwrap();
+    verify_parked_waker();
+    drop(Thread::new(|_| panic!("unstarted thread executed"), 0).unwrap());
+    interrupt_round_trips();
+    deferred_preemption();
+    wait::run();
+    manager.reclaim_heap();
+    assert_eq!(manager.heap_stats(), before);
+    assert_eq!(manager.stats().kernel.free_frames, frames);
+}
+
+fn verify_stack_reclamation(manager: &memory::MemoryManager, base_allocations: usize) {
     for stack in &STACKS {
         let guard = stack.load(Ordering::Relaxed);
         assert!(
@@ -93,12 +110,10 @@ pub fn run<P: crate::Platform>() {
             assert_eq!(manager.kernel_address_space().query(address), Ok(None));
         }
     }
-    assert_eq!(manager.heap_stats().allocations, before.allocations + 2);
-    *WAKER.lock() = None;
-    drop(first);
-    drop(second);
-    Thread::new(|_| 0, 0).unwrap().start().unwrap();
-    scheduler::run_ready().unwrap();
+    assert_eq!(manager.heap_stats().allocations, base_allocations + 2);
+}
+
+fn verify_parked_waker() {
     let parked = Thread::new(
         |_| {
             let wait = thread::prepare_wait().unwrap();
@@ -119,14 +134,6 @@ pub fn run<P: crate::Platform>() {
     assert_eq!(parked.state(), ThreadState::Dead(91));
     assert!(!WAKER.lock().as_ref().unwrap().wake());
     *WAKER.lock() = None;
-    drop(parked);
-    drop(Thread::new(|_| panic!("unstarted thread executed"), 0).unwrap());
-    interrupt_round_trips();
-    deferred_preemption();
-    wait::run();
-    manager.reclaim_heap();
-    assert_eq!(manager.heap_stats(), before);
-    assert_eq!(manager.stats().kernel.free_frames, frames);
 }
 
 fn interrupt_round_trips() {

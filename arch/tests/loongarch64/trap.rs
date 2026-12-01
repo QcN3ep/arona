@@ -29,7 +29,7 @@ pub fn floating(enabled: bool) {
             value = inout(reg) usize::from(enabled) => _,
             mask = in(reg) 1usize,
             options(nostack),
-        )
+        );
     };
 }
 
@@ -50,7 +50,7 @@ pub fn clobber_floating() {
             out("$f8") _,
             out("$f0") _,
             options(nostack),
-        )
+        );
     };
 }
 

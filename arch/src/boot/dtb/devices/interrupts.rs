@@ -31,7 +31,7 @@ pub(super) enum Controller {
 
 fn kind(node: Node<'_>) -> Result<Option<Controller>> {
     Ok(node
-        .property::<fdt::properties::Compatible>()?
+        .property::<fdt::properties::Compatible<'_>>()?
         .and_then(|names| {
             names.into_iter().find_map(|name| match name {
                 "riscv,plic0" | "sifive,plic-1.0.0" => Some(Controller::RiscvPlic),
@@ -175,7 +175,7 @@ pub(super) fn controller<'a>(
     let index =
         node_index(nodes, node)?.ok_or("interrupt controller is missing from the device table")?;
     let cells = match kind(node)? {
-        Some(Controller::RiscvPlic) | Some(Controller::LoongarchEiointc) => 1,
+        Some(Controller::RiscvPlic | Controller::LoongarchEiointc) => 1,
         Some(Controller::LoongarchPchPic) => 2,
         _ => return Err("unsupported interrupt controller binding".into()),
     };
@@ -283,7 +283,7 @@ pub(super) fn cpu_routes(
             let target = dtb.resolve_phandle(phandle)?;
             let line = cells.next().ok_or("truncated CPU interrupt specifier")?;
             let compatible = target
-                .property::<fdt::properties::Compatible>()?
+                .property::<fdt::properties::Compatible<'_>>()?
                 .is_some_and(|names| names.into_iter().any(|name| name == "riscv,cpu-intc"));
             if !compatible
                 || property::<u32>(target, "#interrupt-cells")? != Some(1)
@@ -313,7 +313,7 @@ pub(super) fn cpu_routes(
     } else if let Some(cells) = property::<U32List<'_>>(node, "interrupts")? {
         let target = dtb.resolve_phandle(parent(walk)?)?;
         if !target
-            .property::<fdt::properties::Compatible>()?
+            .property::<fdt::properties::Compatible<'_>>()?
             .is_some_and(|names| {
                 names
                     .into_iter()

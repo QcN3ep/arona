@@ -146,9 +146,7 @@ impl EntryContext {
                 }
                 if entry.stack_pointer == 0
                     || !valid_address(entry.stack_pointer, true)
-                    || !entry
-                        .stack_pointer
-                        .is_multiple_of(core::mem::size_of::<usize>())
+                    || !entry.stack_pointer.is_multiple_of(size_of::<usize>())
                 {
                     return Err(ExecutionError::InvalidStack);
                 }
@@ -307,7 +305,7 @@ pub(crate) unsafe fn restore_context<F, C>(
 }
 
 pub(crate) fn decode_registers(
-    groups: &[kernel::hardware::execution::RegisterWrite<'_>],
+    groups: &[hardware::execution::RegisterWrite<'_>],
     mut general: abi::register::General,
     size: impl Fn(u64) -> Result<usize, ExecutionError>,
 ) -> Result<

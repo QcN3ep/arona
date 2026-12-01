@@ -18,8 +18,9 @@ use arch::boot::{
     prepare_boot_info,
 };
 use kernel::{
-    CpuInfo, CpuInterruptTarget, DeviceUsePolicy, DmaCapability, HardwareDeviceInstanceId,
-    HardwareDeviceLocation, HardwareInfo, InterruptPolarity, InterruptTrigger, PciAddressSpace,
+    CpuInfo, CpuInterruptTarget, DeviceUsePolicy, DmaCapability, HardwareDeviceInfo,
+    HardwareDeviceInstanceId, HardwareDeviceLocation, HardwareInfo, InterruptPolarity,
+    InterruptTrigger, PciAddressSpace,
     memory::{MemoryRegion, MemoryRegionState, PhysRange},
 };
 
@@ -343,72 +344,16 @@ fn dtb_conversion_does_not_allocate() {
     }
 }
 
-#[test]
-fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
-    // dtc -I dts -O dtb -o arch/tests/fixtures/loongarch.dtb arch/tests/fixtures/loongarch.dts
-    let compact = parse_hardware(include_bytes!("../../fixtures/loongarch-pci.dtb"));
-    assert_eq!(compact.pci.interrupts.len(), 16);
-    for route in &compact.pci.interrupts {
-        assert_eq!(
-            route.interrupt.line,
-            16 + (u32::from(route.requester_id / 8) + u32::from(route.pin) - 1) % 4
-        );
-        assert_eq!(route.interrupt.trigger, Some(InterruptTrigger::Level));
-        assert_eq!(
-            route.interrupt.polarity,
-            Some(InterruptPolarity::ActiveHigh)
-        );
-    }
-    let hardware = parse_hardware(LOONGARCH_DTB);
-    assert_eq!(hardware.cpus.as_slice(), &[CpuInfo { hardware_id: 0 }]);
-    let device = |identity| {
-        hardware
-            .devices
-            .iter()
-            .find(|device| device.has_identity("devicetree", identity))
-            .unwrap()
-    };
-    let (eiointc, flash, fw_cfg, syscon, msi, pci, pic, rtc) = (
-        device("loongson,ls2k2000-eiointc"),
-        device("cfi-flash"),
-        device("qemu,fw-cfg-mmio"),
-        device("syscon"),
-        device("loongson,pch-msi-1.0"),
-        device("pci-host-ecam-generic"),
-        device("loongson,pch-pic-1.0"),
-        device("loongson,ls7a-rtc"),
-    );
-    let uarts = hardware
+fn find_device<'a>(hardware: &'a HardwareInfo, identity: &str) -> &'a HardwareDeviceInfo {
+    hardware
         .devices
         .iter()
-        .filter(|device| device.has_identity("devicetree", "ns16550a"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        eiointc.location,
-        HardwareDeviceLocation::Iocsr {
-            registers: 0x1400..0x1c00
-        }
-    );
-    assert!(eiointc.mmio_regions.is_empty());
-    assert_eq!(
-        (
-            hardware.cpu_interrupts[0].target,
-            hardware.cpu_interrupts[0].line
-        ),
-        (CpuInterruptTarget::AllCpus, 3)
-    );
-    assert_eq!(
-        hardware.device_property(flash.instance_id, "devicetree", "bank-width"),
-        Some(4_u32.to_be_bytes().as_slice())
-    );
-    assert_eq!(flash.mmio_regions.len(), 2);
-    let DmaCapability::Present(dma) = fw_cfg.dma else {
-        panic!("missing DMA capability")
-    };
-    assert!(dma.coherent);
-    assert_eq!(msi.msi_vectors, Some(32..256));
-    assert_eq!(msi.interrupt_route.unwrap().controller, eiointc.instance_id);
-    let control = SysconInfo::from_device(syscon, &hardware).unwrap().unwrap();
+        .find(|device| device.has_identity("devicetree", identity))
+        .unwrap()
+}
+
+fn assert_loongarch_syscon(hardware: &HardwareInfo, syscon: &HardwareDeviceInfo) {
+    let control = SysconInfo::from_device(syscon, hardware).unwrap().unwrap();
     assert_eq!(
         (control.register_width, control.endian),
         (1, RegisterEndian::Little)
@@ -447,6 +392,16 @@ fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
         hardware.device_property(syscon.instance_id, "power", "reboot"),
         Some([0, 0, 0, 2, 0, 0, 0, 0xff, 0, 0, 0, 0x42].as_slice())
     );
+}
+
+fn assert_loongarch_pci_and_uarts(
+    hardware: &HardwareInfo,
+    eiointc: &HardwareDeviceInfo,
+    msi: &HardwareDeviceInfo,
+    pci: &HardwareDeviceInfo,
+    pic: &HardwareDeviceInfo,
+    rtc: &HardwareDeviceInfo,
+) {
     let HardwareDeviceLocation::PciHostBridge { windows, .. } = &pci.location else {
         panic!("missing PCI host")
     };
@@ -493,6 +448,11 @@ fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
         (rtc.mmio_regions[0].start, rtc.interrupts[0].line),
         (0x100d0100, 6)
     );
+    let uarts = hardware
+        .devices
+        .iter()
+        .filter(|device| device.has_identity("devicetree", "ns16550a"))
+        .collect::<Vec<_>>();
     assert_eq!(
         hardware.console.as_ref().unwrap().device,
         uarts[0].instance_id
@@ -516,6 +476,61 @@ fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
             )
         );
     }
+}
+
+#[test]
+fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
+    // dtc -I dts -O dtb -o arch/tests/fixtures/loongarch.dtb arch/tests/fixtures/loongarch.dts
+    let compact = parse_hardware(include_bytes!("../../fixtures/loongarch-pci.dtb"));
+    assert_eq!(compact.pci.interrupts.len(), 16);
+    for route in &compact.pci.interrupts {
+        assert_eq!(
+            route.interrupt.line,
+            16 + (u32::from(route.requester_id / 8) + u32::from(route.pin) - 1) % 4
+        );
+        assert_eq!(route.interrupt.trigger, Some(InterruptTrigger::Level));
+        assert_eq!(
+            route.interrupt.polarity,
+            Some(InterruptPolarity::ActiveHigh)
+        );
+    }
+    let hardware = parse_hardware(LOONGARCH_DTB);
+    assert_eq!(hardware.cpus.as_slice(), &[CpuInfo { hardware_id: 0 }]);
+    let eiointc = find_device(&hardware, "loongson,ls2k2000-eiointc");
+    let flash = find_device(&hardware, "cfi-flash");
+    let fw_cfg = find_device(&hardware, "qemu,fw-cfg-mmio");
+    let syscon = find_device(&hardware, "syscon");
+    let msi = find_device(&hardware, "loongson,pch-msi-1.0");
+    let pci = find_device(&hardware, "pci-host-ecam-generic");
+    let pic = find_device(&hardware, "loongson,pch-pic-1.0");
+    let rtc = find_device(&hardware, "loongson,ls7a-rtc");
+    assert_eq!(
+        eiointc.location,
+        HardwareDeviceLocation::Iocsr {
+            registers: 0x1400..0x1c00
+        }
+    );
+    assert!(eiointc.mmio_regions.is_empty());
+    assert_eq!(
+        (
+            hardware.cpu_interrupts[0].target,
+            hardware.cpu_interrupts[0].line
+        ),
+        (CpuInterruptTarget::AllCpus, 3)
+    );
+    assert_eq!(
+        hardware.device_property(flash.instance_id, "devicetree", "bank-width"),
+        Some(4_u32.to_be_bytes().as_slice())
+    );
+    assert_eq!(flash.mmio_regions.len(), 2);
+    let DmaCapability::Present(dma) = fw_cfg.dma else {
+        panic!("missing DMA capability")
+    };
+    assert!(dma.coherent);
+    assert_eq!(msi.msi_vectors, Some(32..256));
+    assert_eq!(msi.interrupt_route.unwrap().controller, eiointc.instance_id);
+    assert_loongarch_syscon(&hardware, syscon);
+    assert_loongarch_pci_and_uarts(&hardware, eiointc, msi, pci, pic, rtc);
     let mut blob = LOONGARCH_DTB.to_vec();
     let header = *fdt::Fdt::new_unaligned(&blob).unwrap().header();
     let strings = header.strings_offset as usize;
@@ -540,50 +555,8 @@ fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
     );
 }
 
-#[test]
-fn riscv_dtb_preserves_cpu_contexts_and_platform_devices() {
-    let parsed = Dtb::from_bytes(RISCV_DTB).unwrap();
-    assert!(parsed.riscv_has_extension(0, "sstc").unwrap());
-    assert!(!parsed.riscv_has_extension(0, "zfinx").unwrap());
-    assert!(parsed.riscv_has_extension(99, "sstc").is_err());
-    let mut hardware = parse_hardware(RISCV_DTB);
-    prepare_boot_info(
-        0,
-        image(PhysRange {
-            start: 0x80200000,
-            end: 0x80400000,
-        }),
-        &mut hardware,
-    )
-    .unwrap();
-    assert_eq!(hardware.timebase_frequency_hz, Some(10_000_000));
-    assert_eq!(hardware.cpu_interrupts.len(), 4);
-    let plic = hardware
-        .devices
-        .iter()
-        .find(|device| device.has_identity("devicetree", "riscv,plic0"))
-        .unwrap();
-    assert_eq!(plic.interrupt_lines, Some(1..96));
-    let contexts = hardware
-        .cpu_interrupts
-        .iter()
-        .filter(|route| route.controller == plic.instance_id)
-        .collect::<Vec<_>>();
-    assert_eq!((contexts[0].output, contexts[0].line), (0, 11));
-    assert_eq!((contexts[1].output, contexts[1].line), (1, 9));
-    assert_eq!(contexts[1].target, CpuInterruptTarget::Cpu(0));
-    let uart = hardware
-        .devices
-        .iter()
-        .find(|device| device.has_identity("devicetree", "ns16550a"))
-        .unwrap();
-    assert_eq!(hardware.console.as_ref().unwrap().device, uart.instance_id);
-    let syscon = hardware
-        .devices
-        .iter()
-        .find(|device| device.has_identity("devicetree", "syscon"))
-        .unwrap();
-    let control = SysconInfo::from_device(syscon, &hardware).unwrap().unwrap();
+fn assert_riscv_syscon(hardware: &HardwareInfo, syscon: &HardwareDeviceInfo) {
+    let control = SysconInfo::from_device(syscon, hardware).unwrap().unwrap();
     assert_eq!(control.register_width, 4);
     assert_eq!(control.poweroff.unwrap().value, 0x5555);
     assert_eq!(control.reboot.unwrap().value, 0x7777);
@@ -606,11 +579,10 @@ fn riscv_dtb_preserves_cpu_contexts_and_platform_devices() {
         hardware.device_property(syscon.instance_id, "power", "reboot"),
         Some([0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0x77, 0x77].as_slice())
     );
-    let controller = hardware
-        .devices
-        .iter()
-        .find(|device| device.has_identity("devicetree", "sifive,plic-1.0.0"))
-        .unwrap();
+}
+
+fn assert_riscv_pci_and_contexts(hardware: &HardwareInfo, plic: &HardwareDeviceInfo) {
+    let controller = find_device(hardware, "sifive,plic-1.0.0");
     assert!(
         hardware
             .device_property(controller.instance_id, "devicetree", "interrupt-controller")
@@ -618,11 +590,7 @@ fn riscv_dtb_preserves_cpu_contexts_and_platform_devices() {
     );
     assert_eq!(hardware.pci.interrupts.len(), 16);
     assert!(hardware.pci.msi_maps.is_empty());
-    let pci = hardware
-        .devices
-        .iter()
-        .find(|device| device.has_identity("devicetree", "pci-host-ecam-generic"))
-        .unwrap();
+    let pci = find_device(hardware, "pci-host-ecam-generic");
     let HardwareDeviceLocation::PciHostBridge { windows, .. } = &pci.location else {
         panic!("missing PCI host")
     };
@@ -653,6 +621,41 @@ fn riscv_dtb_preserves_cpu_contexts_and_platform_devices() {
         .collect::<Vec<_>>();
     assert_eq!(contexts.len(), 1);
     assert_eq!(contexts[0].output, 1);
+}
+
+#[test]
+fn riscv_dtb_preserves_cpu_contexts_and_platform_devices() {
+    let parsed = Dtb::from_bytes(RISCV_DTB).unwrap();
+    assert!(parsed.riscv_has_extension(0, "sstc").unwrap());
+    assert!(!parsed.riscv_has_extension(0, "zfinx").unwrap());
+    assert!(parsed.riscv_has_extension(99, "sstc").is_err());
+    let mut hardware = parse_hardware(RISCV_DTB);
+    prepare_boot_info(
+        0,
+        image(PhysRange {
+            start: 0x80200000,
+            end: 0x80400000,
+        }),
+        &mut hardware,
+    )
+    .unwrap();
+    assert_eq!(hardware.timebase_frequency_hz, Some(10_000_000));
+    assert_eq!(hardware.cpu_interrupts.len(), 4);
+    let plic = find_device(&hardware, "riscv,plic0");
+    assert_eq!(plic.interrupt_lines, Some(1..96));
+    let contexts = hardware
+        .cpu_interrupts
+        .iter()
+        .filter(|route| route.controller == plic.instance_id)
+        .collect::<Vec<_>>();
+    assert_eq!((contexts[0].output, contexts[0].line), (0, 11));
+    assert_eq!((contexts[1].output, contexts[1].line), (1, 9));
+    assert_eq!(contexts[1].target, CpuInterruptTarget::Cpu(0));
+    let uart = find_device(&hardware, "ns16550a");
+    assert_eq!(hardware.console.as_ref().unwrap().device, uart.instance_id);
+    let syscon = find_device(&hardware, "syscon");
+    assert_riscv_syscon(&hardware, syscon);
+    assert_riscv_pci_and_contexts(&hardware, plic);
 }
 
 #[test]

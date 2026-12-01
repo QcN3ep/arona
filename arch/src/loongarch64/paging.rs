@@ -246,7 +246,7 @@ impl Format for LoongArchMmu {
             } else {
                 match flush {
                     TlbFlush::AddressSpace => {
-                        asm!("invtlb 0x4, {asid}, $zero", asid = in(reg) usize::from(asid), options(nostack))
+                        asm!("invtlb 0x4, {asid}, $zero", asid = in(reg) usize::from(asid), options(nostack));
                     }
                     TlbFlush::NonGlobal => asm!("invtlb 0x3, $zero, $zero", options(nostack)),
                     TlbFlush::None | TlbFlush::All => {}
@@ -264,7 +264,7 @@ impl Format for LoongArchMmu {
                 "invtlb 0, $zero, $zero",
                 "ibar 0",
                 options(nostack)
-            )
+            );
         };
     }
 

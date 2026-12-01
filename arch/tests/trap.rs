@@ -72,7 +72,7 @@ unsafe extern "C" {
 /// May only be called by the test boot entry point when the higher-half mapping and boot stack are valid and local interrupts are disabled.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __wrap__start_native() -> ! {
-    let start = core::ptr::addr_of!(_sbss) as *mut u8;
+    let start = core::ptr::addr_of!(_sbss).cast_mut();
     let length = core::ptr::addr_of!(_ebss) as usize - start as usize;
     // SAFETY: The range must be exclusive writable BSS not yet used by the boot entry point.
     unsafe { start.write_bytes(0, length) };

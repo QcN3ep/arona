@@ -158,7 +158,7 @@ fn parse_device(
             break;
         }
     }
-    if let Some(compatible) = node.property::<Compatible>()? {
+    if let Some(compatible) = node.property::<Compatible<'_>>()? {
         for name in compatible {
             device
                 .identities
@@ -275,7 +275,7 @@ fn mmio(walk: &Nodes<'_>) -> Result<ArrayVec<PhysRange, MAX_MMIO_REGIONS>> {
 
 fn matches(node: Node<'_>, identity: &str) -> Result<bool> {
     Ok(node
-        .property::<Compatible>()?
+        .property::<Compatible<'_>>()?
         .is_some_and(|names| names.into_iter().any(|name| name == identity)))
 }
 

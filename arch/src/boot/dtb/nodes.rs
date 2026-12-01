@@ -119,9 +119,7 @@ fn name_bytes(name: NodeName<'_>) -> impl Iterator<Item = u8> + '_ {
 }
 
 pub(super) fn enabled(node: Node<'_>) -> Result<bool> {
-    Ok(node
-        .property::<Status>()?
-        .is_none_or(|status| status.is_okay()))
+    Ok(node.property::<Status<'_>>()?.is_none_or(Status::is_okay))
 }
 
 pub(super) fn property<'a, T: PropertyValue<'a>>(node: Node<'a>, name: &str) -> Result<Option<T>> {

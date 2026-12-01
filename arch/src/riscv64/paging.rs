@@ -170,7 +170,7 @@ impl Format for Sv39 {
         } else if let Some(asid) = state.current(tag) {
             // SAFETY: This ASID belongs to the current local allocation generation.
             unsafe {
-                asm!("sfence.vma zero, {asid}", asid = in(reg) usize::from(asid), options(nostack))
+                asm!("sfence.vma zero, {asid}", asid = in(reg) usize::from(asid), options(nostack));
             };
         }
     }

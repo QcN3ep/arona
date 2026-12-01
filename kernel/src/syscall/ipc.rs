@@ -114,7 +114,7 @@ pub(super) fn invoke(
         ObjectReference::Event(event) => event.signal(args[0])?,
         ObjectReference::Port(port) => match method {
             method::port::BIND => {
-                port.bind(caller, Handle::from_raw(args[0]), args[1], args[2], args[3])?
+                port.bind(caller, Handle::from_raw(args[0]), args[1], args[2], args[3])?;
             }
             method::port::UNBIND => port.unbind(args[0])?,
             method::port::QUEUE => port.queue(args[0], args[1])?,

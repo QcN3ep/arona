@@ -256,8 +256,8 @@ impl Execution for RiscvExecution {
             reason: crate::trap::EntryReason::Normal,
         };
         let mut continuation = KernelContinuation {
-            tp,
             gp,
+            tp,
             ..KernelContinuation::default()
         };
         match start {
