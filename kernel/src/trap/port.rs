@@ -89,7 +89,6 @@ struct TrapEntry {
 pub struct TrapDelivery {
     port: TrapPortReference,
     entry: Option<TrapEntry>,
-    frame: TrapFrame,
     encoded: [u8; TrapFrame::SIZE],
 }
 
@@ -348,7 +347,6 @@ impl TrapPortReference {
             };
             let mut encoded = [0; TrapFrame::SIZE];
             if let Some(()) = entry.read_encoded_frame(&mut encoded) {
-                let frame = TrapFrame::decode(&encoded).unwrap();
                 let more = !self.0.lock().queue.is_empty();
                 if more {
                     self.wake_one();
@@ -356,7 +354,6 @@ impl TrapPortReference {
                 return Ok(TrapDelivery {
                     port: self.clone(),
                     entry: Some(entry),
-                    frame,
                     encoded,
                 });
             }
@@ -431,11 +428,9 @@ impl TrapPortReference {
             let entry = self.0.lock().waiters.remove(id).flatten();
             if let Some(entry) = entry {
                 if let Some(()) = entry.read_encoded_frame(&mut encoded) {
-                    let frame = TrapFrame::decode(&encoded).unwrap();
                     return Ok(TrapDelivery {
                         port: self.clone(),
                         entry: Some(entry),
-                        frame,
                         encoded,
                     });
                 }
@@ -690,11 +685,11 @@ impl Drop for WaiterGuard<'_> {
 
 impl TrapDelivery {
     pub fn info(&self) -> TrapInfo {
-        self.frame.info
+        TrapInfo::decode(self.encoded[8..8 + TrapInfo::SIZE].try_into().unwrap()).unwrap()
     }
 
-    pub fn frame(&self) -> &TrapFrame {
-        &self.frame
+    pub fn frame(&self) -> TrapFrame {
+        TrapFrame::decode(&self.encoded).unwrap()
     }
 
     pub fn encoded_bytes(&self) -> &[u8; TrapFrame::SIZE] {

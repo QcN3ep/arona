@@ -19,6 +19,7 @@ impl TrapInfo {
     pub const EXCEPTION: u64 = 3;
     pub const INTERRUPTED: u64 = 4;
     pub const SIZE: usize = 56;
+    pub const WORDS: usize = 7;
 
     pub fn encode(self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
@@ -55,6 +56,25 @@ impl TrapInfo {
                 == 0)
             .then_some(info)
     }
+
+    pub fn decode_words(words: &[u64; Self::WORDS]) -> Option<Self> {
+        let word = |index: usize| u64::from_le(words[index]);
+        let info = Self {
+            thread: word(0),
+            kind: word(1),
+            pc: word(2),
+            successor: word(3),
+            detail: word(4),
+            address: word(5),
+            active_groups: word(6),
+        };
+        (info.kind <= Self::INTERRUPTED
+            && info.active_groups & crate::register::GENERAL_ACTIVE != 0
+            && info.active_groups
+                & !(crate::register::GENERAL_ACTIVE | crate::register::FLOAT_ACTIVE)
+                == 0)
+            .then_some(info)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,6 +86,7 @@ pub struct TrapFrame {
 
 impl TrapFrame {
     pub const SIZE: usize = 8 + TrapInfo::SIZE + crate::register::General::SIZE;
+    pub const WORDS: usize = 1 + TrapInfo::WORDS + crate::register::General::WORDS;
 
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
@@ -83,6 +104,22 @@ impl TrapFrame {
         let info = TrapInfo::decode(bytes[8..8 + TrapInfo::SIZE].try_into().unwrap())?;
         let general =
             crate::register::General::decode(bytes[8 + TrapInfo::SIZE..].try_into().unwrap());
+        Some(Self {
+            token,
+            info,
+            general,
+        })
+    }
+
+    pub fn decode_words(words: &[u64; Self::WORDS]) -> Option<Self> {
+        let token = u64::from_le(words[0]);
+        if token == 0 {
+            return None;
+        }
+        let info = TrapInfo::decode_words(words[1..1 + TrapInfo::WORDS].try_into().unwrap())?;
+        let general = crate::register::General::decode_words(
+            words[1 + TrapInfo::WORDS..].try_into().unwrap(),
+        );
         Some(Self {
             token,
             info,

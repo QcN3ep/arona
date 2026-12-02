@@ -55,6 +55,7 @@ pub struct General {
 }
 impl General {
     pub const SIZE: usize = 264;
+    pub const WORDS: usize = 33;
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
         for (output, value) in bytes
@@ -72,6 +73,12 @@ impl General {
         Self {
             pc: u64::from_le_bytes(words[0]),
             registers: core::array::from_fn(|index| u64::from_le_bytes(words[index + 1])),
+        }
+    }
+    pub fn decode_words(words: &[u64; Self::WORDS]) -> Self {
+        Self {
+            pc: u64::from_le(words[0]),
+            registers: core::array::from_fn(|index| u64::from_le(words[index + 1])),
         }
     }
 }
