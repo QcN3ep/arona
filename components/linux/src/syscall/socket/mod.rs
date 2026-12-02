@@ -254,6 +254,10 @@ impl<'a> Stream<'a> {
         })
     }
 
+    pub(super) fn deadline(&self) -> Option<u64> {
+        self.operation.deadline()
+    }
+
     pub(super) fn call(&self) -> Option<&runtime::Handle<runtime::Call>> {
         None
     }

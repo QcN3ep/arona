@@ -103,6 +103,13 @@ impl Pending {
         }
     }
 
+    pub fn deadline(&self) -> Option<u64> {
+        match self {
+            Self::Sleep { deadline, .. } => deadline.deadline(),
+            Self::Random(_) => None,
+        }
+    }
+
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
         match self {
             Self::Random(random) => {

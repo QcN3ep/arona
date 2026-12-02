@@ -36,6 +36,9 @@ impl Events {
     }
 
     pub fn sync(&mut self, owner: Owner, items: &[WaitItem<'_>]) -> Result<(), Error> {
+        if items.is_empty() {
+            return self.remove(owner);
+        }
         if let Some(bindings) = self.sources.get_mut(&owner) {
             let mut index = 0;
             while index < bindings.len() {

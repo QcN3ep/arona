@@ -13,12 +13,18 @@ pub fn next(process: &Process<'_>, index: usize) -> Option<(Info, Action)> {
     loop {
         let thread = process.threads[index].signals.borrow();
         let signals = process.signals.borrow();
+        let pending = thread.pending.mask() | signals.pending.mask();
+        if pending == 0 {
+            return None;
+        }
         let mask = if signals.stopped {
             bit(KILL)
         } else {
             !thread.mask
         };
-        let pending = thread.pending.mask() | signals.pending.mask();
+        if pending & mask == 0 {
+            return None;
+        }
         let mask = if pending & bit(KILL) != 0 {
             bit(KILL)
         } else {

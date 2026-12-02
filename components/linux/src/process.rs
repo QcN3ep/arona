@@ -388,17 +388,15 @@ impl<'a> Process<'a> {
     }
 
     fn interrupted_trap(&mut self, index: usize, trap: Trap) -> Result<(), Error> {
-        let state = trap.general_state()?;
         delivery::resume(
             self,
             index,
-            syscall::Context::new(self.machine, trap, state),
+            syscall::Context::from_trap(self.machine, trap)?,
         )
     }
 
     fn fault_trap(&mut self, index: usize, trap: Trap) -> Result<(), Error> {
-        let state = trap.general_state()?;
-        let context = syscall::Context::new(self.machine, trap, state);
+        let context = syscall::Context::from_trap(self.machine, trap)?;
         if context.trap.info.kind == TrapInfo::PAGE_FAULT {
             match self
                 .address_space
@@ -725,7 +723,6 @@ impl<'a> Process<'a> {
     }
 
     pub fn waits<'b>(&'b self, items: &mut Vec<WaitItem<'b>>) {
-        self.timers.waits(items);
         if !self.signals.borrow().stopped {
             for thread in &self.threads {
                 if let Some(pending) = &thread.pending {
@@ -750,10 +747,11 @@ impl<'a> Process<'a> {
                 .any(|thread| thread.pending.is_none() && thread.held.is_none())
     }
 
-    /// Earliest deadline among asynchronous memory operations and finite CPU limits.
+    /// Earliest deadline among asynchronous memory operations, interval timers, and finite CPU limits.
     pub fn deadline(&self) -> Option<u64> {
+        let timer_deadline = self.timers.deadline();
         if self.signals.borrow().stopped {
-            return None;
+            return timer_deadline;
         }
         let memory = self
             .threads
@@ -764,7 +762,11 @@ impl<'a> Process<'a> {
         let cpu = (self.has_finite_cpu_limit() && self.runnable())
             .then(|| runtime::thread::now_ns().ok()?.checked_add(50_000_000))
             .flatten();
-        match (memory, cpu) {
+        let thread_deadline = match (memory, cpu) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        match (timer_deadline, thread_deadline) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, right) => left.or(right),
         }

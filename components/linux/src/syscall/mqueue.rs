@@ -337,6 +337,12 @@ pub(super) enum Pending<'a> {
 }
 
 impl Pending<'_> {
+    pub fn deadline(&self) -> Option<u64> {
+        match self {
+            Self::Send { deadline, .. } | Self::Receive { deadline, .. } => deadline.deadline(),
+        }
+    }
+
     pub fn waits<'a>(&'a self, items: &mut Vec<runtime::ipc::WaitItem<'a>>) {
         match self {
             Self::Send { deadline, .. } | Self::Receive { deadline, .. } => deadline.waits(items),

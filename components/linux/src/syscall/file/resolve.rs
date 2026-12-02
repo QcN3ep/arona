@@ -199,6 +199,9 @@ impl<'a> Resolve<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         self.walks.front().and_then(Walk::call)
     }
+    pub fn deadline(&self) -> Option<u64> {
+        self.inner.as_ref().and_then(|inner| inner.deadline())
+    }
     pub fn waits<'b>(&'b self, items: &mut Vec<runtime::ipc::WaitItem<'b>>) {
         if let Some(inner) = self.inner.as_ref() {
             inner.waits(items);

@@ -7,8 +7,7 @@ use super::{
     signal::{self, Info},
 };
 use crate::Error;
-use alloc::vec::Vec;
-use runtime::{Event, Handle, Rights, Task, Timer, ipc::WaitItem};
+use runtime::{Handle, Task};
 
 /// One expiry of a process interval timer.
 pub(crate) struct Expiries {
@@ -17,25 +16,16 @@ pub(crate) struct Expiries {
     pub prof: bool,
 }
 
-/// A one-shot native timer whose expiry is observed through an event.
+/// A one-shot timer with an absolute expiry nanosecond timestamp.
 struct Alarm {
     end: u64,
-    event: Handle<Event>,
-    _timer: Handle<Timer>,
 }
 
 impl Alarm {
-    fn new(task: &Handle<Task>, duration: u64) -> Result<Self, runtime::Error> {
+    fn new(_task: &Handle<Task>, duration: u64) -> Result<Self, runtime::Error> {
         let now = runtime::thread::now_ns()?;
         let end = now.saturating_add(duration).min(u64::MAX - 1);
-        let event = task.event(Rights::WAIT | Rights::SIGNAL)?;
-        let timer = task.timer(&event, 1, Rights::WRITE)?;
-        timer.arm(end)?;
-        Ok(Self {
-            end,
-            event,
-            _timer: timer,
-        })
+        Ok(Self { end })
     }
 
     fn expired(&self, now: u64) -> bool {
@@ -44,10 +34,6 @@ impl Alarm {
 
     fn remaining(&self, now: u64) -> u64 {
         self.end.saturating_sub(now)
-    }
-
-    fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
-        items.push(WaitItem::new(&self.event, 1));
     }
 }
 
@@ -83,17 +69,16 @@ impl Timers {
         self.virt.armed || self.prof.armed
     }
 
-    pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
-        for alarm in [
+    pub fn deadline(&self) -> Option<u64> {
+        [
             self.real.alarm.as_ref(),
             self.virt.alarm.as_ref(),
             self.prof.alarm.as_ref(),
         ]
         .into_iter()
         .flatten()
-        {
-            alarm.waits(items);
-        }
+        .map(|a| a.end)
+        .min()
     }
 
     /// Record the process CPU time already accounted for.

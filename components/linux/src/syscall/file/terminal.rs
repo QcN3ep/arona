@@ -19,6 +19,7 @@ use crate::{
             EAGAIN, EBADF, EFAULT, EINVAL, EIO, EMFILE, ENOENT, ENOTTY, ESPIPE, Errno,
             SyscallResult,
         },
+        wait::Deadline,
     },
 };
 use alloc::rc::Rc;
@@ -228,6 +229,10 @@ impl Read<'_> {
         self.deadline
             .as_ref()
             .map_or(Ok(false), super::super::wait::Deadline::expired)
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline.as_ref().and_then(Deadline::deadline)
     }
 
     pub fn waits<'a>(&'a self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'a>>) {

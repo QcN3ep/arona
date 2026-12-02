@@ -363,6 +363,17 @@ impl<'a> Pending<'a> {
         }
     }
 
+    pub fn deadline(&self) -> Option<u64> {
+        match self {
+            Self::Resolve(resolve) => resolve.deadline(),
+            Self::Terminal(read) => read.deadline(),
+            Self::Poll(poll) => poll.deadline(),
+            Self::Epoll(epoll) => epoll.deadline(),
+            Self::Sendfile(sendfile) => sendfile.deadline(),
+            _ => None,
+        }
+    }
+
     pub fn waits<'b>(&'b self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'b>>) {
         if let Some(call) = self.call() {
             items.push(runtime::ipc::WaitItem::new(call, runtime::ipc::READABLE));

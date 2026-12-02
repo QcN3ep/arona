@@ -95,6 +95,7 @@ pub struct Queue {
     standard: [Option<Info>; 31],
     realtime: VecDeque<Info>,
     epoch: u64,
+    bits: u64,
 }
 
 impl Queue {
@@ -105,6 +106,7 @@ impl Queue {
             self.realtime.try_reserve(1).map_err(|_| ENOMEM)?;
             self.realtime.push_back(info);
         }
+        self.bits |= bit(info.number);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
     }
@@ -113,31 +115,40 @@ impl Queue {
         self.epoch
     }
     pub fn first(&self, mask: u64) -> Option<Info> {
-        self.standard
+        let active = self.bits & mask;
+        if active == 0 {
+            return None;
+        }
+        let standard_active = active & ((1u64 << 31) - 1);
+        if standard_active != 0 {
+            let idx = standard_active.trailing_zeros() as usize;
+            return self.standard[idx];
+        }
+        self.realtime
             .iter()
-            .flatten()
-            .chain(self.realtime.iter())
             .filter(|info| mask & bit(info.number) != 0)
             .min_by_key(|info| info.number)
             .copied()
     }
     pub fn mask(&self) -> u64 {
-        self.standard
-            .iter()
-            .flatten()
-            .chain(self.realtime.iter())
-            .fold(0, |mask, info| mask | bit(info.number))
+        self.bits
     }
     pub fn take(&mut self, mask: u64) -> Option<Info> {
         let info = self.first(mask)?;
         if info.number < 32 {
-            self.standard[usize::from(info.number) - 1].take()
+            let res = self.standard[usize::from(info.number) - 1].take();
+            self.bits &= !bit(info.number);
+            res
         } else {
             let index = self
                 .realtime
                 .iter()
                 .position(|pending| pending.number == info.number)?;
-            self.realtime.remove(index)
+            let res = self.realtime.remove(index);
+            if !self.realtime.iter().any(|p| p.number == info.number) {
+                self.bits &= !bit(info.number);
+            }
+            res
         }
     }
     pub fn discard(&mut self, number: u8) {
@@ -146,6 +157,7 @@ impl Queue {
         } else {
             self.realtime.retain(|info| info.number != number);
         }
+        self.bits &= !bit(number);
     }
 }
 

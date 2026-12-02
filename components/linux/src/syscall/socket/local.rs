@@ -351,6 +351,10 @@ impl<'a> Operation<'a> {
         })
     }
 
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline.deadline()
+    }
+
     pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
         Some((self.deadline.deadline().is_none(), self.failure(EINTR)))
     }

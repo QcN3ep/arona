@@ -7,7 +7,7 @@ mod load;
 mod loading;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::{Rc, Weak},
     vec::Vec,
 };
@@ -67,7 +67,8 @@ struct Guests<'a> {
     control_ready: bool,
     sampler_ready: bool,
     broad_pids: BTreeSet<usize>,
-    ready: Option<(usize, crate::syscall::Context)>,
+    ready: VecDeque<(usize, crate::syscall::Context)>,
+    min_deadline: Option<u64>,
 }
 
 struct LoopContext<'a, 'b> {
@@ -161,17 +162,13 @@ fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> 
     let mut trap_count: u32 = 0;
     let mut slice_deadline = next_slice()?;
     loop {
-        if let Some((pid, context)) = guests.ready.take()
-            && let Some(trap) = resume_context(
-                &mut guests,
-                pid,
-                context,
-                ctx,
-                next_trap.is_none(),
-                slice_deadline,
-            )?
-        {
-            next_trap = Some(trap);
+        while let Some((pid, context)) = guests.ready.pop_front() {
+            let can_resume = next_trap.is_none() && guests.ready.is_empty();
+            if let Some(trap) =
+                resume_context(&mut guests, pid, context, ctx, can_resume, slice_deadline)?
+            {
+                next_trap = Some(trap);
+            }
         }
         if let Some(trap) = next_trap.take() {
             trap_count = trap_count.wrapping_add(1);
@@ -201,6 +198,7 @@ fn poll_events<'a>(
     slice_deadline: &mut u64,
 ) -> Result<bool, Error> {
     drain_port(ctx.event_port, guests, ctx.shared)?;
+    guests.check_deadlines(ctx.shared);
     if core::mem::take(&mut guests.sampler_ready)
         && let Some(sampler) = sampler
     {
@@ -474,6 +472,14 @@ fn handle_trap<'a>(
         return Ok(None);
     };
     if let Some(running) = guests.running.get_mut(&pid) {
+        if let Some(context) = running.process.deferred_resume.take()
+            && let Some((_, index)) = running
+                .process
+                .namespace
+                .native_thread(context.trap.info.thread)
+        {
+            running.process.threads[index].held = Some(context);
+        }
         running.process.allow_deferred_resume = true;
         let result = running.process.trap(index, trap, ctx.files, ctx.services);
         running.process.allow_deferred_resume = false;
@@ -494,17 +500,26 @@ fn finish_trap<'a>(
     if !ctx.shared.namespace.ptys_empty() {
         ctx.shared.namespace.poll_terminals();
     }
+    guests.check_deadlines(ctx.shared);
     guests.drain_woken(ctx.shared, ctx.files, ctx.services, false)?;
     guests.finish_if_exited(pid)?;
-    let context = guests
+    let current = guests
         .running
         .get_mut(&pid)
         .and_then(|running| running.process.deferred_resume.take())
-        .map(|context| (pid, context))
-        .or_else(|| guests.ready.take());
-    match context {
-        Some((pid, context)) => {
-            resume_context(guests, pid, context, ctx, can_resume_wait, slice_deadline)
+        .map(|context| (pid, context));
+    if let Some(item) = current {
+        guests.ready.push_back(item);
+    }
+    while guests.ready.len() > 1 {
+        let (rpid, rctx) = guests.ready.pop_front().unwrap();
+        if let Some(trap) = resume_context(guests, rpid, rctx, ctx, false, slice_deadline)? {
+            return Ok(Some(trap));
+        }
+    }
+    match guests.ready.pop_front() {
+        Some((rpid, rctx)) => {
+            resume_context(guests, rpid, rctx, ctx, can_resume_wait, slice_deadline)
         }
         None => Ok(None),
     }
@@ -528,10 +543,12 @@ fn resume_context<'a>(
         return Ok(None);
     }
     if can_resume_wait {
-        return match context.resume_and_wait(
-            &mut ctx.receiver.borrow_mut(),
-            WaitMode::Until(slice_deadline),
-        ) {
+        let wait_until = guests
+            .min_deadline
+            .map_or(slice_deadline, |d| slice_deadline.min(d));
+        return match context
+            .resume_and_wait(&mut ctx.receiver.borrow_mut(), WaitMode::Until(wait_until))
+        {
             Ok(next) => Ok(Some(next)),
             Err(runtime::Error::Kernel(
                 runtime::KernelError::TimedOut
@@ -623,7 +640,8 @@ impl<'a> Guests<'a> {
             control_ready: true,
             sampler_ready: false,
             broad_pids: BTreeSet::new(),
-            ready: None,
+            ready: VecDeque::new(),
+            min_deadline: None,
         })
     }
 
@@ -659,22 +677,30 @@ impl<'a> Guests<'a> {
             self.events.sync(Owner::Process(pid), &items)?;
             match running.process.deadline() {
                 Some(deadline) => {
-                    let deadline = self
-                        .deadlines
-                        .get(&pid)
-                        .map_or(deadline, |old| (*old).min(deadline));
+                    let deadline = if running.process.has_finite_cpu_limit() {
+                        self.deadlines
+                            .get(&pid)
+                            .map_or(deadline, |old| (*old).min(deadline))
+                    } else {
+                        deadline
+                    };
                     self.deadlines.insert(pid, deadline);
                 }
                 None => {
                     self.deadlines.remove(&pid);
                 }
             }
+            self.refresh_min_deadline();
         }
         Ok(())
     }
 
+    fn refresh_min_deadline(&mut self) {
+        self.min_deadline = self.deadlines.values().copied().min();
+    }
+
     fn arm_deadline(&mut self) -> Result<(), Error> {
-        let deadline = self.deadlines.values().copied().min();
+        let deadline = self.min_deadline;
         if deadline != self.armed_deadline {
             match deadline {
                 Some(deadline) => self.deadline.arm(deadline)?,
@@ -687,15 +713,25 @@ impl<'a> Guests<'a> {
 
     fn expire_deadlines(&mut self, shared: &Shared) {
         self.armed_deadline = None;
+        self.check_deadlines(shared);
+    }
+
+    fn check_deadlines(&mut self, shared: &Shared) {
+        let Some(earliest) = self.min_deadline else {
+            return;
+        };
         let now = runtime::thread::now_ns().unwrap_or(u64::MAX);
-        self.deadlines.retain(|pid, deadline| {
-            if *deadline <= now {
-                shared.namespace.wake(*pid);
-                false
-            } else {
-                true
-            }
-        });
+        if now >= earliest {
+            self.deadlines.retain(|pid, deadline| {
+                if *deadline <= now {
+                    shared.namespace.wake(*pid);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.refresh_min_deadline();
+        }
     }
 
     fn adopt_children(&mut self, pid: usize) -> Result<(), Error> {
@@ -722,6 +758,7 @@ impl<'a> Guests<'a> {
             return Ok(false);
         }
         self.deadlines.remove(&pid);
+        self.refresh_min_deadline();
         self.events.remove(Owner::Process(pid))?;
         self.broad_pids.remove(&pid);
         let finished = self.running.remove(&pid).unwrap();
@@ -760,20 +797,25 @@ impl<'a> Guests<'a> {
     ) -> Result<bool, Error> {
         let Some(running) = self.running.get_mut(&pid) else {
             self.deadlines.remove(&pid);
+            self.refresh_min_deadline();
             self.events.remove(Owner::Process(pid))?;
             self.broad_pids.remove(&pid);
             return Ok(false);
         };
-        running.process.allow_deferred_resume = self.ready.is_none();
+        if let Some(context) = running.process.deferred_resume.take()
+            && let Some((_, index)) = running
+                .process
+                .namespace
+                .native_thread(context.trap.info.thread)
+        {
+            running.process.threads[index].held = Some(context);
+        }
+        running.process.allow_deferred_resume = true;
         let result = running.process.poll(files, services);
         running.process.allow_deferred_resume = false;
         let mut progress = result?;
-        if self.ready.is_none() {
-            self.ready = running
-                .process
-                .deferred_resume
-                .take()
-                .map(|context| (pid, context));
+        if let Some(context) = running.process.deferred_resume.take() {
+            self.ready.push_back((pid, context));
         }
         if !running.process.children.is_empty() {
             progress = true;

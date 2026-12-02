@@ -203,6 +203,10 @@ fn write_word(process: &Process<'_>, address: usize, value: u32) -> Result<(), E
 }
 
 impl Pending {
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline.deadline()
+    }
+
     pub fn restart_info(&self) -> Option<(u64, bool)> {
         self.realtime
             .map(|deadline| (deadline, true))

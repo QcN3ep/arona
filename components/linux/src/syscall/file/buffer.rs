@@ -243,7 +243,10 @@ pub(super) fn with_buffer<T>(
     length: usize,
     use_bytes: impl FnOnce(&mut [u8]) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    if length <= STACK_BUFFER_SIZE {
+    if length <= 64 {
+        let mut bytes = [0; 64];
+        use_bytes(&mut bytes[..length])
+    } else if length <= STACK_BUFFER_SIZE {
         let mut bytes = [0; STACK_BUFFER_SIZE];
         use_bytes(&mut bytes[..length])
     } else {

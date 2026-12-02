@@ -472,6 +472,10 @@ fn is_triggered(
 }
 
 impl Wait<'_> {
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline.deadline()
+    }
+
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
         self.deadline.waits(items);
         for item in &self.watched {

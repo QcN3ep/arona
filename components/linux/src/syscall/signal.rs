@@ -292,6 +292,13 @@ fn outcome<'a>(pending: Result<Pending, Errno>) -> Outcome<'a> {
 }
 
 impl Pending {
+    pub fn deadline(&self) -> Option<u64> {
+        match self {
+            Self::Suspend => None,
+            Self::Wait { deadline, .. } => deadline.deadline(),
+        }
+    }
+
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
         if let Self::Wait { deadline, .. } = self {
             deadline.waits(items);

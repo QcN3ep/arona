@@ -69,6 +69,14 @@ pub(super) enum Action {
 }
 
 impl<'a> Pending<'a> {
+    pub fn deadline(&self) -> Option<u64> {
+        match self {
+            Self::Operation(op) => op.deadline(),
+            Self::Local(op) => op.deadline(),
+            _ => None,
+        }
+    }
+
     pub fn take_progress(&mut self) -> bool {
         match self {
             Self::Operation(operation) => core::mem::take(&mut operation.progress),
@@ -143,6 +151,10 @@ impl<'a> Pending<'a> {
 }
 
 impl<'a> Operation<'a> {
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline.deadline()
+    }
+
     pub(super) fn waits<'b>(&'b self, items: &mut Vec<WaitItem<'b>>) {
         if self.lease.is_none() {
             self.deadline.waits(items);

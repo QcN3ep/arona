@@ -5,32 +5,18 @@
 use super::abi::{EFAULT, EINVAL, EIO, ENOMEM, Errno};
 use crate::process::Process;
 use alloc::vec::Vec;
-use runtime::{Event, Handle, Rights, Timer, ipc::WaitItem};
+use runtime::{Handle, ipc::WaitItem};
 
 pub(super) struct Deadline {
     end: Option<u64>,
-    event: Option<Handle<Event>>,
-    _timer: Option<Handle<Timer>>,
 }
 
 impl Deadline {
-    pub fn new(task: &Handle<runtime::Task>, duration: Option<u64>) -> Result<Self, Errno> {
+    pub fn new(_task: &Handle<runtime::Task>, duration: Option<u64>) -> Result<Self, Errno> {
         let end = duration
             .map(|duration| now().map(|now| now.saturating_add(duration)))
             .transpose()?;
-        let (event, timer) = if duration.is_some_and(|duration| duration != 0) {
-            let event = task.event(Rights::WAIT | Rights::SIGNAL).map_err(error)?;
-            let timer = task.timer(&event, 1, Rights::WRITE).map_err(error)?;
-            timer.arm(end.unwrap()).map_err(error)?;
-            (Some(event), Some(timer))
-        } else {
-            (None, None)
-        };
-        Ok(Self {
-            end,
-            event,
-            _timer: timer,
-        })
+        Ok(Self { end })
     }
 
     pub fn expired(&self) -> Result<bool, Errno> {
@@ -48,11 +34,7 @@ impl Deadline {
             .transpose()
     }
 
-    pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
-        if let Some(event) = &self.event {
-            items.push(WaitItem::new(event, 1));
-        }
-    }
+    pub fn waits<'a>(&'a self, _items: &mut [WaitItem<'a>]) {}
 }
 
 pub(super) fn now() -> Result<u64, Errno> {

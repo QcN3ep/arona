@@ -156,6 +156,13 @@ impl<'a> Sendfile<'a> {
         }
     }
 
+    pub fn deadline(&self) -> Option<u64> {
+        match &self.write {
+            Some(Write::Socket(stream)) => stream.deadline(),
+            _ => None,
+        }
+    }
+
     pub fn waits<'b>(&'b self, items: &mut Vec<runtime::ipc::WaitItem<'b>>) {
         if let Some(Write::Socket(stream)) = &self.write {
             stream.waits(items);

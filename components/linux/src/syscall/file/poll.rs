@@ -424,6 +424,10 @@ pub(super) fn readiness(
 }
 
 impl Poll<'_> {
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline.deadline()
+    }
+
     pub fn interrupt(&self, process: &Process<'_>) -> SyscallResult {
         if self.timeout != 0 {
             wait::write_duration(process, self.timeout, self.deadline.remaining()?.unwrap())?;

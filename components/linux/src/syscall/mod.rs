@@ -31,7 +31,7 @@ use abi::{ENOSYS, SyscallResult};
 
 pub(crate) struct Context {
     machine: Machine,
-    pub(crate) trap: Trap,
+    pub(crate) trap: runtime::trap::TrapHandle,
     pub(crate) state: UserState,
     pub(crate) dirty_full_regs: bool,
 }
@@ -43,7 +43,7 @@ pub(crate) struct Restart {
 }
 
 pub(crate) struct Pending<'a> {
-    context: Context,
+    context: Box<Context>,
     operation: Operation<'a>,
 }
 
@@ -108,7 +108,13 @@ impl<'a> Operation<'a> {
     fn deadline(&self) -> Option<u64> {
         match self {
             Self::Memory(operation) => operation.deadline(),
-            _ => None,
+            Self::Futex(futex) => futex.deadline(),
+            Self::Signal(signal) => signal.deadline(),
+            Self::File(file) => file.deadline(),
+            Self::Socket(socket) => socket.deadline(),
+            Self::System(system) => system.deadline(),
+            Self::Mqueue(mqueue) => mqueue.deadline(),
+            Self::WaitChild(_) | Self::Exec(_) => None,
         }
     }
 
@@ -140,8 +146,7 @@ pub(crate) fn dispatch<'a>(
     files: &fs::Client<'a>,
     services: &crate::Services<'a>,
 ) -> Result<bool, Error> {
-    let state = trap.general_state()?;
-    let mut context = Context::new(process.machine, trap, state);
+    let mut context = Context::from_trap(process.machine, trap)?;
     context.dirty_full_regs = false;
     let outcome = decode(process, index, &mut context, files, services)?;
     finish(process, index, context, outcome)
@@ -251,7 +256,10 @@ fn finish<'a>(
         }
         Outcome::Pending(operation) => {
             process.waits_dirty = true;
-            process.threads[index].pending = Some(Pending { context, operation });
+            process.threads[index].pending = Some(Pending {
+                context: Box::new(context),
+                operation,
+            });
             return Ok(true);
         }
         Outcome::Vfork { wait } => {
@@ -283,7 +291,7 @@ pub(crate) fn poll<'a>(
             Operation::Futex(futex) => futex.restart_info(),
             _ => None,
         };
-        let context = pending.context;
+        let context = *pending.context;
         drop(pending.operation);
         if restartable && action.flags & crate::process::signal::RESTART != 0 {
             let arguments = context.machine.syscall(&context.state).1;
@@ -303,7 +311,7 @@ pub(crate) fn poll<'a>(
                 process.threads[index].pending = Some(pending);
                 return Ok(false);
             }
-            Some(Err(error)) => pending.context.complete(process, index, Err(error))?,
+            Some(Err(error)) => (*pending.context).complete(process, index, Err(error))?,
             Some(Ok(())) => {}
         }
         return Ok(true);
@@ -317,7 +325,7 @@ pub(crate) fn poll<'a>(
         process.threads[index].pending = Some(pending);
         return Ok(progress);
     };
-    pending.context.complete(process, index, result)?;
+    (*pending.context).complete(process, index, result)?;
     Ok(true)
 }
 
@@ -336,13 +344,14 @@ impl Pending<'_> {
 }
 
 impl Context {
-    pub(crate) fn new(machine: Machine, trap: Trap, state: UserState) -> Self {
-        Self {
+    pub(crate) fn from_trap(machine: Machine, trap: Trap) -> Result<Self, Error> {
+        let (trap, state) = trap.into_state()?;
+        Ok(Self {
             machine,
             trap,
             state,
             dirty_full_regs: true,
-        }
+        })
     }
 
     fn syscall_reply(&self) -> Option<u64> {
@@ -374,9 +383,9 @@ impl Context {
         mode: runtime::ipc::WaitMode,
     ) -> Result<Trap, runtime::Error> {
         if let Some(value) = self.syscall_reply() {
-            receiver.reply_and_wait(&mut self.trap, value, mode)
+            receiver.reply_handle_and_wait(&mut self.trap, value, mode)
         } else {
-            receiver.resume_and_wait(&mut self.trap, &self.state, mode)
+            receiver.resume_handle_and_wait(&mut self.trap, &self.state, mode)
         }
     }
 
