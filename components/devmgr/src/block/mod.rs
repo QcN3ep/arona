@@ -7,12 +7,14 @@ mod session;
 
 pub use session::Session;
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use runtime::{
     Device, DmaDomain, Event, FrameAllocation, Handle, Rights, Task,
     device::InterruptBinding,
     dma::{DmaBuffer, DmaDirection},
     ipc::{self, WaitItem, WaitMode},
+    memory::MappedPages,
     thread,
 };
 
@@ -114,6 +116,10 @@ struct Pending {
 enum Kind {
     Read {
         output: Handle<FrameAllocation>,
+        offset: usize,
+    },
+    ReadMapped {
+        output: Rc<MappedPages>,
         offset: usize,
     },
     Write,
@@ -324,7 +330,7 @@ impl<'a> Block<'a> {
                         .map_or(Some(0), DmaBuffer::bus_address)
                         .unwrap(),
                     length: request.length as u32,
-                    writable: matches!(request.kind, Kind::Read { .. }),
+                    writable: matches!(request.kind, Kind::Read { .. } | Kind::ReadMapped { .. }),
                 },
                 Descriptor {
                     address: header + STATUS_OFFSET as u64,
@@ -388,28 +394,65 @@ impl<'a> Block<'a> {
             if request.cancelled {
                 completion.status = Status::Cancelled;
             } else if completion.status == Status::Success {
-                if let Kind::Read { output, offset } = &mut request.kind {
-                    let bytes = (length - 1) as usize;
-                    if bytes > request.length
-                        || !bytes.is_multiple_of(self.info.block_size as usize)
-                    {
-                        return Err(Error::DeviceFault);
+                match &request.kind {
+                    Kind::Read { .. } | Kind::ReadMapped { .. } => {
+                        Self::complete_read(
+                            &mut self.buffers,
+                            self.info.block_size,
+                            index,
+                            length,
+                            request,
+                            &mut completion,
+                        )?;
                     }
-                    let mut data = alloc::vec![0; bytes];
-                    self.buffers[index].as_ref().unwrap().read(0, &mut data)?;
-                    if output.write(*offset, &data).is_err() {
-                        completion.status = Status::Io;
-                    } else {
-                        completion.bytes = bytes;
+                    _ => {
+                        completion.bytes = request.length;
                     }
-                    if bytes != request.length && completion.status == Status::Success {
-                        completion.status = Status::Io;
-                    }
-                } else {
-                    completion.bytes = request.length;
                 }
             }
             request.state = State::Completed(completion);
+        }
+        Ok(())
+    }
+
+    fn complete_read(
+        buffers: &mut [Option<DmaBuffer<'_>>],
+        block_size: u32,
+        index: usize,
+        length: u32,
+        request: &mut Pending,
+        completion: &mut Completion,
+    ) -> Result<(), Error> {
+        let bytes = (length - 1) as usize;
+        if bytes > request.length || !bytes.is_multiple_of(block_size as usize) {
+            return Err(Error::DeviceFault);
+        }
+        match &mut request.kind {
+            Kind::Read { output, offset } => {
+                let mut data = alloc::vec![0; bytes];
+                buffers[index].as_ref().unwrap().read(0, &mut data)?;
+                if output.write(*offset, &data).is_err() {
+                    completion.status = Status::Io;
+                } else {
+                    completion.bytes = bytes;
+                }
+            }
+            Kind::ReadMapped { output, offset } => {
+                if buffers[index]
+                    .as_ref()
+                    .unwrap()
+                    .read_to_mapped(0, output, *offset, bytes)
+                    .is_err()
+                {
+                    completion.status = Status::Io;
+                } else {
+                    completion.bytes = bytes;
+                }
+            }
+            _ => return Err(Error::DeviceFault),
+        }
+        if bytes != request.length && completion.status == Status::Success {
+            completion.status = Status::Io;
         }
         Ok(())
     }
@@ -594,7 +637,7 @@ impl<'a> Block<'a> {
         self.ensure_buffer(index, length)?;
         let next_order = self.next_order.checked_add(1).ok_or(Error::Unavailable)?;
         let operation = match kind {
-            Kind::Read { .. } => 0u32,
+            Kind::Read { .. } | Kind::ReadMapped { .. } => 0u32,
             Kind::Write => 1,
             Kind::Flush => 4,
         };
@@ -613,6 +656,76 @@ impl<'a> Block<'a> {
             cancelled: false,
         });
         self.next_order = next_order;
+        Ok(())
+    }
+
+    pub fn free_slots(&self) -> usize {
+        self.requests.iter().filter(|r| r.is_none()).count()
+    }
+
+    pub fn read_mapped(
+        &mut self,
+        id: u64,
+        offset: u64,
+        output: Rc<MappedPages>,
+        buffer_offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.validate_mapped(offset, &output, buffer_offset, length, false)?;
+        self.insert(
+            id,
+            offset,
+            length,
+            Kind::ReadMapped {
+                output,
+                offset: buffer_offset,
+            },
+        )
+    }
+
+    pub fn write_mapped(
+        &mut self,
+        id: u64,
+        offset: u64,
+        input: &MappedPages,
+        buffer_offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        self.validate_mapped(offset, input, buffer_offset, length, true)?;
+        let index = self.free(id)?;
+        self.ensure_buffer(index, length)?;
+        self.buffers[index]
+            .as_mut()
+            .unwrap()
+            .write_from_mapped(0, input, buffer_offset, length)?;
+        self.insert(id, offset, length, Kind::Write)
+    }
+
+    fn validate_mapped(
+        &self,
+        offset: u64,
+        mapping: &MappedPages,
+        buffer_offset: usize,
+        length: usize,
+        write: bool,
+    ) -> Result<(), Error> {
+        let buffer_length = mapping.len();
+        if length == 0
+            || length > MAX_TRANSFER
+            || !offset.is_multiple_of(self.info.block_size.into())
+            || !length.is_multiple_of(self.info.block_size as usize)
+            || offset
+                .checked_add(length as u64)
+                .is_none_or(|end| end > self.info.capacity)
+            || buffer_offset
+                .checked_add(length)
+                .is_none_or(|end| end > buffer_length)
+        {
+            return Err(Error::InvalidRequest);
+        }
+        if write && (!mapping.is_writable() || self.info.read_only) {
+            return Err(Error::ReadOnly);
+        }
         Ok(())
     }
 

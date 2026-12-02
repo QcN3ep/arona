@@ -258,11 +258,39 @@ impl DmaBuffer<'_> {
         Ok(())
     }
 
+    pub fn read_to_mapped(
+        &self,
+        offset: u64,
+        output: &MappedPages,
+        output_offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        let offset = usize::try_from(self.range.check(offset, length)?)
+            .map_err(|_| Error::Kernel(abi::Error::InvalidArgument))?;
+        synchronize();
+        self.memory.copy_to(offset, output, output_offset, length)?;
+        Ok(())
+    }
+
     pub fn write(&mut self, offset: u64, input: &[u8]) -> Result<(), Error> {
         let offset = usize::try_from(self.range.check(offset, input.len())?)
             .map_err(|_| Error::Kernel(abi::Error::InvalidArgument))?;
         synchronize();
         self.memory.write(offset, input)?;
+        synchronize();
+        Ok(())
+    }
+
+    pub fn write_from_mapped(
+        &mut self,
+        offset: u64,
+        input: &MappedPages,
+        input_offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        let offset = usize::try_from(self.range.check(offset, length)?)
+            .map_err(|_| Error::Kernel(abi::Error::InvalidArgument))?;
+        input.copy_to(input_offset, &self.memory, offset, length)?;
         synchronize();
         Ok(())
     }

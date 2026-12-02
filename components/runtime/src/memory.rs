@@ -592,6 +592,73 @@ impl MappedPages {
         self.len() == 0
     }
 
+    /// Returns whether the mapping is writable.
+    pub fn is_writable(&self) -> bool {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            self.inner.writable
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            match self.inner {}
+        }
+    }
+
+    /// Copies bytes from `offset` of this mapping to `destination_offset` of `destination` mapping.
+    pub fn copy_to(
+        &self,
+        offset: usize,
+        destination: &Self,
+        destination_offset: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if !destination.inner.writable {
+                return Err(Error::Kernel(abi::Error::Denied));
+            }
+            let src_range = self
+                .inner
+                .mapping
+                .range
+                .as_ref()
+                .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
+            let dst_range = destination
+                .inner
+                .mapping
+                .range
+                .as_ref()
+                .ok_or(Error::Kernel(abi::Error::InvalidArgument))?;
+            if offset
+                .checked_add(length)
+                .is_none_or(|end| end > src_range.len())
+                || destination_offset
+                    .checked_add(length)
+                    .is_none_or(|end| end > dst_range.len())
+            {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            if length == 0 {
+                return Ok(());
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            let src = src_range.start + offset;
+            let dst = dst_range.start + destination_offset;
+            // SAFETY: Both source and destination ranges are bounds-checked against valid mapped pages,
+            // destination is verified writable, and ordering fences enforce memory visibility.
+            unsafe {
+                core::ptr::copy(src as *const u8, dst as *mut u8, length);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, destination, destination_offset, length);
+            match self.inner {}
+        }
+    }
+
     /// Explicitly removes the mapping from the current Task.
     pub fn unmap(&mut self) -> Result<(), Error> {
         #[cfg(all(feature = "program", target_os = "none"))]

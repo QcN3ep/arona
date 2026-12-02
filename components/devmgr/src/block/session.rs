@@ -18,6 +18,11 @@ pub(super) const WRITE: u64 = 4;
 pub(super) const FLUSH: u64 = 5;
 pub(super) const CANCEL: u64 = 6;
 pub(super) const ACK: u64 = 7;
+pub(super) const REGISTER_BUFFER: u64 = 8;
+pub(super) const READ_SYNC: u64 = 9;
+pub(super) const WRITE_SYNC: u64 = 10;
+pub(super) const FLUSH_SYNC: u64 = 11;
+pub(super) const WRITE_BATCH_SYNC: u64 = 12;
 
 pub struct Session {
     channel: Handle<Channel>,
@@ -195,6 +200,108 @@ impl Session {
     pub fn cancel(&self, id: u64) -> Result<CancelResult, Error> {
         let response = response(&self.channel, &mut Message::new(CANCEL, &[id])?, None)?;
         cancellation(response)
+    }
+
+    pub fn register_buffer(
+        &self,
+        buffer: &Handle<FrameAllocation>,
+        stride: usize,
+    ) -> Result<(), Error> {
+        let mut request = Message::new(REGISTER_BUFFER, &[stride as u64])?;
+        request
+            .push(Transfer {
+                handle: buffer
+                    .try_clone(Rights::READ_WRITE | Rights::MAP | Rights::TRANSFER)?
+                    .into(),
+                rights: Rights::READ_WRITE | Rights::MAP,
+            })
+            .map_err(|_| runtime::Error::Protocol)?;
+        empty(response(&self.channel, &mut request, None)?)
+    }
+
+    pub fn read_sync(
+        &self,
+        id: u64,
+        offset: u64,
+        buffer_offset: usize,
+        length: usize,
+    ) -> Result<Completion, Error> {
+        let response = response(
+            &self.channel,
+            &mut Message::new(
+                READ_SYNC,
+                &[id, offset, buffer_offset as u64, length as u64],
+            )?,
+            None,
+        )?;
+        completion(response)
+    }
+
+    pub fn write_sync(
+        &self,
+        id: u64,
+        offset: u64,
+        buffer_offset: usize,
+        length: usize,
+    ) -> Result<Completion, Error> {
+        let response = response(
+            &self.channel,
+            &mut Message::new(
+                WRITE_SYNC,
+                &[id, offset, buffer_offset as u64, length as u64],
+            )?,
+            None,
+        )?;
+        completion(response)
+    }
+
+    pub fn flush_sync(&self, id: u64) -> Result<Completion, Error> {
+        let response = response(&self.channel, &mut Message::new(FLUSH_SYNC, &[id])?, None)?;
+        completion(response)
+    }
+
+    pub fn write_batch_sync(
+        &self,
+        base_id: u64,
+        batch: &[(u64, usize)],
+    ) -> Result<alloc::vec::Vec<Completion>, Error> {
+        let count = batch.len();
+        if count == 0 || count > 4 {
+            return Err(Error::InvalidRequest);
+        }
+        let mut lens = [0usize; 4];
+        let mut offsets = [0u64; 4];
+        for (i, &(offset, len)) in batch.iter().enumerate() {
+            offsets[i] = offset;
+            lens[i] = len;
+        }
+        let len01 = (lens[0] as u64) | ((lens[1] as u64) << 32);
+        let len23 = (lens[2] as u64) | ((lens[3] as u64) << 32);
+        let reply = response(
+            &self.channel,
+            &mut Message::new(
+                WRITE_BATCH_SYNC,
+                &[
+                    base_id,
+                    count as u64,
+                    len01,
+                    len23,
+                    offsets[0],
+                    offsets[1],
+                    offsets[2],
+                    offsets[3],
+                ],
+            )?,
+            None,
+        )?;
+        if reply.words().len() != count * 2 {
+            return Err(runtime::Error::Protocol.into());
+        }
+        reply
+            .words()
+            .chunks_exact(2)
+            .map(|words| decode_completion(words[0], words[1]))
+            .collect()
     }
 
     pub fn acknowledge(&self, id: u64, deadline: Option<u64>) -> Result<Completion, Error> {

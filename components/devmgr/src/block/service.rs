@@ -20,6 +20,7 @@ struct Connection {
     length: u64,
     acknowledgements: Vec<Acknowledgement>,
     active: Vec<u32>,
+    registered: Option<(alloc::rc::Rc<runtime::memory::MappedPages>, usize)>,
 }
 
 struct Acknowledgement {
@@ -112,6 +113,7 @@ fn serve(
                     length,
                     acknowledgements: Vec::new(),
                     active: Vec::new(),
+                    registered: None,
                 });
                 next_slot += 1;
             }
@@ -188,6 +190,9 @@ fn handle(
             deliver(&reply, &mut Message::new(SUCCESS, &words)?)?;
         }
         Ok(Response::Pending(ids)) => {
+            for &id in &ids {
+                connection.active.push(id);
+            }
             if connection.acknowledgements.len() >= block.info().max_requests {
                 reject(&reply, Error::Busy)?;
             } else {
@@ -202,12 +207,158 @@ fn handle(
     Ok(())
 }
 
+fn dispatch_sync(
+    block: &mut Block<'_>,
+    connection: &mut Connection,
+    request: &mut ReceivedMessage,
+) -> Result<Response, Error> {
+    match request.tag {
+        session::REGISTER_BUFFER => {
+            let [stride] = *request.words() else {
+                return Err(Error::InvalidRequest);
+            };
+            if request.handles().len() != 1 {
+                return Err(Error::InvalidRequest);
+            }
+            let stride = usize::try_from(stride).map_err(|_| Error::InvalidRequest)?;
+            let frames = request
+                .take_handle(0)
+                .unwrap()
+                .downcast::<FrameAllocation>()
+                .map_err(|_| Error::InvalidRequest)?;
+            let frames_count = frames.frames()?;
+            let mapping = runtime::memory::MappedPages::map(
+                &frames,
+                0,
+                frames_count,
+                runtime::memory::Permissions::ReadWrite,
+            )?;
+            connection.registered = Some((alloc::rc::Rc::new(mapping), stride));
+            Ok(Response::Reply(Vec::new()))
+        }
+        session::READ_SYNC | session::WRITE_SYNC => {
+            if !request.handles().is_empty() {
+                return Err(Error::InvalidRequest);
+            }
+            let [id, offset, buffer_offset, length] = *request.words() else {
+                return Err(Error::InvalidRequest);
+            };
+            let Some((mapping, _)) = &connection.registered else {
+                return Err(Error::InvalidRequest);
+            };
+            let length = usize::try_from(length).map_err(|_| Error::InvalidRequest)?;
+            let buffer_offset =
+                usize::try_from(buffer_offset).map_err(|_| Error::InvalidRequest)?;
+            let end = offset
+                .checked_add(length as u64)
+                .ok_or(Error::InvalidRequest)?;
+            if end > connection.length || id > u64::from(u32::MAX) {
+                return Err(Error::InvalidRequest);
+            }
+            let global_offset = connection
+                .origin
+                .checked_add(offset)
+                .ok_or(Error::InvalidRequest)?;
+            let int_id = internal(connection.slot, id as u32)?;
+            if request.tag == session::READ_SYNC {
+                block.read_mapped(
+                    int_id,
+                    global_offset,
+                    alloc::rc::Rc::clone(mapping),
+                    buffer_offset,
+                    length,
+                )?;
+            } else {
+                block.write_mapped(int_id, global_offset, mapping, buffer_offset, length)?;
+            }
+            Ok(Response::Pending(alloc::vec![id as u32]))
+        }
+        session::FLUSH_SYNC => {
+            if !request.handles().is_empty() {
+                return Err(Error::InvalidRequest);
+            }
+            let [id] = *request.words() else {
+                return Err(Error::InvalidRequest);
+            };
+            if id > u64::from(u32::MAX) {
+                return Err(Error::InvalidRequest);
+            }
+            let int_id = internal(connection.slot, id as u32)?;
+            block.flush(int_id)?;
+            Ok(Response::Pending(alloc::vec![id as u32]))
+        }
+        session::WRITE_BATCH_SYNC => dispatch_batch_sync(block, connection, request),
+        _ => Err(Error::InvalidRequest),
+    }
+}
+
+fn dispatch_batch_sync(
+    block: &mut Block<'_>,
+    connection: &Connection,
+    request: &ReceivedMessage,
+) -> Result<Response, Error> {
+    let [base_id, count, len01, len23, off0, off1, off2, off3] = *request.words() else {
+        return Err(Error::InvalidRequest);
+    };
+    let Some((mapping, stride)) = &connection.registered else {
+        return Err(Error::InvalidRequest);
+    };
+    let count = usize::try_from(count).map_err(|_| Error::InvalidRequest)?;
+    if !request.handles().is_empty() || count == 0 || count > 4 || base_id > u64::from(u32::MAX) {
+        return Err(Error::InvalidRequest);
+    }
+    if block.free_slots() < count {
+        return Err(Error::Busy);
+    }
+    let lens = [
+        (len01 & 0xffff_ffff) as usize,
+        (len01 >> 32) as usize,
+        (len23 & 0xffff_ffff) as usize,
+        (len23 >> 32) as usize,
+    ];
+    let offsets = [off0, off1, off2, off3];
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let id = base_id + i as u64;
+        if id > u64::from(u32::MAX) {
+            return Err(Error::InvalidRequest);
+        }
+        let len = lens[i];
+        let offset = offsets[i];
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(Error::InvalidRequest)?;
+        if end > connection.length {
+            return Err(Error::InvalidRequest);
+        }
+        let global_offset = connection
+            .origin
+            .checked_add(offset)
+            .ok_or(Error::InvalidRequest)?;
+        let buffer_offset = i * stride;
+        let int_id = internal(connection.slot, id as u32)?;
+        block.write_mapped(int_id, global_offset, mapping, buffer_offset, len)?;
+        ids.push(id as u32);
+    }
+    Ok(Response::Pending(ids))
+}
+
 fn dispatch(
     block: &mut Block<'_>,
     connection: &mut Connection,
     request: &mut ReceivedMessage,
     reply: &Handle<Reply>,
 ) -> Result<Response, Error> {
+    if matches!(
+        request.tag,
+        session::REGISTER_BUFFER
+            | session::READ_SYNC
+            | session::WRITE_SYNC
+            | session::FLUSH_SYNC
+            | session::WRITE_BATCH_SYNC
+    ) {
+        return dispatch_sync(block, connection, request);
+    }
     if matches!(request.tag, session::READ | session::WRITE) {
         let [id, offset, buffer_offset, length] = *request.words() else {
             return Err(Error::InvalidRequest);

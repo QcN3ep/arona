@@ -8,7 +8,6 @@ use devmgr::block::{Session, Status};
 use runtime::{
     FrameAllocation, Handle, Rights, Task,
     memory::{MappedPages, Permissions},
-    thread,
 };
 
 use crate::Error;
@@ -27,6 +26,7 @@ pub struct Disk {
 
 struct State {
     session: Session,
+    #[allow(dead_code)]
     buffer: Handle<FrameAllocation>,
     mapping: MappedPages,
     transfer: usize,
@@ -46,6 +46,7 @@ impl Disk {
             Rights::READ_WRITE | Rights::DUPLICATE | Rights::TRANSFER | Rights::MAP,
         )?;
         let mapping = MappedPages::map(&buffer, 0, pages, Permissions::ReadWrite)?;
+        session.register_buffer(&buffer, transfer)?;
         Ok(Self {
             state: RefCell::new(State {
                 session,
@@ -107,8 +108,12 @@ impl Disk {
         let id = state.next;
         state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
         state.failed = true;
-        state.session.flush(id)?;
-        state.complete(id, 0)
+        let completion = state.session.flush_sync(id)?;
+        state.failed = false;
+        if completion.status != Status::Success || completion.bytes != 0 {
+            return Err(Error::Io);
+        }
+        Ok(())
     }
 
     pub fn write(&self, offset: u64, input: &[u8]) -> Result<(), Error> {
@@ -126,14 +131,14 @@ impl Disk {
             let id = state.next;
             state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
             state.failed = true;
-            state.session.write(
-                id,
-                offset + (index * transfer) as u64,
-                &state.buffer,
-                0,
-                chunk.len(),
-            )?;
-            state.complete(id, chunk.len())?;
+            let completion =
+                state
+                    .session
+                    .write_sync(id, offset + (index * transfer) as u64, 0, chunk.len())?;
+            state.failed = false;
+            if completion.status != Status::Success || completion.bytes != chunk.len() {
+                return Err(Error::Io);
+            }
         }
         Ok(())
     }
@@ -149,14 +154,14 @@ impl Disk {
             let id = state.next;
             state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
             state.failed = true;
-            state.session.read(
-                id,
-                offset + (index * transfer) as u64,
-                &state.buffer,
-                0,
-                chunk.len(),
-            )?;
-            state.complete(id, chunk.len())?;
+            let completion =
+                state
+                    .session
+                    .read_sync(id, offset + (index * transfer) as u64, 0, chunk.len())?;
+            state.failed = false;
+            if completion.status != Status::Success || completion.bytes != chunk.len() {
+                return Err(Error::Io);
+            }
             state.mapping.read(0, chunk)?;
         }
         Ok(())
@@ -182,58 +187,51 @@ impl Disk {
         if state.failed {
             return Err(Error::Unavailable);
         }
-        let mut merged: Vec<(u64, Vec<u8>)> = Vec::new();
-        for &(offset, bytes) in writes {
-            for (index, bytes) in bytes.chunks(state.transfer).enumerate() {
-                let offset = offset + (index * state.transfer) as u64;
-                if let Some((previous, data)) = merged.last_mut()
-                    && *previous + data.len() as u64 == offset
-                    && data.len() + bytes.len() <= state.transfer
-                {
-                    data.extend_from_slice(bytes);
-                } else {
-                    merged.push((offset, bytes.to_vec()));
-                }
-            }
-        }
-        for batch in merged.chunks(state.batch) {
+        let (raw_chunks, merged) = coalesce_writes(writes, state.transfer);
+        let batch_size = state.batch.min(4);
+        for batch in merged.chunks(batch_size) {
             state
                 .next
                 .checked_add(batch.len() as u64)
                 .filter(|next| *next <= u64::from(u32::MAX) + 1)
                 .ok_or(Error::Unavailable)?;
-            let mut pending = Vec::with_capacity(batch.len());
-            let mut failure = None;
-            for (index, (offset, bytes)) in batch.iter().enumerate() {
-                let buffer_offset = index * state.transfer;
-                if let Err(error) = state.mapping.write(buffer_offset, bytes) {
-                    failure = Some(error.into());
-                    break;
+            let mut batch_items = [(0u64, 0usize); 4];
+            let mut batch_len = 0;
+            for (slot, span) in batch.iter().enumerate() {
+                let mut inside = slot * state.transfer;
+                for &(_, slice) in &raw_chunks[span.first..span.first + span.count] {
+                    state.mapping.write(inside, slice)?;
+                    inside += slice.len();
                 }
-                let id = state.next;
-                state.next = id.checked_add(1).ok_or(Error::Unavailable)?;
-                match state
-                    .session
-                    .write(id, *offset, &state.buffer, buffer_offset, bytes.len())
-                {
-                    Ok(()) => pending.push((id, bytes.len())),
-                    Err(error) => {
-                        state.failed |= matches!(error, devmgr::Error::Call(_));
-                        failure = Some(error.into());
-                        break;
-                    }
-                }
+                batch_items[batch_len] = (span.offset, span.length);
+                batch_len += 1;
             }
-            let uncertain = state.failed;
-            let completion = if pending.is_empty() {
-                Ok(())
-            } else {
-                state.complete_many(&pending)
+            let batch_items = &batch_items[..batch_len];
+            if batch_items.is_empty() {
+                continue;
+            }
+            let base_id = state.next;
+            state.next = base_id
+                .checked_add(batch_items.len() as u64)
+                .ok_or(Error::Unavailable)?;
+            state.failed = true;
+            let completions = match state.session.write_batch_sync(base_id, batch_items) {
+                Ok(completions) => {
+                    state.failed = false;
+                    completions
+                }
+                Err(error) => {
+                    state.failed = true;
+                    return Err(error.into());
+                }
             };
-            state.failed |= uncertain;
-            completion?;
-            if let Some(error) = failure {
-                return Err(error);
+            if completions.len() != batch_items.len()
+                || completions
+                    .iter()
+                    .zip(batch_items)
+                    .any(|(c, &(_, len))| c.status != Status::Success || c.bytes != len)
+            {
+                return Err(Error::Io);
             }
         }
         Ok(())
@@ -253,28 +251,40 @@ impl Disk {
     }
 }
 
-impl State {
-    fn complete(&mut self, id: u64, length: usize) -> Result<(), Error> {
-        self.complete_many(&[(id, length)])
-    }
+struct MergedSpan {
+    offset: u64,
+    length: usize,
+    first: usize,
+    count: usize,
+}
 
-    fn complete_many(&mut self, pending: &[(u64, usize)]) -> Result<(), Error> {
-        self.failed = true;
-        let deadline = thread::now_ns()?
-            .checked_add(10_000_000_000)
-            .ok_or(Error::Unavailable)?;
-        let ids: Vec<_> = pending.iter().map(|&(id, _)| id).collect();
-        let completions = self.session.acknowledge_many(&ids, Some(deadline))?;
-        self.failed = false;
-        if completions
-            .iter()
-            .zip(pending)
-            .any(|(completion, &(_, length))| {
-                completion.status != Status::Success || completion.bytes != length
-            })
-        {
-            return Err(Error::Io);
+fn coalesce_writes<'a>(
+    writes: &[(u64, &'a [u8])],
+    transfer: usize,
+) -> (Vec<(u64, &'a [u8])>, Vec<MergedSpan>) {
+    let mut raw_chunks = Vec::with_capacity(writes.len());
+    for &(offset, bytes) in writes {
+        for (index, chunk) in bytes.chunks(transfer).enumerate() {
+            raw_chunks.push((offset + (index * transfer) as u64, chunk));
         }
-        Ok(())
     }
+    raw_chunks.sort_unstable_by_key(|&(offset, _)| offset);
+    let mut merged: Vec<MergedSpan> = Vec::with_capacity(raw_chunks.len());
+    for (idx, &(offset, chunk)) in raw_chunks.iter().enumerate() {
+        if let Some(prev) = merged.last_mut()
+            && prev.offset + prev.length as u64 == offset
+            && prev.length + chunk.len() <= transfer
+        {
+            prev.length += chunk.len();
+            prev.count += 1;
+        } else {
+            merged.push(MergedSpan {
+                offset,
+                length: chunk.len(),
+                first: idx,
+                count: 1,
+            });
+        }
+    }
+    (raw_chunks, merged)
 }
