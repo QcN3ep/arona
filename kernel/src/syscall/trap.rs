@@ -57,7 +57,7 @@ pub(super) fn invoke(
         method::trap_port::RECEIVE => {
             let output = Output::new(caller, port, args[0])?;
             let delivery = port.receive(super::ipc::mode(args[1]))?;
-            output.write(port, &delivery.frame().encode())?;
+            output.write(port, delivery.encoded_bytes())?;
             delivery.commit();
             Ok(Return::success([TrapFrame::SIZE as u64, 0]))
         }
@@ -149,7 +149,7 @@ fn receive_after_resume(
 ) -> Result<Return, CallError> {
     match port.receive_notifying(super::ipc::mode(deadline), notify) {
         Ok(delivery) => {
-            if let Err(failure) = output.write(port, &delivery.frame().encode()) {
+            if let Err(failure) = output.write(port, delivery.encoded_bytes()) {
                 return Ok(Return::failure(failure.code, [0, 1]));
             }
             delivery.commit();

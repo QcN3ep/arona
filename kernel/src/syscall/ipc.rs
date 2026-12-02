@@ -289,12 +289,27 @@ pub(super) fn wait_many(caller: &Task, args: [u64; 5]) -> Result<[u64; 2], CallE
         .checked_mul(abi::ipc::WaitItem::SIZE)
         .ok_or(Error::InvalidArgument)?;
     caller.check_user_memory(args[0] as usize, length, false)?;
-    let read = move |index| {
-        let mut bytes = [0; abi::ipc::WaitItem::SIZE];
-        caller
-            .read_user(args[0] as usize + index * bytes.len(), &mut bytes)
-            .map_err(crate::memory::UserMemoryError::into_memory_error)?;
-        let wire = abi::ipc::WaitItem::decode(&bytes);
+    const CHUNK_ITEMS: usize = 64;
+    let mut chunk = [0u8; CHUNK_ITEMS * abi::ipc::WaitItem::SIZE];
+    let mut chunk_base = usize::MAX;
+    let read = |index: usize| {
+        let aligned = index & !(CHUNK_ITEMS - 1);
+        if aligned != chunk_base {
+            let items = CHUNK_ITEMS.min(count - aligned);
+            let bytes = items * abi::ipc::WaitItem::SIZE;
+            caller
+                .read_user(
+                    args[0] as usize + aligned * abi::ipc::WaitItem::SIZE,
+                    &mut chunk[..bytes],
+                )
+                .map_err(crate::memory::UserMemoryError::into_memory_error)?;
+            chunk_base = aligned;
+        }
+        let offset = (index - chunk_base) * abi::ipc::WaitItem::SIZE;
+        let raw: &[u8; abi::ipc::WaitItem::SIZE] = chunk[offset..offset + abi::ipc::WaitItem::SIZE]
+            .try_into()
+            .unwrap();
+        let wire = abi::ipc::WaitItem::decode(raw);
         Ok(WaitItem {
             handle: wire.handle,
             condition_mask: wire.conditions,

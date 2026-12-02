@@ -2,7 +2,7 @@
 
 use super::{CallReference, ChannelError, Message};
 use crate::task::{HandleEntry, Task};
-use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 
 /// # Safety
 ///
@@ -42,7 +42,7 @@ impl ReplyReference {
 
     pub(crate) fn complete(
         &self,
-        commit: impl FnOnce(&mut Vec<HandleEntry>) -> Message,
+        commit: impl FnOnce(&mut ArrayVec<HandleEntry, { super::MESSAGE_HANDLES }>) -> Message,
     ) -> Result<(), ChannelError> {
         self.0.complete(commit)
     }

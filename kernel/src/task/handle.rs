@@ -231,12 +231,12 @@ impl HandleTable {
         requests: &[TransferRequest],
         prefix: Option<HandleEntry>,
         validate: impl FnOnce(&[&Object]) -> Result<(), E>,
-    ) -> Result<Vec<HandleEntry>, E> {
+    ) -> Result<ArrayVec<HandleEntry, MESSAGE_HANDLES>, E> {
         let _interrupts = InterruptGuard::new();
         let mut state = self.state.lock();
         state.validate_transfer::<N>(requests)?;
         if requests.is_empty() && prefix.is_none() {
-            return Ok(Vec::new());
+            return Ok(ArrayVec::new());
         }
         let mut objects = ArrayVec::<_, N>::new();
         for request in requests {
@@ -244,17 +244,14 @@ impl HandleTable {
         }
         validate(&objects)?;
         drop(objects);
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(requests.len() + usize::from(prefix.is_some()))
-            .map_err(|_| HandleError::NoMemory)?;
+        let mut entries = ArrayVec::new();
         entries.extend(prefix);
         for request in requests {
             let mut entry = state
                 .release(request.handle)
                 .expect("missing transfer source");
             entry.rights = request.rights;
-            entries.push(entry);
+            entries.try_push(entry).map_err(|_| HandleError::NoMemory)?;
         }
         Ok(entries)
     }
@@ -290,10 +287,10 @@ impl HandleTable {
         Ok(())
     }
 
-    pub(crate) fn publish_received(
+    pub(crate) fn publish_received<const N: usize>(
         &self,
         handles: &[Handle],
-        entries: &mut Vec<HandleEntry>,
+        entries: &mut ArrayVec<HandleEntry, N>,
     ) -> Result<(), HandleError> {
         let mut state = self.state.lock();
         state.validate_reserved(handles, entries.iter())?;

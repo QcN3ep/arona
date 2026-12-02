@@ -237,12 +237,16 @@ fn wait_medium(
 }
 
 fn poll_ready(items: &[ResolvedItem]) -> Result<Option<WaitManyResult>, WaitManyError> {
-    for (index, item) in items.iter().enumerate() {
-        checkpoint(index)?;
+    for base in (0..items.len()).step_by(WAIT_BATCH) {
+        checkpoint(base)?;
+        let end = (base + WAIT_BATCH).min(items.len());
         let _interrupts = InterruptGuard::new();
-        if let Some(result) = item.ready(index)? {
-            consume(items, result)?;
-            return Ok(Some(result));
+        for (offset, item) in items[base..end].iter().enumerate() {
+            let index = base + offset;
+            if let Some(result) = item.ready(index)? {
+                consume(items, result)?;
+                return Ok(Some(result));
+            }
         }
     }
     Ok(None)
@@ -554,6 +558,21 @@ fn resolve_large(
     resolved
         .try_reserve_exact(count)
         .map_err(|_| MemoryError::NoMemory)?;
+    if count <= 256 {
+        let mut seen = [0usize; 512];
+        let mut seen_zero = false;
+        for base in (0..count).step_by(WAIT_BATCH) {
+            checkpoint(base)?;
+            let end = (base + WAIT_BATCH).min(count);
+            resolve_batch::<WAIT_BATCH>(task, base..end, read, |resolved_item| {
+                resolved.push(resolved_item);
+            })?;
+            for item in &resolved[base..end] {
+                insert_distinct(&mut seen, &mut seen_zero, item.source.identity())?;
+            }
+        }
+        return Ok(resolved);
+    }
     let mut identities = Vec::new();
     identities
         .try_reserve_exact(count)
@@ -570,7 +589,48 @@ fn resolve_large(
     Ok(resolved)
 }
 
+#[inline(always)]
+fn insert_distinct(
+    table: &mut [usize; 512],
+    seen_zero: &mut bool,
+    id: usize,
+) -> Result<(), WaitManyError> {
+    if id == 0 {
+        if *seen_zero {
+            return Err(WaitManyError::InvalidArgument);
+        }
+        *seen_zero = true;
+        return Ok(());
+    }
+    let mut slot = ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) as usize;
+    loop {
+        let current = table[slot];
+        if current == 0 {
+            table[slot] = id;
+            return Ok(());
+        }
+        if current == id {
+            return Err(WaitManyError::InvalidArgument);
+        }
+        slot = (slot + 1) & 511;
+    }
+}
+
 fn check_distinct(identities: &mut [usize]) -> Result<(), WaitManyError> {
+    if identities.len() <= 2 {
+        if identities.len() == 2 && identities[0] == identities[1] {
+            return Err(WaitManyError::InvalidArgument);
+        }
+        return Ok(());
+    }
+    if identities.len() <= 256 {
+        let mut table = [0usize; 512];
+        let mut seen_zero = false;
+        for &id in identities.iter() {
+            insert_distinct(&mut table, &mut seen_zero, id)?;
+        }
+        return Ok(());
+    }
     for root in (0..identities.len() / 2).rev() {
         checkpoint(root)?;
         sift_down(identities, root);

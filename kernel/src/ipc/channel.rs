@@ -21,7 +21,7 @@ use super::wait::{Observer, Observers, WaitMode, notify_observers};
 const CAPACITY: usize = 32;
 pub(crate) use abi::ipc::MESSAGE_HANDLES;
 use abi::ipc::MESSAGE_WORDS;
-type MessageHandles = Vec<HandleEntry>;
+type MessageHandles = ArrayVec<HandleEntry, MESSAGE_HANDLES>;
 
 static CLEANUP: Mutex<ChannelCleanup> = Mutex::new(ChannelCleanup {
     first: None,
@@ -234,16 +234,21 @@ impl ChannelReference {
     }
 
     pub fn try_send(&self, message: Message) -> Result<(), ChannelError> {
-        self.send_with(message, WaitMode::NonBlocking, false, || Ok(Vec::new()))
+        self.send_with(
+            message,
+            WaitMode::NonBlocking,
+            false,
+            || Ok(ArrayVec::new()),
+        )
     }
 
     pub fn send(&self, message: Message) -> Result<(), ChannelError> {
-        self.send_with(message, WaitMode::Blocking, false, || Ok(Vec::new()))
+        self.send_with(message, WaitMode::Blocking, false, || Ok(ArrayVec::new()))
     }
 
     pub fn send_until(&self, message: Message, deadline_ns: u64) -> Result<(), ChannelError> {
         self.send_with(message, WaitMode::Deadline(deadline_ns), false, || {
-            Ok(Vec::new())
+            Ok(ArrayVec::new())
         })
     }
 

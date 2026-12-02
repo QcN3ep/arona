@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 use core::{
     mem,
     ops::Deref,
@@ -35,7 +35,7 @@ pub struct CallReference(HeapArc<Mutex<CallState>>);
 struct CallState {
     destination: Option<ReservedHandles>,
     phase: CallPhase,
-    entries: Vec<HandleEntry>,
+    entries: ArrayVec<HandleEntry, { super::MESSAGE_HANDLES }>,
     deadline: Option<u64>,
     waker: Option<Waker>,
     observers: Observers,
@@ -55,10 +55,7 @@ pub fn active_calls() -> usize {
 
 impl Call {
     pub(crate) fn new(task: &Task, deadline: Option<u64>) -> Result<(Self, Reply), TaskError> {
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(super::MESSAGE_HANDLES)
-            .map_err(|_| MemoryError::NoMemory)?;
+        let entries = ArrayVec::new();
         let destination = task.reserve_reply_handles()?;
         CALLS.fetch_add(1, Ordering::Relaxed);
         let reference = CallReference(memory::manager().allocate_arc(Mutex::new(CallState {
@@ -140,7 +137,7 @@ impl CallReference {
 
     pub(crate) fn complete(
         &self,
-        commit: impl FnOnce(&mut Vec<HandleEntry>) -> super::Message,
+        commit: impl FnOnce(&mut ArrayVec<HandleEntry, { super::MESSAGE_HANDLES }>) -> super::Message,
     ) -> Result<(), ChannelError> {
         let mut state = self.0.lock();
         if !matches!(state.phase, CallPhase::Pending) {

@@ -90,6 +90,7 @@ pub struct TrapDelivery {
     port: TrapPortReference,
     entry: Option<TrapEntry>,
     frame: TrapFrame,
+    encoded: [u8; TrapFrame::SIZE],
 }
 
 struct WaiterGuard<'a> {
@@ -345,7 +346,9 @@ impl TrapPortReference {
                 state.delivering += 1;
                 entry
             };
-            if let Some(frame) = entry.read_frame() {
+            let mut encoded = [0; TrapFrame::SIZE];
+            if let Some(()) = entry.read_encoded_frame(&mut encoded) {
+                let frame = TrapFrame::decode(&encoded).unwrap();
                 let more = !self.0.lock().queue.is_empty();
                 if more {
                     self.wake_one();
@@ -354,6 +357,7 @@ impl TrapPortReference {
                     port: self.clone(),
                     entry: Some(entry),
                     frame,
+                    encoded,
                 });
             }
             {
@@ -423,13 +427,16 @@ impl TrapPortReference {
                 WaitOutcome::TimedOut => return Err(ForwardError::TimedOut),
             }
             let _interrupts = InterruptGuard::new();
+            let mut encoded = [0; TrapFrame::SIZE];
             let entry = self.0.lock().waiters.remove(id).flatten();
             if let Some(entry) = entry {
-                if let Some(frame) = entry.read_frame() {
+                if let Some(()) = entry.read_encoded_frame(&mut encoded) {
+                    let frame = TrapFrame::decode(&encoded).unwrap();
                     return Ok(TrapDelivery {
                         port: self.clone(),
                         entry: Some(entry),
                         frame,
+                        encoded,
                     });
                 }
                 let mut state = self.0.lock();
@@ -690,6 +697,10 @@ impl TrapDelivery {
         &self.frame
     }
 
+    pub fn encoded_bytes(&self) -> &[u8; TrapFrame::SIZE] {
+        &self.encoded
+    }
+
     pub fn commit(mut self) -> u64 {
         let _interrupts = InterruptGuard::new();
         let entry = self.entry.take().unwrap();
@@ -752,18 +763,26 @@ impl TrapEntry {
                 .is_some_and(|thread| thread.has_trap(self.generation))
     }
 
-    fn read_frame(&self) -> Option<TrapFrame> {
+    fn read_encoded_frame(&self, bytes: &mut [u8; abi::trap::TrapFrame::SIZE]) -> Option<()> {
         self.completion.as_ref()?;
         let thread = self.thread.as_ref()?;
-        let mut bytes = [0; abi::register::General::SIZE];
+        bytes[..8].copy_from_slice(&self.token.to_le_bytes());
+        bytes[8..8 + abi::trap::TrapInfo::SIZE].copy_from_slice(&self.info.encode());
         thread
-            .trap_registers(self.generation, abi::register::GENERAL, &mut bytes)
+            .trap_registers(
+                self.generation,
+                abi::register::GENERAL,
+                &mut bytes[8 + abi::trap::TrapInfo::SIZE..],
+            )
             .ok()?;
-        Some(TrapFrame {
-            token: self.token,
-            info: self.info,
-            general: abi::register::General::decode(&bytes),
-        })
+        Some(())
+    }
+
+    #[allow(dead_code)]
+    fn read_frame(&self) -> Option<TrapFrame> {
+        let mut bytes = [0; abi::trap::TrapFrame::SIZE];
+        self.read_encoded_frame(&mut bytes)?;
+        abi::trap::TrapFrame::decode(&bytes)
     }
 }
 

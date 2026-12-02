@@ -968,7 +968,10 @@ impl Task {
 }
 
 impl ReservedHandles {
-    fn publish_received(&mut self, entries: &mut Vec<super::HandleEntry>) -> Result<(), TaskError> {
+    fn publish_received<const N: usize>(
+        &mut self,
+        entries: &mut ArrayVec<super::HandleEntry, N>,
+    ) -> Result<(), TaskError> {
         let _interrupts = InterruptGuard::new();
         self.task
             .active_resources()?
