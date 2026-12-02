@@ -34,12 +34,40 @@ pub(super) struct DataCache {
 
 struct Window {
     base: usize,
+    byte_len: usize,
     epoch: u64,
     writable: bool,
-    mappings: Vec<MappedPages>,
+    mappings: RefCell<Vec<MappedPages>>,
     slices: Vec<crate::FrameSlice>,
     persistent: bool,
     used: Cell<u64>,
+}
+
+impl Window {
+    fn end(&self) -> usize {
+        self.base + self.byte_len
+    }
+
+    fn ensure_mapped(&self) -> Result<(), Error> {
+        if !self.slices.is_empty() && self.mappings.borrow().is_empty() {
+            let permissions = if self.writable {
+                Permissions::ReadWrite
+            } else {
+                Permissions::ReadOnly
+            };
+            let mut mappings = Vec::with_capacity(self.slices.len());
+            for slice in &self.slices {
+                mappings.push(MappedPages::map(
+                    &slice.frames,
+                    slice.first,
+                    slice.pages,
+                    permissions,
+                )?);
+            }
+            *self.mappings.borrow_mut() = mappings;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -387,8 +415,10 @@ impl DataCache {
             let window = self
                 .find(offset + done, state.epoch, writable, false)
                 .ok_or(Error::InvalidData)?;
+            window.ensure_mapped()?;
             let mut skip = offset + done - window.base;
-            for mapping in &window.mappings {
+            let mappings = window.mappings.borrow();
+            for mapping in &*mappings {
                 if skip >= mapping.len() {
                     skip -= mapping.len();
                     continue;
@@ -534,7 +564,8 @@ impl DataCache {
         } else {
             Permissions::ReadOnly
         };
-        let mut mappings = Vec::new();
+        let byte_len = pages * PAGE_SIZE;
+        let mut mappings = RefCell::new(Vec::new());
         let mut slices = Vec::new();
         if pages != 0 {
             let frames = response
@@ -542,7 +573,14 @@ impl DataCache {
                 .ok_or(Error::InvalidData)?
                 .downcast::<FrameAllocation>()
                 .map_err(|_| Error::InvalidData)?;
-            mappings.push(MappedPages::map(&frames, first, pages as u64, permissions)?);
+            if !persistent {
+                mappings.get_mut().push(MappedPages::map(
+                    &frames,
+                    first,
+                    pages as u64,
+                    permissions,
+                )?);
+            }
             let mut slice = crate::FrameSlice::new(frames, first, pages as u64)?;
             slice.base = base;
             slices.push(slice);
@@ -589,6 +627,7 @@ impl DataCache {
                 base,
                 Rc::new(Window {
                     base,
+                    byte_len,
                     epoch,
                     writable,
                     mappings,
@@ -613,10 +652,4 @@ fn record_code(code: u64, maximum: u64, words: usize) -> Result<(u64, usize), Er
         return Err(Error::InvalidData);
     }
     Ok((kind, offset))
-}
-
-impl Window {
-    fn end(&self) -> usize {
-        self.base + self.mappings.iter().map(MappedPages::len).sum::<usize>()
-    }
 }

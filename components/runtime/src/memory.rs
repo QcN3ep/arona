@@ -622,8 +622,8 @@ impl MappedPages {
             if output.is_empty() {
                 return Ok(());
             }
-            let mut addr = range.start + offset;
-            let mut rest = output;
+            let addr = range.start + offset;
+            let rest = output;
             if rest.len() == 2 && addr.is_multiple_of(2) {
                 // SAFETY: The checked range contains one aligned u16. A single load
                 // preserves the access width of shared device queue indices.
@@ -639,25 +639,11 @@ impl MappedPages {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
                 return Ok(());
             }
-            while !rest.is_empty() && addr & 7 != 0 {
-                // SAFETY: `mapping` keeps `base..base + len` readable in the current Task,
-                // and `end <= len` bounds every byte load within that mapped range.
-                rest[0] = unsafe { core::ptr::read_volatile(addr as *const u8) };
-                addr += 1;
-                rest = &mut rest[1..];
-            }
-            while rest.len() >= 8 {
-                // SAFETY: `addr` is 8-byte aligned and `addr + 8 <= base + len` lies within
-                // the active readable mapping in the current Task.
-                let word = unsafe { core::ptr::read_volatile(addr as *const u64) };
-                rest[..8].copy_from_slice(&word.to_ne_bytes());
-                addr += 8;
-                rest = &mut rest[8..];
-            }
-            for slot in rest {
-                // SAFETY: `addr < base + len` lies within the active readable mapping.
-                *slot = unsafe { core::ptr::read_volatile(addr as *const u8) };
-                addr += 1;
+            // SAFETY: `mapping` keeps `range.start..range.end` readable in the current Task,
+            // `end <= range.len()` bounds the read, and `output: &mut [u8]` cannot overlap
+            // shared mapped pages.
+            unsafe {
+                core::ptr::copy_nonoverlapping(addr as *const u8, rest.as_mut_ptr(), rest.len());
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             Ok(())
@@ -689,8 +675,8 @@ impl MappedPages {
                 return Ok(());
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            let mut addr = range.start + offset;
-            let mut rest = input;
+            let addr = range.start + offset;
+            let rest = input;
             if rest.len() == 2 && addr.is_multiple_of(2) {
                 let word = u16::from_ne_bytes(rest.try_into().unwrap());
                 // SAFETY: The checked writable range contains one aligned u16.
@@ -703,25 +689,11 @@ impl MappedPages {
                 unsafe { core::ptr::write_volatile(addr as *mut u32, word) };
                 return Ok(());
             }
-            while !rest.is_empty() && addr & 7 != 0 {
-                // SAFETY: `mapping` keeps `base..base + len` mapped ReadWrite in the current Task,
-                // and `end <= len` bounds every byte store within that mapped range.
-                unsafe { core::ptr::write_volatile(addr as *mut u8, rest[0]) };
-                addr += 1;
-                rest = &rest[1..];
-            }
-            while rest.len() >= 8 {
-                let word = u64::from_ne_bytes(rest[..8].try_into().unwrap());
-                // SAFETY: `addr` is 8-byte aligned and `addr + 8 <= base + len` lies within
-                // the active writable mapping in the current Task.
-                unsafe { core::ptr::write_volatile(addr as *mut u64, word) };
-                addr += 8;
-                rest = &rest[8..];
-            }
-            for &byte in rest {
-                // SAFETY: `addr < base + len` lies within the active writable mapping.
-                unsafe { core::ptr::write_volatile(addr as *mut u8, byte) };
-                addr += 1;
+            // SAFETY: `mapping` keeps `range.start..range.end` writable in the current Task,
+            // `end <= range.len()` bounds the write, and `input: &[u8]` cannot overlap
+            // shared mapped pages.
+            unsafe {
+                core::ptr::copy_nonoverlapping(rest.as_ptr(), addr as *mut u8, rest.len());
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             Ok(())
