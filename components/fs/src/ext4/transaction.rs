@@ -143,8 +143,10 @@ impl Volume {
         if self.closed {
             return Err(Error::Unavailable);
         }
+        let had_pending = !self.pending.is_empty();
         self.commit_pending()?;
-        if self.dirty
+        if !had_pending
+            && self.dirty
             && let Err(error) = self.disk.flush()
         {
             self.failure = Some(error);

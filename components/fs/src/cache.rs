@@ -482,10 +482,10 @@ impl Cached {
                 .set(used);
             return Ok(());
         }
-        self.content.borrow_mut().ensure(base, |bytes| {
-            let count = bytes.len().min(self.file.len().saturating_sub(base));
-            self.file.read_exact_at(base, &mut bytes[..count])
-        })?;
+        let count = BLOCK_SIZE.min(self.file.len().saturating_sub(base));
+        self.content
+            .borrow_mut()
+            .ensure(base, count, |bytes| self.file.read_exact_at(base, bytes))?;
         self.resident.set(self.resident.get() + 1);
         self.content.borrow().blocks[&base].used.set(used);
         Ok(())

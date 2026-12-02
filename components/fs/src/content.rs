@@ -305,11 +305,22 @@ impl Block {
         persistent: bool,
     ) -> Result<crate::FrameSlice, Error> {
         if !self.complete_contiguous() && self.evictable()? {
-            let mut bytes = alloc::vec![0; BLOCK_SIZE];
-            self.read(0, &mut bytes)?;
-            let mut frames = task.allocate(PAGES as u64, FRAME_RIGHTS)?;
-            frames.write(0, &bytes)?;
-            let mapping = MappedPages::map(&frames, 0, PAGES as u64, Permissions::ReadOnly)?;
+            let has_existing = self.pages.iter().any(Option::is_some);
+            let frames = task.allocate(PAGES as u64, FRAME_RIGHTS)?;
+            let mapping = if has_existing {
+                let mut m = MappedPages::map(&frames, 0, PAGES as u64, Permissions::ReadWrite)?;
+                let mut page_buf = [0u8; PAGE_SIZE];
+                for (index, page) in self.pages.iter().enumerate() {
+                    if let Some(page) = page {
+                        page.read(0, &mut page_buf)?;
+                        m.write(index * PAGE_SIZE, &page_buf)?;
+                    }
+                }
+                m.protect(Permissions::ReadOnly)?;
+                m
+            } else {
+                MappedPages::map(&frames, 0, PAGES as u64, Permissions::ReadOnly)?
+            };
             let backing = Rc::new(Backing {
                 frames,
                 mapping: RefCell::new(mapping),
@@ -381,24 +392,30 @@ impl Content {
     pub(crate) fn ensure(
         &mut self,
         offset: usize,
+        valid_len: usize,
         load: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if self.blocks.contains_key(&offset) {
             return Ok(());
         }
+        if valid_len == 0 {
+            self.blocks.insert(offset, Block::default());
+            return Ok(());
+        }
+        let aligned_len = valid_len.next_multiple_of(PAGE_SIZE).min(BLOCK_SIZE);
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(BLOCK_SIZE)
+            .try_reserve_exact(aligned_len)
             .map_err(|_| Error::NoSpace)?;
-        bytes.resize(BLOCK_SIZE, 0);
-        load(&mut bytes)?;
+        bytes.resize(aligned_len, 0);
+        load(&mut bytes[..valid_len])?;
         let mut block = Block::default();
         for (index, chunk) in bytes.chunks_exact(PAGE_SIZE).enumerate() {
             let mut page = Page::zeroed()?;
-            let Storage::Bytes(bytes) = &mut page.storage else {
+            let Storage::Bytes(page_bytes) = &mut page.storage else {
                 unreachable!()
             };
-            bytes.copy_from_slice(chunk);
+            page_bytes.copy_from_slice(chunk);
             block.pages[index] = Some(page);
         }
         self.blocks.insert(offset, block);

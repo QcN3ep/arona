@@ -61,6 +61,7 @@ pub(super) struct Volume {
     pub(super) reserved_capacity: u32,
     pub(super) undo: Option<BTreeMap<u32, Option<Rc<[u8; MAX_BLOCK_SIZE]>>>>,
     pub(super) directories: super::directory::Directories,
+    empty: Rc<[u8; MAX_BLOCK_SIZE]>,
 }
 
 pub(super) struct Group {
@@ -219,6 +220,7 @@ impl Volume {
             reserved_capacity: 0,
             undo: None,
             directories: super::directory::Directories::default(),
+            empty: Rc::new([0; MAX_BLOCK_SIZE]),
         };
         volume.load_groups()?;
         volume.load_journal(sb)?;
@@ -258,7 +260,7 @@ impl Volume {
     }
 
     pub(super) fn empty_block(&self) -> Rc<[u8; MAX_BLOCK_SIZE]> {
-        Rc::new([0; MAX_BLOCK_SIZE])
+        Rc::clone(&self.empty)
     }
 
     pub(super) fn group_start(&self, index: u32) -> u32 {

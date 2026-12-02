@@ -6,6 +6,48 @@ use super::{extent::Extent, inode::Inode, volume::Volume};
 use crate::{Error, block::MAX_BLOCK_SIZE};
 use alloc::{rc::Rc, vec::Vec};
 
+fn split_unwritten_extent(
+    extents: &mut Vec<Extent>,
+    pos: usize,
+    extent: &Extent,
+    logical: u32,
+    physical: u32,
+) {
+    extents.remove(pos);
+    let mut insert_pos = pos;
+    if logical > extent.logical {
+        extents.insert(
+            insert_pos,
+            Extent {
+                length: logical - extent.logical,
+                ..extent.clone()
+            },
+        );
+        insert_pos += 1;
+    }
+    let remaining = extent.logical + extent.length - logical - 1;
+    if remaining != 0 {
+        extents.insert(
+            insert_pos,
+            Extent {
+                logical: logical + 1,
+                physical: physical + 1,
+                length: remaining,
+                ..extent.clone()
+            },
+        );
+    }
+    extents.insert(
+        insert_pos,
+        Extent {
+            logical,
+            physical,
+            length: 1,
+            unwritten: false,
+        },
+    );
+}
+
 impl Volume {
     pub fn write(&mut self, number: u32, offset: usize, input: &[u8]) -> Result<usize, Error> {
         let end = offset
@@ -53,7 +95,7 @@ impl Volume {
         self.transaction(|volume| {
             let mut inode = inode.clone();
             let mut extents = extents.to_vec();
-            volume.allocate_holes(
+            let mut extents_changed = volume.allocate_holes(
                 &mut extents,
                 (offset / volume.block_size) as u32,
                 (offset + input.len()).div_ceil(volume.block_size) as u32,
@@ -67,48 +109,43 @@ impl Volume {
                 let logical = (position / volume.block_size) as u32;
                 let inside = position % volume.block_size;
                 let length = (volume.block_size - inside).min(input.len() - done);
-                let index = extents
-                    .iter()
-                    .position(|extent| {
-                        (extent.logical..extent.logical + extent.length).contains(&logical)
-                    })
-                    .ok_or(Error::InvalidData)?;
-                let extent = extents[index].clone();
+                let pos = extents.partition_point(|e| e.logical + e.length <= logical);
+                if pos >= extents.len() || extents[pos].logical > logical {
+                    return Err(Error::InvalidData);
+                }
+                let extent = extents[pos].clone();
                 let physical = extent.physical + logical - extent.logical;
                 if extent.unwritten {
-                    extents.remove(index);
-                    if logical > extent.logical {
-                        extents.push(Extent {
-                            length: logical - extent.logical,
-                            ..extent.clone()
-                        });
+                    extents_changed = true;
+                    split_unwritten_extent(&mut extents, pos, &extent, logical, physical);
+                    if !(inside == 0 && length == volume.block_size) {
+                        volume.stage(physical, volume.empty_block());
                     }
-                    let remaining = extent.logical + extent.length - logical - 1;
-                    if remaining != 0 {
-                        extents.push(Extent {
-                            logical: logical + 1,
-                            physical: physical + 1,
-                            length: remaining,
-                            ..extent
-                        });
-                    }
-                    extents.push(Extent {
-                        logical,
-                        physical,
-                        length: 1,
-                        unwritten: false,
-                    });
-                    volume.stage(physical, volume.empty_block());
                 }
-                volume.edit(physical, |bytes| {
-                    bytes[inside..inside + length].copy_from_slice(&input[done..done + length]);
-                    Ok(())
-                })?;
+                if inside == 0 && length == volume.block_size {
+                    let mut full = [0u8; MAX_BLOCK_SIZE];
+                    full[..length].copy_from_slice(&input[done..done + length]);
+                    volume.stage(physical, Rc::new(full));
+                } else {
+                    volume.edit(physical, |bytes| {
+                        bytes[inside..inside + length].copy_from_slice(&input[done..done + length]);
+                        Ok(())
+                    })?;
+                }
                 done += length;
             }
+            let old_size = inode.size;
             inode.size = inode.size.max((offset + input.len()) as u64);
-            volume.replace_extents(&mut inode, extents)?;
-            volume.store_inode(&inode)?;
+            if extents_changed {
+                volume.replace_extents(&mut inode, extents)?;
+            } else {
+                volume
+                    .extent_cache
+                    .insert(inode.number, (inode.root, extents));
+            }
+            if extents_changed || inode.size != old_size {
+                volume.store_inode(&inode)?;
+            }
             Ok(input.len())
         })
     }
@@ -118,33 +155,30 @@ impl Volume {
         extents: &mut Vec<Extent>,
         mut logical: u32,
         last: u32,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let mut changed = false;
         while logical < last {
-            if let Some(extent) = extents
-                .iter()
-                .find(|extent| (extent.logical..extent.logical + extent.length).contains(&logical))
-            {
-                logical = (extent.logical + extent.length).min(last);
+            let pos = extents.partition_point(|e| e.logical + e.length <= logical);
+            if pos < extents.len() && extents[pos].logical <= logical {
+                logical = (extents[pos].logical + extents[pos].length).min(last);
                 continue;
             }
-            let end = extents
-                .iter()
-                .filter(|extent| extent.logical > logical)
-                .map(|extent| extent.logical)
-                .min()
-                .unwrap_or(last)
-                .min(last);
-            let run = self.allocate_run(end - logical)?;
+            let next_logical = extents.get(pos).map_or(last, |e| e.logical.min(last));
+            let run = self.allocate_run(next_logical - logical)?;
             let length = run.end - run.start;
-            extents.push(Extent {
-                logical,
-                physical: run.start,
-                length,
-                unwritten: true,
-            });
+            extents.insert(
+                pos,
+                Extent {
+                    logical,
+                    physical: run.start,
+                    length,
+                    unwritten: true,
+                },
+            );
+            changed = true;
             logical += length;
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn check_space(&mut self, extents: &[Extent], offset: usize, end: usize) -> Result<(), Error> {

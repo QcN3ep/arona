@@ -331,14 +331,14 @@ pub(super) struct Directories {
 
 #[derive(Default)]
 struct Directory {
-    names: BTreeMap<Vec<u8>, Slot>,
+    names: BTreeMap<Rc<[u8]>, Slot>,
     blocks: BTreeMap<u32, Slots>,
     spaces: BTreeSet<(usize, u32, usize)>,
 }
 
 #[derive(Default)]
 struct Slots {
-    names: Vec<Vec<u8>>,
+    names: Vec<Rc<[u8]>>,
     spaces: Vec<(usize, usize)>,
 }
 
@@ -454,8 +454,9 @@ impl Directory {
                 {
                     return Err(Error::InvalidData);
                 }
+                let shared_name: Rc<[u8]> = Rc::from(name);
                 self.names.insert(
-                    name.to_vec(),
+                    Rc::clone(&shared_name),
                     Slot {
                         inode: number,
                         file_type: bytes[inside + 7],
@@ -463,7 +464,7 @@ impl Directory {
                         offset: inside,
                     },
                 );
-                slots.names.push(name.to_vec());
+                slots.names.push(shared_name);
             }
             let used = if number == 0 {
                 0
@@ -535,7 +536,7 @@ impl Volume {
             .names
             .iter()
             .map(|(name, slot)| Entry {
-                name: name.clone(),
+                name: name.to_vec(),
                 inode: slot.inode,
                 file_type: slot.file_type,
             })
@@ -565,7 +566,7 @@ impl Volume {
 
     pub fn insert_entry(&mut self, inode: &mut Inode, entry: Entry) -> Result<(), Error> {
         let mut directory = self.linear_directory(inode)?;
-        if directory.names.contains_key(&entry.name) {
+        if directory.names.contains_key(entry.name.as_slice()) {
             self.directories.put(inode.number, directory);
             return Err(Error::AlreadyExists);
         }

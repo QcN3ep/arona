@@ -18,6 +18,22 @@ use alloc::{
 const MAGIC: u32 = 0xc03b3998;
 const CSUM_V3: u32 = 0x10;
 
+static ZERO_BLOCK: [u8; MAX_BLOCK_SIZE] = [0; MAX_BLOCK_SIZE];
+
+enum BlockBytes<'a> {
+    Borrowed(&'a [u8]),
+    Escaped(Vec<u8>),
+}
+
+impl AsRef<[u8]> for BlockBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            BlockBytes::Borrowed(b) => b,
+            BlockBytes::Escaped(v) => v,
+        }
+    }
+}
+
 static CRC32C: [[u32; 256]; 8] = {
     let mut table = [[0; 256]; 8];
     let mut index = 0;
@@ -160,15 +176,19 @@ impl Journal {
                     | if index + 1 == chunk.len() { 8 } else { 0 };
                 put(&mut descriptor, tag, *number);
                 put(&mut descriptor, tag + 4, flags);
-                let mut data = bytes[..self.block_size].to_vec();
-                if escaped {
+                let (block_bytes, crc) = if escaped {
+                    let mut data = bytes[..self.block_size].to_vec();
                     data[..4].fill(0);
-                }
-                put(
-                    &mut descriptor,
-                    tag + 12,
-                    crc32c(crc32c(self.seed, &self.sequence.to_be_bytes()), &data),
-                );
+                    let c = crc32c(crc32c(self.seed, &self.sequence.to_be_bytes()), &data);
+                    (BlockBytes::Escaped(data), c)
+                } else {
+                    let c = crc32c(
+                        crc32c(self.seed, &self.sequence.to_be_bytes()),
+                        &bytes[..self.block_size],
+                    );
+                    (BlockBytes::Borrowed(&bytes[..self.block_size]), c)
+                };
+                put(&mut descriptor, tag + 12, crc);
                 tag += 16;
                 if index == 0 {
                     descriptor[tag..tag + 16].copy_from_slice(&self.superblock[48..64]);
@@ -178,24 +198,24 @@ impl Journal {
                     start
                         + u64::from(self.locations[(position + 1 + index as u32) as usize])
                             * self.block_size as u64,
-                    data,
+                    block_bytes,
                 ));
             }
             seal(&mut descriptor, self.block_size - 4, self.seed);
             writes.push((
                 start + u64::from(self.locations[position as usize]) * self.block_size as u64,
-                descriptor,
+                BlockBytes::Escaped(descriptor),
             ));
             position += chunk.len() as u32 + 1;
         }
         writes.push((
             start + u64::from(self.locations[position as usize]) * self.block_size as u64,
-            vec![0; self.block_size],
+            BlockBytes::Borrowed(&ZERO_BLOCK[..self.block_size]),
         ));
         disk.write_many(
             &writes
                 .iter()
-                .map(|(offset, bytes)| (*offset, bytes.as_slice()))
+                .map(|(offset, bytes)| (*offset, bytes.as_ref()))
                 .collect::<Vec<_>>(),
         )?;
         self.checksummed = true;
