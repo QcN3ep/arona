@@ -11,7 +11,10 @@ use crate::{
     logger::KernelLog,
     memory::{self, HeapArc},
     thread::Thread,
-    trap::port::{TrapPort, TrapPortReference},
+    trap::{
+        port::{TrapPort, TrapPortReference},
+        restricted::Restricted,
+    },
 };
 pub use abi::ObjectType;
 
@@ -109,7 +112,7 @@ macro_rules! cloned_payload {
     )* };
 }
 cloned_payload!(
-    Task, Thread, DeviceSet, KernelLog, DmaDomain, Clock, SystemInfo, Entropy
+    Task, Thread, DeviceSet, KernelLog, DmaDomain, Clock, SystemInfo, Entropy, Restricted
 );
 
 macro_rules! referenced_payload {

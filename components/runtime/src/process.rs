@@ -53,6 +53,35 @@ impl SupervisedTask {
         Ok(child)
     }
 
+    pub fn new_restricted(parent: &Handle<Task>) -> Result<Self, Error> {
+        let rights = Rights::WAIT
+            .union(Rights::TERMINATE)
+            .union(Rights::CREATE_THREAD)
+            .union(Rights::FRAME_ALLOCATE)
+            .union(Rights::MAP_MEMORY)
+            .union(Rights::SET_TRAP)
+            .union(Rights::READ_MEMORY)
+            .union(Rights::WRITE_MEMORY);
+        let child = Self {
+            task: parent.create_task(rights)?,
+        };
+        child
+            .task
+            .restrict_bounds(0x1_0000..abi::restricted::RESTRICTED_END as usize)?;
+        Ok(child)
+    }
+
+    pub fn create_restricted(&self, rights: Rights) -> Result<Handle<crate::Restricted>, Error> {
+        self.task.create_restricted(rights)
+    }
+
+    pub fn bind_fast_page(
+        &self,
+        allocation: Option<&Handle<FrameAllocation>>,
+    ) -> Result<(), Error> {
+        self.task.bind_fast_page(allocation)
+    }
+
     pub fn task(&self) -> &Handle<Task> {
         &self.task
     }
@@ -222,6 +251,10 @@ impl ChildTask {
         self.task()
             .reserve(length, alignment, address)?
             .into_range()
+    }
+
+    pub fn restrict_bounds(&mut self, range: Range<usize>) -> Result<(), Error> {
+        self.task().restrict_bounds(range)
     }
 
     pub fn install<T: Object>(

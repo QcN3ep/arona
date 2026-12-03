@@ -4,6 +4,7 @@
 
 mod deadline;
 mod ready;
+mod restricted;
 pub mod scheduler;
 mod user;
 mod wait;
@@ -115,6 +116,13 @@ struct ThreadData {
     interrupted: bool,
     cpu_ns: u64,
     dispatched_ns: Option<u64>,
+    restricted_backup: Option<Context>,
+    attached_guest: Option<crate::task::Task>,
+    active_restricted: Option<restricted::ActiveRestricted>,
+    wake_port: Option<(
+        crate::ipc::PortReference,
+        HeapArc<core::sync::atomic::AtomicBool>,
+    )>,
 }
 
 struct ThreadResources {
@@ -230,6 +238,10 @@ impl Thread {
                 interrupted: false,
                 cpu_ns: 0,
                 dispatched_ns: None,
+                restricted_backup: None,
+                attached_guest: None,
+                active_restricted: None,
+                wake_port: None,
             }),
             _capacity: capacity,
         })?;

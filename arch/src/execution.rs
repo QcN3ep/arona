@@ -23,6 +23,21 @@ pub(crate) struct SavedContext<F, C> {
     pub entry: EntryContext,
     pub status: ContextStatus,
     pub floating: FloatingState,
+    pub active_floating: *mut FloatingState,
+}
+
+/// # Safety
+///
+/// `context` must be non-null and point to a valid, exclusively accessed `SavedContext`.
+pub(crate) unsafe fn floating_ptr<F, C>(context: *mut SavedContext<F, C>) -> *mut FloatingState {
+    // SAFETY: The caller guarantees context is non-null and points to a valid SavedContext.
+    unsafe {
+        if (*context).active_floating.is_null() {
+            core::ptr::addr_of_mut!((*context).floating)
+        } else {
+            (*context).active_floating
+        }
+    }
 }
 
 /// # Safety
@@ -33,12 +48,14 @@ pub(crate) unsafe fn sync_floating<F, C>(
     context: *mut SavedContext<F, C>,
     save: unsafe extern "C" fn(*mut FloatingState),
 ) {
-    if !context.is_null() && FPU_OWNER.load(Ordering::Relaxed) == context as u64 {
-        // SAFETY: The owning context remains allocated until ownership is cleared by Context::drop.
-        unsafe {
-            if (*context).floating.dirty {
-                save(core::ptr::addr_of_mut!((*context).floating));
-                (*context).floating.dirty = false;
+    // SAFETY: The caller guarantees context is non-null and points to a valid SavedContext.
+    unsafe {
+        if !context.is_null() && FPU_OWNER.load(Ordering::Relaxed) == floating_ptr(context) as u64 {
+            // SAFETY: The owning context remains allocated until ownership is cleared by Context::drop.
+            let fp = floating_ptr(context);
+            if (*fp).dirty {
+                save(fp);
+                (*fp).dirty = false;
             }
         }
     }
@@ -49,9 +66,16 @@ pub(crate) unsafe fn sync_floating<F, C>(
 /// The owner must identify live context storage of this layout, and interrupts and floating point must be disabled.
 /// `save` must preserve all scalar state and disable the FPU after the transfer.
 pub(crate) unsafe fn flush_floating<F, C>(save: unsafe extern "C" fn(*mut FloatingState)) {
-    let owner = FPU_OWNER.load(Ordering::Relaxed) as *mut SavedContext<F, C>;
-    // SAFETY: The caller guarantees the resident owner's layout and exclusive access.
-    unsafe { sync_floating(owner, save) };
+    let owner = FPU_OWNER.load(Ordering::Relaxed) as *mut FloatingState;
+    if !owner.is_null() {
+        // SAFETY: The caller guarantees the resident owner's layout and exclusive access.
+        unsafe {
+            if (*owner).dirty {
+                save(owner);
+                (*owner).dirty = false;
+            }
+        }
+    }
     FPU_OWNER.store(0, Ordering::Relaxed);
 }
 
@@ -65,14 +89,15 @@ pub(crate) unsafe fn claim_floating<F, C>(
     restore: unsafe extern "C" fn(*const FloatingState),
 ) {
     // SAFETY: The caller retains exclusive context storage on this processor.
-    unsafe { (*context).floating.used = true };
-    if FPU_OWNER.load(Ordering::Relaxed) != context as u64 {
-        // SAFETY: The caller retains both contexts, and the transfers access only their scalar state.
-        unsafe {
+    unsafe {
+        let fp = floating_ptr(context);
+        (*fp).used = true;
+        if FPU_OWNER.load(Ordering::Relaxed) != fp as u64 {
+            // SAFETY: The caller retains both contexts, and the transfers access only their scalar state.
             flush_floating::<F, C>(save);
-            restore(core::ptr::addr_of!((*context).floating));
+            restore(fp);
+            FPU_OWNER.store(fp as u64, Ordering::Relaxed);
         }
-        FPU_OWNER.store(context as u64, Ordering::Relaxed);
     }
 }
 
@@ -122,7 +147,7 @@ impl EntryContext {
         pc_alignment: usize,
     ) -> Result<Self, ExecutionError> {
         let stack = match start {
-            ContextStart::Current => {
+            ContextStart::Current | ContextStart::Restricted => {
                 return Ok(Self {
                     stack: VirtRange { start: 0, end: 0 },
                     active: 0,

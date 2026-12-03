@@ -110,7 +110,7 @@ pub(super) fn info(
     args: [u64; 5],
 ) -> Result<[u64; 2], CallError> {
     let (token, group) = match target {
-        ObjectReference::Thread(_) => (
+        ObjectReference::Thread(_) | ObjectReference::Restricted(_) => (
             0,
             u64::from_le_bytes(super::info::query(caller, args[1], args[2])?),
         ),
@@ -126,12 +126,14 @@ pub(super) fn info(
     let layout = match target {
         ObjectReference::Thread(thread) => thread.register_size(group)?,
         ObjectReference::TrapPort(port) => port.register_size(token, group)?,
+        ObjectReference::Restricted(restricted) => restricted.register_size(group)?,
         _ => unreachable!(),
     };
     with_bytes(layout, |bytes| {
         match target {
             ObjectReference::Thread(thread) => thread.read_registers(group, bytes)?,
             ObjectReference::TrapPort(port) => port.read_registers(token, group, bytes)?,
+            ObjectReference::Restricted(restricted) => restricted.read_registers(group, bytes)?,
             _ => unreachable!(),
         }
         super::info::output(caller, args[3], args[4], bytes)

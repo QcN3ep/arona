@@ -423,7 +423,9 @@ fn abort_to_departing(departing_id: u64, ready: bool, was_runnable: bool, now: u
     let task = {
         let mut scheduler = STATE.lock();
         let departing = scheduler.restore_departing(departing_id, ready, was_runnable, now);
-        let task = departing.task();
+        let task = departing
+            .task()
+            .map(|own| departing.active_space_task(&own));
         scheduler.current = Some(departing);
         let _ = scheduler.arm_timer_at(now);
         scheduler.sync_exit_check();
@@ -440,6 +442,7 @@ fn reclaim_exiting() {
         let Some((thread, status)) = exiting else {
             break;
         };
+        thread.cleanup_restricted(false);
         let resources = thread
             .0
             .data
@@ -496,6 +499,9 @@ pub(crate) fn timer_interrupt() -> Result<(), ThreadError> {
     {
         scheduler.quantum_deadline = None;
         scheduler.preemption_requested = true;
+    }
+    if let Some(current) = scheduler.current.as_ref() {
+        current.check_restricted_deadline(now);
     }
     let result = scheduler.arm_timer_at(now);
     scheduler.sync_exit_check();
@@ -612,6 +618,7 @@ pub(crate) fn reap_terminated() {
         let Some((thread, resources, status)) = next else {
             break;
         };
+        thread.cleanup_restricted(false);
         drop(resources);
         crate::task::thread_exited(&thread, status);
         with_scheduler(|scheduler| scheduler.finish_exit(&thread, status));
@@ -861,7 +868,10 @@ impl Scheduler {
 
     fn prepare_switch(&mut self, thread: Thread, now: u64) -> Result<PreparedSwitch, ThreadError> {
         let activate_task = match &thread.0.kind {
-            ThreadKind::User(task) if !task.is_active_space() => Some(task.clone()),
+            ThreadKind::User(task) => {
+                let space_task = thread.active_space_task(task);
+                (!space_task.is_active_space()).then_some(space_task)
+            }
             _ => None,
         };
         let (target, previous, executed) = {
@@ -926,6 +936,14 @@ impl Scheduler {
         let target = match (target, crate::ipc::next_timer_deadline()) {
             (Some(thread), Some(ipc)) => Some(thread.min(ipc)),
             (thread, ipc) => thread.or(ipc),
+        };
+        let restricted = self
+            .current
+            .as_ref()
+            .and_then(|thread| thread.restricted_deadline());
+        let target = match (target, restricted) {
+            (Some(other), Some(restricted)) => Some(other.min(restricted)),
+            (other, restricted) => other.or(restricted),
         };
         // Do not rearm for the same target, to avoid clearing an already-pending timer interrupt.
         if target == self.timer_target {

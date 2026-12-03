@@ -31,24 +31,30 @@ fn handle(trap: Trap) -> UserAction {
     let Some(thread) = scheduler::current() else {
         return UserAction::Return(TrapOutcome::Stop);
     };
-    if thread.task().is_none() {
+    let Some(task) = thread.task() else {
         return UserAction::Return(TrapOutcome::Stop);
-    }
+    };
     if let ThreadState::Dying(status) = thread.state() {
+        thread.cleanup_restricted(true);
         return UserAction::Exit(status);
     }
-    let Ok(port) = thread.task().unwrap().forwarding_port() else {
+    if thread.is_in_restricted() {
+        return handle_restricted(&thread, &task, trap);
+    }
+    let Ok(port) = task.forwarding_port() else {
         return UserAction::Exit(FAULT_STATUS);
     };
     if let Some(port) = &port
-        && let Some(info) = forwarded_info(trap)
+        && let Some(info) = forwarded_info(trap, thread.id())
     {
         return forward(&thread, port, info);
     }
     let outcome = match trap.event {
         TrapEvent::Syscall {
-            handle, arguments, ..
-        } => crate::syscall::dispatch(handle, arguments),
+            handle,
+            arguments,
+            successor,
+        } => crate::syscall::dispatch(handle, arguments, successor),
         TrapEvent::TimerInterrupt => match scheduler::timer_interrupt() {
             Ok(()) => TrapOutcome::Resume,
             Err(error) => {
@@ -72,7 +78,12 @@ fn handle(trap: Trap) -> UserAction {
             return UserAction::Return(TrapOutcome::Stop);
         }
         if let ThreadState::Dying(status) = thread.state() {
+            thread.cleanup_restricted(true);
             return UserAction::Exit(status);
+        }
+        if thread.is_in_restricted() && thread.should_exit_restricted() {
+            thread.exit_restricted_interrupted(&task);
+            return UserAction::Return(TrapOutcome::Resume);
         }
         if let Some(port) = &port {
             let interrupted = core::mem::take(&mut thread.0.data.lock().interrupted);
@@ -96,6 +107,71 @@ fn handle(trap: Trap) -> UserAction {
     UserAction::Return(outcome)
 }
 
+fn handle_restricted(thread: &Thread, supervisor: &crate::task::Task, trap: Trap) -> UserAction {
+    let Some((guest, restricted_id)) = thread.active_restricted_info() else {
+        return UserAction::Return(TrapOutcome::Stop);
+    };
+    match trap.event {
+        TrapEvent::Syscall {
+            handle,
+            arguments,
+            successor,
+        } => {
+            if let Some(page) = guest.fast_page()
+                && let Some(value) = crate::trap::restricted::try_fast_filter(
+                    &page,
+                    &guest,
+                    handle as u64,
+                    arguments,
+                )
+                && thread.set_current_syscall_return(successor, value)
+            {
+                return finish_restricted_return(thread, supervisor);
+            }
+            let info = forwarded_info(trap, restricted_id).unwrap();
+            thread.exit_restricted_trap(supervisor, info, successor);
+            UserAction::Return(TrapOutcome::Resume)
+        }
+        TrapEvent::TimerInterrupt => match scheduler::timer_interrupt() {
+            Ok(()) => finish_restricted_return(thread, supervisor),
+            Err(error) => {
+                log::error!("Failed to handle timer interrupt: {error:?}");
+                UserAction::Return(TrapOutcome::Stop)
+            }
+        },
+        TrapEvent::ExternalInterrupt => match crate::trap::external_interrupt() {
+            TrapOutcome::Stop => UserAction::Return(TrapOutcome::Stop),
+            _ => finish_restricted_return(thread, supervisor),
+        },
+        TrapEvent::SoftwareInterrupt | TrapEvent::OtherInterrupt => {
+            log::error!("Unhandled interrupt at {:#x}: {:?}", trap.pc, trap.event);
+            UserAction::Return(TrapOutcome::Stop)
+        }
+        _ => {
+            let Some(info) = forwarded_info(trap, restricted_id) else {
+                return UserAction::Return(TrapOutcome::Stop);
+            };
+            thread.exit_restricted_trap(supervisor, info, 0);
+            UserAction::Return(TrapOutcome::Resume)
+        }
+    }
+}
+
+fn finish_restricted_return(thread: &Thread, supervisor: &crate::task::Task) -> UserAction {
+    if let Err(error) = scheduler::preempt_if_requested() {
+        log::error!("Failed to preempt user thread: {error:?}");
+        return UserAction::Return(TrapOutcome::Stop);
+    }
+    if let ThreadState::Dying(status) = thread.state() {
+        thread.cleanup_restricted(true);
+        return UserAction::Exit(status);
+    }
+    if thread.should_exit_restricted() {
+        thread.exit_restricted_interrupted(supervisor);
+    }
+    UserAction::Return(TrapOutcome::Resume)
+}
+
 fn forward(thread: &Thread, port: &TrapPortReference, info: TrapInfo) -> UserAction {
     match thread.forward(port, info) {
         Ok(()) => UserAction::Return(TrapOutcome::Resume),
@@ -103,9 +179,9 @@ fn forward(thread: &Thread, port: &TrapPortReference, info: TrapInfo) -> UserAct
     }
 }
 
-fn forwarded_info(trap: Trap) -> Option<TrapInfo> {
+fn forwarded_info(trap: Trap, thread_id: u64) -> Option<TrapInfo> {
     let mut info = TrapInfo {
-        thread: super::current()?.id(),
+        thread: thread_id,
         kind: 0,
         pc: trap.pc as u64,
         successor: trap.pc as u64,

@@ -18,6 +18,7 @@ const CREATION_RIGHTS: Rights = Rights::CREATE_TASK
 
 pub(super) fn invoke(
     caller: &Task,
+    current: &crate::thread::Thread,
     target: &Task,
     authority: Rights,
     method: u64,
@@ -40,6 +41,10 @@ pub(super) fn invoke(
         task::CREATE_THREAD => create_thread(caller, target, args),
         task::SPAWN_THREAD => spawn_thread(caller, target, args),
         task::TRAP_PORT | task::SET_TRAP => super::trap::task(caller, target, method, args),
+        task::RESTRICT_BOUNDS
+        | task::CREATE_RESTRICTED
+        | task::BIND_FAST_PAGE
+        | task::DETACH_RESTRICTED => super::restricted::task(caller, current, target, method, args),
         task::INSTALL => Ok([
             target
                 .install_handle(

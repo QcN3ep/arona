@@ -16,6 +16,7 @@ pub mod method;
 mod object;
 pub mod process;
 pub mod register;
+pub mod restricted;
 mod status;
 pub mod system;
 pub mod thread;

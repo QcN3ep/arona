@@ -2,11 +2,7 @@
 
 //! Exclusive context storage and its creation, restoration, and switching capability.
 
-use core::{
-    alloc::Layout,
-    convert::Infallible,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{alloc::Layout, convert::Infallible, sync::atomic::AtomicU64};
 
 use crate::memory::{self, HeapAllocation, MemoryError, VirtRange};
 
@@ -81,6 +77,7 @@ pub enum ContextStart {
         stack: VirtRange,
         entry: UserEntry,
     },
+    Restricted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,12 +141,7 @@ impl Drop for Context {
     fn drop(&mut self) {
         let _interrupts = super::cpu::InterruptGuard::new();
         // Clear ownership before the storage address can be reused by another context.
-        let _ = FPU_OWNER.compare_exchange(
-            self.storage.address() as u64,
-            0,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        execution().retire_context(&self.storage);
     }
 }
 
@@ -188,6 +180,41 @@ impl Context {
     pub fn set_syscall_return(&self, successor: usize, value: u64) -> Result<(), ExecutionError> {
         check_interrupts()?;
         execution().set_syscall_return(&self.storage, successor, value)
+    }
+
+    pub fn write_general_bytes(
+        &self,
+        bytes: &[u8; abi::register::General::SIZE],
+    ) -> Result<(), ExecutionError> {
+        check_interrupts()?;
+        execution().write_general_bytes(&self.storage, bytes)
+    }
+
+    pub fn swap_restricted_enter(
+        &self,
+        backup: &Self,
+        guest: &Self,
+        successor: usize,
+    ) -> Result<(), ExecutionError> {
+        check_interrupts()?;
+        execution().swap_restricted_enter(&self.storage, &backup.storage, &guest.storage, successor)
+    }
+
+    pub fn swap_restricted_exit(
+        &self,
+        backup: &Self,
+        guest: &Self,
+        status: usize,
+        values: [usize; 2],
+    ) -> Result<(), ExecutionError> {
+        check_interrupts()?;
+        execution().swap_restricted_exit(
+            &self.storage,
+            &backup.storage,
+            &guest.storage,
+            status,
+            values,
+        )
     }
 
     /// # Safety
@@ -301,4 +328,31 @@ pub trait Execution: Sync {
         current: &ContextStorage,
         next: &ContextStorage,
     ) -> Result<Infallible, ExecutionError>;
+    fn retire_context(&self, _storage: &ContextStorage) {}
+    fn write_general_bytes(
+        &self,
+        _storage: &ContextStorage,
+        _bytes: &[u8; abi::register::General::SIZE],
+    ) -> Result<(), ExecutionError> {
+        Err(ExecutionError::InvalidState)
+    }
+    fn swap_restricted_enter(
+        &self,
+        _current: &ContextStorage,
+        _backup: &ContextStorage,
+        _guest: &ContextStorage,
+        _successor: usize,
+    ) -> Result<(), ExecutionError> {
+        Err(ExecutionError::InvalidState)
+    }
+    fn swap_restricted_exit(
+        &self,
+        _current: &ContextStorage,
+        _backup: &ContextStorage,
+        _guest: &ContextStorage,
+        _status: usize,
+        _values: [usize; 2],
+    ) -> Result<(), ExecutionError> {
+        Err(ExecutionError::InvalidState)
+    }
 }

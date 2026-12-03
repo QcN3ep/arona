@@ -23,6 +23,7 @@ macro_rules! objects {
             Clock = 15 => [DUPLICATE, TRANSFER, READ];
             SystemInfo = 16 => [DUPLICATE, TRANSFER, READ];
             Entropy = 17 => [DUPLICATE, TRANSFER, READ];
+            Restricted = 18 => [DUPLICATE, TRANSFER, READ, SET_STATE];
         }
     };
 }

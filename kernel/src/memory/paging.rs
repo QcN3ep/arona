@@ -3,6 +3,7 @@
 // TODO: Support cross-processor TLB invalidation and completion acknowledgment.
 
 use arrayvec::ArrayVec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use super::{Frame, FrameAllocation, FrameOwner, FramePurpose, MemoryError, VirtRange, manager};
@@ -16,6 +17,7 @@ use crate::hardware::{
 
 const MAX_LEVELS: usize = MAX_PAGE_TABLE_LEVELS;
 const INVALIDATE_PAGE_LIMIT: usize = 32;
+const SUPERVISOR_L2_START: usize = 192;
 
 /// # Safety
 ///
@@ -24,6 +26,7 @@ const INVALIDATE_PAGE_LIMIT: usize = 32;
 pub(super) struct PageTable {
     tlb_tag: TlbTag,
     is_user: bool,
+    is_supervisor: AtomicBool,
     state: Mutex<PageTableState>,
 }
 
@@ -31,6 +34,8 @@ pub(super) struct PageTableState {
     root: Frame,
     backing: FrameAllocation,
     shared_kernel: Option<&'static PageTable>,
+    supervisor_slots: Option<[Frame; 2]>,
+    borrowed_supervisor: bool,
 }
 
 impl PageTable {
@@ -67,6 +72,8 @@ impl PageTable {
             root,
             backing,
             shared_kernel,
+            supervisor_slots: None,
+            borrowed_supervisor: false,
         };
         if let Some(kernel) = shared_kernel {
             let kernel = kernel.state.lock();
@@ -83,6 +90,7 @@ impl PageTable {
         Ok(Self {
             tlb_tag: TlbTag::new(),
             is_user: shared_kernel.is_some(),
+            is_supervisor: AtomicBool::new(false),
             state: Mutex::new(state),
         })
     }
@@ -105,7 +113,11 @@ impl PageTable {
 
     pub(super) fn invalidate_page(&self, address: usize) {
         let mmu = hardware::mmu();
-        let tag = self.tlb_tag();
+        let tag = if self.is_supervisor.load(Ordering::Acquire) {
+            None
+        } else {
+            self.tlb_tag()
+        };
         if mmu.invalidate_page(address, tag).is_err() {
             mmu.invalidate_address_space(tag);
         }
@@ -113,13 +125,71 @@ impl PageTable {
 
     pub(super) fn invalidate_range(&self, range: VirtRange, leaf_level: usize, detached: bool) {
         let pages = (range.end - range.start) / PAGE_SIZE;
+        let tag = if self.is_supervisor.load(Ordering::Acquire) {
+            None
+        } else {
+            self.tlb_tag()
+        };
         if detached || leaf_level > 0 || pages > INVALIDATE_PAGE_LIMIT {
-            hardware::mmu().invalidate_address_space(self.tlb_tag());
+            hardware::mmu().invalidate_address_space(tag);
             return;
         }
         for address in (range.start..range.end).step_by(PAGE_SIZE) {
             self.invalidate_page(address);
         }
+    }
+
+    pub(super) fn pin_supervisor_slots(&self) -> Result<(), MemoryError> {
+        let mut state = self.state.lock();
+        if state.supervisor_slots.is_some() {
+            return Ok(());
+        }
+        let l2 = state.l2_table(true)?.unwrap();
+        let alloc = manager().allocate(FrameOwner::Kernel, FramePurpose::PageTable, 2)?;
+        let mut frames = alloc.frames();
+        let f0 = frames.next().expect("supervisor slot 0");
+        let f1 = frames.next().expect("supervisor slot 1");
+        write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Table(f0))?;
+        write_table_entry(l2, SUPERVISOR_L2_START + 1, 2, PageTableEntry::Table(f1))?;
+        state.backing.merge(alloc);
+        state.supervisor_slots = Some([f0, f1]);
+        self.is_supervisor.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn supervisor_slots(&self) -> Option<[Frame; 2]> {
+        self.state.lock().supervisor_slots
+    }
+
+    pub(super) fn attach_supervisor_slots(&self, slots: [Frame; 2]) -> Result<(), MemoryError> {
+        let mut state = self.state.lock();
+        if state.supervisor_slots.is_some() {
+            return Err(MemoryError::InvalidRequest);
+        }
+        let l2 = state.l2_table(true)?.unwrap();
+        write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Table(slots[0]))?;
+        write_table_entry(
+            l2,
+            SUPERVISOR_L2_START + 1,
+            2,
+            PageTableEntry::Table(slots[1]),
+        )?;
+        state.borrowed_supervisor = true;
+        Ok(())
+    }
+
+    pub(super) fn detach_supervisor_slots(&self) -> Result<(), MemoryError> {
+        let mut state = self.state.lock();
+        if !state.borrowed_supervisor {
+            return Ok(());
+        }
+        if let Some(l2) = state.l2_table(false)? {
+            write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Empty)?;
+            write_table_entry(l2, SUPERVISOR_L2_START + 1, 2, PageTableEntry::Empty)?;
+        }
+        state.borrowed_supervisor = false;
+        hardware::mmu().invalidate_address_space(self.tlb_tag());
+        Ok(())
     }
 
     #[inline(always)]
@@ -180,6 +250,28 @@ impl PageTableState {
             layout.window.level,
             PageTableEntry::Table(layout.window.table),
         )
+    }
+
+    fn l2_table(&mut self, allocate: bool) -> Result<Option<Frame>, MemoryError> {
+        let layout = hardware::mmu().layout();
+        if layout.levels == 3 {
+            return Ok(Some(self.root));
+        }
+        if layout.levels == 4 {
+            match read_table_entry(self.root, 0, 3)? {
+                PageTableEntry::Table(frame) => return Ok(Some(frame)),
+                PageTableEntry::Empty if allocate => {
+                    let alloc =
+                        manager().allocate(FrameOwner::Kernel, FramePurpose::PageTable, 1)?;
+                    let frame = alloc.frames().next().expect("empty l2 table allocation");
+                    write_table_entry(self.root, 0, 3, PageTableEntry::Table(frame))?;
+                    self.backing.merge(alloc);
+                    return Ok(Some(frame));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Err(MmuError::Unsupported.into())
     }
 
     pub(super) fn walk(&self, address: usize) -> Result<PageWalk, MemoryError> {
@@ -343,6 +435,19 @@ impl PageTableState {
             let Some(table) = tables[level] else { continue };
             let parent = tables[level + 1].expect("missing parent table");
             let slot = index(layout, address, level + 1);
+            if level == 1
+                && (slot == SUPERVISOR_L2_START || slot == SUPERVISOR_L2_START + 1)
+                && (self.supervisor_slots.is_some() || self.borrowed_supervisor)
+            {
+                continue;
+            }
+            if level == 2
+                && slot == 0
+                && layout.levels == 4
+                && (self.supervisor_slots.is_some() || self.borrowed_supervisor)
+            {
+                continue;
+            }
             if read_table_entry(parent, slot, level + 1)? != PageTableEntry::Table(table) {
                 continue;
             }
@@ -551,6 +656,12 @@ pub(super) fn validate_address(address: usize, aligned: bool) -> Result<(), Memo
 
 impl Drop for PageTableState {
     fn drop(&mut self) {
+        if self.borrowed_supervisor
+            && let Some(l2) = self.l2_table(false).ok().flatten()
+        {
+            let _ = write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Empty);
+            let _ = write_table_entry(l2, SUPERVISOR_L2_START + 1, 2, PageTableEntry::Empty);
+        }
         let mmu = hardware::mmu();
         self.release_mappings(self.root, mmu.layout().levels - 1)
             .expect("failed to release page table mappings");

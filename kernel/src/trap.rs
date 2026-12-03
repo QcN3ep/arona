@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 pub mod port;
+pub mod restricted;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrapOrigin {

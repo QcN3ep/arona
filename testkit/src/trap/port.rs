@@ -95,6 +95,7 @@ fn scenario(_: usize) -> usize {
     drop(port);
     queue_readiness(&owner);
     close_ports(&owner);
+    super::restricted::verify();
     0
 }
 

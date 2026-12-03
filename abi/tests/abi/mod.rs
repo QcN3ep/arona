@@ -46,11 +46,17 @@ fn rights_validation_and_operations() {
 #[test]
 fn object_type_and_supported_rights() {
     assert_eq!(ObjectType::from_raw(0), None);
-    for raw in 1..=17 {
+    for raw in 1..=18 {
         let kind = ObjectType::from_raw(raw).expect("valid object type");
         assert_eq!(kind as u64, raw);
     }
-    assert_eq!(ObjectType::from_raw(18), None);
+    assert_eq!(ObjectType::from_raw(19), None);
+
+    let restricted_rights = ObjectType::Restricted.supported_rights();
+    assert!(
+        restricted_rights.contains(Rights::DUPLICATE | Rights::TRANSFER | Rights::READ_SET_STATE)
+    );
+    assert!(!restricted_rights.contains(Rights::WRITE));
 
     let reply_rights = ObjectType::Reply.supported_rights();
     assert!(reply_rights.contains(Rights::TRANSFER | Rights::WRITE));
@@ -119,6 +125,22 @@ fn method_rights_and_argument_counts() {
     assert_eq!(
         method::required_rights(ObjectType::Task, method::task::CLONE_FRAMES, 0),
         Some(Rights::FRAME_ALLOCATE)
+    );
+    assert_eq!(
+        method::argument_count(ObjectType::Restricted, method::restricted::ENTER),
+        Some(5)
+    );
+    assert_eq!(
+        method::required_rights(ObjectType::Restricted, method::restricted::ENTER, 0),
+        Some(Rights::READ_SET_STATE)
+    );
+    assert_eq!(
+        method::required_rights(
+            ObjectType::Restricted,
+            method::INFO,
+            info::restricted::REGISTERS
+        ),
+        Some(Rights::READ)
     );
     assert_eq!(
         method::argument_count(ObjectType::SystemInfo, method::task::MAP),

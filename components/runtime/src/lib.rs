@@ -21,6 +21,7 @@ pub mod logger;
 pub mod memory;
 pub mod random;
 pub mod register;
+pub mod restricted;
 pub mod statistics;
 pub mod thread;
 pub mod trap;

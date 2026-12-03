@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{
     ops::Deref,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use spin::Mutex;
 
@@ -90,6 +90,7 @@ pub(crate) enum Observer {
         index: u32,
     },
     Port(PortSubscription),
+    RestrictedWake(HeapArc<AtomicBool>),
 }
 
 enum ObserverStorage {
@@ -380,6 +381,7 @@ impl Observer {
                 HeapArc::ptr_eq(a, b)
             }
             (Self::Port(a), Self::Port(b)) => a.same(b),
+            (Self::RestrictedWake(a), Self::RestrictedWake(b)) => HeapArc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -388,6 +390,7 @@ impl Observer {
         match self {
             Self::Selection { selection, index } => notify_selection(selection, *index as usize),
             Self::Port(subscription) => subscription.notify(),
+            Self::RestrictedWake(flag) => flag.store(true, Ordering::Release),
         }
     }
 }

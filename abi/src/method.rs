@@ -113,6 +113,14 @@ methods!(task {
     /// The source requires READ rights. Zero alignment allows scattered frames.
     /// Nonzero alignment requests contiguous frames. Failure retains no frames or handle.
     CLONE_FRAMES = 44 => FRAME_ALLOCATE (source_allocation, source_offset, frame_count, handle_rights, alignment);
+    /// Narrows the Task's address-space bounds before any mappings exist.
+    RESTRICT_BOUNDS = 45 => MAP_MEMORY (start, end);
+    /// Creates a Restricted execution context bound to the target Task.
+    CREATE_RESTRICTED = 46 => CREATE_THREAD (handle_rights);
+    /// Binds or unbinds (handle 0) a single-frame fast-filter page on the target Task.
+    BIND_FAST_PAGE = 47 => SET_TRAP (allocation_handle);
+    /// Detaches any borrowed guest address space from the calling thread and restores the caller's Task space.
+    DETACH_RESTRICTED = 48 => SET_TRAP ();
 });
 methods!(memory {
     /// Copies bytes from the allocation to caller memory without changing ownership.
@@ -185,6 +193,13 @@ methods!(trap_port {
     BUFFER = 22 => READ (address, length);
 });
 
+methods!(restricted {
+    /// Enters Restricted Mode on the target Task using this execution state.
+    /// Returns `[exit_flags, written_bytes]`.
+    ENTER = 16 => READ_SET_STATE (flags, arg1, output_address, deadline, wake_port);
+    /// Writes register groups atomically into this Restricted execution context.
+    SET_REGISTERS = 17 => SET_STATE (groups_address, groups_count);
+});
 methods!(channel {
     /// Submits a message and transfers its capabilities when writable. Before
     /// submission, timeout or failure leaves the message and handles with the caller.
@@ -322,6 +337,7 @@ pub const fn required_rights(kind: ObjectType, method: u64, topic: u64) -> Optio
             ObjectType::KernelLog => kernel_log::required(method),
             ObjectType::DmaDomain => dma::required(method),
             ObjectType::TrapPort => trap_port::required(method),
+            ObjectType::Restricted => restricted::required(method),
             ObjectType::Port => port::required(method),
             ObjectType::Entropy => entropy::required(method),
             ObjectType::Clock | ObjectType::SystemInfo => None,
@@ -346,6 +362,7 @@ pub const fn argument_count(kind: ObjectType, method: u64) -> Option<usize> {
             ObjectType::Timer => timer::argument_count(method),
             ObjectType::KernelLog => kernel_log::argument_count(method),
             ObjectType::TrapPort => trap_port::argument_count(method),
+            ObjectType::Restricted => restricted::argument_count(method),
             ObjectType::Port => port::argument_count(method),
             ObjectType::DeviceSet => device_set::argument_count(method),
             ObjectType::Device => device::argument_count(method),

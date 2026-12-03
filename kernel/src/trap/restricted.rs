@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
+
+//! Zircon-style Restricted Mode execution contexts and generic S-mode fast-filter evaluation.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
+
+use crate::{
+    hardware::{
+        self,
+        cpu::InterruptGuard,
+        execution::{Context, ContextStart, RegisterWrite},
+        mmu::PAGE_SIZE,
+    },
+    memory::{self, FrameAccessReference, HeapArc, MemoryError},
+    task::Task,
+    trap::port::ForwardError,
+};
+use abi::restricted::{
+    ENTER_FULL, ENTER_REPLY, ENTER_RESUME, FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT,
+    FAST_RULE_RETURN_CONST, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE,
+    FAST_RULES_WORD_OFFSET,
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+const FAST_RULE_BYTES: usize = FAST_RULE_WORDS * 8;
+const FAST_COPY_OUT_MAX: usize = 512;
+
+#[derive(Clone)]
+pub struct Restricted(HeapArc<RestrictedInner>);
+
+struct RestrictedInner {
+    id: u64,
+    task: Task,
+    state: Mutex<RestrictedStateData>,
+}
+
+struct RestrictedStateData {
+    context: Context,
+    active: bool,
+    last_successor: usize,
+}
+
+impl Restricted {
+    pub fn new(task: Task) -> Result<Self, ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let context = Context::new(ContextStart::Restricted)?;
+        let id = NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| ForwardError::Memory(MemoryError::NoMemory))?;
+        let inner = memory::manager().allocate_arc(RestrictedInner {
+            id,
+            task,
+            state: Mutex::new(RestrictedStateData {
+                context,
+                active: false,
+                last_successor: 0,
+            }),
+        })?;
+        Ok(Self(inner))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub fn task(&self) -> &Task {
+        &self.0.task
+    }
+
+    pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        if self.0.state.lock().active {
+            return Err(ForwardError::InvalidState);
+        }
+        Ok(hardware::execution().register_size(group)?)
+    }
+
+    pub fn read_registers(&self, group: u64, output: &mut [u8]) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let state = self.0.state.lock();
+        if state.active {
+            return Err(ForwardError::InvalidState);
+        }
+        Ok(state.context.read_registers(group, output)?)
+    }
+
+    pub fn set_registers(&self, groups: &[RegisterWrite<'_>]) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let state = self.0.state.lock();
+        if state.active {
+            return Err(ForwardError::InvalidState);
+        }
+        Ok(state.context.set_registers(groups, &mut |_| Ok(()))?)
+    }
+
+    pub(crate) fn begin_enter(
+        &self,
+        flags: u64,
+        general_bytes: Option<&[u8; abi::register::General::SIZE]>,
+        reply_value: u64,
+    ) -> Result<(), ForwardError> {
+        let mut state = self.0.state.lock();
+        if state.active {
+            return Err(ForwardError::InvalidState);
+        }
+        match flags {
+            ENTER_FULL => {
+                if let Some(bytes) = general_bytes {
+                    state.context.write_general_bytes(bytes)?;
+                }
+            }
+            ENTER_REPLY => {
+                if state.last_successor == 0 {
+                    return Err(ForwardError::InvalidState);
+                }
+                state
+                    .context
+                    .set_syscall_return(state.last_successor, reply_value)?;
+            }
+            ENTER_RESUME => {}
+            _ => return Err(ForwardError::InvalidState),
+        }
+        state.last_successor = 0;
+        state.active = true;
+        Ok(())
+    }
+
+    pub(crate) fn with_context<R>(&self, action: impl FnOnce(&Context) -> R) -> R {
+        let state = self.0.state.lock();
+        action(&state.context)
+    }
+
+    pub(crate) fn finish_exit(&self, last_successor: usize) {
+        let mut state = self.0.state.lock();
+        state.active = false;
+        state.last_successor = last_successor;
+    }
+
+    pub(crate) fn abort_enter(&self) {
+        self.0.state.lock().active = false;
+    }
+}
+
+pub(crate) fn try_fast_filter(
+    page: &FrameAccessReference,
+    guest: &Task,
+    syscall_nr: u64,
+    arguments: [usize; 6],
+) -> Option<u64> {
+    let mut header = [0u8; 16];
+    page.read_bytes(0, &mut header).ok()?;
+    let enabled = u64::from_le_bytes(header[0..8].try_into().unwrap());
+    let count =
+        (u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize).min(FAST_MAX_RULES);
+    if enabled == 0 || count == 0 {
+        return None;
+    }
+    let mut raw_rules = [0u8; FAST_MAX_RULES * FAST_RULE_BYTES];
+    let bytes_len = count * FAST_RULE_BYTES;
+    page.read_bytes(FAST_RULES_WORD_OFFSET * 8, &mut raw_rules[..bytes_len])
+        .ok()?;
+    for chunk in raw_rules[..bytes_len].chunks_exact(FAST_RULE_BYTES) {
+        let action = read_u64(chunk, 0);
+        let rule_nr = read_u64(chunk, 1);
+        if rule_nr != syscall_nr {
+            continue;
+        }
+        let arg0_match = read_u64(chunk, 2);
+        let flags = read_u64(chunk, 3);
+        if flags & 1 != 0 && arguments[0] as u64 != arg0_match {
+            continue;
+        }
+        let param1 = read_u64(chunk, 4);
+        let param2 = read_u64(chunk, 5);
+        return eval_rule(page, guest, action, param1, param2, arguments);
+    }
+    None
+}
+
+fn read_u64(chunk: &[u8], word: usize) -> u64 {
+    let offset = word * 8;
+    u64::from_le_bytes(chunk[offset..offset + 8].try_into().unwrap())
+}
+
+fn eval_rule(
+    page: &FrameAccessReference,
+    guest: &Task,
+    action: u64,
+    param1: u64,
+    param2: u64,
+    arguments: [usize; 6],
+) -> Option<u64> {
+    match action {
+        FAST_RULE_RETURN_CONST => Some(param1),
+        FAST_RULE_WRITE_SINK => {
+            let len = arguments[2];
+            if len != 0 {
+                guest.check_user_memory(arguments[1], len, false).ok()?;
+            }
+            Some(len as u64)
+        }
+        FAST_RULE_ZERO_SOURCE => {
+            let len = arguments[2];
+            if len == 0 {
+                return Some(0);
+            }
+            if len > PAGE_SIZE {
+                return None;
+            }
+            let space = guest.user_address_space().ok()?;
+            let zeros = [0u8; 256];
+            space
+                .with_user_memory(arguments[1], len, true, |mem| {
+                    let mut done = 0;
+                    while done < len {
+                        let chunk = (len - done).min(zeros.len());
+                        mem.write(done, &zeros[..chunk])?;
+                        done += chunk;
+                    }
+                    Ok(())
+                })
+                .ok()?;
+            Some(len as u64)
+        }
+        FAST_RULE_COPY_OUT => {
+            let payload_offset = usize::try_from(param1).ok()?;
+            let dst_arg = (param2 >> 32) as usize;
+            let byte_len = (param2 & 0xffff_ffff) as usize;
+            if dst_arg >= arguments.len()
+                || byte_len > FAST_COPY_OUT_MAX
+                || payload_offset < FAST_PAYLOAD_OFFSET
+                || payload_offset.checked_add(byte_len)? > PAGE_SIZE
+            {
+                return None;
+            }
+            let mut payload = [0u8; FAST_COPY_OUT_MAX];
+            page.read_bytes(payload_offset, &mut payload[..byte_len])
+                .ok()?;
+            guest
+                .user_address_space()
+                .ok()?
+                .write_user(arguments[dst_arg], &payload[..byte_len])
+                .ok()?;
+            Some(0)
+        }
+        _ => None,
+    }
+}

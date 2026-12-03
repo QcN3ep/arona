@@ -122,6 +122,7 @@ struct TaskRecord {
     space_root: AtomicU64,
     live: AtomicBool,
     supervised: AtomicBool,
+    has_fast_page: AtomicBool,
     data: Mutex<TaskData>,
     resources: Mutex<Option<HeapBox<TaskResources>>>,
 }
@@ -143,6 +144,7 @@ struct TaskResources {
     handles: HandleTable,
     threads: Option<Thread>,
     trap: Option<TrapPortReference>,
+    fast_page: Option<HeapArc<memory::FrameAccessReference>>,
     ports: Vec<TrapPortReference>,
     next: Option<Task>,
     reclaim_next: Option<HeapBox<TaskResources>>,
@@ -159,7 +161,7 @@ pub(crate) struct ReservedHandles {
 }
 
 impl Task {
-    fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         self.0.live.load(Ordering::Acquire)
     }
 
@@ -762,6 +764,70 @@ impl Task {
         self.user_address_space()?.read_user(address, bytes)
     }
 
+    pub(crate) fn write_user(
+        &self,
+        address: usize,
+        bytes: &[u8],
+    ) -> Result<(), crate::memory::UserMemoryError> {
+        self.user_address_space()?.write_user(address, bytes)
+    }
+
+    pub fn restrict_bounds(&self, range: VirtRange) -> Result<(), TaskError> {
+        let _interrupts = InterruptGuard::new();
+        self.active_space()?.restrict_bounds(range)?;
+        Ok(())
+    }
+
+    pub fn create_restricted(&self) -> Result<crate::trap::restricted::Restricted, ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let guard = self
+            .active_resources()
+            .map_err(|_| ForwardError::InvalidState)?;
+        if guard.as_ref().unwrap().space.bounds().end > abi::restricted::SUPERVISOR_BASE as usize {
+            return Err(ForwardError::InvalidState);
+        }
+        drop(guard);
+        crate::trap::restricted::Restricted::new(self.clone())
+    }
+
+    pub fn bind_fast_page(&self, allocation: Option<&FrameAllocation>) -> Result<(), TaskError> {
+        let _interrupts = InterruptGuard::new();
+        let access = match allocation {
+            Some(allocation) => {
+                if allocation.info().frames != 1 {
+                    return Err(MemoryError::InvalidRequest.into());
+                }
+                let frame = allocation
+                    .frames()
+                    .next()
+                    .ok_or(MemoryError::InvalidRequest)?;
+                let reference = allocation.access(
+                    frame,
+                    memory::ReferenceKind::Temporary,
+                    memory::FrameAccess::Read,
+                )?;
+                Some(memory::manager().allocate_arc(reference)?)
+            }
+            None => None,
+        };
+        let mut guard = self.active_resources()?;
+        let has = access.is_some();
+        guard.as_mut().unwrap().fast_page = access;
+        self.0.has_fast_page.store(has, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn fast_page(&self) -> Option<HeapArc<memory::FrameAccessReference>> {
+        if !self.0.has_fast_page.load(Ordering::Acquire) {
+            return None;
+        }
+        self.0
+            .resources
+            .lock()
+            .as_ref()
+            .and_then(|resources| resources.fast_page.clone())
+    }
+
     pub(crate) fn check_user_memory(
         &self,
         address: usize,
@@ -864,6 +930,9 @@ impl Task {
     pub fn terminate(&self, status: usize) {
         let _interrupts = InterruptGuard::new();
         TASKS.lock().signal(|task, _| task.same(self), status);
+        if let Some(current) = thread::current() {
+            current.detach_if_dead();
+        }
         scheduler::reap_terminated();
         reclaim_finished();
     }
@@ -1028,6 +1097,7 @@ impl TaskRegistry {
             space_root: AtomicU64::new(space.root().address()),
             live: AtomicBool::new(true),
             supervised: AtomicBool::new(false),
+            has_fast_page: AtomicBool::new(false),
             data: Mutex::new(TaskData {
                 state: TaskState::Created,
                 exit_waiters: None,
@@ -1043,6 +1113,7 @@ impl TaskRegistry {
             handles: HandleTable::new(),
             threads: None,
             trap: None,
+            fast_page: None,
             ports: Vec::new(),
             next: None,
             reclaim_next: None,
@@ -1217,6 +1288,20 @@ fn reclaim(mut cleanup: Option<HeapBox<TaskResources>>) {
             unreachable!("invalid task cleanup state");
         };
         crate::device::release_space(&resources.space);
+        if memory::try_manager().is_some_and(|manager| {
+            manager
+                .active_root()
+                .is_some_and(|root| root == resources.space.root())
+        }) {
+            let switched = thread::current()
+                .and_then(|current| current.task())
+                .filter(|own| !own.same(&task) && own.is_live())
+                .and_then(|own| own.activate().ok())
+                .is_some();
+            if !switched {
+                let _ = memory::manager().kernel_address_space().activate();
+            }
+        }
         task.0
             .space_root
             .store(INACTIVE_SPACE_ROOT, Ordering::Release);

@@ -223,6 +223,10 @@ impl MappingIndex {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.root == NIL
+    }
+
     pub fn any(&self, predicate: impl Fn(&MappingRecord) -> bool) -> bool {
         fn visit(address: u64, predicate: &impl Fn(&MappingRecord) -> bool) -> bool {
             if address == NIL {

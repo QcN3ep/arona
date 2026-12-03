@@ -41,7 +41,6 @@ pub const USER_ADDRESS_RANGE: VirtRange = VirtRange {
 pub struct AddressSpace {
     table: PageTable,
     state: Mutex<AddressSpaceState>,
-    bounds: VirtRange,
 }
 
 static ADDRESS_SPACES: AtomicUsize = AtomicUsize::new(0);
@@ -64,6 +63,7 @@ struct AddressSpaceState {
     generation: u64,
     tlb_generation: u64,
     soft_tlb: Option<super::HeapBox<[SoftTlbEntry; 64]>>,
+    bounds: VirtRange,
 }
 
 impl AddressSpaceState {
@@ -157,8 +157,8 @@ impl AddressSpace {
                 generation: 0,
                 tlb_generation: 1,
                 soft_tlb: None,
+                bounds,
             }),
-            bounds,
         }
     }
 
@@ -227,9 +227,10 @@ impl AddressSpace {
             usize::try_from(physical.end - physical.start).map_err(|_| MemoryError::NoMemory)?;
         let mut state = self.state.lock();
         state.invalidate_soft_tlb();
+        let bounds = state.bounds;
         let range = state
             .mappings
-            .gap(self.bounds, length, PAGE_SIZE)
+            .gap(bounds, length, PAGE_SIZE)
             .ok_or(MemoryError::NoMemory)?;
         let generation = state.next_generation()?;
         state.mappings.insert(MappingRecord {
@@ -269,9 +270,10 @@ impl AddressSpace {
     ) -> Result<VirtRange, MemoryError> {
         let length = self.validate_source(&reference, &frames, options)?;
         let mut state = self.state.lock();
+        let bounds = state.bounds;
         let range = state
             .mappings
-            .gap(self.bounds, length, options.alignment)
+            .gap(bounds, length, options.alignment)
             .ok_or(MemoryError::NoMemory)?;
         self.map_locked(
             &mut state,
@@ -296,9 +298,10 @@ impl AddressSpace {
         let reference = allocation.reference(ReferenceKind::Mapping)?;
         let length = self.validate_source(&reference, &frames, options)?;
         let mut state = self.state.lock();
+        let bounds = state.bounds;
         let range = state
             .mappings
-            .gap(self.bounds, length, options.alignment)
+            .gap(bounds, length, options.alignment)
             .ok_or(MemoryError::NoMemory)?;
         self.map_locked(
             &mut state,
@@ -326,10 +329,11 @@ impl AddressSpace {
         let options = MappingOptions::new(PagePermissions::ReadWrite);
         let length = self.validate_source(&reference, &frames, options)?;
         let mut state = self.state.lock();
+        let bounds = state.bounds;
         let full = state
             .mappings
             .gap(
-                self.bounds,
+                bounds,
                 length.checked_add(PAGE_SIZE).ok_or(MemoryError::NoMemory)?,
                 PAGE_SIZE,
             )
@@ -489,13 +493,16 @@ impl AddressSpace {
                         .checked_add(length)
                         .ok_or(MemoryError::InvalidRequest)?,
                 };
-                self.validate_range(range)?;
+                Self::validate_range_in(state.bounds, range)?;
                 range
             }
-            None => state
-                .mappings
-                .gap(self.bounds, length, HUGE_PAGE_SIZE)
-                .ok_or(MemoryError::NoMemory)?,
+            None => {
+                let bounds = state.bounds;
+                state
+                    .mappings
+                    .gap(bounds, length, HUGE_PAGE_SIZE)
+                    .ok_or(MemoryError::NoMemory)?
+            }
         };
         self.map_leaves_locked(
             &mut state,
@@ -733,9 +740,10 @@ impl AddressSpace {
             return Err(MemoryError::InvalidRequest);
         }
         let mut state = self.state.lock();
+        let bounds = state.bounds;
         let range = state
             .mappings
-            .gap(self.bounds, length, alignment)
+            .gap(bounds, length, alignment)
             .ok_or(MemoryError::NoMemory)?;
         self.reserve_locked(&mut state, range)?;
         Ok(range)
@@ -1054,7 +1062,45 @@ impl AddressSpace {
     }
 
     pub(crate) fn bounds(&self) -> VirtRange {
-        self.bounds
+        self.state.lock().bounds
+    }
+
+    pub fn restrict_bounds(&self, range: VirtRange) -> Result<(), MemoryError> {
+        if !self.table.is_user() {
+            return Err(MemoryError::InvalidRequest);
+        }
+        if range.start >= range.end
+            || range.start < USER_ADDRESS_RANGE.start
+            || range.end > USER_ADDRESS_RANGE.end
+            || !range.start.is_multiple_of(PAGE_SIZE)
+            || !range.end.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidRequest);
+        }
+        let mut state = self.state.lock();
+        if !state.mappings.is_empty() {
+            return Err(MemoryError::InvalidRequest);
+        }
+        state.bounds = range;
+        drop(state);
+        if range.start == abi::restricted::SUPERVISOR_BASE as usize
+            && range.end == abi::restricted::SUPERVISOR_END as usize
+        {
+            self.table.pin_supervisor_slots()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_slots(&self) -> Option<[Frame; 2]> {
+        self.table.supervisor_slots()
+    }
+
+    pub(crate) fn attach_supervisor(&self, slots: [Frame; 2]) -> Result<(), MemoryError> {
+        self.table.attach_supervisor_slots(slots)
+    }
+
+    pub(crate) fn detach_supervisor(&self) -> Result<(), MemoryError> {
+        self.table.detach_supervisor_slots()
     }
 
     pub fn query(&self, address: usize) -> Result<Option<MappingInfo>, MemoryError> {
@@ -1066,7 +1112,8 @@ impl AddressSpace {
     }
 
     fn query_inner(&self, address: usize, next: bool) -> Result<Option<MappingInfo>, MemoryError> {
-        if address < self.bounds.start || address >= self.bounds.end {
+        let bounds = self.bounds();
+        if address < bounds.start || address >= bounds.end {
             return Err(MemoryError::InvalidRequest);
         }
         super::paging::validate_address(address, false)?;
@@ -1187,7 +1234,8 @@ impl AddressSpace {
         let end = address
             .checked_add(length)
             .ok_or(UserMemoryError(MemoryError::InvalidRequest))?;
-        if !self.table.is_user() || address < self.bounds.start || end > self.bounds.end {
+        let bounds = self.bounds();
+        if !self.table.is_user() || address < bounds.start || end > bounds.end {
             return Err(UserMemoryError(MemoryError::InvalidRequest));
         }
         let mut buffer =
@@ -1272,9 +1320,10 @@ impl AddressSpace {
         }) {
             return Err(MemoryError::InUse);
         }
+        let bounds = state.bounds;
         let range = state
             .mappings
-            .gap(self.bounds, length, PAGE_SIZE)
+            .gap(bounds, length, PAGE_SIZE)
             .ok_or(MemoryError::NoMemory)?;
         let generation = state.next_generation()?;
         state.mappings.insert(MappingRecord {
@@ -1409,8 +1458,12 @@ impl AddressSpace {
     }
 
     fn validate_range(&self, range: VirtRange) -> Result<(), MemoryError> {
+        Self::validate_range_in(self.bounds(), range)
+    }
+
+    fn validate_range_in(bounds: VirtRange, range: VirtRange) -> Result<(), MemoryError> {
         if range.start >= range.end
-            || !self.bounds.contains(range)
+            || !bounds.contains(range)
             || !range.start.is_multiple_of(PAGE_SIZE)
             || !range.end.is_multiple_of(PAGE_SIZE)
         {
@@ -1465,7 +1518,7 @@ impl<'a> UserMemory<'a> {
         let range = if length == 0 {
             VirtRange { start: 0, end: 0 }
         } else {
-            if !space.table.is_user() || address < space.bounds.start || end > space.bounds.end {
+            if !space.table.is_user() || address < state.bounds.start || end > state.bounds.end {
                 return Err(MemoryError::InvalidRequest);
             }
             VirtRange {

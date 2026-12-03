@@ -80,6 +80,11 @@ topics!(trap_port {
     REGISTERS = 16 => READ;
 });
 
+topics!(restricted {
+    /// Queries u64 `{group_id}` and writes the ISA register record for this Restricted context.
+    REGISTERS = 16 => READ;
+});
+
 topics!(device {
     /// Queries `{after_id}` and returns `[next_id, 0]`; zero ends enumeration.
     NEXT_DEVICE = 16 => READ;
@@ -116,6 +121,7 @@ pub const fn required_rights(kind: ObjectType, topic: u64) -> Option<Rights> {
         ObjectType::Clock => clock::required(topic),
         ObjectType::SystemInfo => system::required(topic),
         ObjectType::TrapPort => trap_port::required(topic),
+        ObjectType::Restricted => restricted::required(topic),
         _ => None,
     }
 }

@@ -81,7 +81,7 @@ impl Execution for LoongArchExecution {
         check_environment()?;
         let context = user_context(storage)?;
         // SAFETY: The context is retained on this processor with interrupts disabled.
-        let used = unsafe { (*context).floating.used };
+        let used = unsafe { (*crate::execution::floating_ptr(context)).used };
         Ok(abi::register::GENERAL_ACTIVE | if used { abi::register::FLOAT_ACTIVE } else { 0 })
     }
 
@@ -122,7 +122,7 @@ impl Execution for LoongArchExecution {
             // SAFETY: The owner and target are live contexts on this processor with interrupts and floating point disabled.
             unsafe { crate::execution::sync_floating(context, save_floating) };
             // SAFETY: The scalar state is initialized independently of whether this context has used the FPU.
-            let state = unsafe { &(*context).floating };
+            let state = unsafe { &*crate::execution::floating_ptr(context) };
             let floating = abi::register::ScalarFloat {
                 registers: state.registers,
                 control: state.control as u32,
@@ -171,8 +171,9 @@ impl Execution for LoongArchExecution {
         }
         if let Some(floating) = floating {
             // Invalidate resident registers only after the entire update has passed validation.
-            let _ =
-                FPU_OWNER.compare_exchange(context as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
+            // SAFETY: The context is exclusively held on this processor with interrupts disabled.
+            let fp = unsafe { core::ptr::addr_of_mut!((*context).floating) };
+            let _ = FPU_OWNER.compare_exchange(fp as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
             // SAFETY: This context is exclusively held, and ownership has been revoked before replacing its saved scalar state.
             unsafe {
                 (*context).floating = FloatingState {
@@ -267,6 +268,9 @@ impl Execution for LoongArchExecution {
                 frame.registers[3] = entry.stack_pointer;
                 frame.registers[4] = entry.argument;
             }
+            ContextStart::Restricted => {
+                frame.status = 3 | (1 << 2);
+            }
         }
         // SAFETY: `destination` must be stable storage exclusively owned by this context and allocated according to the declared layout.
         unsafe {
@@ -276,6 +280,7 @@ impl Execution for LoongArchExecution {
                 entry,
                 status: ContextStatus::initial(start),
                 floating: FloatingState::new(),
+                active_floating: core::ptr::null_mut(),
             });
         }
         if matches!(start, ContextStart::Current) {
@@ -288,6 +293,80 @@ impl Execution for LoongArchExecution {
         check_environment()?;
         // SAFETY: The owner is retained by its Context, with interrupts and floating point disabled on this processor.
         unsafe { crate::execution::flush_floating::<TrapFrame, KernelContinuation>(save_floating) };
+        Ok(())
+    }
+
+    fn retire_context(&self, storage: &ContextStorage) {
+        let context = match pointer::<Context>(storage) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        // SAFETY: The storage is being dropped/retired, so we clear FPU ownership if it matched this context's floating state.
+        unsafe {
+            let fp = core::ptr::addr_of_mut!((*context).floating) as u64;
+            let _ = FPU_OWNER.compare_exchange(fp, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    fn write_general_bytes(
+        &self,
+        storage: &ContextStorage,
+        bytes: &[u8; abi::register::General::SIZE],
+    ) -> Result<(), ExecutionError> {
+        check_environment()?;
+        let context = user_context(storage)?;
+        let general = abi::register::General::decode(bytes);
+        user_entry_from_registers(&general)?;
+        // SAFETY: The context is exclusively held on this processor with interrupts disabled.
+        unsafe {
+            (*context).frame.pc = general.pc as usize;
+            (*context).frame.registers = general.registers.map(|r| r as usize);
+        }
+        Ok(())
+    }
+
+    fn swap_restricted_enter(
+        &self,
+        current: &ContextStorage,
+        backup: &ContextStorage,
+        guest: &ContextStorage,
+        successor: usize,
+    ) -> Result<(), ExecutionError> {
+        check_environment()?;
+        let cur = user_context(current)?;
+        let bak = pointer::<Context>(backup)?;
+        let gst = pointer::<Context>(guest)?;
+        // SAFETY: The pointers are valid and exclusive.
+        unsafe {
+            (*cur).frame.pc = successor;
+            core::ptr::copy_nonoverlapping(&(*cur).frame, &mut (*bak).frame, 1);
+            core::ptr::copy_nonoverlapping(&(*gst).frame, &mut (*cur).frame, 1);
+            (*cur).active_floating = core::ptr::addr_of_mut!((*gst).floating);
+        }
+        Ok(())
+    }
+
+    fn swap_restricted_exit(
+        &self,
+        current: &ContextStorage,
+        backup: &ContextStorage,
+        guest: &ContextStorage,
+        status: usize,
+        values: [usize; 2],
+    ) -> Result<(), ExecutionError> {
+        check_environment()?;
+        let cur = user_context(current)?;
+        let bak = pointer::<Context>(backup)?;
+        let gst = pointer::<Context>(guest)?;
+        // SAFETY: The pointers are valid and exclusive.
+        unsafe {
+            core::ptr::copy_nonoverlapping(&(*cur).frame, &mut (*gst).frame, 1);
+            core::ptr::copy_nonoverlapping(&(*bak).frame, &mut (*cur).frame, 1);
+            (*cur).frame.registers[4] = status;
+            (*cur).frame.registers[5] = values[0];
+            (*cur).frame.registers[6] = values[1];
+            (*cur).active_floating = core::ptr::null_mut();
+        }
         Ok(())
     }
 
@@ -390,14 +469,17 @@ pub(super) extern "C" fn capture(frame: *mut TrapFrame) -> *mut TrapFrame {
         let state = &*core::ptr::addr_of!(trap::STATE);
         let context = state.context.cast::<Context>();
         if (*frame).status & 3 != 0 {
-            if !context.is_null() && FPU_OWNER.load(Ordering::Relaxed) == context as u64 {
-                (*context).floating.dirty |= (*frame).extensions & 1 != 0;
+            if !context.is_null() {
+                let fp = crate::execution::floating_ptr(context);
+                if FPU_OWNER.load(Ordering::Relaxed) == fp as u64 {
+                    (*fp).dirty |= (*frame).extensions & 1 != 0;
+                }
             }
         } else if (*frame).extensions & 1 != 0 {
             let floating = if context.is_null() {
                 core::ptr::addr_of_mut!(KERNEL_FLOATING)
             } else {
-                core::ptr::addr_of_mut!((*context).floating)
+                crate::execution::floating_ptr(context)
             };
             save_floating(floating);
         }
@@ -430,7 +512,10 @@ pub(super) extern "C" fn prepare_return(frame: *mut TrapFrame) {
         disable_floating();
         if (*frame).status & 3 != 0 {
             let context = (*core::ptr::addr_of!(trap::STATE)).context;
-            let owner = !context.is_null() && FPU_OWNER.load(Ordering::Relaxed) == context as u64;
+            let owner = !context.is_null() && {
+                let ctx = context.cast::<Context>();
+                FPU_OWNER.load(Ordering::Relaxed) == crate::execution::floating_ptr(ctx) as u64
+            };
             (*frame).extensions = usize::from(owner);
         } else if (*frame).extensions & 1 != 0 {
             crate::execution::flush_floating::<TrapFrame, KernelContinuation>(save_floating);
@@ -440,7 +525,7 @@ pub(super) extern "C" fn prepare_return(frame: *mut TrapFrame) {
             let floating = if context.is_null() {
                 core::ptr::addr_of!(KERNEL_FLOATING)
             } else {
-                core::ptr::addr_of!((*context).floating)
+                crate::execution::floating_ptr(context)
             };
             restore_floating(floating);
         }
