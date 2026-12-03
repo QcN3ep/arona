@@ -121,6 +121,7 @@ pub(crate) struct Shared {
     pub shm: Rc<RefCell<crate::shm::Table>>,
     pub mappings: Rc<crate::memory::files::Registry>,
     pub executables: Rc<RefCell<crate::memory::cache::ExecutableCache>>,
+    pub vdso: Rc<crate::vdso::Vdso>,
 }
 
 /// Options that are not part of the image or argument environment of a new process.
@@ -167,6 +168,7 @@ pub(crate) struct Process<'a> {
     pub mount: bool,
     pub shm: Rc<RefCell<crate::shm::Table>>,
     pub executables: Rc<RefCell<crate::memory::cache::ExecutableCache>>,
+    pub vdso: Rc<crate::vdso::Vdso>,
     pub attaches: BTreeMap<usize, crate::shm::Attach>,
     pub membarrier: Membarrier,
 }
@@ -276,6 +278,7 @@ impl<'a> Process<'a> {
                 stack: limits.stack(),
                 address_space_limit: limits.address_space(),
                 registry: Rc::clone(&shared.mappings),
+                vdso: Some(&shared.vdso),
             },
         )?;
         let initial_state = machine.initial(entry, stack);
@@ -350,6 +353,7 @@ impl<'a> Process<'a> {
             credentials: Credentials::default(),
             shm: Rc::clone(&shared.shm),
             executables: Rc::clone(&shared.executables),
+            vdso: Rc::clone(&shared.vdso),
             attaches: BTreeMap::new(),
             membarrier: Membarrier::default(),
             status: ExitStatus { code: 0, signal: 0 },

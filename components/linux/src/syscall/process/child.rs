@@ -182,6 +182,7 @@ fn publish<'a>(
         cpu_limited: false,
         shm: Rc::clone(&process.shm),
         executables: Rc::clone(&process.executables),
+        vdso: Rc::clone(&process.vdso),
         attaches: {
             // A plain fork gives the child its own attachment record, which Linux
             // counts in `nattch`. A vfork child shares the address space, so it

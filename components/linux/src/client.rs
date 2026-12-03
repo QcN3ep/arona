@@ -22,6 +22,14 @@ pub struct Program<'a> {
 #[derive(Default)]
 pub struct RealtimeClock {
     offset_ns: core::cell::Cell<Option<i128>>,
+    vdso: core::cell::RefCell<Option<alloc::rc::Rc<crate::vdso::Vdso>>>,
+}
+
+impl RealtimeClock {
+    pub(crate) fn attach_vdso(&self, vdso: alloc::rc::Rc<crate::vdso::Vdso>) {
+        vdso.update_realtime(self.offset_ns.get());
+        *self.vdso.borrow_mut() = Some(vdso);
+    }
 }
 
 #[derive(Default)]
@@ -157,9 +165,11 @@ impl Services<'_> {
     pub(crate) fn set_realtime(&self, timestamp: devmgr::rtc::Timestamp, monotonic_ns: u64) {
         let wall_ns =
             i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanoseconds);
-        self.realtime
-            .offset_ns
-            .set(Some(wall_ns - i128::from(monotonic_ns)));
+        let offset = wall_ns - i128::from(monotonic_ns);
+        self.realtime.offset_ns.set(Some(offset));
+        if let Some(vdso) = self.realtime.vdso.borrow().as_ref() {
+            vdso.update_realtime(Some(offset));
+        }
     }
 
     pub(crate) fn realtime(

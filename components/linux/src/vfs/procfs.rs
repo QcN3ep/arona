@@ -285,6 +285,8 @@ fn maps(process: &Process<'_>, smaps: bool) -> Result<Vec<u8>, Errno> {
             Some(Origin::File(path)) => Some(path),
             Some(Origin::Stack) => Some(b"[stack]"),
             Some(Origin::Heap) => Some(b"[heap]"),
+            Some(Origin::Vdso) => Some(b"[vdso]"),
+            Some(Origin::Vvar) => Some(b"[vvar]"),
             None => None,
         };
         data.extend_from_slice(

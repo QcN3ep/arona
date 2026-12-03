@@ -22,6 +22,7 @@ pub mod service;
 mod shm;
 mod stack;
 mod syscall;
+mod vdso;
 mod vfs;
 
 pub use client::{Control, Program, Services};

@@ -348,6 +348,8 @@ pub(crate) enum Origin {
     File(Rc<Vec<u8>>),
     Stack,
     Heap,
+    Vdso,
+    Vvar,
 }
 
 /// A contiguous mapped range with uniform permissions and origin.
@@ -374,6 +376,7 @@ pub(crate) struct LoadContext<'a> {
     pub stack: usize,
     pub address_space_limit: Option<usize>,
     pub registry: Rc<files::Registry>,
+    pub vdso: Option<&'a crate::vdso::Vdso>,
 }
 
 type PendingSegmentCache = Vec<(ImageKey, SegmentKey, SpanFrames)>;
@@ -431,6 +434,7 @@ impl AddressSpace {
             arguments,
             ctx.random,
             ctx.stack,
+            ctx.vdso,
         )?;
         if ctx
             .address_space_limit

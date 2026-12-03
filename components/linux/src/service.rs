@@ -132,11 +132,14 @@ fn initialize<'a>(task: &'a Handle<Task>, control: &Handle<Channel>) -> Result<S
     if let Some(sampler) = &sampler {
         event_port.bind(sampler.event(), KEY_SAMPLER, 1, false)?;
     }
+    let vdso = Rc::new(crate::vdso::Vdso::new(task, machine)?);
+    services.realtime.attach_vdso(Rc::clone(&vdso));
     let shared = Shared {
         namespace: Rc::new(PidNamespace::new()),
         shm: Rc::new(RefCell::new(crate::shm::Table::new())),
         mappings: Rc::default(),
         executables: Rc::default(),
+        vdso,
     };
     reply.send(&mut Message::new(0, &[])?)?;
     Ok(Service {

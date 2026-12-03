@@ -24,8 +24,10 @@ pub(crate) fn build(
     arguments: &Arguments,
     random: Option<&[u8; 16]>,
     stack: usize,
+    vdso: Option<&crate::vdso::Vdso>,
 ) -> Result<usize, Error> {
     let (phdr, top) = load_headers(space, image, &arguments.path)?;
+    let (top, vdso_base) = map_vdso(space, top, vdso)?;
     let auxv = auxiliary(image, phdr, interpreter_base);
     let strings = core::iter::once(&arguments.path)
         .chain(&arguments.argv)
@@ -35,7 +37,7 @@ pub(crate) fn build(
         .argv
         .len()
         .checked_add(arguments.envp.len())
-        .and_then(|size| size.checked_add(3 + (auxv.len() + 3) * 2))
+        .and_then(|size| size.checked_add(3 + (auxv.len() + 4) * 2))
         .and_then(|size| size.checked_mul(8))
         .ok_or(Error::InvalidRequest)?;
     let payload = string_size
@@ -67,12 +69,15 @@ pub(crate) fn build(
 
     let sp_rel = serialize_stack(
         &mut bytes,
-        base,
-        length,
-        init_offset,
+        StackLayout {
+            base,
+            length,
+            init_offset,
+        },
         arguments,
         &auxv,
         random,
+        vdso_base,
     );
     let count = (init_len / PAGE_SIZE) as u64;
     let mut frames = space.allocate(count, Rights::READ_WRITE | Rights::MAP | Rights::EXECUTE)?;
@@ -82,15 +87,59 @@ pub(crate) fn build(
     Ok(base + sp_rel)
 }
 
-fn serialize_stack(
-    bytes: &mut [u8],
+struct StackLayout {
     base: usize,
     length: usize,
     init_offset: usize,
+}
+
+fn map_vdso(
+    space: &AddressSpace,
+    top: usize,
+    vdso: Option<&crate::vdso::Vdso>,
+) -> Result<(usize, Option<usize>), Error> {
+    let Some(vdso) = vdso else {
+        return Ok((top, None));
+    };
+    let base = top
+        .checked_sub(2 * PAGE_SIZE)
+        .ok_or(Error::InvalidRequest)?;
+    space.map_frames(
+        vdso.code(),
+        0,
+        1,
+        base,
+        Permissions::ReadExecute,
+        VmaKind::File,
+        Some(Rc::new(Origin::Vdso)),
+        0,
+    )?;
+    space.map_frames(
+        vdso.data(),
+        0,
+        1,
+        base + PAGE_SIZE,
+        Permissions::ReadOnly,
+        VmaKind::File,
+        Some(Rc::new(Origin::Vvar)),
+        0,
+    )?;
+    Ok((base, Some(base)))
+}
+
+fn serialize_stack(
+    bytes: &mut [u8],
+    layout: StackLayout,
     arguments: &Arguments,
     auxv: &[(usize, usize); 7],
     random: Option<&[u8; 16]>,
+    vdso_base: Option<usize>,
 ) -> usize {
+    let StackLayout {
+        base,
+        length,
+        init_offset,
+    } = layout;
     let mut cursor = length;
     let random_address = if let Some(random) = random {
         cursor -= 16;
@@ -122,6 +171,9 @@ fn serialize_stack(
     }
     if let Some(address) = random_address {
         values.extend_from_slice(&[25, address]);
+    }
+    if let Some(vdso) = vdso_base {
+        values.extend_from_slice(&[33, vdso]);
     }
     values.extend_from_slice(&[31, pointers[0], 0, 0]);
     let sp_rel = (cursor - values.len() * 8) & !15;

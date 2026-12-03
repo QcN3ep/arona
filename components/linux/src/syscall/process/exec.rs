@@ -275,6 +275,7 @@ fn replace(
             stack: process.limits.stack(),
             address_space_limit: process.limits.address_space(),
             registry: process.address_space.registry(),
+            vdso: Some(&process.vdso),
         },
     )
     .map_err(error)?;
