@@ -32,12 +32,16 @@ const PWCL: usize = 12 | (9 << 5) | (21 << 10) | (9 << 15) | (30 << 20) | (9 << 
 const PWCH: usize = 39 | (9 << 6);
 
 fn invalidate_address(address: usize) {
+    // LoongArch64 TLB pairs set `G = EntryLo0.G & EntryLo1.G`. A half-populated
+    // kernel pair refills with `G = 0` and the current ASID, so `invtlb 3`
+    // flushes all `G = 0` entries across ASIDs before `invtlb 6` handles `G = 1`.
     // SAFETY: `address` must be a canonical virtual address in the current address space.
     unsafe {
         asm!(
             "dbar 0",
             "csrrd {asid}, 0x18",
             "bstrpick.d {asid}, {asid}, 9, 0",
+            "invtlb 3, $zero, $zero",
             "invtlb 6, {asid}, {address}",
             "ibar 0",
             asid = out(reg) _,
