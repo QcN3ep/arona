@@ -933,6 +933,23 @@ impl AddressSpace {
         length: usize,
         to_guest: bool,
     ) -> Result<(), runtime::Error> {
+        if length == 0 {
+            return Ok(());
+        }
+        let direct_copy = || {
+            if self.is_span_mapped(address, length, to_guest) {
+                if to_guest {
+                    mapping.copy_to_attached_guest(offset, address, length)
+                } else {
+                    mapping.copy_from_attached_guest(offset, address, length)
+                }
+            } else {
+                Err(runtime::Error::Kernel(KernelError::BadAddress))
+            }
+        };
+        if direct_copy().is_ok() {
+            return Ok(());
+        }
         let copy = || {
             if to_guest {
                 mapping.write_to_task(offset, self.native.task(), address, length)
@@ -943,7 +960,11 @@ impl AddressSpace {
         match copy() {
             Err(runtime::Error::Kernel(KernelError::BadAddress)) => {
                 self.ensure_range(address, length, to_guest)?;
-                copy()
+                if direct_copy().is_ok() {
+                    Ok(())
+                } else {
+                    copy()
+                }
             }
             result => result,
         }

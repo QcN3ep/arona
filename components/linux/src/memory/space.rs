@@ -13,7 +13,7 @@ use runtime::memory::Permissions;
 use super::{Origin, files, frames::Span};
 
 pub(super) const FILE_FAULT_PAGES: usize = 16;
-const MAX_FAULT_PAGES: usize = 64;
+const MAX_FAULT_PAGES: usize = 128;
 const PREFERRED_MMAP_OFFSET: usize = 0x2000_0000;
 
 static NEXT_SHARED_BACKING_ID: AtomicU64 = AtomicU64::new(1);
@@ -59,17 +59,26 @@ impl VmaKind {
     }
 }
 
-/// Only consecutive demand faults grow the forward allocation window.
+/// Consecutive demand faults grow the forward or backward allocation window.
 #[derive(Clone, Copy, Default)]
 pub(super) struct FaultGrowth {
     next: Option<usize>,
+    prev: Option<usize>,
     pages: usize,
 }
 
 impl FaultGrowth {
+    pub fn is_backward(self, page: usize) -> bool {
+        self.prev == Some(page)
+    }
+
     pub fn pages(self, page: usize) -> usize {
-        if self.next == Some(page) {
-            (self.pages * 4).min(MAX_FAULT_PAGES)
+        if self.next == Some(page) || self.prev == Some(page) {
+            if self.pages == 0 {
+                1
+            } else {
+                (self.pages * 4).min(MAX_FAULT_PAGES)
+            }
         } else {
             1
         }
@@ -78,6 +87,7 @@ impl FaultGrowth {
     pub fn committed(&mut self, range: &Range<usize>, page: usize) {
         self.pages = self.pages(page);
         self.next = Some(range.end);
+        self.prev = range.start.checked_sub(4096);
     }
 }
 

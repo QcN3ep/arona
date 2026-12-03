@@ -185,15 +185,28 @@ impl AddressSpace {
         if kind != VmaKind::Anonymous {
             return None;
         }
-        let end = page
-            .saturating_add(fault_pages * PAGE_SIZE)
-            .min(vma_range.end);
-        let end = state
-            .spans
-            .range(page..end)
-            .next()
-            .map_or(end, |(&next, _)| next);
-        let window = page..end;
+        let window = if vma.fault_growth.is_backward(page) {
+            let start = (page + PAGE_SIZE)
+                .saturating_sub(fault_pages * PAGE_SIZE)
+                .max(vma_range.start);
+            let start = state
+                .spans
+                .range(..page)
+                .next_back()
+                .filter(|(_, span)| span.end > start)
+                .map_or(start, |(_, span)| span.end);
+            start..page + PAGE_SIZE
+        } else {
+            let end = page
+                .saturating_add(fault_pages * PAGE_SIZE)
+                .min(vma_range.end);
+            let end = state
+                .spans
+                .range(page..end)
+                .next()
+                .map_or(end, |(&next, _)| next);
+            page..end
+        };
         Some(FaultPlan::Demand {
             window,
             page,

@@ -846,6 +846,105 @@ impl MappedPages {
         }
     }
 
+    pub fn copy_to_attached_guest(
+        &self,
+        offset: usize,
+        guest_address: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        if length == 0 {
+            return Ok(());
+        }
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            let range = self
+                .inner
+                .mapping
+                .range
+                .as_ref()
+                .ok_or(Error::Kernel(abi::Error::InvalidState))?;
+            if offset
+                .checked_add(length)
+                .is_none_or(|end| end > range.len())
+            {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            let end = guest_address
+                .checked_add(length)
+                .ok_or(Error::Kernel(abi::Error::BadAddress))?;
+            if guest_address < 0x1000 || end > abi::restricted::RESTRICTED_END as usize {
+                return Err(Error::Kernel(abi::Error::BadAddress));
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            // SAFETY: The local mapping range and guest virtual address bounds are verified,
+            // and Release fences ensure visibility across guest/supervisor spaces.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (range.start + offset) as *const u8,
+                    guest_address as *mut u8,
+                    length,
+                );
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, guest_address, length);
+            Err(Error::Kernel(abi::Error::Unsupported))
+        }
+    }
+
+    pub fn copy_from_attached_guest(
+        &self,
+        offset: usize,
+        guest_address: usize,
+        length: usize,
+    ) -> Result<(), Error> {
+        if length == 0 {
+            return Ok(());
+        }
+        #[cfg(all(feature = "program", target_os = "none"))]
+        {
+            if !self.inner.writable {
+                return Err(Error::Kernel(abi::Error::Denied));
+            }
+            let range = self
+                .inner
+                .mapping
+                .range
+                .as_ref()
+                .ok_or(Error::Kernel(abi::Error::InvalidState))?;
+            if offset
+                .checked_add(length)
+                .is_none_or(|end| end > range.len())
+            {
+                return Err(Error::Kernel(abi::Error::InvalidArgument));
+            }
+            let end = guest_address
+                .checked_add(length)
+                .ok_or(Error::Kernel(abi::Error::BadAddress))?;
+            if guest_address < 0x1000 || end > abi::restricted::RESTRICTED_END as usize {
+                return Err(Error::Kernel(abi::Error::BadAddress));
+            }
+            // SAFETY: The local writable mapping range and guest virtual address bounds are verified.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    guest_address as *const u8,
+                    (range.start + offset) as *mut u8,
+                    length,
+                );
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "program", target_os = "none")))]
+        {
+            let _ = (offset, guest_address, length);
+            Err(Error::Kernel(abi::Error::Unsupported))
+        }
+    }
+
     /// Writes `length` zero bytes starting at `offset` using volatile stores.
     pub fn zero(&self, offset: usize, length: usize) -> Result<(), Error> {
         #[cfg(all(feature = "program", target_os = "none"))]
