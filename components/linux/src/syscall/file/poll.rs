@@ -491,13 +491,33 @@ fn evaluate(
                 let state = match description.as_ref() {
                     OpenFileDescription::Socket { state, .. } => {
                         let buffered = if state.readable() { INPUT } else { 0 };
-                        match entry.watch.poll(state) {
-                            Ok(Some(ready)) => socket_readiness(ready) | buffered,
-                            Ok(None) => {
-                                unresolved = true;
-                                buffered
+                        if let Some(stream) = state.fast_stream.borrow().as_ref() {
+                            let r = stream.pair.readiness();
+                            (if r.readable { INPUT } else { 0 })
+                                | (if r.writable { OUTPUT } else { 0 })
+                                | (if r.hangup { HANGUP } else { 0 })
+                                | (if stream.is_reset() { ERROR } else { 0 })
+                                | buffered
+                                | if stream.pair.kind() == crate::file::socketpair::Kind::Stream
+                                    && stream.pair.peer_closed()
+                                {
+                                    0x2000
+                                } else {
+                                    0
+                                }
+                        } else if let Some(listener) = state.fast_listener.borrow().as_ref() {
+                            if listener.has_pending() { INPUT } else { 0 }
+                        } else if let Some(inbox) = state.fast_udp.borrow().as_ref() {
+                            OUTPUT | if inbox.has_pending() { INPUT } else { 0 }
+                        } else {
+                            match entry.watch.poll(state) {
+                                Ok(Some(ready)) => socket_readiness(ready) | buffered,
+                                Ok(None) => {
+                                    unresolved = true;
+                                    buffered
+                                }
+                                Err(_) => ERROR | HANGUP,
                             }
-                            Err(_) => ERROR | HANGUP,
                         }
                     }
                     OpenFileDescription::Epoll { state, .. } => {

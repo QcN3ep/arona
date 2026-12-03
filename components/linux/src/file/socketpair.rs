@@ -65,6 +65,10 @@ struct Direction {
 
 impl SocketPair {
     pub fn pair(kind: Kind) -> Result<(Self, Self), ()> {
+        Self::pair_with_capacity(kind, CAPACITY)
+    }
+
+    pub fn pair_with_capacity(kind: Kind, capacity: usize) -> Result<(Self, Self), ()> {
         let mut id = NEXT_PAIR.load(Ordering::Relaxed);
         loop {
             let next = id.checked_add(1).ok_or(())?;
@@ -76,7 +80,10 @@ impl SocketPair {
         let pair = Rc::new(RefCell::new(Pair {
             id,
             kind,
-            endpoints: [Direction::new(kind)?, Direction::new(kind)?],
+            endpoints: [
+                Direction::with_capacity(kind, capacity)?,
+                Direction::with_capacity(kind, capacity)?,
+            ],
         }));
         Ok((
             Self {
@@ -322,16 +329,16 @@ impl Pair {
 }
 
 impl Direction {
-    fn new(kind: Kind) -> Result<Self, ()> {
+    fn with_capacity(kind: Kind, capacity: usize) -> Result<Self, ()> {
         let mut stream = VecDeque::new();
         if kind == Kind::Stream {
-            stream.try_reserve_exact(CAPACITY).map_err(|_| ())?;
+            stream.try_reserve_exact(capacity).map_err(|_| ())?;
         }
         Ok(Self {
             stream,
             messages: VecDeque::new(),
             used: 0,
-            capacity: CAPACITY,
+            capacity,
             read_shutdown: false,
             write_shutdown: false,
             closed: false,

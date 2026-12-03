@@ -4,6 +4,7 @@
 
 pub(crate) mod block;
 pub(crate) mod epoll;
+pub(crate) mod loopback;
 pub(crate) mod pipe;
 pub(crate) mod socket;
 pub(crate) mod socketpair;
@@ -40,6 +41,7 @@ pub(crate) enum Virtual {
     Random,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum OpenFileDescription<'a> {
     Socket {
         state: socket::Socket<'a>,

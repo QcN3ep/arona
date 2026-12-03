@@ -348,6 +348,47 @@ fn evaluate<'a>(
             if state.kind == net::SocketKind::Tcp && state.read_eof.get() {
                 buffered |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
             }
+            if let Some(stream) = state.fast_stream.borrow().as_ref() {
+                let r = stream.pair.readiness();
+                let (r_epoch, w_epoch) = stream.pair.epochs();
+                let mut out = buffered;
+                if r.readable {
+                    out |= EPOLLIN | EPOLLRDNORM;
+                }
+                if r.writable {
+                    out |= EPOLLOUT | EPOLLWRNORM;
+                }
+                if r.hangup {
+                    out |= EPOLLHUP;
+                }
+                if stream.is_reset() {
+                    out |= EPOLLERR;
+                }
+                if stream.pair.kind() == crate::file::socketpair::Kind::Stream
+                    && stream.pair.peer_closed()
+                {
+                    out |= EPOLLRDHUP;
+                }
+                return (out, r_epoch, w_epoch);
+            }
+            if let Some(listener) = state.fast_listener.borrow().as_ref() {
+                let out = if listener.has_pending() {
+                    EPOLLIN | EPOLLRDNORM
+                } else {
+                    0
+                };
+                return (out, listener.accept_epoch(), 0);
+            }
+            if let Some(inbox) = state.fast_udp.borrow().as_ref() {
+                let out = EPOLLOUT
+                    | EPOLLWRNORM
+                    | if inbox.has_pending() {
+                        EPOLLIN | EPOLLRDNORM
+                    } else {
+                        0
+                    };
+                return (out, inbox.read_epoch(), 0);
+            }
             let Some(watch) = watched
                 .iter_mut()
                 .find(|item| item.owner_ptr == owner_ptr && item.id == entry.id)

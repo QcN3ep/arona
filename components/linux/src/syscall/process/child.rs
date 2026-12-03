@@ -184,6 +184,7 @@ fn publish<'a>(
         executables: Rc::clone(&process.executables),
         vdso: Rc::clone(&process.vdso),
         stat_cache: Rc::clone(&process.stat_cache),
+        loopback: Rc::clone(&process.loopback),
         attaches: {
             // A plain fork gives the child its own attachment record, which Linux
             // counts in `nattch`. A vfork child shares the address space, so it

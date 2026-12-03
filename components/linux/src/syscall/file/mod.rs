@@ -371,6 +371,7 @@ impl<'a> Pending<'a> {
                 | Self::Terminal(_)
                 | Self::TerminalChange(_)
                 | Self::Sendfile(_)
+                | Self::Epoll(_)
         )
     }
 

@@ -141,6 +141,7 @@ fn initialize<'a>(task: &'a Handle<Task>, control: &Handle<Channel>) -> Result<S
         executables: Rc::default(),
         vdso,
         stat_cache: Rc::new(RefCell::new(crate::vfs::StatCache::new())),
+        loopback: Rc::new(RefCell::new(crate::file::loopback::Table::default())),
     };
     reply.send(&mut Message::new(0, &[])?)?;
     Ok(Service {

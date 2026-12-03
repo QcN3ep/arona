@@ -142,7 +142,7 @@ pub(super) fn check_family(
     }
 }
 
-pub(super) fn is_loopback(address: net::IpAddr) -> bool {
+pub(crate) fn is_loopback(address: net::IpAddr) -> bool {
     match address {
         net::IpAddr::V4(address) => address.is_loopback(),
         net::IpAddr::V6(address) => address

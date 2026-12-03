@@ -2,7 +2,8 @@
 
 //! Linux IP sockets over the native network service and local Unix socket pairs.
 
-mod address;
+pub(crate) mod address;
+mod fast;
 mod local;
 mod message;
 mod operation;
@@ -65,6 +66,9 @@ pub(super) fn dispatch<'a>(
         let description = description(process, args[0])?;
         if matches!(description.as_ref(), OpenFileDescription::SocketPair { .. }) {
             return local::dispatch(process, description, number, args);
+        }
+        if let Some(result) = fast::dispatch(process, Rc::clone(&description), number, args) {
+            return result;
         }
         if matches!(number, GETSOCKOPT | SETSOCKOPT) {
             return options::dispatch(process, description, args, number == SETSOCKOPT);
@@ -217,6 +221,9 @@ pub(super) fn io<'a>(
         if matches!(description.as_ref(), OpenFileDescription::SocketPair { .. }) {
             return local::io(process, description, buffer, offset, write)
                 .map(|pending| outcome(Ok(pending)));
+        }
+        if let Some(result) = fast::io(process, Rc::clone(&description), buffer, offset, write) {
+            return result.map(|pending| outcome(Ok(pending)));
         }
         let action = if write {
             message::send(process, Socket::state(&description), buffer, None, 0)?

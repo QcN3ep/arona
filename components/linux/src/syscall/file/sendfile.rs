@@ -288,35 +288,62 @@ impl<'a> Sendfile<'a> {
                 end.write(&pending[..count]);
                 Ok(Step::Progress(count))
             }
-            OpenFileDescription::Socket { .. } => {
-                if self.write.is_none() {
-                    let stream = socket::Stream::start(
-                        process,
-                        Rc::clone(&self.destination),
-                        pending.to_vec(),
-                    )?;
-                    self.write = Some(Write::Socket(stream));
+            OpenFileDescription::Socket { state, .. } => {
+                if let Some(stream) = state.fast_stream.borrow().as_ref() {
+                    return self.write_fast_stream(stream, pending, nonblocking);
                 }
-                let Some(Write::Socket(stream)) = self.write.as_mut() else {
-                    unreachable!()
-                };
-                let count = match stream.poll(process) {
-                    Some(Ok(count)) => count,
-                    Some(Err(EAGAIN)) if self.transferred != 0 => {
-                        self.write = None;
-                        return Ok(Step::Blocked);
-                    }
-                    Some(Err(error)) => return Err(error),
-                    None => return Ok(Step::Pending),
-                };
-                self.write = None;
-                if count == 0 && self.transferred != 0 {
-                    return Ok(Step::Blocked);
-                }
-                Ok(Step::Progress(count))
+                self.write_socket(process)
             }
             _ => Err(EINVAL),
         }
+    }
+
+    fn write_socket(&mut self, process: &mut Process<'a>) -> Result<Step, Errno> {
+        let pending = &self.buffer[self.written..];
+        if self.write.is_none() {
+            let stream =
+                socket::Stream::start(process, Rc::clone(&self.destination), pending.to_vec())?;
+            self.write = Some(Write::Socket(stream));
+        }
+        let Some(Write::Socket(stream)) = self.write.as_mut() else {
+            unreachable!()
+        };
+        let count = match stream.poll(process) {
+            Some(Ok(count)) => count,
+            Some(Err(EAGAIN)) if self.transferred != 0 => {
+                self.write = None;
+                return Ok(Step::Blocked);
+            }
+            Some(Err(error)) => return Err(error),
+            None => return Ok(Step::Pending),
+        };
+        self.write = None;
+        if count == 0 && self.transferred != 0 {
+            return Ok(Step::Blocked);
+        }
+        Ok(Step::Progress(count))
+    }
+
+    fn write_fast_stream(
+        &self,
+        stream: &crate::file::loopback::FastStream,
+        pending: &[u8],
+        nonblocking: bool,
+    ) -> Result<Step, Errno> {
+        if stream.pair.write_broken() {
+            return Err(EPIPE);
+        }
+        let count = stream.pair.send_stream(pending);
+        if count == 0 {
+            return if !nonblocking {
+                Ok(Step::Pending)
+            } else if self.transferred == 0 {
+                Err(EAGAIN)
+            } else {
+                Ok(Step::Blocked)
+            };
+        }
+        Ok(Step::Progress(count))
     }
 
     fn fail(&mut self, process: &Process<'a>, error: Errno) -> SyscallResult {

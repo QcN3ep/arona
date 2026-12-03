@@ -123,6 +123,7 @@ pub(crate) struct Shared {
     pub executables: Rc<RefCell<crate::memory::cache::ExecutableCache>>,
     pub vdso: Rc<crate::vdso::Vdso>,
     pub stat_cache: Rc<RefCell<crate::vfs::StatCache>>,
+    pub loopback: Rc<RefCell<crate::file::loopback::Table>>,
 }
 
 /// Options that are not part of the image or argument environment of a new process.
@@ -171,6 +172,7 @@ pub(crate) struct Process<'a> {
     pub executables: Rc<RefCell<crate::memory::cache::ExecutableCache>>,
     pub vdso: Rc<crate::vdso::Vdso>,
     pub stat_cache: Rc<RefCell<crate::vfs::StatCache>>,
+    pub loopback: Rc<RefCell<crate::file::loopback::Table>>,
     pub attaches: BTreeMap<usize, crate::shm::Attach>,
     pub membarrier: Membarrier,
 }
@@ -357,6 +359,7 @@ impl<'a> Process<'a> {
             executables: Rc::clone(&shared.executables),
             vdso: Rc::clone(&shared.vdso),
             stat_cache: Rc::clone(&shared.stat_cache),
+            loopback: Rc::clone(&shared.loopback),
             attaches: BTreeMap::new(),
             membarrier: Membarrier::default(),
             status: ExitStatus { code: 0, signal: 0 },

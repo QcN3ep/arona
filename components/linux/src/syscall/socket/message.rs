@@ -108,6 +108,14 @@ impl Receive {
         })
     }
 
+    pub fn is_peek(&self) -> bool {
+        self.flags & PEEK != 0
+    }
+
+    pub fn is_trunc(&self) -> bool {
+        self.flags & TRUNC != 0
+    }
+
     pub fn request(&self, kind: net::SocketKind) -> net::Request<'_> {
         if kind == net::SocketKind::Udp {
             net::Request::ReceiveDatagram
@@ -160,6 +168,15 @@ impl Receive {
 
     pub fn empty(&self, process: &Process<'_>) -> Result<(), Errno> {
         self.output(process, None, false)
+    }
+
+    pub fn finish_peer(
+        &self,
+        process: &Process<'_>,
+        source: Option<net::Endpoint>,
+        truncated: bool,
+    ) -> Result<(), Errno> {
+        self.output(process, source, truncated)
     }
 
     fn output(

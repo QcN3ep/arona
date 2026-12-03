@@ -70,7 +70,9 @@ pub(super) fn dispatch<'a>(
             _ if value > 0 => value as u32,
             _ => return Err(EINVAL),
         };
-        Action::SetOption(option.unwrap(), value)
+        let option = option.unwrap();
+        mirror_option(state, option, value);
+        Action::SetOption(option, value)
     } else {
         Action::GetOption {
             name: option,
@@ -84,6 +86,28 @@ pub(super) fn dispatch<'a>(
         false,
         process,
     )?)))
+}
+
+fn mirror_option(state: &Socket<'_>, option: net::OptionName, value: u32) {
+    match option {
+        net::OptionName::SendBuffer => state.sndbuf.set(value),
+        net::OptionName::ReceiveBuffer => {
+            state.rcvbuf.set(value);
+            if let Some(inbox) = state.fast_udp.borrow().as_ref() {
+                inbox.set_capacity(value as usize);
+            }
+        }
+        net::OptionName::Ipv6Only => {
+            state.ipv6_only.set(value != 0);
+            state.ipv6_v6only.set(value != 0);
+        }
+        net::OptionName::ReuseAddress => state.reuse_addr.set(value != 0),
+        net::OptionName::KeepAlive => state.keep_alive.set(value != 0),
+        net::OptionName::NoDelay => state.tcp_nodelay.set(value != 0),
+        net::OptionName::KeepIdle => state.keep_idle.set(value),
+        net::OptionName::KeepInterval => state.keep_interval.set(value),
+        net::OptionName::KeepCount => state.keep_count.set(value),
+    }
 }
 
 pub(super) fn timeout<'a>(

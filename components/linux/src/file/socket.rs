@@ -25,6 +25,21 @@ pub(crate) struct Socket<'a> {
     pub read_eof: Cell<bool>,
     pub receive_timeout: Cell<Option<u64>>,
     pub send_timeout: Cell<Option<u64>>,
+    pub local_endpoint: Cell<Option<net::Endpoint>>,
+    pub listening_backlog: Cell<Option<usize>>,
+    pub fast_listener: RefCell<Option<crate::file::loopback::TcpListenerHandle>>,
+    pub fast_stream: RefCell<Option<crate::file::loopback::FastStream>>,
+    pub fast_udp: RefCell<Option<crate::file::loopback::UdpInboxHandle>>,
+    pub fast_udp_peer: Cell<Option<net::Endpoint>>,
+    pub reuse_addr: Cell<bool>,
+    pub keep_alive: Cell<bool>,
+    pub tcp_nodelay: Cell<bool>,
+    pub ipv6_v6only: Cell<bool>,
+    pub sndbuf: Cell<u32>,
+    pub rcvbuf: Cell<u32>,
+    pub keep_idle: Cell<u32>,
+    pub keep_interval: Cell<u32>,
+    pub keep_count: Cell<u32>,
 }
 
 pub(crate) struct Received {
@@ -68,6 +83,84 @@ impl<'a> Socket<'a> {
             read_eof: Cell::new(false),
             receive_timeout: Cell::new(None),
             send_timeout: Cell::new(None),
+            local_endpoint: Cell::new(None),
+            listening_backlog: Cell::new(None),
+            fast_listener: RefCell::new(None),
+            fast_stream: RefCell::new(None),
+            fast_udp: RefCell::new(None),
+            fast_udp_peer: Cell::new(None),
+            reuse_addr: Cell::new(false),
+            keep_alive: Cell::new(false),
+            tcp_nodelay: Cell::new(false),
+            ipv6_v6only: Cell::new(true),
+            sndbuf: Cell::new(512 * 1024),
+            rcvbuf: Cell::new(512 * 1024),
+            keep_idle: Cell::new(7200),
+            keep_interval: Cell::new(75),
+            keep_count: Cell::new(9),
+        }
+    }
+
+    pub fn new_fast_stream(
+        family: net::AddressFamily,
+        stream: crate::file::loopback::FastStream,
+    ) -> Self {
+        Self {
+            kind: net::SocketKind::Tcp,
+            family,
+            ipv6_only: Cell::new(true),
+            native: RefCell::new(None),
+            connection: Cell::new(Connection::Connected),
+            failed: Cell::new(false),
+            received: RefCell::new(None),
+            read_eof: Cell::new(false),
+            receive_timeout: Cell::new(None),
+            send_timeout: Cell::new(None),
+            local_endpoint: Cell::new(Some(stream.local)),
+            listening_backlog: Cell::new(None),
+            fast_listener: RefCell::new(None),
+            fast_stream: RefCell::new(Some(stream)),
+            fast_udp: RefCell::new(None),
+            fast_udp_peer: Cell::new(None),
+            reuse_addr: Cell::new(false),
+            keep_alive: Cell::new(false),
+            tcp_nodelay: Cell::new(false),
+            ipv6_v6only: Cell::new(true),
+            sndbuf: Cell::new(512 * 1024),
+            rcvbuf: Cell::new(512 * 1024),
+            keep_idle: Cell::new(7200),
+            keep_interval: Cell::new(75),
+            keep_count: Cell::new(9),
+        }
+    }
+
+    pub fn ensure_fast_registered(&self, loopback: &Rc<RefCell<crate::file::loopback::Table>>) {
+        if let Some(ep) = self.local_endpoint.get()
+            && ep.port != 0
+        {
+            if self.kind == net::SocketKind::Tcp {
+                if let Some(backlog) = self.listening_backlog.get()
+                    && self.fast_listener.borrow().is_none()
+                {
+                    let listener = crate::file::loopback::Table::register_tcp_listener(
+                        loopback,
+                        self.family,
+                        ep,
+                        self.ipv6_only.get(),
+                        backlog,
+                    );
+                    *self.fast_listener.borrow_mut() = Some(listener);
+                }
+            } else if self.kind == net::SocketKind::Udp && self.fast_udp.borrow().is_none() {
+                let inbox = crate::file::loopback::Table::register_udp(
+                    loopback,
+                    self.family,
+                    ep,
+                    self.ipv6_only.get(),
+                    self.rcvbuf.get() as usize,
+                );
+                *self.fast_udp.borrow_mut() = Some(inbox);
+            }
         }
     }
 

@@ -12,6 +12,7 @@ const IOV_MAX: usize = 1024;
 const STACK_BUFFER_SIZE: usize = 4096;
 pub(in crate::syscall) const CHUNK_SIZE: usize = 64 * 1024;
 
+#[derive(Clone, Copy)]
 pub(in crate::syscall) enum Buffer {
     Slice { address: usize, length: usize },
     Vector { address: usize, count: usize },

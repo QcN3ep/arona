@@ -21,8 +21,10 @@ pub(in crate::syscall) enum Pending<'a> {
     },
     Operation(Box<Operation<'a>>),
     Local(Box<local::Operation<'a>>),
+    Fast(Box<super::fast::Operation<'a>>),
     Value(Output, usize),
     Bytes(Output, Vec<u8>),
+    Ready(usize),
     Done,
 }
 
@@ -73,6 +75,7 @@ impl<'a> Pending<'a> {
         match self {
             Self::Operation(op) => op.deadline(),
             Self::Local(op) => op.deadline(),
+            Self::Fast(op) => op.deadline(),
             _ => None,
         }
     }
@@ -89,11 +92,13 @@ impl<'a> Pending<'a> {
             Self::Value(output, value) => Some(output.value(process, *value)),
             Self::Bytes(output, bytes) => Some(output.bytes(process, bytes)),
             Self::Done => Some(Ok(0)),
+            Self::Ready(value) => Some(Ok(*value)),
             Self::Operation(operation) => match operation.poll(process) {
                 Err(error) => Some(operation.action.failure(error)),
                 Ok(value) => value.map(Ok),
             },
             Self::Local(operation) => operation.poll(process),
+            Self::Fast(operation) => operation.poll(process),
             Self::Create { native, flags } => match native.as_mut().unwrap().try_complete() {
                 Err(net::Error::WouldBlock) if native.as_ref().unwrap().has_pending() => None,
                 Ok(net::Completion::Done) => Some(install(
@@ -111,6 +116,9 @@ impl<'a> Pending<'a> {
 
     pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
         if let Self::Local(operation) = self {
+            return operation.interrupt();
+        }
+        if let Self::Fast(operation) = self {
             return operation.interrupt();
         }
         let Self::Operation(operation) = self else {
@@ -145,6 +153,7 @@ impl<'a> Pending<'a> {
             }
             Self::Local(operation) => operation.waits(items),
             Self::Operation(operation) => operation.waits(items),
+            Self::Fast(operation) => operation.waits(items),
             _ => {}
         }
     }
@@ -492,16 +501,39 @@ impl<'a> Operation<'a> {
                 Socket::state(&self.description).ipv6_only.set(*value != 0);
                 0
             }
-            (Action::Endpoint { output, .. }, net::Completion::Endpoint(endpoint)) => {
-                output.endpoint(process, endpoint)?
+            (Action::Bind(ep), net::Completion::Done) => {
+                let state = Socket::state(&self.description);
+                if ep.port != 0 {
+                    state.local_endpoint.set(Some(*ep));
+                    state.ensure_fast_registered(&process.loopback);
+                }
+                0
+            }
+            (Action::Listen(backlog), net::Completion::Done) => {
+                let state = Socket::state(&self.description);
+                let bl = (*backlog as usize).max(16);
+                state.listening_backlog.set(Some(bl));
+                if let Some(listener) = state.fast_listener.borrow().as_ref() {
+                    listener.set_backlog(bl);
+                } else {
+                    state.ensure_fast_registered(&process.loopback);
+                }
+                0
+            }
+            (Action::Endpoint { peer, output }, net::Completion::Endpoint(endpoint)) => {
+                let state = Socket::state(&self.description);
+                let res = output.endpoint(process, endpoint)?;
+                if !*peer && endpoint.port != 0 {
+                    state.local_endpoint.set(Some(endpoint));
+                    state.ensure_fast_registered(&process.loopback);
+                }
+                res
             }
             (Action::GetOption { output, .. }, net::Completion::Value(value)) => {
                 output.value(process, value as usize)?
             }
             (
-                Action::Bind(_)
-                | Action::Listen(_)
-                | Action::Connect { .. }
+                Action::Connect { .. }
                 | Action::Disconnect
                 | Action::SetOption(_, _)
                 | Action::Shutdown(_),
