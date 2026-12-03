@@ -58,6 +58,15 @@ pub(super) fn invoke(
                 .map_err(|_| Error::InvalidState)?,
             0,
         ],
+        (ObjectReference::Clock(_), info::clock::CALIBRATION) => {
+            match crate::hardware::timer()
+                .calibration()
+                .map_err(|_| Error::InvalidState)?
+            {
+                Some((frequency, base)) => [frequency, base],
+                None => [0, 0],
+            }
+        }
         (ObjectReference::SystemInfo(_), info::system::MEMORY) => memory_stats(),
         (_, info::HANDLE) => [target.kind() as u64, rights.bits()],
         (ObjectReference::Task(task), info::task::LIFECYCLE) => match task.state() {

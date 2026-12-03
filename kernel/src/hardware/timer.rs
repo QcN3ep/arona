@@ -36,6 +36,11 @@ pub trait Timer: Sync {
     /// Returns non-decreasing nanoseconds since initialization, saturating when out of range.
     fn now_ns(&self) -> Result<u64, TimerError>;
 
+    /// Returns `(frequency_hz, initial_ticks)` for direct monotonic conversion when supported.
+    fn calibration(&self) -> Result<Option<(u64, u64)>, TimerError> {
+        Ok(None)
+    }
+
     /// Replaces the absolute nanosecond deadline, rounding up; fires as soon as possible when already expired, and keeps the original timer setting on failure.
     fn set_deadline(&self, deadline_ns: u64) -> Result<(), TimerError>;
 

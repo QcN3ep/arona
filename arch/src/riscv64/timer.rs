@@ -45,6 +45,8 @@ impl Timer for RiscvTimer {
                 return Err(TimerError::Unsupported);
             }
             disarm()?;
+            // SAFETY: Enabling the time counter bit in `scounteren` allows user tasks to read the monotonic `time` CSR directly.
+            unsafe { asm!("csrsi scounteren, 2", options(nomem, nostack)) };
             Clock::new(frequency, counter())
         })
     }
@@ -55,6 +57,10 @@ impl Timer for RiscvTimer {
 
     fn now_ns(&self) -> Result<u64, TimerError> {
         self.clock.with(|clock| Ok(clock.now_ns(counter())))
+    }
+
+    fn calibration(&self) -> Result<Option<(u64, u64)>, TimerError> {
+        self.clock.with(|clock| Ok(Some(clock.calibration())))
     }
 
     fn set_deadline(&self, deadline_ns: u64) -> Result<(), TimerError> {

@@ -50,6 +50,10 @@ impl Timer for LoongArchTimer {
         self.clock.with(|clock| Ok(clock.now_ns(counter())))
     }
 
+    fn calibration(&self) -> Result<Option<(u64, u64)>, TimerError> {
+        self.clock.with(|clock| Ok(Some(clock.calibration())))
+    }
+
     fn set_deadline(&self, deadline_ns: u64) -> Result<(), TimerError> {
         self.clock.with(|clock| {
             let delay = clock.ticks_until(deadline_ns, counter())?;

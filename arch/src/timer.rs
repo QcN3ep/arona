@@ -10,6 +10,7 @@ const NANOS_PER_SEC_U64: u64 = 1_000_000_000;
 
 pub(crate) struct Clock {
     frequency_hz: u64,
+    initial_ticks: u64,
     last_ticks: u64,
     whole_seconds: u64,
     rem_ticks: u64,
@@ -23,6 +24,7 @@ impl Clock {
         }
         Ok(Self {
             frequency_hz,
+            initial_ticks: ticks,
             last_ticks: ticks,
             whole_seconds: 0,
             rem_ticks: 0,
@@ -32,6 +34,10 @@ impl Clock {
 
     pub fn frequency_hz(&self) -> u64 {
         self.frequency_hz
+    }
+
+    pub fn calibration(&self) -> (u64, u64) {
+        (self.frequency_hz, self.initial_ticks)
     }
 
     pub fn now_ns(&mut self, ticks: u64) -> u64 {

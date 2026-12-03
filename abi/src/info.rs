@@ -65,6 +65,8 @@ topics!(dma {
 topics!(clock {
     /// Returns `[monotonic_nanoseconds, 0]` using the common deadline timebase.
     MONOTONIC = 16 => READ;
+    /// Returns `[frequency_hz, base_ticks]` for direct monotonic conversion, or `[0, 0]` when unavailable.
+    CALIBRATION = 17 => READ;
 });
 topics!(system {
     /// Returns `[total_physical_bytes, free_physical_bytes]`.
