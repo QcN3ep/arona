@@ -7,7 +7,6 @@ mod object;
 pub(crate) use handle::HandleEntry;
 
 pub use handle::{Handle, HandleError, HandleTable, PreparedTransfer, Rights, TransferRequest};
-pub(crate) use lifecycle::ReservedHandles;
 pub use lifecycle::allocated_task_records;
 pub use lifecycle::allocated_task_resources;
 pub use lifecycle::registered_tasks;

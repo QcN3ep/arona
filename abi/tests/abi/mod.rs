@@ -98,6 +98,14 @@ fn method_rights_and_argument_counts() {
         Some(Rights::READ_WRITE)
     );
     assert_eq!(
+        method::required_rights(ObjectType::Channel, method::channel::REPLY_RECEIVE, 0),
+        Some(Rights::READ_WRITE)
+    );
+    assert_eq!(
+        method::argument_count(ObjectType::Channel, method::channel::REPLY_RECEIVE),
+        Some(5)
+    );
+    assert_eq!(
         method::required_rights(ObjectType::Clock, method::channel::SEND, 0),
         None
     );

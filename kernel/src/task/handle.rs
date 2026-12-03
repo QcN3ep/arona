@@ -256,12 +256,6 @@ impl HandleTable {
         Ok(entries)
     }
 
-    pub(crate) fn reserve_reply_handles(
-        &self,
-    ) -> Result<ArrayVec<Handle, MESSAGE_HANDLES>, HandleError> {
-        self.reserve_handles(MESSAGE_HANDLES)
-    }
-
     pub(crate) fn reserve_handles(
         &self,
         count: usize,
@@ -318,13 +312,13 @@ impl HandleTable {
         entries
     }
 
-    pub(crate) fn reply_to(
+    pub(crate) fn reply_to_handoff(
         &self,
         handle: Handle,
         reply: &ReplyReference,
         message: Message,
         requests: &[TransferRequest],
-    ) -> Result<(), super::TaskError> {
+    ) -> Result<Option<crate::thread::Waker>, super::TaskError> {
         let mut source = self.state.lock();
         source.entry(handle)?.require(Rights::WRITE)?;
         source.validate_transfer::<MESSAGE_HANDLES>(requests)?;
@@ -333,15 +327,16 @@ impl HandleTable {
                 return Err(HandleError::Denied.into());
             }
         }
-        reply.complete(|entries| {
-            for request in requests {
-                let mut entry = source.release(request.handle).unwrap();
-                entry.rights = request.rights;
-                entries.push(entry);
-            }
-            message
-        })?;
-        Ok(())
+        reply
+            .complete_handoff(|entries| {
+                for request in requests {
+                    let mut entry = source.release(request.handle).unwrap();
+                    entry.rights = request.rights;
+                    entries.push(entry);
+                }
+                message
+            })
+            .map_err(Into::into)
     }
 
     fn with_tables<T>(

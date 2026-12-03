@@ -327,6 +327,78 @@ impl Handle<Channel> {
             }
         }
     }
+
+    pub fn reply_receive(
+        &self,
+        reply: Option<(Handle<Reply>, &mut Message)>,
+        mode: WaitMode,
+    ) -> Result<ReceivedMessage, CallError> {
+        self.reply_receive_with_capacity(reply, MESSAGE_HANDLES, mode)
+    }
+
+    pub fn reply_receive_with_capacity(
+        &self,
+        reply: Option<(Handle<Reply>, &mut Message)>,
+        max_handles: usize,
+        mode: WaitMode,
+    ) -> Result<ReceivedMessage, CallError> {
+        let deadline = match mode.raw() {
+            Ok(deadline) => deadline,
+            Err(error) => return Err(CallError::NotSubmitted(error)),
+        };
+        let reply_bytes;
+        let (reply_raw, reply_ptr, mut reply_msg) = match reply {
+            Some((reply_handle, message)) => {
+                reply_bytes = match message.encode() {
+                    Ok(encoded) => encoded,
+                    Err(error) => return Err(CallError::NotSubmitted(error)),
+                };
+                (
+                    reply_handle.borrow().raw().raw(),
+                    reply_bytes.as_ptr() as u64,
+                    Some((reply_handle, message)),
+                )
+            }
+            None => (0, 0, None),
+        };
+        let mut output = [0; abi::ipc::Message::SIZE];
+        // SAFETY: The reply buffer stays borrowed and the output buffer stays exclusively borrowed for the call.
+        let result = unsafe {
+            call::invoke_return(
+                self.borrow().raw(),
+                method::channel::REPLY_RECEIVE,
+                [
+                    reply_raw,
+                    reply_ptr,
+                    output.as_mut_ptr() as u64,
+                    max_handles as u64,
+                    deadline,
+                ],
+            )
+        };
+        let submitted = result.values[1] != 0;
+        if submitted && let Some((_, message)) = reply_msg.take() {
+            message.commit();
+        }
+        if result.status != 0 {
+            let err = call::check(result).unwrap_err();
+            return Err(if submitted {
+                CallError::Submitted(err)
+            } else {
+                CallError::NotSubmitted(err)
+            });
+        }
+        if !submitted && reply_msg.is_some() {
+            return Err(CallError::NotSubmitted(Error::Protocol));
+        }
+        ReceivedMessage::decode(&output).map_err(|err| {
+            if submitted {
+                CallError::Submitted(err)
+            } else {
+                CallError::NotSubmitted(err)
+            }
+        })
+    }
 }
 impl Handle<Call> {
     pub fn try_receive(&self) -> Result<ReceivedMessage, Error> {

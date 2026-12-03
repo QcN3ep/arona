@@ -459,9 +459,9 @@ impl Task {
         deliver: impl FnOnce(&ReceivedMessage, &[super::HandleEntry]) -> Result<(), TaskError>,
     ) -> Result<ReceivedMessage, TaskError> {
         let mode = deadline.map_or(WaitMode::Blocking, WaitMode::Deadline);
-        let call = self.submit_call(handle, message, transfers, mode)?;
+        let (call, handoff) = self.submit_call_handoff(handle, message, transfers, mode)?;
         *committed = true;
-        call.wait_with(deliver)
+        call.wait_with_handoff(handoff, deliver)
     }
 
     pub fn start_call(
@@ -470,16 +470,21 @@ impl Task {
         message: Message,
         transfers: &[TransferRequest],
     ) -> Result<Call, TaskError> {
-        self.submit_call(handle, message, transfers, WaitMode::NonBlocking)
+        let (call, handoff) =
+            self.submit_call_handoff(handle, message, transfers, WaitMode::NonBlocking)?;
+        if let Some(waker) = handoff {
+            waker.wake();
+        }
+        Ok(call)
     }
 
-    fn submit_call(
+    fn submit_call_handoff(
         &self,
         handle: Handle,
         message: Message,
         transfers: &[TransferRequest],
         mode: WaitMode,
-    ) -> Result<Call, TaskError> {
+    ) -> Result<(Call, Option<crate::thread::Waker>), TaskError> {
         let deadline = mode.deadline();
         let _interrupts = InterruptGuard::new();
         let channel = self.channel(handle, Rights::READ | Rights::WRITE)?;
@@ -490,7 +495,7 @@ impl Task {
             .validate_transfer::<{ MESSAGE_HANDLES - 1 }>(transfers)?;
         let (call, reply) = Call::new(self, deadline)?;
         let mut reply = Some(reply);
-        channel.send_with(message, mode, true, || {
+        let handoff = channel.send_with_handoff(message, mode, true, || {
             let guard = self.active_resources()?;
             let table = &guard.as_ref().unwrap().handles;
             table.get(handle, ObjectType::Channel, Rights::READ | Rights::WRITE)?;
@@ -505,7 +510,7 @@ impl Task {
                 |objects| channel.check_transfer(objects).map_err(Into::into),
             )
         })?;
-        Ok(call)
+        Ok((call, handoff))
     }
 
     pub(crate) fn receive_call_deliver(
@@ -525,12 +530,12 @@ impl Task {
         result
     }
 
-    pub fn reply(
+    pub(crate) fn reply_handoff(
         &self,
         handle: Handle,
         message: Message,
         transfers: &[TransferRequest],
-    ) -> Result<(), TaskError> {
+    ) -> Result<Option<crate::thread::Waker>, TaskError> {
         let _interrupts = InterruptGuard::new();
         let ObjectReference::Reply(reply) = self.get(handle, ObjectType::Reply, Rights::WRITE)?
         else {
@@ -543,10 +548,22 @@ impl Task {
                 .as_ref()
                 .unwrap()
                 .handles
-                .reply_to(handle, &reply, message, transfers)
+                .reply_to_handoff(handle, &reply, message, transfers)
         };
         reply.notify();
         result
+    }
+
+    pub fn reply(
+        &self,
+        handle: Handle,
+        message: Message,
+        transfers: &[TransferRequest],
+    ) -> Result<(), TaskError> {
+        if let Some(waker) = self.reply_handoff(handle, message, transfers)? {
+            waker.wake();
+        }
+        Ok(())
     }
 
     pub(crate) fn reserve_handles(&self, count: usize) -> Result<ReservedHandles, TaskError> {
@@ -559,19 +576,6 @@ impl Task {
                 .unwrap()
                 .handles
                 .reserve_handles(count)?,
-        })
-    }
-
-    pub(crate) fn reserve_reply_handles(&self) -> Result<ReservedHandles, TaskError> {
-        let _interrupts = InterruptGuard::new();
-        Ok(ReservedHandles {
-            task: self.clone(),
-            handles: self
-                .active_resources()?
-                .as_ref()
-                .unwrap()
-                .handles
-                .reserve_reply_handles()?,
         })
     }
 
@@ -639,26 +643,41 @@ impl Task {
         self.receive_deliver(handle, capacity, mode, |_, _| Ok(()))
     }
 
+    pub(crate) fn receive_deliver_handoff(
+        &self,
+        handle: Handle,
+        capacity: usize,
+        mode: WaitMode,
+        handoff: Option<crate::thread::Waker>,
+        mut deliver: impl FnMut(&ReceivedMessage, &[super::HandleEntry]) -> Result<(), TaskError>,
+    ) -> Result<ReceivedMessage, TaskError> {
+        let channel = match self.channel(handle, Rights::READ) {
+            Ok(channel) => channel,
+            Err(err) => {
+                if let Some(waker) = handoff {
+                    waker.wake();
+                }
+                return Err(err);
+            }
+        };
+        channel.receive_with_handoff(mode, capacity, handoff, |message, has_reply, entries| {
+            self.get(handle, ObjectType::Channel, Rights::READ)?;
+            let mut reservation = self.reserve_handles(entries.len())?;
+            let response = ReceivedMessage::new(*message, reservation.handles.clone(), has_reply);
+            deliver(&response, entries)?;
+            reservation.publish_received(entries)?;
+            Ok(response.handles().iter().copied().collect())
+        })
+    }
+
     pub(crate) fn receive_deliver(
         &self,
         handle: Handle,
         capacity: usize,
         mode: WaitMode,
-        mut deliver: impl FnMut(&ReceivedMessage, &[super::HandleEntry]) -> Result<(), TaskError>,
+        deliver: impl FnMut(&ReceivedMessage, &[super::HandleEntry]) -> Result<(), TaskError>,
     ) -> Result<ReceivedMessage, TaskError> {
-        self.channel(handle, Rights::READ)?.receive_with(
-            mode,
-            capacity,
-            |message, has_reply, entries| {
-                self.get(handle, ObjectType::Channel, Rights::READ)?;
-                let mut reservation = self.reserve_handles(entries.len())?;
-                let response =
-                    ReceivedMessage::new(*message, reservation.handles.clone(), has_reply);
-                deliver(&response, entries)?;
-                reservation.publish_received(entries)?;
-                Ok(response.handles().iter().copied().collect())
-            },
-        )
+        self.receive_deliver_handoff(handle, capacity, mode, None, deliver)
     }
 
     fn channel(&self, handle: Handle, rights: Rights) -> Result<ChannelReference, TaskError> {

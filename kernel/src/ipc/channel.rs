@@ -269,8 +269,21 @@ impl ChannelReference {
         message: Message,
         mode: WaitMode,
         has_reply: bool,
-        mut transfer: impl FnMut() -> Result<MessageHandles, E>,
+        transfer: impl FnMut() -> Result<MessageHandles, E>,
     ) -> Result<(), E> {
+        if let Some(waker) = self.send_with_handoff(message, mode, has_reply, transfer)? {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_with_handoff<E: From<ChannelError>>(
+        &self,
+        message: Message,
+        mode: WaitMode,
+        has_reply: bool,
+        mut transfer: impl FnMut() -> Result<MessageHandles, E>,
+    ) -> Result<Option<Waker>, E> {
         loop {
             let (wait, mut registration) = {
                 let _interrupts = InterruptGuard::new();
@@ -300,11 +313,11 @@ impl ChannelReference {
                         has_reply,
                     });
                     QUEUED_MESSAGES.fetch_add(1, Ordering::Relaxed);
-                    direction.receivers.wake_one();
+                    let handoff = direction.receivers.pop_one();
                     let observers = state.observer_mask();
                     drop(state);
                     self.notify_observers(observers);
-                    return Ok(());
+                    return Ok(handoff);
                 }
                 self.register(&mut state, self.side, Condition::Writable, mode)?
             };
@@ -324,12 +337,27 @@ impl ChannelReference {
         &self,
         mode: WaitMode,
         handle_capacity: usize,
+        install: impl FnMut(
+            &Message,
+            bool,
+            &mut MessageHandles,
+        ) -> Result<ArrayVec<Handle, MESSAGE_HANDLES>, E>,
+    ) -> Result<ReceivedMessage, E> {
+        self.receive_with_handoff(mode, handle_capacity, None, install)
+    }
+
+    pub(crate) fn receive_with_handoff<E: From<ChannelError>>(
+        &self,
+        mode: WaitMode,
+        handle_capacity: usize,
+        handoff: Option<Waker>,
         mut install: impl FnMut(
             &Message,
             bool,
             &mut MessageHandles,
         ) -> Result<ArrayVec<Handle, MESSAGE_HANDLES>, E>,
     ) -> Result<ReceivedMessage, E> {
+        let mut handoff = HandoffGuard(handoff);
         let incoming = 1 - self.side;
         loop {
             let (wait, mut registration) = {
@@ -365,6 +393,7 @@ impl ChannelReference {
                     let observers = state.observer_mask();
                     drop(state);
                     self.notify_observers(observers);
+                    handoff.wake();
                     return Ok(ReceivedMessage::new(message, handles, has_reply));
                 }
                 if state.credits[incoming] == 0 {
@@ -372,7 +401,7 @@ impl ChannelReference {
                 }
                 self.register(&mut state, incoming, Condition::Readable, mode)?
             };
-            let result = mode.wait(wait);
+            let result = mode.wait_notifying(wait, handoff.take());
             registration.retrying = result.is_ok();
             drop(registration);
             result?;
@@ -665,6 +694,18 @@ impl WaitQueue {
         notified
     }
 
+    fn pop_one(&mut self) -> Option<Waker> {
+        let index = self.first?;
+        if self.entries[index].next.is_none() {
+            let waker = self.unlink(index).unwrap();
+            self.entries[index].notified = true;
+            Some(waker)
+        } else {
+            self.wake_one();
+            None
+        }
+    }
+
     fn wake_one(&mut self) {
         while let Some(index) = self.first {
             let waker = self.unlink(index).unwrap();
@@ -683,6 +724,26 @@ impl WaitQueue {
     }
 }
 
+struct HandoffGuard(Option<Waker>);
+
+impl HandoffGuard {
+    fn wake(&mut self) {
+        if let Some(waker) = self.0.take() {
+            waker.wake();
+        }
+    }
+
+    fn take(&mut self) -> Option<thread::Handoff> {
+        self.0.take().map(thread::Handoff::Waiting)
+    }
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        self.wake();
+    }
+}
+
 impl WaitMode {
     fn prepare(self) -> Result<Wait, ChannelError> {
         match self {
@@ -698,10 +759,21 @@ impl WaitMode {
     }
 
     fn wait(self, wait: Wait) -> Result<(), ChannelError> {
+        self.wait_notifying(wait, None)
+    }
+
+    pub(crate) fn wait_notifying(
+        self,
+        wait: Wait,
+        handoff: Option<thread::Handoff>,
+    ) -> Result<(), ChannelError> {
         if matches!(self, Self::NonBlocking) {
+            if let Some(handoff) = handoff {
+                handoff.wake();
+            }
             return Err(ChannelError::WouldBlock);
         }
-        match wait.block(self.deadline())? {
+        match wait.block_notifying(self.deadline(), handoff)? {
             WaitOutcome::Notified => Ok(()),
             WaitOutcome::TimedOut => Err(ChannelError::TimedOut),
         }

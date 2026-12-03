@@ -15,8 +15,8 @@ use super::{
 use crate::{
     hardware::{self, cpu::InterruptGuard},
     memory::{self, HeapArc, MemoryError},
-    task::{HandleEntry, HandleTable, ReservedHandles, Task, TaskError},
-    thread::{self, WaitOutcome, Waker},
+    task::{HandleEntry, HandleTable, Task, TaskError},
+    thread::{self, Handoff, WaitOutcome, Waker},
 };
 
 /// # Safety
@@ -33,7 +33,7 @@ pub struct Call {
 pub struct CallReference(HeapArc<Mutex<CallState>>);
 
 struct CallState {
-    destination: Option<ReservedHandles>,
+    destination: Option<Task>,
     phase: CallPhase,
     entries: ArrayVec<HandleEntry, { super::MESSAGE_HANDLES }>,
     deadline: Option<u64>,
@@ -56,10 +56,9 @@ pub fn active_calls() -> usize {
 impl Call {
     pub(crate) fn new(task: &Task, deadline: Option<u64>) -> Result<(Self, Reply), TaskError> {
         let entries = ArrayVec::new();
-        let destination = task.reserve_reply_handles()?;
         CALLS.fetch_add(1, Ordering::Relaxed);
         let reference = CallReference(memory::manager().allocate_arc(Mutex::new(CallState {
-            destination: Some(destination),
+            destination: Some(task.clone()),
             phase: CallPhase::Pending,
             entries,
             deadline,
@@ -74,13 +73,22 @@ impl Call {
         self.reference.clone()
     }
 
-    pub(crate) fn wait_with(
+    pub(crate) fn wait_with_handoff(
         &self,
+        mut handoff: Option<Waker>,
         deliver: impl FnOnce(&ReceivedMessage, &[HandleEntry]) -> Result<(), TaskError>,
     ) -> Result<ReceivedMessage, TaskError> {
         let wait = {
             let _interrupts = InterruptGuard::new();
-            thread::prepare_wait().map_err(ChannelError::from)?
+            match thread::prepare_wait() {
+                Ok(wait) => wait,
+                Err(err) => {
+                    if let Some(waker) = handoff.take() {
+                        waker.wake();
+                    }
+                    return Err(ChannelError::from(err).into());
+                }
+            }
         };
         let deadline = {
             let _interrupts = InterruptGuard::new();
@@ -90,11 +98,16 @@ impl Call {
             } else {
                 drop(state);
                 drop(wait);
+                if let Some(waker) = handoff.take() {
+                    waker.wake();
+                }
                 return self.receive_deliver(deliver);
             }
             state.deadline
         };
-        let outcome = wait.block(deadline).map_err(ChannelError::from)?;
+        let outcome = wait
+            .block_notifying(deadline, handoff.take().map(Handoff::Waiting))
+            .map_err(ChannelError::from)?;
         let _interrupts = InterruptGuard::new();
         self.reference.0.lock().waker = None;
         if outcome == WaitOutcome::TimedOut {
@@ -130,15 +143,14 @@ impl CallReference {
         self.0
             .lock()
             .destination
-            .as_ref()
-            .map(|destination| destination.task.clone())
+            .clone()
             .ok_or(ChannelError::Closed)
     }
 
-    pub(crate) fn complete(
+    pub(crate) fn complete_handoff(
         &self,
         commit: impl FnOnce(&mut ArrayVec<HandleEntry, { super::MESSAGE_HANDLES }>) -> super::Message,
-    ) -> Result<(), ChannelError> {
+    ) -> Result<Option<Waker>, ChannelError> {
         let mut state = self.0.lock();
         if !matches!(state.phase, CallPhase::Pending) {
             return Err(ChannelError::InvalidState);
@@ -148,8 +160,8 @@ impl CallReference {
             return Err(ChannelError::InvalidState);
         }
         let message = commit(&mut state.entries);
-        state.finish(Ok(message));
-        Ok(())
+        state.phase = CallPhase::Ready(Ok(message));
+        Ok(state.waker.take())
     }
 
     pub(crate) fn receive_with(
@@ -158,12 +170,7 @@ impl CallReference {
         deliver: impl FnOnce(&ReceivedMessage, &[HandleEntry]) -> Result<(), TaskError>,
     ) -> Result<ReceivedMessage, TaskError> {
         let mut state = self.0.lock();
-        let CallState {
-            phase,
-            destination,
-            entries,
-            ..
-        } = &mut *state;
+        let CallState { phase, entries, .. } = &mut *state;
         match phase {
             CallPhase::Pending => Err(ChannelError::WouldBlock.into()),
             CallPhase::Finished => Err(ChannelError::InvalidState.into()),
@@ -172,17 +179,23 @@ impl CallReference {
                 *phase = CallPhase::Finished;
                 Err(error.into())
             }
-            CallPhase::Ready(Ok(message)) => {
-                let destination = destination.as_mut().unwrap();
-                let count = entries.len();
-                let received = ReceivedMessage::new(
-                    *message,
-                    destination.handles[..count].iter().copied().collect(),
-                    false,
-                );
+            CallPhase::Ready(Ok(message)) if entries.is_empty() => {
+                let received = ReceivedMessage::new(*message, ArrayVec::new(), false);
                 deliver(&received, entries)?;
-                table.publish_received(received.handles(), entries)?;
-                destination.handles.drain(..count);
+                *phase = CallPhase::Finished;
+                Ok(received)
+            }
+            CallPhase::Ready(Ok(message)) => {
+                let handles = table.reserve_handles(entries.len())?;
+                let received = ReceivedMessage::new(*message, handles.clone(), false);
+                if let Err(err) = deliver(&received, entries) {
+                    let _ = table.release_reply_handles(&handles);
+                    return Err(err);
+                }
+                if let Err(err) = table.publish_received(&handles, entries) {
+                    let _ = table.release_reply_handles(&handles);
+                    return Err(err.into());
+                }
                 *phase = CallPhase::Finished;
                 Ok(received)
             }

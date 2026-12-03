@@ -214,6 +214,10 @@ methods!(channel {
     /// Submits a request and returns a Call handle for cancellation and waiting.
     /// Failure publishes no Call and leaves transferred capabilities with the caller.
     START_CALL = 19 => READ_WRITE (message_address);
+    /// Replies on reply_handle (when nonzero) and receives the next message from this channel.
+    /// Returns `[288, replied]` on success. Errors report reply submission in the second value;
+    /// BufferTooSmall reports the needed handle count in the first value.
+    REPLY_RECEIVE = 22 => READ_WRITE (reply_handle, reply_address, output_address, max_handles, deadline);
 });
 methods!(call {
     /// Copies an available reply and publishes its handles. WouldBlock leaves the Call

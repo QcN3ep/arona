@@ -91,6 +91,7 @@ pub(super) fn invoke(
                     })?;
                 return Ok(Return::success([pending.raw(), 0]));
             }
+            method::channel::REPLY_RECEIVE => return reply_receive(caller, handle, args),
             _ => return Err(Error::Unsupported.into()),
         },
         ObjectReference::Call(pending) => match method {
@@ -155,6 +156,42 @@ fn read_message(
         Message::new(wire.tag, &wire.words[..wire.word_count])?,
         transfers,
     ))
+}
+fn reply_receive(caller: &Task, handle: Handle, args: [u64; 5]) -> Result<Return, CallError> {
+    if args[3] > MESSAGE_HANDLES as u64 {
+        return Err(Error::InvalidArgument.into());
+    }
+    caller.check_user_memory(args[2] as usize, abi::ipc::Message::SIZE, true)?;
+    let output = caller.user_address_space()?;
+    let mut replied = false;
+    let mut handoff = None;
+    if args[0] != 0 {
+        let (reply_msg, reply_transfers) = read_message(caller, args[1])?;
+        handoff = caller.reply_handoff(Handle::from_raw(args[0]), reply_msg, &reply_transfers)?;
+        replied = true;
+    }
+    let result = caller.receive_deliver_handoff(
+        handle,
+        args[3] as usize,
+        mode(args[4]),
+        handoff,
+        |response, entries| {
+            write_message(&output, args[2] as usize, response, |index| {
+                Ok((entries[index].object.kind(), entries[index].rights))
+            })
+        },
+    );
+    Ok(match result {
+        Ok(_) => Return::success([abi::ipc::Message::SIZE as u64, u64::from(replied)]),
+        Err(TaskError::Channel(crate::ipc::ChannelError::BufferTooSmall(needed))) => Return {
+            values: [needed as u64, u64::from(replied)],
+            ..Return::failure(Error::BufferTooSmall, [0; 2])
+        },
+        Err(error) => Return {
+            values: [0, u64::from(replied)],
+            ..Return::failure(error.into(), [0; 2])
+        },
+    })
 }
 fn receive(caller: &Task, handle: Handle, args: [u64; 5]) -> Result<Return, CallError> {
     if args[1] > MESSAGE_HANDLES as u64 {

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use super::{CallReference, ChannelError, Message};
-use crate::task::{HandleEntry, Task};
+use crate::{
+    task::{HandleEntry, Task},
+    thread::Waker,
+};
 use arrayvec::ArrayVec;
 
 /// # Safety
@@ -40,11 +43,11 @@ impl ReplyReference {
             .map_err(|_| ChannelError::InvalidState)
     }
 
-    pub(crate) fn complete(
+    pub(crate) fn complete_handoff(
         &self,
         commit: impl FnOnce(&mut ArrayVec<HandleEntry, { super::MESSAGE_HANDLES }>) -> Message,
-    ) -> Result<(), ChannelError> {
-        self.0.complete(commit)
+    ) -> Result<Option<Waker>, ChannelError> {
+        self.0.complete_handoff(commit)
     }
 
     pub(crate) fn notify(&self) {
