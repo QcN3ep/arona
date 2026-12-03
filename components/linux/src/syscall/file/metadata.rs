@@ -7,7 +7,7 @@ use runtime::{Call, Handle};
 
 use super::super::{
     Outcome,
-    abi::{EBADF, EFAULT, EINVAL, ENOENT, EOVERFLOW, Errno, SyscallResult},
+    abi::{self, EBADF, EFAULT, EINVAL, ENOENT, EOVERFLOW, Errno, SyscallResult},
 };
 use super::{Pending, completion, fd, filesystem_error, open, outcome};
 use crate::{file::OpenFileDescription, process::Process};
@@ -337,6 +337,20 @@ impl Stat<'_> {
         };
         Some(self.buffer.write(process, info))
     }
+}
+
+pub(super) fn write_stat_result(
+    process: &Process<'_>,
+    number: usize,
+    args: [usize; 6],
+    info: fs::Metadata,
+) -> SyscallResult {
+    let buffer = if number == abi::STATX {
+        StatBuffer::Statx(args[4])
+    } else {
+        StatBuffer::Stat(args[2])
+    };
+    buffer.write(process, info)
 }
 
 impl StatBuffer {

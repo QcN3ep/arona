@@ -7,9 +7,11 @@ pub(crate) mod directory;
 pub(crate) mod mount;
 mod network;
 pub(crate) mod procfs;
+mod stat_cache;
 mod walk;
 pub(crate) use directory::Entry;
 pub(crate) mod local;
+pub(crate) use stat_cache::StatCache;
 
 use crate::syscall::file::fd;
 use crate::{

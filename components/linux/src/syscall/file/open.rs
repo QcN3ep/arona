@@ -390,6 +390,24 @@ pub(super) fn is_tmpfile(flags: u32) -> bool {
     flags & O_TMPFILE == O_TMPFILE
 }
 
+pub(super) fn resolve_action(
+    flags: u32,
+    mode: usize,
+    umask: u16,
+) -> Option<fs::client::ResolveAction> {
+    Some(fs::client::ResolveAction::Open {
+        options: fs::OpenOptions {
+            path_only: flags & O_PATH != 0,
+            write: flags & 3 != 0,
+            create: flags & O_CREAT != 0,
+            exclusive: flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL,
+            truncate: flags & O_TRUNC != 0,
+            permissions: mode as u16 & 0o7777 & !umask,
+        },
+        directory: flags & O_DIRECTORY != 0,
+    })
+}
+
 fn open_snapshot(
     process: &mut Process<'_>,
     services: &Services<'_>,

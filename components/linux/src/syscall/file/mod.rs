@@ -91,6 +91,32 @@ pub(super) fn dispatch<'a>(
     number: usize,
     arguments: [usize; 6],
 ) -> Option<Outcome<'a>> {
+    if matches!(
+        number,
+        abi::UNLINKAT
+            | abi::MKDIRAT
+            | abi::RENAMEAT
+            | abi::RENAMEAT2
+            | abi::LINKAT
+            | abi::SYMLINKAT
+            | abi::FCHMODAT
+            | abi::FCHMODAT2
+            | abi::FCHOWNAT
+            | abi::UTIMENSAT
+            | abi::FCHMOD
+            | abi::FCHOWN
+            | abi::FTRUNCATE
+            | abi::WRITE
+            | abi::PWRITE64
+            | abi::WRITEV
+            | abi::PWRITEV
+            | abi::SENDFILE
+            | abi::MOUNT
+            | abi::UMOUNT2
+    ) || (number == abi::OPENAT && arguments[2] as u32 & (3 | 0x40 | 0x200 | 0x400000) != 0)
+    {
+        process.stat_cache.borrow_mut().invalidate();
+    }
     if let Some(outcome) = resolve::start(process, index, files, services, number, arguments) {
         return Some(outcome);
     }

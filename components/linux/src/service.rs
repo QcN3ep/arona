@@ -140,6 +140,7 @@ fn initialize<'a>(task: &'a Handle<Task>, control: &Handle<Channel>) -> Result<S
         mappings: Rc::default(),
         executables: Rc::default(),
         vdso,
+        stat_cache: Rc::new(RefCell::new(crate::vfs::StatCache::new())),
     };
     reply.send(&mut Message::new(0, &[])?)?;
     Ok(Service {

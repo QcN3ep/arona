@@ -5,6 +5,7 @@
 use super::{Pending, open, path::Lookup};
 use crate::{
     Services,
+    file::OpenFileDescription,
     process::Process,
     syscall::{
         Operation as SyscallOperation, Outcome,
@@ -36,6 +37,7 @@ pub(in crate::syscall) struct Resolve<'a> {
     prepared: Prepared<'a>,
     inner: Option<Box<Pending<'a>>>,
     node: Option<fs::Metadata>,
+    cache_key: Option<(Vec<u8>, bool)>,
 }
 
 pub(super) fn start<'a>(
@@ -64,6 +66,13 @@ pub(super) fn start<'a>(
     } else {
         0
     };
+    if let Some((key, follow)) = stat_cache_key(process, number, args)
+        && let Some(info) = process.stat_cache.borrow().get(&key, follow)
+    {
+        return Some(Outcome::Complete(super::metadata::write_stat_result(
+            process, number, args, info,
+        )));
+    }
     let specifications = specifications(number, args, flags)?;
     let credentials = if matches!(number, abi::FACCESSAT | abi::FACCESSAT2)
         && (number == abi::FACCESSAT || args[3] as u32 & 0x200 == 0)
@@ -96,7 +105,7 @@ pub(super) fn start<'a>(
                 continue;
             }
             let lookup = Lookup::from_name(process, directory, name)?;
-            let walk = if matches!(
+            let mut walk = if matches!(
                 number,
                 abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
             ) {
@@ -104,6 +113,15 @@ pub(super) fn start<'a>(
             } else {
                 Walk::new(lookup, follow, missing, walk_credentials(&credentials))?
             };
+            if number == abi::OPENAT && credentials.uid == 0 && !open::is_tmpfile(flags) {
+                walk.operation = open::resolve_action(flags, args[3], process.umask);
+            }
+            if number == abi::UNLINKAT && credentials.uid == 0 {
+                walk.operation = Some(fs::client::ResolveAction::Unlink {
+                    directory: args[2] as u32 & 0x200 != 0,
+                    trailing: walk.raw_name().ends_with(b"/"),
+                });
+            }
             if number == abi::UNLINKAT {
                 if args[2] as u32 & !0x200 != 0 {
                     return Err(EINVAL);
@@ -112,6 +130,7 @@ pub(super) fn start<'a>(
             }
             walks.push_back(walk);
         }
+        let cache_key = stat_cache_key(process, number, args);
         Ok(Resolve {
             number,
             arguments: args,
@@ -119,6 +138,7 @@ pub(super) fn start<'a>(
             prepared: Prepared::empty(),
             inner: None,
             node: None,
+            cache_key,
         })
     })();
     Some(match operation {
@@ -133,6 +153,69 @@ pub(super) fn start<'a>(
         }
         Err(error) => Outcome::Complete(Err(error)),
     })
+}
+
+fn stat_cache_key(
+    process: &Process<'_>,
+    number: usize,
+    args: [usize; 6],
+) -> Option<(Vec<u8>, bool)> {
+    if !matches!(number, abi::NEWFSTATAT | abi::STATX) || process.credentials.effective().uid != 0 {
+        return None;
+    }
+    if number == abi::NEWFSTATAT {
+        if args[3] as u32 & !(0x100 | 0x800 | 0x1000) != 0 {
+            return None;
+        }
+    } else {
+        let flags = args[2] as u32;
+        let mask = args[3] as u32;
+        if flags & !(0x100 | 0x800 | 0x1000 | 0x6000) != 0
+            || flags & 0x6000 == 0x6000
+            || mask & 0x8000_0000 != 0
+            || args[4] == 0
+        {
+            return None;
+        }
+    }
+    let directory = args[0];
+    let address = args[1];
+    if address == 0 {
+        return None;
+    }
+    let name = open::path_bytes(process, address).ok()?;
+    if name.is_empty() || name.split(|byte| *byte == b'/').any(|part| part == b"..") {
+        return None;
+    }
+    let follow = args[if number == abi::STATX { 2 } else { 3 }] & 0x100 == 0;
+    let key = if name.starts_with(b"/") {
+        if crate::vfs::local::contains(&name) {
+            return None;
+        }
+        name
+    } else if crate::syscall::is_at_fdcwd(directory) {
+        let cwd_path = match process.cwd.as_ref().map(AsRef::as_ref) {
+            Some(OpenFileDescription::VirtualDirectory { path, .. }) => path.as_slice(),
+            None => b"/",
+            _ => return None,
+        };
+        if name.contains(&b'/') {
+            return None;
+        }
+        let mut key = Vec::with_capacity(cwd_path.len() + 1 + name.len());
+        key.extend_from_slice(cwd_path);
+        if key != b"/" {
+            key.push(b'/');
+        }
+        key.extend_from_slice(&name);
+        if crate::vfs::local::contains(&key) {
+            return None;
+        }
+        key
+    } else {
+        return None;
+    };
+    Some((key, follow))
 }
 
 fn walk_credentials(
@@ -250,11 +333,37 @@ impl<'a> Resolve<'a> {
                     if self.number == abi::OPENAT && resolved.local {
                         self.node = resolved.info;
                     }
+                    if matches!(self.number, abi::NEWFSTATAT | abi::STATX)
+                        && !resolved.local
+                        && let Some(info) = resolved.info
+                        && let Some((key, follow)) = self.cache_key.take()
+                    {
+                        process.stat_cache.borrow_mut().insert(key, follow, info);
+                    }
                     self.prepared.0.push_back(resolved);
                 }
                 Err(error) => return Some(Err(error)),
             }
             self.walks.pop_front();
+        }
+        if matches!(
+            self.number,
+            abi::FCHMODAT
+                | abi::FCHMODAT2
+                | abi::FCHOWNAT
+                | abi::UTIMENSAT
+                | abi::MKDIRAT
+                | abi::RENAMEAT
+                | abi::RENAMEAT2
+                | abi::LINKAT
+                | abi::SYMLINKAT
+                | abi::UNLINKAT
+                | abi::MOUNT
+                | abi::UMOUNT2
+        ) || (self.number == abi::OPENAT
+            && self.arguments[2] as u32 & (3 | 0x40 | 0x200 | 0x400000) != 0)
+        {
+            process.stat_cache.borrow_mut().invalidate();
         }
         match super::dispatch_resolved(
             process,
