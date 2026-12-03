@@ -153,7 +153,7 @@ unsafe extern "C" {
     static __tls_start: u8;
     static __tls_file_end: u8;
     static __tls_end: u8;
-    static __tls_align: u8;
+    static __tls_align: usize;
 }
 
 impl TlsBlock {
@@ -161,7 +161,8 @@ impl TlsBlock {
         let template = core::ptr::addr_of!(__tls_start);
         let size = core::ptr::addr_of!(__tls_end) as usize - template as usize;
         let file_size = core::ptr::addr_of!(__tls_file_end) as usize - template as usize;
-        let alignment = (core::ptr::addr_of!(__tls_align) as usize).max(16);
+        // SAFETY: `__tls_align` is an initialized 8-byte alignment constant emitted by the linker script.
+        let alignment = unsafe { __tls_align }.max(16);
         let layout = Layout::from_size_align(size.max(1), alignment).map_err(|_| ())?;
         // SAFETY: layout must be a valid, non-empty layout of the TLS template.
         let pointer = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(())?;

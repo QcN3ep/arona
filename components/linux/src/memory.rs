@@ -19,7 +19,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use runtime::{
-    FrameAllocation, Handle, KernelError, Rights, Task, TrapPort,
+    FrameAllocation, Handle, KernelError, Rights, Task,
     memory::{HUGE_PAGE_SIZE, Permissions, PermissionsExt},
     process::SupervisedTask,
     thread::UserEntry,
@@ -41,9 +41,14 @@ const HUGE_FRAMES: u64 = (HUGE_PAGE_SIZE / PAGE_SIZE) as u64;
 const EAGER_ANON_BYTES: usize = 4 * PAGE_SIZE;
 
 static NEXT_ADDRESS_SPACE_ID: AtomicU64 = AtomicU64::new(1);
+static ATTACHED_TASK_TAG: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn next_address_space_id() -> u64 {
     NEXT_ADDRESS_SPACE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn set_attached_task(tag: u64) {
+    ATTACHED_TASK_TAG.store(tag, Ordering::Relaxed);
 }
 
 /// Active native Tasks sharing one [`SpaceState`] (`CLONE_VM` / `vfork`).
@@ -279,6 +284,7 @@ fn remap_saved_in(task: &SupervisedTask, saved: &[SavedSpan], window: &Range<usi
 
 pub(crate) struct AddressSpace {
     id: u64,
+    pub(super) task_tag: u64,
     pub(super) native: Rc<SupervisedTask>,
     pub(super) tasks: Rc<SharedTasks>,
     pub(super) bounds: Range<usize>,
@@ -286,6 +292,14 @@ pub(crate) struct AddressSpace {
     pub(super) registry: Rc<files::Registry>,
     pub(super) stack_origin: Rc<Origin>,
     pub(super) heap_origin: Rc<Origin>,
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        if ATTACHED_TASK_TAG.load(Ordering::Relaxed) == self.task_tag {
+            ATTACHED_TASK_TAG.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Owns a reserved virtual range until installation releases it.
@@ -367,13 +381,12 @@ type PendingSegmentCache = Vec<(ImageKey, SegmentKey, SpanFrames)>;
 impl AddressSpace {
     pub fn load(
         parent: &Handle<Task>,
-        port: &Handle<TrapPort>,
         images: &ImageSet<'_>,
         arguments: &Arguments,
         ctx: LoadContext<'_>,
     ) -> Result<(Self, usize), Error> {
         let segments = collect_segments(images, arguments, ctx.keys)?;
-        let native = Rc::new(SupervisedTask::new(parent, port)?);
+        let native = Rc::new(SupervisedTask::new_restricted(parent)?);
         let bounds = native.task().address_range()?;
         let heap_start = validate_segments(
             &segments,
@@ -388,8 +401,10 @@ impl AddressSpace {
             ..SpaceState::default()
         }));
         ctx.registry.register(&tasks, &state);
+        let id = next_address_space_id();
         let space = Self {
-            id: next_address_space_id(),
+            id,
+            task_tag: id,
             native,
             tasks,
             bounds,
@@ -747,34 +762,57 @@ impl AddressSpace {
         Ok(())
     }
 
-    pub fn spawn_thread(
-        &self,
-        entry: UserEntry,
-        state: &runtime::trap::UserState,
-        scheduling: runtime::thread::Scheduling,
-        rights: Rights,
-        words: &[runtime::thread::SpawnWord],
-    ) -> Result<(Handle<runtime::Thread>, u64), runtime::Error> {
-        self.prepare_entry(entry)?;
-        self.native
-            .spawn_thread_scheduled(entry, state, scheduling, rights, words)
+    pub fn task_tag(&self) -> u64 {
+        self.task_tag
     }
 
-    pub fn spawn_word(
+    pub fn is_attached(&self) -> bool {
+        ATTACHED_TASK_TAG.load(Ordering::Relaxed) == self.task_tag
+    }
+
+    pub fn create_restricted(
         &self,
-        address: usize,
-        value: u32,
-        required: bool,
-    ) -> Result<Option<runtime::thread::SpawnWord>, runtime::Error> {
-        if let Err(error) = self.ensure_range(address, 4, true) {
-            return if required { Err(error) } else { Ok(None) };
+        entry: UserEntry,
+    ) -> Result<Handle<runtime::Restricted>, runtime::Error> {
+        self.prepare_entry(entry)?;
+        self.native
+            .create_restricted(Rights::READ_SET_STATE | Rights::DUPLICATE)
+    }
+
+    pub fn bind_fast_page(
+        &self,
+        allocation: Option<&Handle<FrameAllocation>>,
+    ) -> Result<(), runtime::Error> {
+        self.native.bind_fast_page(allocation)
+    }
+
+    fn is_span_mapped(&self, address: usize, length: usize, write: bool) -> bool {
+        if !self.is_attached() || length == 0 {
+            return false;
         }
-        Ok(Some(runtime::thread::SpawnWord {
-            task: self.native.task().borrow().raw(),
-            address: address as u64,
-            value,
-            required,
-        }))
+        let Some(end) = address.checked_add(length) else {
+            return false;
+        };
+        let state = self.state.borrow();
+        let mut cursor = address;
+        while cursor < end {
+            let Some(span) = state.find_span(cursor) else {
+                return false;
+            };
+            let ok = if write {
+                span.mapped_permissions.writable() && !span.cow
+            } else {
+                !matches!(
+                    span.mapped_permissions,
+                    Permissions::NoAccess | Permissions::ExecuteOnly
+                )
+            };
+            if !ok {
+                return false;
+            }
+            cursor = span.end.min(end);
+        }
+        true
     }
 
     fn prepare_entry(&self, entry: UserEntry) -> Result<(), runtime::Error> {
@@ -789,6 +827,14 @@ impl AddressSpace {
     }
 
     pub fn read(&self, address: usize, output: &mut [u8]) -> Result<(), runtime::Error> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        if self.is_span_mapped(address, output.len(), false)
+            && runtime::restricted::read_attached_guest(address, output).is_ok()
+        {
+            return Ok(());
+        }
         match self.native.task().read_memory(address, output) {
             Ok(()) => Ok(()),
             Err(runtime::Error::Kernel(KernelError::BadAddress)) => {
@@ -856,6 +902,14 @@ impl AddressSpace {
     }
 
     pub fn write(&self, address: usize, input: &[u8]) -> Result<(), runtime::Error> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        if self.is_span_mapped(address, input.len(), true)
+            && runtime::restricted::write_attached_guest(address, input).is_ok()
+        {
+            return Ok(());
+        }
         match self.native.task().write_memory(address, input) {
             Ok(()) => Ok(()),
             Err(runtime::Error::Kernel(KernelError::BadAddress)) => {
@@ -897,6 +951,13 @@ impl AddressSpace {
         expected: u32,
         new: u32,
     ) -> Result<Option<u32>, runtime::Error> {
+        if address.is_multiple_of(4)
+            && self.is_span_mapped(address, 4, true)
+            && let Ok(result) =
+                runtime::restricted::compare_exchange_attached_guest_u32(address, expected, new)
+        {
+            return Ok(result);
+        }
         match self
             .native
             .task()

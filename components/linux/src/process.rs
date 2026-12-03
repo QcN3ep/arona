@@ -8,20 +8,21 @@ pub(crate) mod signal;
 pub(crate) mod terminal;
 pub(crate) mod timer;
 
-use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
 use namespace::PidNamespace;
 use runtime::{
-    Handle, Rights, Task, TrapPort,
+    Handle, Restricted, Task,
     ipc::WaitItem,
-    thread::{Lifecycle, UserEntry},
-    trap::{Trap, TrapInfo},
+    thread::UserEntry,
+    trap::{TrapInfo, UserState},
 };
 use signal::{Signals, ThreadSignals, delivery};
 
 use crate::{
     Error, ExitStatus,
     elf::{ImageSet, Machine},
+    fast_filter::FastFilter,
     file::FileTable,
     memory::AddressSpace,
     protocol::Arguments,
@@ -31,23 +32,52 @@ use crate::{
 pub(crate) mod scheduling;
 pub(crate) use scheduling::{SCHED_BATCH, SCHED_IDLE, SCHED_OTHER};
 
+pub(crate) enum EnterMode {
+    Full(Box<UserState>),
+    Reply(u64),
+    Resume,
+}
+
 pub(crate) struct Thread<'a> {
     pub tid: usize,
     pub clear_tid: usize,
     /// User address of this thread's `struct robust_list_head`, or zero.
     pub robust_list: usize,
-    pub native: Rc<Handle<runtime::Thread>>,
-    pub native_id: u64,
+    pub restricted: Handle<Restricted>,
     pub policy: i32,
     pub nice: i8,
     pub priority: u8,
+    pub cpu_ns: Rc<Cell<u64>>,
     pub pending: Option<Pending<'a>>,
     pub signals: Rc<RefCell<ThreadSignals>>,
     pub held: Option<syscall::Context>,
+    pub next_enter: Option<EnterMode>,
+    pub last_info: Option<TrapInfo>,
     pub vfork: Option<Rc<Vfork>>,
-    pub interrupt_requested: bool,
+    pub yielded: bool,
     pub exited: bool,
-    pub final_snapshot: Option<runtime::thread::Snapshot>,
+    pub exit_status: usize,
+}
+
+impl Thread<'_> {
+    pub(crate) fn is_runnable(&self, stopped: bool) -> bool {
+        !stopped
+            && !self.exited
+            && self.pending.is_none()
+            && self.held.is_none()
+            && self.next_enter.is_some()
+    }
+
+    pub(crate) fn load_floating(
+        &self,
+        state: &mut UserState,
+        info: &TrapInfo,
+    ) -> Result<(), runtime::Error> {
+        if state.floating.is_none() && info.active_groups & runtime::register::FLOAT_ACTIVE != 0 {
+            state.floating = Some(self.restricted.read_floating()?);
+        }
+        Ok(())
+    }
 }
 
 /// Completion state shared by a vfork parent and the child that owns its suspended context.
@@ -111,12 +141,10 @@ pub(crate) struct Process<'a> {
     pub children: Vec<Process<'a>>,
     pub cpu_ns: u64,
     pub timers: timer::Timers,
-    pub port: Rc<Handle<TrapPort>>,
     pub supervisor: &'a Handle<Task>,
     pub address_space: AddressSpace,
+    pub fast_filter: FastFilter,
     pub threads: Vec<Thread<'a>>,
-    pub deferred_resume: Option<syscall::Context>,
-    pub allow_deferred_resume: bool,
     pub has_exited_threads: bool,
     pub waits_dirty: bool,
     pub files: FileTable<'a>,
@@ -225,7 +253,6 @@ impl Drop for Process<'_> {
 impl<'a> Process<'a> {
     pub fn start(
         parent: &'a Handle<Task>,
-        port: &Rc<Handle<TrapPort>>,
         images: &ImageSet<'_>,
         arguments: &Arguments,
         terminal: Rc<crate::file::terminal::Terminal>,
@@ -240,7 +267,6 @@ impl<'a> Process<'a> {
         let limits = crate::limits::Limits::default();
         let (address_space, stack) = AddressSpace::load(
             parent,
-            port,
             images,
             arguments,
             crate::memory::LoadContext {
@@ -252,26 +278,18 @@ impl<'a> Process<'a> {
                 registry: Rc::clone(&shared.mappings),
             },
         )?;
-        let (native, id) = address_space.spawn_thread(
-            UserEntry {
-                pc: entry as u64,
-                stack_pointer: stack as u64,
-                thread_pointer: 0,
-                argument: 0,
-            },
-            &machine.initial(entry, stack),
-            runtime::thread::Scheduling::fair(1024),
-            Rights::WAIT | Rights::SET_STATE | Rights::READ | Rights::TERMINATE | Rights::INTERRUPT,
-            &[],
-        )?;
-        let native = Rc::new(native);
+        let initial_state = machine.initial(entry, stack);
+        let restricted = address_space.create_restricted(UserEntry {
+            pc: entry as u64,
+            stack_pointer: stack as u64,
+            thread_pointer: 0,
+            argument: 0,
+        })?;
+        let fast_filter = FastFilter::new(parent, &address_space)?;
         let files = FileTable::new(Rc::clone(&terminal));
-        if let Err(error) = namespace.watch_thread(id, &native) {
-            native.terminate_with_snapshot(0)?;
-            return Err(error.into());
-        }
         let signals = Rc::default();
         let thread_signals = Rc::default();
+        let cpu_ns = Rc::new(Cell::new(0));
         namespace.register(
             pid,
             0,
@@ -282,7 +300,7 @@ impl<'a> Process<'a> {
             &arguments.argv,
             start_ns,
         );
-        namespace.register_thread(pid, pid, id, 0, &native, &thread_signals);
+        namespace.register_thread(pid, pid, &cpu_ns, &thread_signals);
         if terminal.has_input() {
             namespace
                 .attach_terminal(pid, &terminal)
@@ -296,28 +314,28 @@ impl<'a> Process<'a> {
             children: Vec::new(),
             cpu_ns: 0,
             timers: timer::Timers::default(),
-            port: Rc::clone(port),
             supervisor: parent,
             address_space,
+            fast_filter,
             threads: alloc::vec![Thread {
                 tid: pid,
                 clear_tid: 0,
                 robust_list: 0,
-                native,
-                native_id: id,
+                restricted,
                 policy: SCHED_OTHER,
                 nice: 0,
                 priority: 0,
+                cpu_ns,
                 pending: None,
                 signals: thread_signals,
                 held: None,
+                next_enter: Some(EnterMode::Full(Box::new(initial_state))),
+                last_info: None,
                 vfork: None,
-                interrupt_requested: false,
+                yielded: false,
                 exited: false,
-                final_snapshot: None,
+                exit_status: 0,
             }],
-            deferred_resume: None,
-            allow_deferred_resume: false,
             has_exited_threads: false,
             waits_dirty: true,
             files,
@@ -344,36 +362,45 @@ impl<'a> Process<'a> {
         Ok(process)
     }
 
-    pub fn trap(
+    pub fn trap_restricted(
         &mut self,
         index: usize,
-        trap: Trap,
+        info: TrapInfo,
+        state: UserState,
         files: &fs::Client<'a>,
         services: &crate::Services<'a>,
     ) -> Result<(), Error> {
         if self.threads[index].exited {
             return Ok(());
         }
-        self.threads[index].interrupt_requested = false;
+        self.threads[index].last_info = Some(info);
+        self.fast_filter.invalidate();
         let before = (
             self.resident_bytes(),
             self.address_space.mapped(),
             self.threads.len(),
             self.signals.borrow().stopped,
         );
-        let result = match trap.info.kind {
+        let result = match info.kind {
             TrapInfo::SYSCALL => {
                 // Poll after dispatch releases its syscall decoding and outcome temporaries.
-                if syscall::dispatch(self, index, trap, files, services)? {
+                if syscall::dispatch(self, index, info, state, files, services)? {
                     let _ = syscall::poll(self, index, files, services)?;
                 }
                 Ok(())
             }
-            TrapInfo::INTERRUPTED => self.interrupted_trap(index, trap),
-            _ => self.fault_trap(index, trap),
+            TrapInfo::INTERRUPTED => delivery::resume(
+                self,
+                index,
+                syscall::Context::from_restricted(self.machine, info, state),
+            ),
+            _ => self.fault_trap(index, info, state),
         };
         result?;
         self.reap_exited_threads()?;
+        if self.threads.is_empty() {
+            self.release_vfork();
+        }
         let after = (
             self.resident_bytes(),
             self.address_space.mapped(),
@@ -387,22 +414,17 @@ impl<'a> Process<'a> {
         Ok(())
     }
 
-    fn interrupted_trap(&mut self, index: usize, trap: Trap) -> Result<(), Error> {
-        delivery::resume(
-            self,
-            index,
-            syscall::Context::from_trap(self.machine, trap)?,
-        )
-    }
-
-    fn fault_trap(&mut self, index: usize, trap: Trap) -> Result<(), Error> {
-        let context = syscall::Context::from_trap(self.machine, trap)?;
-        if context.trap.info.kind == TrapInfo::PAGE_FAULT {
+    fn fault_trap(&mut self, index: usize, info: TrapInfo, state: UserState) -> Result<(), Error> {
+        let mut context = syscall::Context::from_restricted(self.machine, info, state);
+        if context.info.kind == TrapInfo::PAGE_FAULT {
             match self
                 .address_space
-                .resolve_fault(context.trap.info.address as usize, context.trap.info.detail)
+                .resolve_fault(context.info.address as usize, context.info.detail)
             {
-                Ok(true) => return delivery::resume(self, index, context),
+                Ok(true) => {
+                    context.dirty_full_regs = false;
+                    return delivery::resume(self, index, context);
+                }
                 Ok(false) => {}
                 Err(runtime::Error::Kernel(runtime::KernelError::NoMemory)) => {
                     return delivery::terminate(self, signal::KILL);
@@ -457,19 +479,13 @@ impl<'a> Process<'a> {
     }
 
     fn reap_thread(&mut self, index: usize) -> Result<(), Error> {
-        let snapshot = match self.threads[index].final_snapshot.take() {
-            Some(snapshot) => snapshot,
-            None => self.threads[index].native.snapshot()?,
-        };
-        if snapshot.lifecycle != Lifecycle::Exited {
-            return Err(runtime::Error::Kernel(runtime::KernelError::InvalidState).into());
-        }
-        self.cpu_ns = self.cpu_ns.saturating_add(snapshot.cpu_ns);
+        let cpu_ns = self.threads[index].cpu_ns.get();
+        let status = self.threads[index].exit_status;
+        self.cpu_ns = self.cpu_ns.saturating_add(cpu_ns);
         if let Some(record) = self.namespace.processes.borrow_mut().get_mut(&self.pid) {
             record.usage.cpu_ns = self.cpu_ns;
         }
         self.robust_list_cleanup(index);
-        let status = snapshot.status as usize;
         self.clear_tid_cleanup(index);
         self.status = if status == usize::MAX {
             ExitStatus { code: 0, signal: 9 }
@@ -478,13 +494,10 @@ impl<'a> Process<'a> {
         };
         self.namespace.remove_thread(self.threads[index].tid);
         self.threads.swap_remove(index);
-        if let Some(moved) = self.threads.get(index) {
-            self.namespace.update_thread_index(moved.native_id, index);
-        }
         Ok(())
     }
 
-    fn reap_exited_threads(&mut self) -> Result<(), Error> {
+    pub(crate) fn reap_exited_threads(&mut self) -> Result<(), Error> {
         if self.has_exited_threads {
             let mut index = 0;
             while index < self.threads.len() {
@@ -507,7 +520,7 @@ impl<'a> Process<'a> {
         }
         let mut used = self.cpu_ns;
         for thread in &self.threads {
-            used = used.saturating_add(thread.native.cpu_time_ns().unwrap_or(0));
+            used = used.saturating_add(thread.cpu_ns.get());
         }
         let seconds = used / 1_000_000_000;
         let hard = limit.maximum != crate::limits::INFINITY && seconds >= limit.maximum;
@@ -584,11 +597,16 @@ impl<'a> Process<'a> {
     }
 
     pub(crate) fn terminate_thread(&mut self, index: usize, status: usize) -> Result<(), Error> {
+        if self.threads[index].exited {
+            return Ok(());
+        }
         let address = self.threads[index].clear_tid;
         let clear = self.address_space.prepare_clear_tid(address);
-        let snapshot = self.threads[index].native.terminate_with_snapshot(status)?;
-        self.threads[index].final_snapshot = Some(snapshot);
+        self.threads[index].exit_status = status;
         self.threads[index].exited = true;
+        self.threads[index].next_enter = None;
+        self.threads[index].held = None;
+        self.threads[index].pending = None;
         self.robust_list_cleanup(index);
         self.threads[index].robust_list = 0;
         self.threads[index].clear_tid = 0;
@@ -735,16 +753,15 @@ impl<'a> Process<'a> {
     /// Total CPU time consumed by the process, including the current dispatch interval.
     pub fn cpu_time_ns(&self) -> u64 {
         self.threads.iter().fold(self.cpu_ns, |total, thread| {
-            total.saturating_add(thread.native.cpu_time_ns().unwrap_or(0))
+            total.saturating_add(thread.cpu_ns.get())
         })
     }
 
     pub(crate) fn runnable(&self) -> bool {
-        !self.signals.borrow().stopped
-            && self
-                .threads
-                .iter()
-                .any(|thread| thread.pending.is_none() && thread.held.is_none())
+        let stopped = self.signals.borrow().stopped;
+        self.threads
+            .iter()
+            .any(|thread| thread.is_runnable(stopped))
     }
 
     /// Earliest deadline among asynchronous memory operations, interval timers, and finite CPU limits.

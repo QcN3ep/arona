@@ -18,7 +18,7 @@ use crate::{
     },
 };
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
-use runtime::{Call, Handle, Rights, thread::UserEntry};
+use runtime::{Call, Handle, thread::UserEntry};
 
 pub(in crate::syscall) struct Pending<'a> {
     executable: Option<Chain<'a>>,
@@ -266,7 +266,6 @@ fn replace(
     let entry = images.entry();
     let (space, stack) = AddressSpace::load(
         process.supervisor,
-        &process.port,
         images,
         arguments,
         crate::memory::LoadContext {
@@ -285,30 +284,20 @@ fn replace(
         process.threads[index].nice,
         process.threads[index].priority,
     );
-    let (native, native_id) = space
-        .spawn_thread(
-            UserEntry {
-                pc: entry as u64,
-                stack_pointer: stack as u64,
-                thread_pointer: 0,
-                argument: 0,
-            },
-            &process.machine.initial(entry, stack),
-            process.threads[index].scheduling(),
-            Rights::WAIT | Rights::SET_STATE | Rights::READ | Rights::TERMINATE | Rights::INTERRUPT,
-            &[],
-        )
+    let initial_state = process.machine.initial(entry, stack);
+    let restricted = space
+        .create_restricted(UserEntry {
+            pc: entry as u64,
+            stack_pointer: stack as u64,
+            thread_pointer: 0,
+            argument: 0,
+        })
         .map_err(super::error)?;
-    let native = Rc::new(native);
-    if let Err(error) = process.namespace.watch_thread(native_id, &native) {
-        native.terminate_with_snapshot(0).map_err(super::error)?;
-        return Err(super::error(error));
-    }
+    process.fast_filter.rebind(&space).map_err(|_| EIO)?;
     let thread_signals = Rc::clone(&process.threads[index].signals);
     // Stop old user threads before releasing their robust locks. The old
     // address space stays alive until all owner-death updates finish.
     if process.terminate_threads(0).is_err() {
-        process.namespace.unwatch_thread(native_id);
         return Err(EIO);
     }
     for index in 0..process.threads.len() {
@@ -316,9 +305,7 @@ fn replace(
     }
     // Exec keeps the process CPU-time accounting, so include the retired threads.
     for thread in &process.threads {
-        process.cpu_ns = process
-            .cpu_ns
-            .saturating_add(thread.final_snapshot.map_or(0, |snapshot| snapshot.cpu_ns));
+        process.cpu_ns = process.cpu_ns.saturating_add(thread.cpu_ns.get());
         process.namespace.remove_thread(thread.tid);
     }
     if let Some(record) = process
@@ -340,32 +327,36 @@ fn replace(
         signals.restart = None;
         signals.restart_frames.clear();
     }
-    process.namespace.register_thread(
-        process.pid,
-        process.pid,
-        native_id,
-        0,
-        &native,
-        &thread_signals,
-    );
+    let cpu_ns = Rc::new(core::cell::Cell::new(0));
+    process
+        .namespace
+        .register_thread(process.pid, process.pid, &cpu_ns, &thread_signals);
     process.detach_shared_memory();
+    if process.address_space.is_attached() {
+        let _ = process.supervisor.detach_restricted();
+        crate::memory::set_attached_task(0);
+    }
     process.address_space = space;
     process.threads.push(Thread {
-        native,
-        native_id,
+        restricted,
         tid: process.pid,
         policy,
         nice,
         priority,
+        cpu_ns,
         clear_tid: 0,
         robust_list: 0,
         pending: None,
         signals: thread_signals,
         held: None,
+        next_enter: Some(crate::process::EnterMode::Full(alloc::boxed::Box::new(
+            initial_state,
+        ))),
+        last_info: None,
         vfork: None,
-        interrupt_requested: false,
+        yielded: false,
         exited: false,
-        final_snapshot: None,
+        exit_status: 0,
     });
     process.files.close_on_exec();
     // Interval timers survive exec, but previous threads' CPU time is not carried over.

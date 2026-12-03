@@ -41,6 +41,12 @@ impl Loader {
             return Err(Error::InvalidData);
         }
         let mut child = ChildTask::new(process::task(), rights)?;
+        if elf.entry >= runtime::restricted::SUPERVISOR_BASE as usize {
+            child.restrict_bounds(
+                runtime::restricted::SUPERVISOR_BASE as usize
+                    ..runtime::restricted::SUPERVISOR_END as usize,
+            )?;
+        }
         let mut buffer = [0; PAGE_SIZE];
         for index in 0..elf.count {
             let Some(segment) = elf.segment(index)? else {

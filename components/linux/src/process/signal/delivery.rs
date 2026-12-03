@@ -112,22 +112,53 @@ pub fn poll(process: &mut Process<'_>, index: usize) -> Result<bool, Error> {
         resume(process, index, context)?;
         return Ok(true);
     }
-    let thread = &mut process.threads[index];
     if (stopped || selected.is_some())
-        && thread.pending.is_none()
-        && thread.held.is_none()
-        && !thread.interrupt_requested
+        && process.threads[index].pending.is_none()
+        && process.threads[index].held.is_none()
+        && process.threads[index].next_enter.is_some()
     {
-        match thread.native.interrupt() {
-            Ok(()) => {
-                thread.interrupt_requested = true;
-                return Ok(true);
-            }
-            Err(runtime::Error::Kernel(runtime::KernelError::InvalidState)) => {}
-            Err(error) => return Err(error.into()),
-        }
+        return deliver_paused(process, index);
     }
     Ok(false)
+}
+
+fn deliver_paused(process: &mut Process<'_>, index: usize) -> Result<bool, Error> {
+    let context = materialize_paused(process, index)?;
+    resume(process, index, context)?;
+    Ok(true)
+}
+
+fn materialize_paused(process: &mut Process<'_>, index: usize) -> Result<Context, Error> {
+    let enter = process.threads[index]
+        .next_enter
+        .take()
+        .ok_or(Error::Runtime(runtime::Error::Protocol))?;
+    let info = process.threads[index]
+        .last_info
+        .unwrap_or(runtime::trap::TrapInfo {
+            thread: 0,
+            kind: runtime::trap::TrapInfo::INTERRUPTED,
+            pc: 0,
+            successor: 0,
+            detail: 0,
+            address: 0,
+            active_groups: runtime::register::FLOAT_ACTIVE,
+        });
+    let state = match enter {
+        crate::process::EnterMode::Full(state) => *state,
+        crate::process::EnterMode::Reply(value) => {
+            let mut state = process.threads[index].restricted.read_general()?;
+            let register = match process.machine {
+                crate::elf::Machine::Riscv64 => 10,
+                crate::elf::Machine::LoongArch64 => 4,
+            };
+            state.pc = info.successor as usize;
+            state.registers[register] = value as usize;
+            state
+        }
+        crate::process::EnterMode::Resume => process.threads[index].restricted.read_general()?,
+    };
+    Ok(Context::from_restricted(process.machine, info, state))
 }
 
 pub fn resume(process: &mut Process<'_>, index: usize, mut context: Context) -> Result<(), Error> {
@@ -152,21 +183,8 @@ pub fn resume(process: &mut Process<'_>, index: usize, mut context: Context) -> 
     } else {
         restore_mask(process, index);
     }
-    if process.allow_deferred_resume && process.deferred_resume.is_none() {
-        process.deferred_resume = Some(context);
-        return Ok(());
-    }
-    resume_trap(process, context)
-}
-
-pub fn resume_trap(process: &mut Process<'_>, mut context: Context) -> Result<(), Error> {
-    match context.resume() {
-        Ok(()) | Err(runtime::Error::Kernel(runtime::KernelError::InvalidState)) => Ok(()),
-        Err(runtime::Error::Kernel(
-            runtime::KernelError::InvalidArgument | runtime::KernelError::BadAddress,
-        )) => terminate(process, 11),
-        Err(error) => Err(error.into()),
-    }
+    process.threads[index].next_enter = Some(context.into_enter_mode());
+    Ok(())
 }
 
 pub fn restore_mask(process: &Process<'_>, index: usize) {
@@ -185,7 +203,7 @@ fn install(
 ) -> Result<(), runtime::Error> {
     context.dirty_full_regs = true;
     let loaded_floating = context.state.floating.is_none();
-    context.trap.load_floating(&mut context.state)?;
+    process.threads[index].load_floating(&mut context.state, &context.info)?;
     let trampoline = if let Some(address) = process.signal_return {
         address
     } else {
@@ -238,7 +256,7 @@ fn install(
 }
 
 pub fn fault(process: &mut Process<'_>, index: usize, mut context: Context) -> Result<(), Error> {
-    let info = fault_info(&process.address_space, &context.trap.info);
+    let info = fault_info(&process.address_space, &context.info);
     let action = process.signals.borrow().actions[usize::from(info.number) - 1];
     if action.handler <= 1 || process.threads[index].signals.borrow().mask & bit(info.number) != 0 {
         return terminate(process, info.number);

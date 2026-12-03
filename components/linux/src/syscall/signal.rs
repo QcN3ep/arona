@@ -346,7 +346,7 @@ fn restore<'a>(process: &mut Process<'a>, index: usize, context: &mut Context) -
     let frame_address = frame::stack_pointer(process.machine, &context.state);
     match frame::restore(&process.address_space, process.machine, frame_address) {
         Ok(mut restored) => {
-            if context.trap.info.active_groups & runtime::register::FLOAT_ACTIVE == 0
+            if context.info.active_groups & runtime::register::FLOAT_ACTIVE == 0
                 && restored.state.floating.as_ref().is_some_and(|floating| {
                     floating.control == 0
                         && floating.conditions == [0; 8]

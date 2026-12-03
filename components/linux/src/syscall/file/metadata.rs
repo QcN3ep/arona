@@ -21,6 +21,7 @@ pub(in crate::syscall) struct Stat<'a> {
 #[derive(Clone, Copy)]
 enum StatBuffer {
     Stat(usize),
+    Fstat(usize, usize),
     Statx(usize),
 }
 
@@ -29,7 +30,10 @@ pub(in crate::syscall) fn fstat<'a>(
     raw: usize,
     address: usize,
 ) -> Outcome<'a> {
-    descriptor_stat(process, raw, StatBuffer::Stat(address))
+    let buffer = fd(raw).ok().map_or(StatBuffer::Stat(address), |fd| {
+        StatBuffer::Fstat(fd, address)
+    });
+    descriptor_stat(process, raw, buffer)
 }
 
 fn descriptor_stat<'a>(process: &Process<'a>, raw: usize, buffer: StatBuffer) -> Outcome<'a> {
@@ -338,14 +342,20 @@ impl Stat<'_> {
 impl StatBuffer {
     fn write(self, process: &Process<'_>, info: fs::Metadata) -> SyscallResult {
         match self {
-            Self::Stat(address) => write_stat(process, address, info),
+            Self::Stat(address) => write_stat(process, address, info, None),
+            Self::Fstat(fd, address) => write_stat(process, address, info, Some(fd)),
             Self::Statx(address) => write_statx(process, address, info),
         }
     }
 }
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/stat.h?h=v6.12
-fn write_stat(process: &Process<'_>, address: usize, info: fs::Metadata) -> Result<usize, Errno> {
+fn write_stat(
+    process: &Process<'_>,
+    address: usize,
+    info: fs::Metadata,
+    cache_fd: Option<usize>,
+) -> Result<usize, Errno> {
     if info.size > i64::MAX as u64 || info.blocks > i64::MAX as u64 {
         return Err(EOVERFLOW);
     }
@@ -378,6 +388,9 @@ fn write_stat(process: &Process<'_>, address: usize, info: fs::Metadata) -> Resu
         .address_space
         .write(address, &bytes)
         .map_err(|_| EFAULT)?;
+    if let Some(fd) = cache_fd {
+        process.fast_filter.record_fstat(fd, &bytes);
+    }
     Ok(0)
 }
 

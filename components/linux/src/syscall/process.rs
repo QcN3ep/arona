@@ -46,7 +46,10 @@ pub(super) fn dispatch<'a>(
             return Some(child::fork(process, index, context, args));
         }
         abi::CLONE => thread::clone(process, index, context, args),
-        abi::SCHED_YIELD => runtime::thread::yield_now().map(|()| 0).map_err(error),
+        abi::SCHED_YIELD => {
+            process.threads[index].yielded = true;
+            Ok(0)
+        }
         abi::SCHED_SETPARAM
         | abi::SCHED_SETSCHEDULER
         | abi::SCHED_GETSCHEDULER

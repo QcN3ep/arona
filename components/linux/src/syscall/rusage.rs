@@ -34,7 +34,7 @@ pub(super) fn process_usage(process: &Process<'_>, index: usize, who: i32) -> Re
             .get(&process.pid)
             .map_or(Usage::default(), |record| record.children)),
         RUSAGE_THREAD => Ok(Usage {
-            cpu_ns: process.threads[index].native.cpu_time_ns().unwrap_or(0),
+            cpu_ns: process.threads[index].cpu_ns.get(),
             min_flt: 0,
             maj_flt: 0,
             max_rss: process.max_rss.max(process.resident_bytes()),

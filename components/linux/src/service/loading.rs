@@ -10,7 +10,7 @@ use crate::{
 };
 use alloc::{rc::Rc, vec::Vec};
 use runtime::{
-    Handle, Reply, Task, TrapPort,
+    Handle, Reply, Task,
     ipc::{READABLE, ReceivedMessage, WaitItem},
 };
 
@@ -96,7 +96,6 @@ impl<'a> Loading<'a> {
     pub fn poll(
         &mut self,
         task: &'a Handle<Task>,
-        port: &Rc<Handle<TrapPort>>,
         files: &fs::Client<'a>,
         machine: Machine,
         services: &Services<'_>,
@@ -135,7 +134,6 @@ impl<'a> Loading<'a> {
             );
             return Process::start(
                 task,
-                port,
                 &ImageSet { image, interpreter },
                 &self.arguments,
                 Rc::clone(&self.terminal),

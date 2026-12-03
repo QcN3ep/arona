@@ -27,6 +27,14 @@ impl Drop for Service {
 pub fn launch(bytes: &[u8], machine: Machine, rights: Rights) -> (Service, Handle<Channel>) {
     let image = Image::parse(bytes, machine).unwrap();
     let mut child = ChildTask::new(process::task(), rights).unwrap();
+    if image.entry >= runtime::restricted::SUPERVISOR_BASE as usize {
+        child
+            .restrict_bounds(
+                runtime::restricted::SUPERVISOR_BASE as usize
+                    ..runtime::restricted::SUPERVISOR_END as usize,
+            )
+            .unwrap();
+    }
     for segment in image.segments {
         let range = segment.pages();
         let count = (range.len() / 4096) as u64;

@@ -11,6 +11,7 @@ extern crate alloc;
 
 mod client;
 pub mod elf;
+mod fast_filter;
 mod file;
 mod limits;
 mod log;

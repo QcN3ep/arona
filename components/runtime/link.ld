@@ -20,7 +20,13 @@ SECTIONS
     } :text
 
     . = ALIGN(4096);
-    .rodata : { *(.rodata .rodata.* .srodata .srodata.*) } :rodata
+    .rodata :
+    {
+        *(.rodata .rodata.* .srodata .srodata.*)
+        . = ALIGN(8);
+        __tls_align = .;
+        QUAD(MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)));
+    } :rodata
 
     . = ALIGN(4096);
     .data :
@@ -41,7 +47,6 @@ SECTIONS
         *(.tbss .tbss.*)
         __tls_end = .;
     } :data :tls
-    __tls_align = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss));
     . = ADDR(.tbss) + SIZEOF(.tbss);
 
     .bss (NOLOAD) : { *(.bss .bss.* .sbss .sbss.*) *(COMMON) } :data

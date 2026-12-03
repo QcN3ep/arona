@@ -37,6 +37,24 @@ impl RestrictedState {
     pub const SIZE: usize = crate::trap::TrapInfo::SIZE + crate::register::General::SIZE;
     pub const WORDS: usize = crate::trap::TrapInfo::WORDS + crate::register::General::WORDS;
 
+    pub const fn empty() -> Self {
+        Self {
+            info: crate::trap::TrapInfo {
+                thread: 0,
+                kind: 0,
+                pc: 0,
+                successor: 0,
+                detail: 0,
+                address: 0,
+                active_groups: 0,
+            },
+            general: crate::register::General {
+                pc: 0,
+                registers: [0; 32],
+            },
+        }
+    }
+
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
         bytes[..crate::trap::TrapInfo::SIZE].copy_from_slice(&self.info.encode());

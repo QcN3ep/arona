@@ -64,11 +64,7 @@ impl Events {
                 continue;
             }
             let key = self.next;
-            self.next = self
-                .next
-                .checked_add(1)
-                .filter(|next| *next < super::THREAD_KEY_BIT)
-                .ok_or(Error::NoMemory)?;
+            self.next = self.next.checked_add(1).ok_or(Error::NoMemory)?;
             item.bind(&self.port, key, true)?;
             self.sources
                 .entry(owner)

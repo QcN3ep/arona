@@ -103,6 +103,14 @@ impl PageTable {
         self.is_user.then_some(&self.tlb_tag)
     }
 
+    pub(super) fn invalidation_tag(&self) -> Option<&TlbTag> {
+        if self.is_supervisor.load(Ordering::Acquire) {
+            None
+        } else {
+            self.tlb_tag()
+        }
+    }
+
     pub(super) fn root(&self) -> Frame {
         self.state.lock().root
     }
@@ -113,11 +121,19 @@ impl PageTable {
 
     pub(super) fn invalidate_page(&self, address: usize) {
         let mmu = hardware::mmu();
-        let tag = if self.is_supervisor.load(Ordering::Acquire) {
-            None
-        } else {
-            self.tlb_tag()
-        };
+        if self.is_supervisor.load(Ordering::Acquire) {
+            if mmu.invalidate_page(address, None).is_err() {
+                mmu.invalidate_address_space(None);
+                return;
+            }
+            if let Some(tag) = self.tlb_tag()
+                && mmu.invalidate_page(address, Some(tag)).is_err()
+            {
+                mmu.invalidate_address_space(Some(tag));
+            }
+            return;
+        }
+        let tag = self.tlb_tag();
         if mmu.invalidate_page(address, tag).is_err() {
             mmu.invalidate_address_space(tag);
         }
@@ -125,11 +141,7 @@ impl PageTable {
 
     pub(super) fn invalidate_range(&self, range: VirtRange, leaf_level: usize, detached: bool) {
         let pages = (range.end - range.start) / PAGE_SIZE;
-        let tag = if self.is_supervisor.load(Ordering::Acquire) {
-            None
-        } else {
-            self.tlb_tag()
-        };
+        let tag = self.invalidation_tag();
         if detached || leaf_level > 0 || pages > INVALIDATE_PAGE_LIMIT {
             hardware::mmu().invalidate_address_space(tag);
             return;

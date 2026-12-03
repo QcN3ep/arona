@@ -1948,7 +1948,7 @@ impl AddressSpaceState {
             let Some(record) = self.mappings.get(cursor) else {
                 break;
             };
-            table.prune_empty(cursor, page_table.tlb_tag())?;
+            table.prune_empty(cursor, page_table.invalidation_tag())?;
             self.mappings.remove(cursor);
             cursor = record.range.end;
         }
@@ -2038,7 +2038,7 @@ fn clear_device_pages(
     for address in pages(range) {
         let block = address >> block_bits;
         if previous != Some(block) {
-            table.prune_empty(address, page_table.tlb_tag())?;
+            table.prune_empty(address, page_table.invalidation_tag())?;
             previous = Some(block);
         }
     }

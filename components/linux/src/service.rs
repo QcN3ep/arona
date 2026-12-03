@@ -1,40 +1,37 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Startup and asynchronous event handling for the Linux service.
+//! Startup, inline Restricted Mode scheduler, and asynchronous event handling for the Linux service.
 
 mod events;
 mod load;
 mod loading;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     rc::{Rc, Weak},
     vec::Vec,
 };
 use core::cell::RefCell;
 use fs::ReadAt;
 use runtime::{
-    Channel, Handle, Port, Reply, Rights, Task, TrapPort,
+    Channel, Handle, Port, Reply, Rights, Task,
     ipc::{Message, PEER_CLOSED, PortPacket, READABLE, ReceivedMessage, WaitItem, WaitMode},
-    trap::Trap,
+    restricted::{RestrictedExitKind, RestrictedTrapState},
+    trap::UserState,
 };
 
 use crate::{
     Error, Services,
     elf::Machine,
     file::terminal::Terminal,
-    process::{
-        Process, Shared,
-        namespace::{PidNamespace, THREAD_KEY_BIT},
-        signal::delivery,
-    },
+    memory,
+    process::{EnterMode, Process, Shared, namespace::PidNamespace, signal::delivery},
     protocol,
 };
 use events::{Events, Owner};
 use loading::Loading;
 
 const KEY_CONTROL: u64 = 1;
-const KEY_TRAP: u64 = 2;
 const KEY_SAMPLER: u64 = 3;
 const KEY_DEADLINE: u64 = 4;
 const SLICE_NS: u64 = 5_000_000;
@@ -52,6 +49,14 @@ struct Running<'a> {
     reply: Option<Handle<Reply>>,
 }
 
+struct Picked {
+    pid: usize,
+    tid: usize,
+    index: usize,
+    policy: i32,
+    has_other_runnable: bool,
+}
+
 struct Guests<'a> {
     loading: Vec<Loading<'a>>,
     running: BTreeMap<usize, Running<'a>>,
@@ -67,20 +72,17 @@ struct Guests<'a> {
     control_ready: bool,
     sampler_ready: bool,
     broad_pids: BTreeSet<usize>,
-    ready: VecDeque<(usize, crate::syscall::Context)>,
     min_deadline: Option<u64>,
 }
 
 struct LoopContext<'a, 'b> {
     task: &'a Handle<Task>,
     control: &'b Handle<Channel>,
-    trap_port: &'b Rc<Handle<TrapPort>>,
     event_port: &'b Rc<Handle<Port>>,
     files: &'b fs::Client<'a>,
     machine: Machine,
     services: &'b Services<'a>,
     shared: &'b Shared,
-    receiver: &'b RefCell<runtime::trap::Receiver>,
 }
 
 struct Service<'a> {
@@ -89,23 +91,19 @@ struct Service<'a> {
     services: Services<'a>,
     sampler: Option<load::Sampler>,
     event_port: Rc<Handle<Port>>,
-    trap_port: Rc<Handle<TrapPort>>,
     shared: Shared,
 }
 
 pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
     let mut service = initialize(task, &control)?;
-    let receiver = RefCell::new(runtime::trap::Receiver::new(&service.trap_port)?);
     let ctx = LoopContext {
         task,
         control: &control,
-        trap_port: &service.trap_port,
         event_port: &service.event_port,
         files: &service.files,
         machine: service.machine,
         services: &service.services,
         shared: &service.shared,
-        receiver: &receiver,
     };
     serve(&ctx, &mut service.sampler)
 }
@@ -130,16 +128,12 @@ fn initialize<'a>(task: &'a Handle<Task>, control: &Handle<Channel>) -> Result<S
         .map(|system| load::Sampler::new(task, system))
         .transpose()?;
     let event_port = Rc::new(task.port(Rights::READ | Rights::WRITE | Rights::WAIT)?);
-    let trap_port = Rc::new(
-        task.trap_port(Rights::READ | Rights::WAIT | Rights::SET_STATE | Rights::DUPLICATE)?,
-    );
     event_port.bind(control, KEY_CONTROL, READABLE | PEER_CLOSED, false)?;
-    event_port.bind(trap_port.as_ref(), KEY_TRAP, READABLE, false)?;
     if let Some(sampler) = &sampler {
         event_port.bind(sampler.event(), KEY_SAMPLER, 1, false)?;
     }
     let shared = Shared {
-        namespace: Rc::new(PidNamespace::with_port(Rc::clone(&event_port))),
+        namespace: Rc::new(PidNamespace::new()),
         shm: Rc::new(RefCell::new(crate::shm::Table::new())),
         mappings: Rc::default(),
         executables: Rc::default(),
@@ -151,51 +145,173 @@ fn initialize<'a>(task: &'a Handle<Task>, control: &Handle<Channel>) -> Result<S
         services,
         sampler,
         event_port,
-        trap_port,
         shared,
     })
 }
 
+struct SchedulerState {
+    last: Option<(usize, usize)>,
+    slice_deadline: u64,
+    rotate: bool,
+    steps: u32,
+}
+
 fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> Result<(), Error> {
     let mut guests = Guests::new(ctx)?;
-    let mut next_trap: Option<Trap> = None;
-    let mut trap_count: u32 = 0;
-    let mut slice_deadline = next_slice()?;
+    let mut state = SchedulerState {
+        last: None,
+        slice_deadline: 0,
+        rotate: false,
+        steps: 0,
+    };
+    let mut trap_state = RestrictedTrapState::empty();
     loop {
-        while let Some((pid, context)) = guests.ready.pop_front() {
-            let can_resume = next_trap.is_none() && guests.ready.is_empty();
-            if let Some(trap) =
-                resume_context(&mut guests, pid, context, ctx, can_resume, slice_deadline)?
+        if let Some(picked) = guests.pick_runnable(state.last, state.rotate) {
+            state.rotate = false;
+            let switched = state.last != Some((picked.pid, picked.tid));
+            state.last = Some((picked.pid, picked.tid));
+            if switched || state.slice_deadline == 0 {
+                state.slice_deadline = next_slice()?;
+            }
+            let interrupted =
+                step_restricted(&mut guests, &picked, ctx, &mut state, &mut trap_state)?;
+            state.steps = state.steps.wrapping_add(1);
+            if (interrupted || (state.steps & 63) == 0)
+                && !poll_events(&mut guests, ctx, sampler, false)?
             {
-                next_trap = Some(trap);
+                return Ok(());
             }
+            continue;
         }
-        if let Some(trap) = next_trap.take() {
-            trap_count = trap_count.wrapping_add(1);
-            let can_resume_wait = (trap_count & 255) != 0;
-            next_trap = handle_trap(&mut guests, trap, ctx, can_resume_wait, slice_deadline)?;
-            if next_trap.is_some() {
-                continue;
-            }
-        }
-        if !poll_events(
-            &mut guests,
-            ctx,
-            sampler,
-            &mut next_trap,
-            &mut slice_deadline,
-        )? {
+        state.last = None;
+        state.slice_deadline = 0;
+        if !poll_events(&mut guests, ctx, sampler, true)? {
             return Ok(());
         }
     }
+}
+
+fn step_restricted<'a>(
+    guests: &mut Guests<'a>,
+    picked: &Picked,
+    ctx: &LoopContext<'a, '_>,
+    sched: &mut SchedulerState,
+    trap_state: &mut RestrictedTrapState,
+) -> Result<bool, Error> {
+    let Some(running) = guests.running.get_mut(&picked.pid) else {
+        return Ok(false);
+    };
+    if running.process.signals.borrow().stopped
+        || delivery::next(&running.process, picked.index).is_some()
+    {
+        delivery::poll(&mut running.process, picked.index)?;
+        running.process.reap_exited_threads()?;
+        guests.sync_pid(picked.pid)?;
+        guests.finish_if_exited(picked.pid, ctx.task)?;
+        return Ok(false);
+    }
+    let Some(enter_mode) = running.process.threads[picked.index].next_enter.take() else {
+        return Ok(false);
+    };
+    running
+        .process
+        .fast_filter
+        .sync(&running.process, picked.index);
+    let task_tag = running.process.address_space.task_tag();
+    let use_slice = picked.has_other_runnable && picked.policy != 1;
+    let enter_deadline = match (guests.min_deadline, use_slice) {
+        (Some(min), true) => Some(min.min(sched.slice_deadline)),
+        (Some(min), false) => Some(min),
+        (None, true) => Some(sched.slice_deadline),
+        (None, false) => None,
+    };
+    let start_ns = runtime::thread::now_ns().unwrap_or(0);
+    let restricted = &running.process.threads[picked.index].restricted;
+    let enter_result = match &enter_mode {
+        EnterMode::Full(state) => {
+            restricted.enter_full(state, trap_state, enter_deadline, Some(ctx.event_port))
+        }
+        EnterMode::Reply(value) => {
+            restricted.enter_reply(*value, trap_state, enter_deadline, Some(ctx.event_port))
+        }
+        EnterMode::Resume => {
+            restricted.enter_resume(trap_state, enter_deadline, Some(ctx.event_port))
+        }
+    };
+    let end_ns = runtime::thread::now_ns().unwrap_or(start_ns);
+    let elapsed = end_ns.saturating_sub(start_ns);
+    let cpu = &running.process.threads[picked.index].cpu_ns;
+    cpu.set(cpu.get().saturating_add(elapsed));
+    match enter_result {
+        Ok(outcome) => {
+            memory::set_attached_task(if outcome.attached { task_tag } else { 0 });
+            match outcome.kind {
+                RestrictedExitKind::Trap => {
+                    let user_state = UserState::from_general(trap_state.general.clone());
+                    running.process.trap_restricted(
+                        picked.index,
+                        trap_state.info,
+                        user_state,
+                        ctx.files,
+                        ctx.services,
+                    )?;
+                    if let Some(thread) = running.process.threads.get_mut(picked.index)
+                        && core::mem::take(&mut thread.yielded)
+                    {
+                        if picked.has_other_runnable {
+                            sched.rotate = true;
+                        } else {
+                            let _ = runtime::thread::yield_now();
+                        }
+                    }
+                    finish_step(guests, picked.pid, ctx)?;
+                    Ok(false)
+                }
+                RestrictedExitKind::Interrupted => {
+                    running.process.threads[picked.index].next_enter = Some(EnterMode::Resume);
+                    if use_slice && end_ns >= sched.slice_deadline {
+                        sched.rotate = true;
+                        sched.slice_deadline = next_slice()?;
+                    }
+                    guests.check_deadlines(ctx.shared);
+                    guests.drain_woken(ctx.shared, ctx.files, ctx.services, ctx.task, false)?;
+                    Ok(true)
+                }
+            }
+        }
+        Err(runtime::Error::Kernel(
+            runtime::KernelError::InvalidArgument | runtime::KernelError::BadAddress,
+        )) => {
+            delivery::terminate(&mut running.process, 11)?;
+            running.process.poll(ctx.files, ctx.services)?;
+            guests.finish_if_exited(picked.pid, ctx.task)?;
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn finish_step<'a>(
+    guests: &mut Guests<'a>,
+    pid: usize,
+    ctx: &LoopContext<'a, '_>,
+) -> Result<(), Error> {
+    guests.adopt_children(pid)?;
+    guests.sync_pid(pid)?;
+    if !ctx.shared.namespace.ptys_empty() {
+        ctx.shared.namespace.poll_terminals();
+    }
+    guests.check_deadlines(ctx.shared);
+    guests.finish_if_exited(pid, ctx.task)?;
+    guests.drain_woken(ctx.shared, ctx.files, ctx.services, ctx.task, false)?;
+    Ok(())
 }
 
 fn poll_events<'a>(
     guests: &mut Guests<'a>,
     ctx: &LoopContext<'a, '_>,
     sampler: &mut Option<load::Sampler>,
-    next_trap: &mut Option<Trap>,
-    slice_deadline: &mut u64,
+    allow_block: bool,
 ) -> Result<bool, Error> {
     drain_port(ctx.event_port, guests, ctx.shared)?;
     guests.check_deadlines(ctx.shared);
@@ -206,7 +322,7 @@ fn poll_events<'a>(
     }
     let mut progress = poll_terminals(guests, ctx.shared)?;
     progress |= poll_loading(guests, ctx)?;
-    progress |= guests.drain_woken(ctx.shared, ctx.files, ctx.services, true)?;
+    progress |= guests.drain_woken(ctx.shared, ctx.files, ctx.services, ctx.task, true)?;
     if core::mem::take(&mut guests.control_ready) {
         match drain_control(ctx.control, ctx.task, ctx.files, guests)? {
             ControlOutcome::Closed => return Ok(false),
@@ -214,19 +330,9 @@ fn poll_events<'a>(
             ControlOutcome::Idle => {}
         }
     }
-    match ctx.receiver.borrow_mut().receive(WaitMode::Poll) {
-        Ok(trap) => {
-            *slice_deadline = next_slice()?;
-            *next_trap = Some(trap);
-            return Ok(true);
-        }
-        Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
-        Err(error) => return Err(error.into()),
-    }
     guests.arm_deadline()?;
-    if !progress {
+    if allow_block && !progress && !guests.has_any_runnable() {
         wait_events(ctx.event_port, guests, ctx.shared)?;
-        *slice_deadline = next_slice()?;
     }
     Ok(true)
 }
@@ -396,32 +502,20 @@ fn drain_port(port: &Handle<Port>, guests: &mut Guests<'_>, shared: &Shared) -> 
 
 fn record_packets(packets: &[PortPacket], guests: &mut Guests<'_>, shared: &Shared) {
     for packet in packets {
-        if packet.key & THREAD_KEY_BIT != 0 {
-            let native_id = packet.key & !THREAD_KEY_BIT;
-            if let Some((pid, index)) = shared.namespace.native_thread(native_id)
-                && let Some(running) = guests.running.get_mut(&pid)
-                && let Some(thread) = running.process.threads.get_mut(index)
-            {
-                thread.exited = true;
-                running.process.has_exited_threads = true;
-                shared.namespace.wake(pid);
-            }
-        } else {
-            match packet.key {
-                KEY_CONTROL => guests.control_ready = true,
-                KEY_SAMPLER => guests.sampler_ready = true,
-                KEY_DEADLINE => guests.expire_deadlines(shared),
-                _ => match guests.events.ready(packet.key) {
-                    Some(Owner::Process(pid)) => shared.namespace.wake(pid),
-                    Some(Owner::Loading(id)) => {
-                        guests.loading_ready.insert(id);
-                    }
-                    Some(Owner::Terminal(id)) => {
-                        guests.terminal_ready.insert(id);
-                    }
-                    None => {}
-                },
-            }
+        match packet.key {
+            KEY_CONTROL => guests.control_ready = true,
+            KEY_SAMPLER => guests.sampler_ready = true,
+            KEY_DEADLINE => guests.expire_deadlines(shared),
+            _ => match guests.events.ready(packet.key) {
+                Some(Owner::Process(pid)) => shared.namespace.wake(pid),
+                Some(Owner::Loading(id)) => {
+                    guests.loading_ready.insert(id);
+                }
+                Some(Owner::Terminal(id)) => {
+                    guests.terminal_ready.insert(id);
+                }
+                None => {}
+            },
         }
     }
 }
@@ -460,138 +554,14 @@ fn poll_terminals(guests: &mut Guests<'_>, shared: &Shared) -> Result<bool, Erro
     Ok(progress)
 }
 
-fn handle_trap<'a>(
-    guests: &mut Guests<'a>,
-    trap: Trap,
-    ctx: &LoopContext<'a, '_>,
-    can_resume_wait: bool,
-    slice_deadline: u64,
-) -> Result<Option<Trap>, Error> {
-    let thread_id = trap.info.thread;
-    let Some((pid, index)) = ctx.shared.namespace.native_thread(thread_id) else {
-        return Ok(None);
-    };
-    if let Some(running) = guests.running.get_mut(&pid) {
-        if let Some(context) = running.process.deferred_resume.take()
-            && let Some((_, index)) = running
-                .process
-                .namespace
-                .native_thread(context.trap.info.thread)
-        {
-            running.process.threads[index].held = Some(context);
-        }
-        running.process.allow_deferred_resume = true;
-        let result = running.process.trap(index, trap, ctx.files, ctx.services);
-        running.process.allow_deferred_resume = false;
-        result?;
-    }
-    finish_trap(guests, pid, ctx, can_resume_wait, slice_deadline)
-}
-
-fn finish_trap<'a>(
-    guests: &mut Guests<'a>,
-    pid: usize,
-    ctx: &LoopContext<'a, '_>,
-    can_resume_wait: bool,
-    slice_deadline: u64,
-) -> Result<Option<Trap>, Error> {
-    guests.adopt_children(pid)?;
-    guests.sync_pid(pid)?;
-    if !ctx.shared.namespace.ptys_empty() {
-        ctx.shared.namespace.poll_terminals();
-    }
-    guests.check_deadlines(ctx.shared);
-    guests.drain_woken(ctx.shared, ctx.files, ctx.services, false)?;
-    guests.finish_if_exited(pid)?;
-    let current = guests
-        .running
-        .get_mut(&pid)
-        .and_then(|running| running.process.deferred_resume.take())
-        .map(|context| (pid, context));
-    if let Some(item) = current {
-        guests.ready.push_back(item);
-    }
-    while guests.ready.len() > 1 {
-        let (rpid, rctx) = guests.ready.pop_front().unwrap();
-        if let Some(trap) = resume_context(guests, rpid, rctx, ctx, false, slice_deadline)? {
-            return Ok(Some(trap));
-        }
-    }
-    match guests.ready.pop_front() {
-        Some((rpid, rctx)) => {
-            resume_context(guests, rpid, rctx, ctx, can_resume_wait, slice_deadline)
-        }
-        None => Ok(None),
-    }
-}
-
-fn resume_context<'a>(
-    guests: &mut Guests<'a>,
-    pid: usize,
-    mut context: crate::syscall::Context,
-    ctx: &LoopContext<'a, '_>,
-    can_resume_wait: bool,
-    slice_deadline: u64,
-) -> Result<Option<Trap>, Error> {
-    let Some(running) = guests.running.get_mut(&pid) else {
-        return Ok(None);
-    };
-    if running.process.signals.borrow().stopped {
-        if let Some((_, index)) = ctx.shared.namespace.native_thread(context.trap.info.thread) {
-            running.process.threads[index].held = Some(context);
-        }
-        return Ok(None);
-    }
-    if can_resume_wait {
-        let wait_until = guests
-            .min_deadline
-            .map_or(slice_deadline, |d| slice_deadline.min(d));
-        return match context
-            .resume_and_wait(&mut ctx.receiver.borrow_mut(), WaitMode::Until(wait_until))
-        {
-            Ok(next) => Ok(Some(next)),
-            Err(runtime::Error::Kernel(
-                runtime::KernelError::TimedOut
-                | runtime::KernelError::WouldBlock
-                | runtime::KernelError::InvalidState,
-            )) => Ok(None),
-            Err(runtime::Error::Kernel(
-                runtime::KernelError::InvalidArgument | runtime::KernelError::BadAddress,
-            )) => {
-                if let Some(running) = guests.running.get_mut(&pid) {
-                    delivery::terminate(&mut running.process, 11)?;
-                    running.process.poll(ctx.files, ctx.services)?;
-                }
-                guests.finish_if_exited(pid)?;
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        };
-    }
-    if let Some(running) = guests.running.get_mut(&pid) {
-        delivery::resume_trap(&mut running.process, context)?;
-        if running.process.has_exited_threads {
-            running.process.poll(ctx.files, ctx.services)?;
-        }
-    }
-    guests.finish_if_exited(pid)?;
-    Ok(None)
-}
-
 fn poll_loading<'a>(guests: &mut Guests<'a>, ctx: &LoopContext<'a, '_>) -> Result<bool, Error> {
     let mut progress = false;
     while let Some(id) = guests.loading_ready.pop_first() {
         let Some(index) = guests.loading.iter().position(|request| request.id == id) else {
             continue;
         };
-        match guests.loading[index].poll(
-            ctx.task,
-            ctx.trap_port,
-            ctx.files,
-            ctx.machine,
-            ctx.services,
-            ctx.shared,
-        ) {
+        match guests.loading[index].poll(ctx.task, ctx.files, ctx.machine, ctx.services, ctx.shared)
+        {
             Ok(Some(process)) => {
                 guests.events.remove(Owner::Loading(id))?;
                 let pending = guests.loading.swap_remove(index);
@@ -640,9 +610,87 @@ impl<'a> Guests<'a> {
             control_ready: true,
             sampler_ready: false,
             broad_pids: BTreeSet::new(),
-            ready: VecDeque::new(),
             min_deadline: None,
         })
+    }
+
+    fn has_any_runnable(&self) -> bool {
+        self.running
+            .values()
+            .any(|running| running.process.runnable())
+    }
+
+    fn pick_runnable(&self, last: Option<(usize, usize)>, rotate: bool) -> Option<Picked> {
+        if !rotate
+            && self.running.len() == 1
+            && let Some((&pid, running)) = self.running.iter().next()
+            && running.process.threads.len() == 1
+        {
+            let stopped = running.process.signals.borrow().stopped;
+            let thread = &running.process.threads[0];
+            if thread.is_runnable(stopped) {
+                return Some(Picked {
+                    pid,
+                    tid: thread.tid,
+                    index: 0,
+                    policy: thread.policy,
+                    has_other_runnable: false,
+                });
+            }
+            return None;
+        }
+        let mut best_prio: Option<u8> = None;
+        let mut runnable_count = 0usize;
+        let mut first_best: Option<Picked> = None;
+        let mut after_last: Option<Picked> = None;
+        let mut exact_last: Option<Picked> = None;
+        for (&pid, running) in &self.running {
+            let stopped = running.process.signals.borrow().stopped;
+            if stopped {
+                continue;
+            }
+            for (index, thread) in running.process.threads.iter().enumerate() {
+                if !thread.is_runnable(false) {
+                    continue;
+                }
+                runnable_count += 1;
+                let prio = thread.priority;
+                if best_prio.is_some_and(|best| prio < best) {
+                    continue;
+                }
+                if best_prio.is_none_or(|best| prio > best) {
+                    best_prio = Some(prio);
+                    first_best = None;
+                    after_last = None;
+                    exact_last = None;
+                }
+                let candidate = Picked {
+                    pid,
+                    tid: thread.tid,
+                    index,
+                    policy: thread.policy,
+                    has_other_runnable: false,
+                };
+                let key = (pid, thread.tid);
+                if first_best.is_none() {
+                    first_best = Some(Picked { ..candidate });
+                }
+                if let Some(last_key) = last {
+                    if key == last_key {
+                        exact_last = Some(candidate);
+                    } else if key > last_key && after_last.is_none() {
+                        after_last = Some(candidate);
+                    }
+                }
+            }
+        }
+        let mut chosen = if !rotate && exact_last.is_some() {
+            exact_last
+        } else {
+            after_last.or(first_best)
+        }?;
+        chosen.has_other_runnable = runnable_count > 1;
+        Some(chosen)
     }
 
     fn insert(&mut self, running: Running<'a>) -> Result<(), Error> {
@@ -749,7 +797,7 @@ impl<'a> Guests<'a> {
         Ok(())
     }
 
-    fn finish_if_exited(&mut self, pid: usize) -> Result<bool, Error> {
+    fn finish_if_exited(&mut self, pid: usize, supervisor: &Handle<Task>) -> Result<bool, Error> {
         if !self
             .running
             .get(&pid)
@@ -763,10 +811,15 @@ impl<'a> Guests<'a> {
         self.broad_pids.remove(&pid);
         let finished = self.running.remove(&pid).unwrap();
         let status = finished.process.status();
+        finished.process.release_vfork();
         finished
             .process
             .namespace
             .exit(pid, status, finished.process.cpu_ns);
+        if finished.process.address_space.is_attached() {
+            let _ = supervisor.detach_restricted();
+            memory::set_attached_task(0);
+        }
         drop(finished.process);
         self.reclaim_terminals()?;
         if let Some(reply) = finished.reply {
@@ -794,6 +847,7 @@ impl<'a> Guests<'a> {
         pid: usize,
         files: &fs::Client<'a>,
         services: &Services<'a>,
+        supervisor: &Handle<Task>,
     ) -> Result<bool, Error> {
         let Some(running) = self.running.get_mut(&pid) else {
             self.deadlines.remove(&pid);
@@ -802,27 +856,13 @@ impl<'a> Guests<'a> {
             self.broad_pids.remove(&pid);
             return Ok(false);
         };
-        if let Some(context) = running.process.deferred_resume.take()
-            && let Some((_, index)) = running
-                .process
-                .namespace
-                .native_thread(context.trap.info.thread)
-        {
-            running.process.threads[index].held = Some(context);
-        }
-        running.process.allow_deferred_resume = true;
-        let result = running.process.poll(files, services);
-        running.process.allow_deferred_resume = false;
-        let mut progress = result?;
-        if let Some(context) = running.process.deferred_resume.take() {
-            self.ready.push_back((pid, context));
-        }
+        let mut progress = running.process.poll(files, services)?;
         if !running.process.children.is_empty() {
             progress = true;
         }
         self.adopt_children(pid)?;
         self.sync_pid(pid)?;
-        progress |= self.finish_if_exited(pid)?;
+        progress |= self.finish_if_exited(pid, supervisor)?;
         Ok(progress)
     }
 
@@ -831,13 +871,14 @@ impl<'a> Guests<'a> {
         shared: &Shared,
         files: &fs::Client<'a>,
         services: &Services<'a>,
+        supervisor: &Handle<Task>,
         include_broad: bool,
     ) -> Result<bool, Error> {
         let mut progress = false;
         if include_broad && !self.broad_pids.is_empty() {
             let broad: Vec<usize> = self.broad_pids.iter().copied().collect();
             for pid in broad {
-                progress |= self.poll_pid(pid, files, services)?;
+                progress |= self.poll_pid(pid, files, services, supervisor)?;
             }
         }
         loop {
@@ -848,7 +889,7 @@ impl<'a> Guests<'a> {
             batch.sort_unstable();
             batch.dedup();
             for pid in batch {
-                progress |= self.poll_pid(pid, files, services)?;
+                progress |= self.poll_pid(pid, files, services, supervisor)?;
             }
         }
         Ok(progress)

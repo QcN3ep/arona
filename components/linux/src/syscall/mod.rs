@@ -23,15 +23,19 @@ mod system;
 mod wait;
 
 use alloc::boxed::Box;
-use runtime::trap::{Trap, UserState};
+use runtime::trap::{TrapInfo, UserState};
 
-use crate::{Error, elf::Machine, process::Process};
+use crate::{
+    Error,
+    elf::Machine,
+    process::{EnterMode, Process},
+};
 
 use abi::{ENOSYS, SyscallResult};
 
 pub(crate) struct Context {
     machine: Machine,
-    pub(crate) trap: runtime::trap::TrapHandle,
+    pub(crate) info: TrapInfo,
     pub(crate) state: UserState,
     pub(crate) dirty_full_regs: bool,
 }
@@ -142,11 +146,12 @@ impl<'a> Operation<'a> {
 pub(crate) fn dispatch<'a>(
     process: &mut Process<'a>,
     index: usize,
-    trap: Trap,
+    info: TrapInfo,
+    state: UserState,
     files: &fs::Client<'a>,
     services: &crate::Services<'a>,
 ) -> Result<bool, Error> {
-    let mut context = Context::from_trap(process.machine, trap)?;
+    let mut context = Context::from_restricted(process.machine, info, state);
     context.dirty_full_regs = false;
     let outcome = decode(process, index, &mut context, files, services)?;
     finish(process, index, context, outcome)
@@ -344,49 +349,34 @@ impl Pending<'_> {
 }
 
 impl Context {
-    pub(crate) fn from_trap(machine: Machine, trap: Trap) -> Result<Self, Error> {
-        let (trap, state) = trap.into_state()?;
-        Ok(Self {
+    pub(crate) fn from_restricted(machine: Machine, info: TrapInfo, state: UserState) -> Self {
+        Self {
             machine,
-            trap,
+            info,
             state,
             dirty_full_regs: true,
-        })
+        }
     }
 
-    fn syscall_reply(&self) -> Option<u64> {
-        if self.dirty_full_regs
-            || self.state.floating.is_some()
-            || self.trap.info.kind != runtime::trap::TrapInfo::SYSCALL
-            || self.state.pc != self.trap.info.successor as usize
+    pub(crate) fn into_enter_mode(self) -> EnterMode {
+        if !self.dirty_full_regs
+            && self.state.floating.is_none()
+            && self.info.kind == TrapInfo::SYSCALL
+            && self.state.pc == self.info.successor as usize
         {
-            return None;
+            let register = match self.machine {
+                Machine::Riscv64 => 10,
+                Machine::LoongArch64 => 4,
+            };
+            return EnterMode::Reply(self.state.registers[register] as u64);
         }
-        let register = match self.machine {
-            Machine::Riscv64 => 10,
-            Machine::LoongArch64 => 4,
-        };
-        Some(self.state.registers[register] as u64)
-    }
-
-    pub(crate) fn resume(&mut self) -> Result<(), runtime::Error> {
-        if let Some(value) = self.syscall_reply() {
-            self.trap.reply(value)
-        } else {
-            self.trap.resume(&self.state)
+        if !self.dirty_full_regs
+            && self.state.floating.is_none()
+            && self.info.kind != TrapInfo::SYSCALL
+        {
+            return EnterMode::Resume;
         }
-    }
-
-    pub(crate) fn resume_and_wait(
-        &mut self,
-        receiver: &mut runtime::trap::Receiver,
-        mode: runtime::ipc::WaitMode,
-    ) -> Result<Trap, runtime::Error> {
-        if let Some(value) = self.syscall_reply() {
-            receiver.reply_handle_and_wait(&mut self.trap, value, mode)
-        } else {
-            receiver.resume_handle_and_wait(&mut self.trap, &self.state, mode)
-        }
+        EnterMode::Full(Box::new(self.state))
     }
 
     pub(crate) fn complete(
@@ -414,7 +404,7 @@ impl Context {
                 .map_err(|_| Error::NoMemory)?;
         }
         self.machine
-            .complete(&mut self.state, self.trap.info.successor as usize, result);
+            .complete(&mut self.state, self.info.successor as usize, result);
         crate::process::signal::delivery::resume(process, index, self)
     }
 }

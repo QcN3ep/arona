@@ -5,7 +5,7 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::ops::Range;
 use runtime::{
-    Handle, KernelError, Task, TrapPort,
+    Handle, KernelError, Task,
     memory::{HUGE_PAGE_SIZE, Permissions, PermissionsExt},
     process::SupervisedTask,
 };
@@ -763,35 +763,24 @@ impl AddressSpace {
         (vmas, spans, ext_origin)
     }
 
-    pub fn fork(
-        &self,
-        parent: &Handle<Task>,
-        port: &Handle<TrapPort>,
-    ) -> Result<Self, runtime::Error> {
-        self.clone_space(parent, port, false)
+    pub fn fork(&self, parent: &Handle<Task>) -> Result<Self, runtime::Error> {
+        self.clone_space(parent, false)
     }
 
     /// Creates a `CLONE_VM` sibling task sharing this virtual address space.
-    pub fn fork_shared(
-        &self,
-        parent: &Handle<Task>,
-        port: &Handle<TrapPort>,
-    ) -> Result<Self, runtime::Error> {
-        self.clone_space(parent, port, true)
+    pub fn fork_shared(&self, parent: &Handle<Task>) -> Result<Self, runtime::Error> {
+        self.clone_space(parent, true)
     }
 
-    fn clone_space(
-        &self,
-        parent: &Handle<Task>,
-        port: &Handle<TrapPort>,
-        share: bool,
-    ) -> Result<Self, runtime::Error> {
-        let child_native = Rc::new(SupervisedTask::new(parent, port)?);
+    fn clone_space(&self, parent: &Handle<Task>, share: bool) -> Result<Self, runtime::Error> {
+        let child_native = Rc::new(SupervisedTask::new_restricted(parent)?);
+        let task_tag = next_address_space_id();
         if share {
             map_spans_into(&child_native, self.state.borrow().spans.values())?;
             self.tasks.add_peer(&child_native);
             return Ok(Self {
                 id: self.id,
+                task_tag,
                 native: child_native,
                 tasks: Rc::clone(&self.tasks),
                 bounds: self.bounds.clone(),
@@ -827,7 +816,8 @@ impl AddressSpace {
         }
         self.registry.register(&child_tasks, &child_state);
         Ok(Self {
-            id: next_address_space_id(),
+            id: task_tag,
+            task_tag,
             native: child_native,
             tasks: child_tasks,
             bounds: self.bounds.clone(),

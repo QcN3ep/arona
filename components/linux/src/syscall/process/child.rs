@@ -4,14 +4,16 @@
 
 use super::thread::{CHILD_CLEARTID, CHILD_SETTID, DETACHED};
 use crate::{
-    process::{Process, Thread, Vfork},
+    fast_filter::FastFilter,
+    process::{EnterMode, Process, Thread, Vfork},
     syscall::{
         Context, Outcome,
         abi::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, Errno},
     },
 };
-use alloc::rc::Rc;
-use runtime::{Rights, thread::UserEntry};
+use alloc::{boxed::Box, rc::Rc};
+use core::cell::Cell;
+use runtime::thread::UserEntry;
 
 const VM: usize = 0x100;
 const VFORK: usize = 0x4000;
@@ -49,45 +51,46 @@ fn spawn<'a>(
     process.children.try_reserve(1).map_err(|_| ENOMEM)?;
     let pid = process.namespace.allocate().ok_or(ENOMEM)?;
     let address_space = if vfork {
-        process
-            .address_space
-            .fork_shared(process.supervisor, &process.port)
+        process.address_space.fork_shared(process.supervisor)
     } else {
-        process
-            .address_space
-            .fork(process.supervisor, &process.port)
+        process.address_space.fork(process.supervisor)
     }
     .map_err(super::error)?;
     let mut state = context.state.clone();
-    context
-        .trap
-        .load_floating(&mut state)
+    process.threads[index]
+        .load_floating(&mut state, &context.info)
         .map_err(super::error)?;
     process
         .machine
-        .complete(&mut state, context.trap.info.successor as usize, Ok(0));
+        .complete(&mut state, context.info.successor as usize, Ok(0));
     if stack != 0 {
         // REFERENCE: https://man7.org/linux/man-pages/man2/clone.2.html
         // clone(2) starts the child on the caller-supplied stack top.
         process.machine.thread_state(&mut state, stack, None);
     }
 
-    let (native, native_id) = start(
-        process,
-        index,
-        &address_space,
-        &state,
-        pid,
-        [
-            (flags & PARENT_SETTID != 0).then_some(parent_tid),
-            (flags & CHILD_SETTID != 0).then_some(child_tid),
-        ],
-    )?;
+    let restricted = address_space
+        .create_restricted(entry(process.machine, &state))
+        .map_err(super::error)?;
+    let fast_filter = FastFilter::new(process.supervisor, &address_space).map_err(|_| ENOMEM)?;
+    if flags & PARENT_SETTID != 0 {
+        process
+            .address_space
+            .write(parent_tid, &(pid as u32).to_le_bytes())
+            .map_err(|_| EFAULT)?;
+    }
+    // A child TID store may fail without failing process creation.
+    // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/sched/core.c?h=v6.12
+    if flags & CHILD_SETTID != 0 {
+        let _ = address_space.write(child_tid, &(pid as u32).to_le_bytes());
+    }
     Ok(publish(
         process,
         index,
         address_space,
-        (native, native_id),
+        fast_filter,
+        restricted,
+        state,
         [pid, group, session, flags, child_tid],
     ))
 }
@@ -96,7 +99,9 @@ fn publish<'a>(
     process: &mut Process<'a>,
     index: usize,
     address_space: crate::memory::AddressSpace,
-    (native, native_id): (runtime::Handle<runtime::Thread>, u64),
+    fast_filter: FastFilter,
+    restricted: runtime::Handle<runtime::Restricted>,
+    state: runtime::trap::UserState,
     [pid, group, session, flags, child_tid]: [usize; 5],
 ) -> (usize, Option<Rc<Vfork>>) {
     let (policy, nice, priority) = (
@@ -105,7 +110,6 @@ fn publish<'a>(
         process.threads[index].priority,
     );
     let vfork = flags & VFORK != 0;
-    let native = Rc::new(native);
     let signals = Rc::new(core::cell::RefCell::new(process.signals.borrow().fork()));
     let thread_signals = Rc::new(core::cell::RefCell::new(
         crate::process::signal::ThreadSignals {
@@ -114,6 +118,7 @@ fn publish<'a>(
             ..Default::default()
         },
     ));
+    let cpu_ns = Rc::new(Cell::new(0));
     process.namespace.register(
         pid,
         process.pid,
@@ -126,7 +131,7 @@ fn publish<'a>(
     );
     process
         .namespace
-        .register_thread(pid, pid, native_id, 0, &native, &thread_signals);
+        .register_thread(pid, pid, &cpu_ns, &thread_signals);
     let waiting = vfork.then(|| Vfork::new(process.pid, pid, &process.namespace.woken));
     let mut child = Process {
         namespace: Rc::clone(&process.namespace),
@@ -134,16 +139,16 @@ fn publish<'a>(
         signals,
         signal_return: process.signal_return,
         children: alloc::vec::Vec::new(),
-        port: Rc::clone(&process.port),
         supervisor: process.supervisor,
         address_space,
+        fast_filter,
         threads: alloc::vec![Thread {
-            native,
-            native_id,
+            restricted,
             tid: pid,
             policy,
             nice,
             priority,
+            cpu_ns,
             clear_tid: if flags & CHILD_CLEARTID != 0 {
                 child_tid
             } else {
@@ -153,13 +158,13 @@ fn publish<'a>(
             pending: None,
             signals: thread_signals,
             held: None,
+            next_enter: Some(EnterMode::Full(Box::new(state))),
+            last_info: None,
             vfork: None,
-            interrupt_requested: false,
+            yielded: false,
             exited: false,
-            final_snapshot: None,
+            exit_status: 0,
         }],
-        deferred_resume: None,
-        allow_deferred_resume: false,
         has_exited_threads: false,
         waits_dirty: true,
         files: process.files.fork(),
@@ -240,71 +245,4 @@ fn entry(machine: crate::elf::Machine, state: &runtime::trap::UserState) -> User
         thread_pointer: machine.thread_pointer(state) as u64,
         argument: 0,
     }
-}
-
-fn start(
-    process: &Process<'_>,
-    index: usize,
-    child: &crate::memory::AddressSpace,
-    state: &runtime::trap::UserState,
-    pid: usize,
-    [parent_tid, child_tid]: [Option<usize>; 2],
-) -> Result<(runtime::Handle<runtime::Thread>, u64), Errno> {
-    let child_previous = child_tid.and_then(|address| {
-        let mut bytes = [0; 4];
-        child
-            .read(address, &mut bytes)
-            .ok()
-            .map(|()| (address, bytes))
-    });
-    let parent_previous = parent_tid
-        .map(|address| {
-            let mut bytes = [0; 4];
-            process
-                .address_space
-                .read(address, &mut bytes)
-                .map_err(|_| EFAULT)?;
-            Ok((address, bytes))
-        })
-        .transpose()?;
-    let mut words = arrayvec::ArrayVec::<_, 2>::new();
-    if let Some(address) = parent_tid
-        && let Some(word) = process
-            .address_space
-            .spawn_word(address, pid as u32, true)
-            .map_err(|_| EFAULT)?
-    {
-        words.push(word);
-    }
-    // A child TID store may fail without failing process creation.
-    // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/sched/core.c?h=v6.12
-    if let Some(address) = child_tid
-        && let Some(word) = child
-            .spawn_word(address, pid as u32, false)
-            .map_err(super::error)?
-    {
-        words.push(word);
-    }
-    child
-        .spawn_thread(
-            entry(process.machine, state),
-            state,
-            process.threads[index].scheduling(),
-            Rights::READ_WAIT | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
-            &words,
-        )
-        .and_then(|(native, id)| {
-            if let Err(error) = process.namespace.watch_thread(id, &native) {
-                native.terminate_with_snapshot(0)?;
-                if let Some((address, bytes)) = child_previous {
-                    let _ = child.write(address, &bytes);
-                }
-                if let Some((address, bytes)) = parent_previous {
-                    let _ = process.address_space.write(address, &bytes);
-                }
-                return Err(error);
-            }
-            Ok((native, id))
-        })
-        .map_err(super::error)
 }

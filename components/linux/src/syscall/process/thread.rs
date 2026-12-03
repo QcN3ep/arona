@@ -3,13 +3,15 @@
 //! Linux thread creation and thread identifiers.
 
 use crate::{
-    process::{Process, Thread},
+    process::{EnterMode, Process, Thread},
     syscall::{
         Context,
         abi::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, SyscallResult},
     },
 };
-use runtime::{Rights, thread::UserEntry};
+use alloc::{boxed::Box, rc::Rc};
+use core::cell::{Cell, RefCell};
+use runtime::thread::UserEntry;
 
 const VM: usize = 0x100;
 const FS: usize = 0x200;
@@ -46,13 +48,12 @@ pub(super) fn clone(
     process.threads.try_reserve(1).map_err(|_| ENOMEM)?;
     let tid = process.namespace.allocate().ok_or(ENOMEM)?;
     let mut state = context.state.clone();
-    context
-        .trap
-        .load_floating(&mut state)
+    process.threads[index]
+        .load_floating(&mut state, &context.info)
         .map_err(super::error)?;
     process
         .machine
-        .complete(&mut state, context.trap.info.successor as usize, Ok(0));
+        .complete(&mut state, context.info.successor as usize, Ok(0));
     process
         .machine
         .thread_state(&mut state, stack, (flags & SETTLS != 0).then_some(tls));
@@ -67,36 +68,47 @@ pub(super) fn clone(
         process.threads[index].nice,
         process.threads[index].priority,
     );
-    let (native, native_id) = start(
-        process,
-        index,
-        &state,
-        entry,
-        flags,
-        [tid, parent_tid, child_tid],
-    )?;
-    let native = alloc::rc::Rc::new(native);
-    let signals = alloc::rc::Rc::new(core::cell::RefCell::new(
-        crate::process::signal::ThreadSignals {
-            mask: process.threads[index].signals.borrow().mask,
-            ..Default::default()
-        },
-    ));
-    process.namespace.register_thread(
-        process.pid,
-        tid,
-        native_id,
-        process.threads.len(),
-        &native,
-        &signals,
-    );
+    let restricted = process
+        .address_space
+        .create_restricted(entry)
+        .map_err(super::error)?;
+    let mut previous = arrayvec::ArrayVec::<(usize, [u8; 4]), 2>::new();
+    for address in [
+        (flags & PARENT_SETTID != 0).then_some(parent_tid),
+        (flags & CHILD_SETTID != 0).then_some(child_tid),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut old = [0; 4];
+        if process.address_space.read(address, &mut old).is_err()
+            || process
+                .address_space
+                .write(address, &(tid as u32).to_le_bytes())
+                .is_err()
+        {
+            for (addr, bytes) in previous.iter().rev() {
+                let _ = process.address_space.write(*addr, bytes);
+            }
+            return Err(EFAULT);
+        }
+        previous.push((address, old));
+    }
+    let cpu_ns = Rc::new(Cell::new(0));
+    let signals = Rc::new(RefCell::new(crate::process::signal::ThreadSignals {
+        mask: process.threads[index].signals.borrow().mask,
+        ..Default::default()
+    }));
+    process
+        .namespace
+        .register_thread(process.pid, tid, &cpu_ns, &signals);
     process.threads.push(Thread {
-        native,
-        native_id,
+        restricted,
         tid,
         policy,
         nice,
         priority,
+        cpu_ns,
         clear_tid: if flags & CHILD_CLEARTID != 0 {
             child_tid
         } else {
@@ -106,10 +118,12 @@ pub(super) fn clone(
         pending: None,
         signals,
         held: None,
+        next_enter: Some(EnterMode::Full(Box::new(state))),
+        last_info: None,
         vfork: None,
-        interrupt_requested: false,
+        yielded: false,
         exited: false,
-        final_snapshot: None,
+        exit_status: 0,
     });
     process.refresh_record();
     Ok(tid)
@@ -123,58 +137,4 @@ pub(super) fn arguments(machine: crate::elf::Machine, args: [usize; 6]) -> [usiz
         crate::elf::Machine::LoongArch64 => (fifth, fourth),
     };
     [flags, stack, parent_tid, tls, child_tid]
-}
-
-fn start(
-    process: &Process<'_>,
-    index: usize,
-    state: &runtime::trap::UserState,
-    entry: UserEntry,
-    flags: usize,
-    ids: [usize; 3],
-) -> Result<(runtime::Handle<runtime::Thread>, u64), crate::syscall::abi::Errno> {
-    let [tid, parent_tid, child_tid] = ids;
-    let mut words = arrayvec::ArrayVec::<_, 2>::new();
-    let mut previous = arrayvec::ArrayVec::<_, 2>::new();
-    for address in [
-        (flags & PARENT_SETTID != 0).then_some(parent_tid),
-        (flags & CHILD_SETTID != 0).then_some(child_tid),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let mut bytes = [0; 4];
-        process
-            .address_space
-            .read(address, &mut bytes)
-            .map_err(|_| EFAULT)?;
-        previous.push((address, bytes));
-        if let Some(word) = process
-            .address_space
-            .spawn_word(address, tid as u32, true)
-            .map_err(|_| EFAULT)?
-        {
-            words.push(word);
-        }
-    }
-    process
-        .address_space
-        .spawn_thread(
-            entry,
-            state,
-            process.threads[index].scheduling(),
-            Rights::WAIT | Rights::READ | Rights::SET_STATE | Rights::TERMINATE | Rights::INTERRUPT,
-            &words,
-        )
-        .and_then(|(native, id)| {
-            if let Err(error) = process.namespace.watch_thread(id, &native) {
-                native.terminate_with_snapshot(0)?;
-                for (address, bytes) in &previous {
-                    let _ = process.address_space.write(*address, bytes);
-                }
-                return Err(error);
-            }
-            Ok((native, id))
-        })
-        .map_err(super::error)
 }

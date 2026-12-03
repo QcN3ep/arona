@@ -14,16 +14,11 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::{Cell, RefCell};
-use runtime::{Handle, Port};
-
-pub(crate) const THREAD_KEY_BIT: u64 = 1 << 63;
 
 pub(crate) struct PidNamespace {
     next: Cell<usize>,
     pub processes: RefCell<BTreeMap<usize, ProcessRecord>>,
     pub(super) threads: RefCell<BTreeMap<usize, ThreadRecord>>,
-    native_threads: RefCell<BTreeMap<u64, (usize, usize)>>,
-    event_port: Option<Rc<Handle<Port>>>,
     pub woken: Rc<RefCell<Vec<usize>>>,
     pub futexes: Rc<super::futex::Futexes>,
     pub mqueues: Rc<super::mqueue::Queues>,
@@ -82,20 +77,17 @@ pub(crate) enum ChildChange {
 
 pub(super) struct ThreadRecord {
     pid: usize,
-    native_id: u64,
-    native: Weak<Handle<runtime::Thread>>,
+    cpu_ns: Weak<Cell<u64>>,
     pub(super) signals: Weak<RefCell<ThreadSignals>>,
 }
 
 impl PidNamespace {
-    pub fn with_port(port: Rc<Handle<Port>>) -> Self {
+    pub fn new() -> Self {
         let woken = Rc::new(RefCell::new(Vec::new()));
         Self {
             next: Cell::new(1),
             processes: RefCell::new(BTreeMap::new()),
             threads: RefCell::new(BTreeMap::new()),
-            native_threads: RefCell::new(BTreeMap::new()),
-            event_port: Some(port),
             futexes: Rc::new(super::futex::Futexes::new(Rc::clone(&woken))),
             woken,
             mqueues: Rc::new(super::mqueue::Queues::new()),
@@ -113,16 +105,6 @@ impl PidNamespace {
         core::mem::take(&mut *self.woken.borrow_mut())
     }
 
-    pub fn native_thread(&self, native_id: u64) -> Option<(usize, usize)> {
-        self.native_threads.borrow().get(&native_id).copied()
-    }
-
-    pub fn update_thread_index(&self, native_id: u64, index: usize) {
-        if let Some((_, current)) = self.native_threads.borrow_mut().get_mut(&native_id) {
-            *current = index;
-        }
-    }
-
     pub fn live_cpu_ns(&self, pid: usize) -> u64 {
         let base = self
             .processes
@@ -133,10 +115,8 @@ impl PidNamespace {
             .borrow()
             .values()
             .filter(|thread| thread.pid == pid)
-            .filter_map(|thread| thread.native.upgrade())
-            .fold(base, |total, native| {
-                total.saturating_add(native.cpu_time_ns().unwrap_or(0))
-            })
+            .filter_map(|thread| thread.cpu_ns.upgrade())
+            .fold(base, |total, cpu| total.saturating_add(cpu.get()))
     }
 
     pub fn ptys_empty(&self) -> bool {
@@ -196,56 +176,25 @@ impl PidNamespace {
             },
         );
     }
-    /// Establish exit notification before publishing the Linux thread record.
-    pub fn watch_thread(
-        &self,
-        native_id: u64,
-        native: &Handle<runtime::Thread>,
-    ) -> Result<(), runtime::Error> {
-        if let Some(port) = &self.event_port {
-            port.bind(
-                native,
-                THREAD_KEY_BIT | native_id,
-                runtime::ipc::EXITED,
-                true,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn unwatch_thread(&self, native_id: u64) {
-        if let Some(port) = &self.event_port {
-            let _ = port.unbind(THREAD_KEY_BIT | native_id);
-        }
-    }
-
     pub fn register_thread(
         &self,
         pid: usize,
         tid: usize,
-        native_id: u64,
-        index: usize,
-        native: &Rc<Handle<runtime::Thread>>,
+        cpu_ns: &Rc<Cell<u64>>,
         signals: &Rc<RefCell<ThreadSignals>>,
     ) {
-        self.native_threads
-            .borrow_mut()
-            .insert(native_id, (pid, index));
         self.threads.borrow_mut().insert(
             tid,
             ThreadRecord {
                 pid,
-                native_id,
-                native: Rc::downgrade(native),
+                cpu_ns: Rc::downgrade(cpu_ns),
                 signals: Rc::downgrade(signals),
             },
         );
     }
 
     pub fn remove_thread(&self, tid: usize) {
-        if let Some(record) = self.threads.borrow_mut().remove(&tid) {
-            self.native_threads.borrow_mut().remove(&record.native_id);
-        }
+        self.threads.borrow_mut().remove(&tid);
     }
     /// Resolve a process or thread identifier to an existing process identifier.
     pub fn process_id(&self, id: usize) -> Option<usize> {
