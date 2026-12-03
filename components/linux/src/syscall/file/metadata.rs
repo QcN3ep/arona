@@ -224,15 +224,16 @@ pub(in crate::syscall) fn statat<'a>(
     if flags as u32 & !(0x100 | 0x800 | 0x1000) != 0 {
         return Outcome::Complete(Err(EINVAL));
     }
-    lookup(
-        process,
-        files,
-        directory,
-        path,
-        flags,
-        StatBuffer::Stat(address),
-        paths,
-    )
+    let buffer = if flags as u32 == 0x1000
+        && (path == 0 || open::path_bytes(process, path).is_ok_and(|b| b.is_empty()))
+    {
+        fd(directory).ok().map_or(StatBuffer::Stat(address), |fd| {
+            StatBuffer::Fstat(fd, address)
+        })
+    } else {
+        StatBuffer::Stat(address)
+    };
+    lookup(process, files, directory, path, flags, buffer, paths)
 }
 
 pub(in crate::syscall) fn statx<'a>(

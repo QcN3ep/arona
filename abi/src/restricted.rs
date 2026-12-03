@@ -27,6 +27,10 @@ pub const FAST_RULE_WRITE_SINK: u64 = 2;
 pub const FAST_RULE_ZERO_SOURCE: u64 = 3;
 pub const FAST_RULE_COPY_OUT: u64 = 4;
 
+pub const FAST_FLAG_MATCH_ARG0: u64 = 1 << 0;
+pub const FAST_FLAG_EMPTY_CSTR_ARG1: u64 = 1 << 1;
+pub const FAST_FLAG_MATCH_ARG3: u64 = 1 << 2;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestrictedState {
     pub info: crate::trap::TrapInfo,

@@ -17,7 +17,8 @@ use crate::{
     trap::port::ForwardError,
 };
 use abi::restricted::{
-    ENTER_FULL, ENTER_REPLY, ENTER_RESUME, FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT,
+    ENTER_FULL, ENTER_REPLY, ENTER_RESUME, FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0,
+    FAST_FLAG_MATCH_ARG3, FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT,
     FAST_RULE_RETURN_CONST, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE,
     FAST_RULES_WORD_OFFSET,
 };
@@ -169,8 +170,18 @@ pub(crate) fn try_fast_filter(
         }
         let arg0_match = read_u64(chunk, 2);
         let flags = read_u64(chunk, 3);
-        if flags & 1 != 0 && arguments[0] as u64 != arg0_match {
+        if flags & FAST_FLAG_MATCH_ARG0 != 0 && arguments[0] as u64 != arg0_match {
             continue;
+        }
+        if flags & FAST_FLAG_MATCH_ARG3 != 0 && arguments[3] as u64 != (flags >> 32) {
+            continue;
+        }
+        if flags & FAST_FLAG_EMPTY_CSTR_ARG1 != 0 {
+            let mut byte = [0u8; 1];
+            guest.read_user(arguments[1], &mut byte).ok()?;
+            if byte[0] != 0 {
+                continue;
+            }
         }
         let param1 = read_u64(chunk, 4);
         let param2 = read_u64(chunk, 5);

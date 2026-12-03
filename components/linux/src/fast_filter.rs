@@ -7,8 +7,9 @@ use runtime::{
     FrameAllocation, Handle, Rights, Task,
     memory::{MappedPages, Permissions},
     restricted::{
-        FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_RETURN_CONST,
-        FAST_RULE_WORDS, FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET,
+        FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0, FAST_FLAG_MATCH_ARG3, FAST_MAX_RULES,
+        FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_RETURN_CONST, FAST_RULE_WORDS,
+        FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET,
     },
 };
 
@@ -122,9 +123,20 @@ impl FastFilter {
                 FAST_RULE_COPY_OUT,
                 abi::FSTAT,
                 fd as u64,
-                1,
+                FAST_FLAG_MATCH_ARG0,
                 FAST_PAYLOAD_OFFSET as u64,
                 (1u64 << 32) | (STAT_BYTES as u64),
+            );
+            writer.push(
+                FAST_RULE_COPY_OUT,
+                abi::NEWFSTATAT,
+                fd as u64,
+                FAST_FLAG_MATCH_ARG0
+                    | FAST_FLAG_EMPTY_CSTR_ARG1
+                    | FAST_FLAG_MATCH_ARG3
+                    | (0x1000u64 << 32),
+                FAST_PAYLOAD_OFFSET as u64,
+                (2u64 << 32) | (STAT_BYTES as u64),
             );
             FAST_PAYLOAD_OFFSET + STAT_BYTES
         } else {
