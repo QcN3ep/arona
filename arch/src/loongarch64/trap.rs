@@ -261,7 +261,7 @@ extern "C" fn handle(frame: *mut TrapFrame) -> *const TrapFrame {
         }
         // SAFETY: STATE must already be installed, and local interrupts must be disabled during access.
         let handler = unsafe { (*core::ptr::addr_of!(STATE)).handler }.unwrap();
-        match handler(trap) {
+        match handler(&trap) {
             TrapOutcome::Resume => return resume(frame),
             TrapOutcome::Return { status, values } => {
                 if let TrapEvent::Syscall { successor, .. } = trap.event {

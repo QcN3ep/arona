@@ -586,7 +586,7 @@ fn wait_quiet(count: usize) {
     assert_eq!(INTERRUPTS.load(Ordering::Relaxed), count);
 }
 
-fn handle(trap: Trap) -> TrapOutcome {
+fn handle(trap: &Trap) -> TrapOutcome {
     if DEVICE_TESTS.load(Ordering::Relaxed) {
         return testkit::handle_program(trap);
     }

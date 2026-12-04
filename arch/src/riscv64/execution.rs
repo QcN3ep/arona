@@ -21,8 +21,7 @@ use super::{
     trap::{self, TrapFrame},
 };
 use crate::execution::{
-    ContextStatus, EntryContext, SavedContext, capture_frame, pointer, validate_user_access,
-    validate_user_entry,
+    ContextStatus, EntryContext, SavedContext, pointer, validate_user_access, validate_user_entry,
 };
 
 const SIE: usize = 1 << 1;
@@ -477,7 +476,7 @@ fn check_environment() -> Result<(), ExecutionError> {
 // Traps installed before the first execution context still preserve privileged FPU use.
 static mut KERNEL_FLOATING: FloatingState = FloatingState::new();
 
-pub(super) extern "C" fn capture(frame: *mut TrapFrame) -> *mut TrapFrame {
+pub(super) fn capture_floating(frame: *mut TrapFrame) {
     // SAFETY: The entry has disabled interrupts and floating point; the frame and installed context belong exclusively to this processor.
     unsafe {
         let state = &*core::ptr::addr_of!(trap::STATE);
@@ -497,7 +496,6 @@ pub(super) extern "C" fn capture(frame: *mut TrapFrame) -> *mut TrapFrame {
             };
             save_floating(floating);
         }
-        capture_frame(frame, state)
     }
 }
 

@@ -182,7 +182,7 @@ fn interrupt_round_trips() {
     }
 }
 
-pub fn handle(trap: Trap) -> TrapOutcome {
+pub fn handle(trap: &Trap) -> TrapOutcome {
     assert_eq!(trap.origin, TrapOrigin::Kernel);
     assert_eq!(trap.event, TrapEvent::TimerInterrupt);
     assert_eq!(hardware::cpu().interrupt_state(), InterruptState::Disabled);

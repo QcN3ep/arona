@@ -48,7 +48,7 @@ enum Action {
     Dispatch,
 }
 
-pub fn handle(trap: Trap) -> TrapOutcome {
+pub fn handle(trap: &Trap) -> TrapOutcome {
     if trap.event == TrapEvent::TimerInterrupt {
         TIMERS.fetch_add(1, Ordering::Relaxed);
         if REQUEST_ON_TIMER.swap(false, Ordering::Relaxed) {
@@ -68,7 +68,7 @@ pub fn handle(trap: Trap) -> TrapOutcome {
     }
 }
 
-fn handle_user(trap: Trap) -> Action {
+fn handle_user(trap: &Trap) -> Action {
     // User Trap serves as the test synchronization point.
     let TrapEvent::Syscall { arguments, .. } = trap.event else {
         return Action::Dispatch;

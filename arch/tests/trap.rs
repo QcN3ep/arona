@@ -184,7 +184,7 @@ fn arithmetic() {
     run_case("arithmetic");
 }
 
-fn handle(trap: Trap) -> TrapOutcome {
+fn handle(trap: &Trap) -> TrapOutcome {
     assert_eq!(hardware::cpu().interrupt_state(), InterruptState::Disabled);
     assert!(!isa::floating_enabled());
     #[cfg(target_arch = "loongarch64")]

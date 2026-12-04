@@ -55,7 +55,7 @@ pub fn run_process<P: Platform>() {
     syscall::run_process(P::program().expect("runtime test image is unavailable"));
 }
 
-pub fn handle(trap: Trap) -> TrapOutcome {
+pub fn handle(trap: &Trap) -> TrapOutcome {
     if syscall::active() || trap::active() {
         return kernel::trap::dispatch(trap);
     }

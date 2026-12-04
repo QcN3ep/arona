@@ -257,7 +257,7 @@ pub extern "C" fn user_finish() -> ! {
     naked_asm!(".balign 4096", "addi.d $a7, $zero, 18", "syscall 0", "b .");
 }
 
-pub fn handle_refill(trap: Trap) -> TrapOutcome {
+pub fn handle_refill(trap: &Trap) -> TrapOutcome {
     assert_eq!(trap.origin, TrapOrigin::User);
     let mmu = hardware::mmu();
     let root = Frame::new(arch::boot::kernel_image().boot_tables.start).unwrap();

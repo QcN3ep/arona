@@ -9,7 +9,7 @@ use super::{BindError, Slot};
 
 static SLOT: Slot<&'static dyn TrapControl> = Slot::new();
 
-pub type Handler = fn(Trap) -> TrapOutcome;
+pub type Handler = fn(&Trap) -> TrapOutcome;
 
 pub fn bind(trap: &'static dyn TrapControl) -> Result<(), BindError> {
     SLOT.bind(trap)

@@ -260,6 +260,7 @@ pub(crate) unsafe fn activate<F, C>(
 /// # Safety
 ///
 /// frame must be the valid frame of the current entry, and state.context must be null or point to exclusive context storage beginning with F.
+#[cfg(target_arch = "loongarch64")]
 pub(crate) unsafe fn capture_frame<F>(frame: *mut F, state: &EntryState) -> *mut F {
     if state.active != 1 || state.context.is_null() {
         return frame;

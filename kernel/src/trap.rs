@@ -53,7 +53,7 @@ pub enum TrapOutcome {
     Stop,
 }
 
-pub fn dispatch(trap: Trap) -> TrapOutcome {
+pub fn dispatch(trap: &Trap) -> TrapOutcome {
     if trap.origin == TrapOrigin::User {
         return crate::thread::handle_trap(trap);
     }

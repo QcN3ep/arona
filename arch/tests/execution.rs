@@ -405,7 +405,7 @@ extern "C" fn switch_context(current: &Context, next: &Context) {
     current.switch_to(next).unwrap();
 }
 
-fn handle(trap: Trap) -> TrapOutcome {
+fn handle(trap: &Trap) -> TrapOutcome {
     if KERNEL_TESTS.load(Ordering::Relaxed) {
         return testkit::handle(trap);
     }

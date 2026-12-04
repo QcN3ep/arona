@@ -54,7 +54,7 @@ pub fn run_service(image: &'static [u8], archive: &'static [u8], devices: Device
     run_cases(image, &[14], true, true);
 }
 
-pub fn handle(trap: Trap) -> TrapOutcome {
+pub fn handle(trap: &Trap) -> TrapOutcome {
     let binding = if TRACK_BINDINGS.load(Ordering::Relaxed)
         && let TrapEvent::Syscall {
             handle, arguments, ..

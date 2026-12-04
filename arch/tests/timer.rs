@@ -157,7 +157,7 @@ fn wait_until(deadline: u64, interrupts: bool) {
     }
 }
 
-fn handle(trap: Trap) -> TrapOutcome {
+fn handle(trap: &Trap) -> TrapOutcome {
     assert_eq!(hardware::cpu().interrupt_state(), InterruptState::Disabled);
     assert_eq!(trap.origin, TrapOrigin::Kernel);
     assert_eq!(trap.event, TrapEvent::TimerInterrupt);

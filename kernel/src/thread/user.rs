@@ -19,7 +19,7 @@ enum UserAction {
     Exit(usize),
 }
 
-pub(crate) fn handle_trap(trap: Trap) -> TrapOutcome {
+pub(crate) fn handle_trap(trap: &Trap) -> TrapOutcome {
     // Exit does not restore the current stack; let the handler's local resources drop normally first.
     match handle(trap) {
         UserAction::Return(outcome) => outcome,
@@ -27,7 +27,7 @@ pub(crate) fn handle_trap(trap: Trap) -> TrapOutcome {
     }
 }
 
-fn handle(trap: Trap) -> UserAction {
+fn handle(trap: &Trap) -> UserAction {
     let Some(thread) = scheduler::current() else {
         return UserAction::Return(TrapOutcome::Stop);
     };
@@ -107,7 +107,7 @@ fn handle(trap: Trap) -> UserAction {
     UserAction::Return(outcome)
 }
 
-fn handle_restricted(thread: &Thread, supervisor: &crate::task::Task, trap: Trap) -> UserAction {
+fn handle_restricted(thread: &Thread, supervisor: &crate::task::Task, trap: &Trap) -> UserAction {
     let Some((guest, restricted_id)) = thread.active_restricted_info() else {
         return UserAction::Return(TrapOutcome::Stop);
     };
@@ -179,7 +179,7 @@ fn forward(thread: &Thread, port: &TrapPortReference, info: TrapInfo) -> UserAct
     }
 }
 
-fn forwarded_info(trap: Trap, thread_id: u64) -> Option<TrapInfo> {
+fn forwarded_info(trap: &Trap, thread_id: u64) -> Option<TrapInfo> {
     let mut info = TrapInfo {
         thread: thread_id,
         kind: 0,
