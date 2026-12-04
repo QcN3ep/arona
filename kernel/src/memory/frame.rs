@@ -260,6 +260,10 @@ impl FrameAccessReference {
         manager().direct_map.active_address(self.frame)
     }
 
+    pub(super) fn writable(&self) -> bool {
+        self.access.writable()
+    }
+
     pub fn read(&self, word_offset: usize, words: &mut [u64]) -> Result<(), MemoryError> {
         if let Some(address) = self.virtual_address() {
             hardware::mmu().read_mapped_frame(address, word_offset, words)?;
@@ -326,7 +330,7 @@ impl FrameAccessReference {
         Ok(previous)
     }
 
-    fn synchronize_written_code(&self) -> Result<(), MemoryError> {
+    pub(super) fn synchronize_written_code(&self) -> Result<(), MemoryError> {
         if manager().allocator().lock().has_executors(self.frame) {
             hardware::mmu().synchronize_frame(self.frame)?;
         }

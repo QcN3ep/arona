@@ -9,8 +9,9 @@ use core::{
 use spin::Mutex;
 
 use super::{
-    Frame, FrameAccess, FrameAllocation, FrameAllocationReference, HUGE_PAGE_FRAMES,
-    HUGE_PAGE_SIZE, MemoryError, PhysRange, ReferenceKind, UserMemoryError, VirtRange,
+    Frame, FrameAccess, FrameAccessReference, FrameAllocation, FrameAllocationReference,
+    HUGE_PAGE_FRAMES, HUGE_PAGE_SIZE, MemoryError, PhysRange, ReferenceKind, UserMemoryError,
+    VirtRange,
     direct_map::{DirectMap, DirectMapLayout},
     frame_allocator::FrameAllocator,
     manager,
@@ -1717,6 +1718,60 @@ impl<'a> UserMemory<'a> {
         Ok(other
             .into_iter()
             .any(|frame| frames.binary_search(&frame.address()).is_ok()))
+    }
+
+    /// Copies between this user range and direct-mapped frames verified to be physically disjoint.
+    pub(super) fn copy_disjoint_frames(
+        &self,
+        offset: usize,
+        length: usize,
+        frames: &[FrameAccessReference],
+        to_frames: bool,
+    ) -> Result<(), MemoryError> {
+        self.check(0, length)?;
+        if !to_frames && !self.write {
+            return Err(MemoryError::AccessConflict);
+        }
+        let mut done = 0;
+        while done < length {
+            let user_address = self.range.start + done;
+            let user_offset = user_address % PAGE_SIZE;
+            let frame_position = offset + done;
+            let frame_offset = frame_position % PAGE_SIZE;
+            let frame = &frames[frame_position / PAGE_SIZE];
+            let user_mapped = self.page(user_address).mapped;
+            let frame_mapped = frame.virtual_address().ok_or(MemoryError::NotInitialized)?;
+            let count = (length - done)
+                .min(PAGE_SIZE - user_offset)
+                .min(PAGE_SIZE - frame_offset);
+            // SAFETY: The address-space guard and frame references retain the validated
+            // readable and writable mappings. The caller checked the frame sets for aliases.
+            if to_frames {
+                if !frame.writable() {
+                    return Err(MemoryError::AccessConflict);
+                }
+                hardware::mmu().copy_mapped_bytes(
+                    user_mapped,
+                    user_offset,
+                    frame_mapped,
+                    frame_offset,
+                    count,
+                )?;
+                frame.synchronize_written_code()?;
+            } else {
+                let result = hardware::mmu().copy_mapped_bytes(
+                    frame_mapped,
+                    frame_offset,
+                    user_mapped,
+                    user_offset,
+                    count,
+                );
+                self.synchronize(done, count)?;
+                result?;
+            }
+            done += count;
+        }
+        Ok(())
     }
 
     fn copy_to(&self, output: &Self) -> Result<(), MemoryError> {
