@@ -740,9 +740,8 @@ fn dispatch_udp_connect<'a>(
         }
         return None;
     }
-    let dst = match address::input(process, args[1], args[2]) {
-        Ok(d) => d,
-        Err(_) => return None,
+    let Ok(dst) = address::input(process, args[1], args[2]) else {
+        return None;
     };
     if address::check_family(dst, state).is_err() {
         return None;
@@ -1046,12 +1045,9 @@ fn io_udp<'a>(
             bytes.try_reserve_exact(len - bytes.len()).ok()?;
         }
         bytes.resize(len, 0);
-        let copied = match vectors.read_at(process, 0, &mut bytes) {
-            Ok(c) => c,
-            Err(_) => {
-                process.loopback.borrow_mut().recycle_udp_buf(bytes);
-                return None;
-            }
+        let Ok(copied) = vectors.read_at(process, 0, &mut bytes) else {
+            process.loopback.borrow_mut().recycle_udp_buf(bytes);
+            return None;
         };
         bytes.truncate(copied);
         process.loopback.borrow().send_udp(src, dst, bytes);

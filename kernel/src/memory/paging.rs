@@ -559,7 +559,7 @@ impl PageTableState {
                 // SAFETY: Allocated page table frames remain mapped in the direct map until `PageTableState` drops `backing`.
                 mmu.read_mapped_frame(mapped, base, &mut words[..count])?;
                 if level == 0 {
-                    let mut batch = arrayvec::ArrayVec::<(Frame, super::FrameAccess), 64>::new();
+                    let mut batch = ArrayVec::<(Frame, super::FrameAccess), 64>::new();
                     for (offset, &raw) in words[..count].iter().enumerate() {
                         if raw != 0
                             && let PageTableEntry::Mapping(mapping) =

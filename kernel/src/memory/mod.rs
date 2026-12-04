@@ -143,7 +143,7 @@ impl MemoryManager {
     }
 
     pub fn deallocate_raw_heap(&self, address: usize, layout: Layout) {
-        self.heap_allocator.deallocate_raw(address, layout)
+        self.heap_allocator.deallocate_raw(address, layout);
     }
 
     pub fn allocate_heap(&self, layout: Layout) -> Result<HeapAllocation, MemoryError> {

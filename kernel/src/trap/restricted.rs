@@ -329,7 +329,7 @@ fn eval_window_io(
             .checked_add((offset - win.base_offset) as usize)?;
         space
             .with_user_memory(arguments[1], to_copy, !is_write, |user| {
-                let data = crate::memory::MemoryBuffer::allocation(
+                let data = memory::MemoryBuffer::allocation(
                     &win.allocation,
                     frame_offset,
                     to_copy,

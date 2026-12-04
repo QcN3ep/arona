@@ -307,14 +307,13 @@ impl Execution for RiscvExecution {
     fn flush_floating(&self) -> Result<(), ExecutionError> {
         check_environment()?;
         // SAFETY: The owner is retained by its Context, with interrupts and floating point disabled on this processor.
-        unsafe { crate::execution::flush_floating::<TrapFrame, KernelContinuation>(save_floating) };
+        unsafe { crate::execution::flush_floating(save_floating) };
         Ok(())
     }
 
     fn retire_context(&self, storage: &ContextStorage) {
-        let context = match pointer::<Context>(storage) {
-            Ok(c) => c,
-            Err(_) => return,
+        let Ok(context) = pointer::<Context>(storage) else {
+            return;
         };
         // SAFETY: The storage is being dropped/retired, so we clear FPU ownership if it matched this context's floating state.
         unsafe {
@@ -534,7 +533,7 @@ pub(super) extern "C" fn prepare_return(frame: *mut TrapFrame) {
             };
             (*frame).status = ((*frame).status & !FS) | if owner { FS_CLEAN } else { 0 };
         } else if (*frame).status & FS != 0 {
-            crate::execution::flush_floating::<TrapFrame, KernelContinuation>(save_floating);
+            crate::execution::flush_floating(save_floating);
             let context = (*core::ptr::addr_of!(trap::STATE))
                 .context
                 .cast::<Context>();

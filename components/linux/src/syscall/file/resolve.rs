@@ -304,7 +304,7 @@ impl<'a> Resolve<'a> {
         if let (Ok(fd), Some(mut info)) = (result, self.node)
             && let Some(descriptor) = process.files.get_mut(fd)
         {
-            if let Some(crate::file::OpenFileDescription::VirtualFile { metadata, .. }) =
+            if let Some(OpenFileDescription::VirtualFile { metadata, .. }) =
                 alloc::rc::Rc::get_mut(&mut descriptor.description)
             {
                 info.size = metadata.size;

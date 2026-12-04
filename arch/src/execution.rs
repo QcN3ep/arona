@@ -65,7 +65,7 @@ pub(crate) unsafe fn sync_floating<F, C>(
 ///
 /// The owner must identify live context storage of this layout, and interrupts and floating point must be disabled.
 /// `save` must preserve all scalar state and disable the FPU after the transfer.
-pub(crate) unsafe fn flush_floating<F, C>(save: unsafe extern "C" fn(*mut FloatingState)) {
+pub(crate) unsafe fn flush_floating(save: unsafe extern "C" fn(*mut FloatingState)) {
     let owner = FPU_OWNER.load(Ordering::Relaxed) as *mut FloatingState;
     if !owner.is_null() {
         // SAFETY: The caller guarantees the resident owner's layout and exclusive access.
@@ -94,7 +94,7 @@ pub(crate) unsafe fn claim_floating<F, C>(
         (*fp).used = true;
         if FPU_OWNER.load(Ordering::Relaxed) != fp as u64 {
             // SAFETY: The caller retains both contexts, and the transfers access only their scalar state.
-            flush_floating::<F, C>(save);
+            flush_floating(save);
             restore(fp);
             FPU_OWNER.store(fp as u64, Ordering::Relaxed);
         }

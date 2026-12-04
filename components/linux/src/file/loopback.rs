@@ -489,9 +489,8 @@ impl Table {
                         && u_ref.connected_peer.is_none()
                 })
             });
-        let inbox_rc = match inbox_rc {
-            Some(i) => i,
-            None => return false,
+        let Some(inbox_rc) = inbox_rc else {
+            return false;
         };
         let mut inbox = inbox_rc.borrow_mut();
         if inbox.used + payload.len() <= inbox.capacity {

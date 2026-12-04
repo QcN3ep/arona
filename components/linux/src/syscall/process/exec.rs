@@ -351,9 +351,7 @@ fn replace(
         pending: None,
         signals: thread_signals,
         held: None,
-        next_enter: Some(crate::process::EnterMode::Full(alloc::boxed::Box::new(
-            initial_state,
-        ))),
+        next_enter: Some(crate::process::EnterMode::Full(Box::new(initial_state))),
         last_info: None,
         vfork: None,
         yielded: false,

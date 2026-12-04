@@ -565,11 +565,11 @@ impl FrameAllocator {
         if access.writable() {
             match kind {
                 ReferenceKind::Mapping => {
-                    next_w0 = w0.checked_sub(1).expect("writer count underflow")
+                    next_w0 = w0.checked_sub(1).expect("writer count underflow");
                 }
                 ReferenceKind::Dma => next_w1 = w1.checked_sub(1).expect("writer count underflow"),
                 ReferenceKind::Temporary => {
-                    next_w2 = w2.checked_sub(1).expect("writer count underflow")
+                    next_w2 = w2.checked_sub(1).expect("writer count underflow");
                 }
             }
             self.metadata.write_words(

@@ -28,7 +28,7 @@ pub(in crate::syscall) struct Read<'a> {
     description: Rc<OpenFileDescription<'a>>,
     buffers: IoVectors,
     tid: usize,
-    deadline: Option<super::super::wait::Deadline>,
+    deadline: Option<Deadline>,
     mode: Option<ReadMode>,
     received: u64,
 }
@@ -220,15 +220,13 @@ impl Read<'_> {
                 && available != 0
                 && (self.deadline.is_none() || self.received != received)
         {
-            self.deadline = Some(super::super::wait::Deadline::new(
+            self.deadline = Some(Deadline::new(
                 process.supervisor,
                 Some(u64::from(time) * 100_000_000),
             )?);
         }
         self.received = received;
-        self.deadline
-            .as_ref()
-            .map_or(Ok(false), super::super::wait::Deadline::expired)
+        self.deadline.as_ref().map_or(Ok(false), Deadline::expired)
     }
 
     pub fn deadline(&self) -> Option<u64> {

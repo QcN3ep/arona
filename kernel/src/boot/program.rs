@@ -231,41 +231,31 @@ fn bootstrap(
                         object: Object::frame_allocation(frames.clone())?,
                         rights: Rights::READ | Rights::MAP | Rights::TRANSFER,
                     })
-                    .map_err(|_| {
-                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
-                    })?;
+                    .map_err(|_| crate::ipc::ChannelError::Memory(memory::MemoryError::NoMemory))?;
                 entries
                     .try_push(HandleEntry {
                         object: Object::DeviceSet(devices.clone()),
                         rights: ObjectType::DeviceSet.supported_rights(),
                     })
-                    .map_err(|_| {
-                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
-                    })?;
+                    .map_err(|_| crate::ipc::ChannelError::Memory(memory::MemoryError::NoMemory))?;
                 entries
                     .try_push(HandleEntry {
                         object: Object::KernelLog(crate::logger::LOGGER.kernel_log()),
                         rights: ObjectType::KernelLog.supported_rights(),
                     })
-                    .map_err(|_| {
-                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
-                    })?;
+                    .map_err(|_| crate::ipc::ChannelError::Memory(memory::MemoryError::NoMemory))?;
                 entries
                     .try_push(HandleEntry {
                         object: Object::SystemInfo(crate::task::SystemInfo),
                         rights: ObjectType::SystemInfo.supported_rights(),
                     })
-                    .map_err(|_| {
-                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
-                    })?;
+                    .map_err(|_| crate::ipc::ChannelError::Memory(memory::MemoryError::NoMemory))?;
                 entries
                     .try_push(HandleEntry {
                         object: Object::Entropy(crate::task::Entropy),
                         rights: ObjectType::Entropy.supported_rights(),
                     })
-                    .map_err(|_| {
-                        crate::ipc::ChannelError::Memory(crate::memory::MemoryError::NoMemory)
-                    })?;
+                    .map_err(|_| crate::ipc::ChannelError::Memory(memory::MemoryError::NoMemory))?;
                 Ok(entries)
             },
         )

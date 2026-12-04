@@ -758,16 +758,16 @@ impl TrapEntry {
                 .is_some_and(|thread| thread.has_trap(self.generation))
     }
 
-    fn read_encoded_frame(&self, bytes: &mut [u8; abi::trap::TrapFrame::SIZE]) -> Option<()> {
+    fn read_encoded_frame(&self, bytes: &mut [u8; TrapFrame::SIZE]) -> Option<()> {
         self.completion.as_ref()?;
         let thread = self.thread.as_ref()?;
         bytes[..8].copy_from_slice(&self.token.to_le_bytes());
-        bytes[8..8 + abi::trap::TrapInfo::SIZE].copy_from_slice(&self.info.encode());
+        bytes[8..8 + TrapInfo::SIZE].copy_from_slice(&self.info.encode());
         thread
             .trap_registers(
                 self.generation,
                 abi::register::GENERAL,
-                &mut bytes[8 + abi::trap::TrapInfo::SIZE..],
+                &mut bytes[8 + TrapInfo::SIZE..],
             )
             .ok()?;
         Some(())
@@ -775,9 +775,9 @@ impl TrapEntry {
 
     #[allow(dead_code)]
     fn read_frame(&self) -> Option<TrapFrame> {
-        let mut bytes = [0; abi::trap::TrapFrame::SIZE];
+        let mut bytes = [0; TrapFrame::SIZE];
         self.read_encoded_frame(&mut bytes)?;
-        abi::trap::TrapFrame::decode(&bytes)
+        TrapFrame::decode(&bytes)
     }
 }
 

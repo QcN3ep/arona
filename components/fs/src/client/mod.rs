@@ -265,15 +265,7 @@ impl File<'_> {
         &self,
         offset: usize,
         writable: bool,
-        f: impl FnOnce(
-            &runtime::Handle<runtime::FrameAllocation>,
-            u64,
-            usize,
-            usize,
-            bool,
-            usize,
-            u64,
-        ) -> R,
+        f: impl FnOnce(&Handle<runtime::FrameAllocation>, u64, usize, usize, bool, usize, u64) -> R,
     ) -> Option<R> {
         self.data().with_cached_window(offset, writable, f)
     }

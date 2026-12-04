@@ -497,7 +497,7 @@ impl Task {
         message: Message,
         transfers: &[TransferRequest],
         mode: WaitMode,
-    ) -> Result<(Call, Option<crate::thread::Waker>), TaskError> {
+    ) -> Result<(Call, Option<thread::Waker>), TaskError> {
         let deadline = mode.deadline();
         let _interrupts = InterruptGuard::new();
         let channel = self.channel(handle, Rights::READ | Rights::WRITE)?;
@@ -548,7 +548,7 @@ impl Task {
         handle: Handle,
         message: Message,
         transfers: &[TransferRequest],
-    ) -> Result<Option<crate::thread::Waker>, TaskError> {
+    ) -> Result<Option<thread::Waker>, TaskError> {
         let _interrupts = InterruptGuard::new();
         let ObjectReference::Reply(reply) = self.get(handle, ObjectType::Reply, Rights::WRITE)?
         else {
@@ -661,7 +661,7 @@ impl Task {
         handle: Handle,
         capacity: usize,
         mode: WaitMode,
-        handoff: Option<crate::thread::Waker>,
+        handoff: Option<thread::Waker>,
         mut deliver: impl FnMut(&ReceivedMessage, &[super::HandleEntry]) -> Result<(), TaskError>,
     ) -> Result<ReceivedMessage, TaskError> {
         let channel = match self.channel(handle, Rights::READ) {
@@ -738,7 +738,7 @@ impl Task {
         alignment: u64,
     ) -> Result<FrameAllocation, TaskError> {
         if alignment != 0
-            && (alignment < crate::hardware::mmu::PAGE_SIZE as u64 || !alignment.is_power_of_two())
+            && (alignment < hardware::mmu::PAGE_SIZE as u64 || !alignment.is_power_of_two())
         {
             return Err(MemoryError::InvalidRequest.into());
         }
@@ -800,7 +800,7 @@ impl Task {
         &self,
         address: usize,
         bytes: &[u8],
-    ) -> Result<(), crate::memory::UserMemoryError> {
+    ) -> Result<(), memory::UserMemoryError> {
         self.user_address_space()?.write_user(address, bytes)
     }
 
