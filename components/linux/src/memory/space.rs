@@ -77,7 +77,7 @@ impl FaultGrowth {
             if self.pages == 0 {
                 1
             } else {
-                (self.pages * 4).min(MAX_FAULT_PAGES)
+                (self.pages * 8).min(MAX_FAULT_PAGES)
             }
         } else {
             1

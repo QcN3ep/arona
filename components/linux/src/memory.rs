@@ -38,7 +38,7 @@ use frames::{FRAME_RIGHTS, Span, SpanFrames};
 use space::{FaultGrowth, SpaceState, Vma, same_origin};
 
 const HUGE_FRAMES: u64 = (HUGE_PAGE_SIZE / PAGE_SIZE) as u64;
-const EAGER_ANON_BYTES: usize = 4 * PAGE_SIZE;
+const EAGER_ANON_BYTES: usize = 16 * PAGE_SIZE;
 
 static NEXT_ADDRESS_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 static ATTACHED_TASK_TAG: AtomicU64 = AtomicU64::new(0);
