@@ -14,8 +14,9 @@ pub fn run(client: &Client<'_>) {
         panic!("missing address");
     };
     let mut sender = client.socket(SocketKind::Udp, until()).unwrap();
+    let payload: alloc::vec::Vec<u8> = (0..48 * 1024).map(|i| (i % 251) as u8).collect();
     sender
-        .perform(Request::SendTo(b"keep", target), until())
+        .perform(Request::SendTo(&payload, target), until())
         .unwrap();
     // Reserve bookkeeping and a little protocol progress space before exhausting
     // real frames. The receive result needs more space than this remaining reserve.
@@ -55,9 +56,10 @@ pub fn run(client: &Client<'_>) {
         }
         _ => panic!("lost datagram after allocation failure"),
     };
-    let mut bytes = [0; 4];
+    assert_eq!(data.len(), payload.len());
+    let mut bytes = alloc::vec![0; payload.len()];
     data.read(0, &mut bytes).unwrap();
-    assert_eq!(&bytes, b"keep");
+    assert_eq!(bytes, payload);
     assert!(matches!(
         receiver.perform(Request::ReceiveDatagram, until()),
         Err(Error::WouldBlock)

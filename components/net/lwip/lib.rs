@@ -441,6 +441,16 @@ impl Socket {
         })
     }
 
+    /// Return the length of the next UDP datagram without consuming it.
+    /// Returns `WouldBlock` for an empty queue and zero for an empty datagram.
+    pub fn datagram_length(&mut self) -> Result<usize, Error> {
+        if self.kind() != SocketKind::Udp {
+            return Err(Error::InvalidArgument);
+        }
+        // SAFETY: The live UDP socket is exclusively borrowed.
+        length(unsafe { ffi::arona_lwip_datagram_length(self.shared().fd.load(Ordering::Acquire)) })
+    }
+
     /// Receive one UDP datagram and its source address.
     /// Returns `InvalidArgument` for TCP sockets without consuming stream data.
     pub fn receive_from(&mut self, bytes: &mut [u8]) -> Result<(usize, Endpoint), Error> {

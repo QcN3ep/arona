@@ -174,6 +174,10 @@ unsafe extern "C" {
     -> isize;
     /// # Safety
     ///
+    /// fd must be a live UDP socket and exclusively accessed.
+    pub fn arona_lwip_datagram_length(fd: i32) -> isize;
+    /// # Safety
+    ///
     /// fd must be live and exclusively accessed after successful stack startup.
     pub fn arona_lwip_take_error(fd: i32) -> i32;
     /// # Safety

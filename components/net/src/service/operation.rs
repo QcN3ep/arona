@@ -17,7 +17,8 @@ pub(super) enum Command {
     Disconnect,
     Accept,
     Send(Vec<u8>, Option<lwip::Endpoint>),
-    Receive(usize, bool),
+    Receive(usize),
+    ReceiveDatagram,
     Endpoint(bool),
     TakeError,
     GetOption(lwip::OptionName),
@@ -121,11 +122,9 @@ impl Command {
             [_, p::RECEIVE, length]
                 if kind == Some(net::SocketKind::Tcp) && length <= p::MAX_STREAM as u64 =>
             {
-                Self::Receive(length as usize, false)
+                Self::Receive(length as usize)
             }
-            [_, p::RECEIVE_DATAGRAM] if kind == Some(net::SocketKind::Udp) => {
-                Self::Receive(p::MAX_DATAGRAM, true)
-            }
+            [_, p::RECEIVE_DATAGRAM] if kind == Some(net::SocketKind::Udp) => Self::ReceiveDatagram,
             [_, p::LOCAL] => Self::Endpoint(false),
             [_, p::PEER] => Self::Endpoint(true),
             [_, p::TAKE_ERROR] => Self::TakeError,
@@ -236,7 +235,8 @@ impl Command {
                 .map_err(error)?;
                 Output::new(&[p::COUNT, length as u64])
             }
-            Self::Receive(length, datagram) => receive(socket, length, datagram)?,
+            Self::Receive(length) => receive(socket, length, false)?,
+            Self::ReceiveDatagram => receive_datagram(socket)?,
             Self::Accept => {
                 reserve?;
                 let (client, server) =
@@ -317,12 +317,17 @@ fn endpoint(raw: &[u64]) -> Result<lwip::Endpoint, Error> {
     })
 }
 
-fn receive(socket: &mut lwip::Socket, length: usize, datagram: bool) -> Result<Output, Error> {
-    let length = if datagram && socket.family() == lwip::AddressFamily::Ipv6 {
-        p::MAX_DATAGRAM_V6
-    } else {
-        length
+fn receive_datagram(socket: &mut lwip::Socket) -> Result<Output, Error> {
+    let maximum = match socket.family() {
+        lwip::AddressFamily::Ipv4 => p::MAX_DATAGRAM,
+        lwip::AddressFamily::Ipv6 => p::MAX_DATAGRAM_V6,
     };
+    let length = socket.datagram_length().map_err(error)?.min(maximum);
+    receive(socket, length, true)
+}
+
+fn receive(socket: &mut lwip::Socket, length: usize, datagram: bool) -> Result<Output, Error> {
+    // Allocate before consuming the datagram so a failed allocation leaves it readable.
     let mut bytes = buffer(length)?;
     let frames = process::task().allocate(
         length.max(1).div_ceil(4096) as u64,

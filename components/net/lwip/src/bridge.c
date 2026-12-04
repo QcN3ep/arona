@@ -166,6 +166,16 @@ ssize_t arona_lwip_receive(int fd, uint8_t *bytes, size_t length,
   return result;
 }
 
+ssize_t arona_lwip_datagram_length(int fd) {
+  uint8_t byte;
+  struct iovec vector = { .iov_base = &byte, .iov_len = sizeof(byte) };
+  struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1 };
+  // lwIP returns the full datagram length from recvmsg, including when it sets MSG_TRUNC.
+  ssize_t result = lwip_recvmsg(fd, &message, MSG_PEEK | MSG_DONTWAIT);
+  if (result >= 0) { arona_lwip_received(fd, 0); }
+  return result;
+}
+
 int arona_lwip_take_error(int fd) {
   int error = 0;
   socklen_t size = sizeof(error);
