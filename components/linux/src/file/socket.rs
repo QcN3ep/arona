@@ -19,6 +19,7 @@ pub(crate) struct Socket<'a> {
     pub family: net::AddressFamily,
     pub ipv6_only: Cell<bool>,
     native: RefCell<Option<net::Socket<'a>>>,
+    lazy_net: Cell<Option<(&'a net::Client<'a>, u32)>>,
     pub connection: Cell<Connection>,
     failed: Cell<bool>,
     pub received: RefCell<Option<Received>>,
@@ -73,6 +74,7 @@ impl<'a> Socket<'a> {
             family: native.family(),
             ipv6_only: Cell::new(true),
             native: RefCell::new(Some(native)),
+            lazy_net: Cell::new(None),
             connection: Cell::new(if connected {
                 Connection::Connected
             } else {
@@ -101,6 +103,50 @@ impl<'a> Socket<'a> {
         }
     }
 
+    pub fn new_lazy(
+        family: net::AddressFamily,
+        kind: net::SocketKind,
+        client: &'a net::Client<'a>,
+        euid: u32,
+    ) -> Self {
+        Self {
+            kind,
+            family,
+            ipv6_only: Cell::new(true),
+            native: RefCell::new(None),
+            lazy_net: Cell::new(Some((client, euid))),
+            connection: Cell::new(Connection::Initial),
+            failed: Cell::new(false),
+            received: RefCell::new(None),
+            read_eof: Cell::new(false),
+            receive_timeout: Cell::new(None),
+            send_timeout: Cell::new(None),
+            local_endpoint: Cell::new(None),
+            listening_backlog: Cell::new(None),
+            fast_listener: RefCell::new(None),
+            fast_stream: RefCell::new(None),
+            fast_udp: RefCell::new(None),
+            fast_udp_peer: Cell::new(None),
+            reuse_addr: Cell::new(false),
+            keep_alive: Cell::new(false),
+            tcp_nodelay: Cell::new(false),
+            ipv6_v6only: Cell::new(true),
+            sndbuf: Cell::new(512 * 1024),
+            rcvbuf: Cell::new(512 * 1024),
+            keep_idle: Cell::new(7200),
+            keep_interval: Cell::new(75),
+            keep_count: Cell::new(9),
+        }
+    }
+
+    pub fn is_lazy(&self) -> bool {
+        self.lazy_net.get().is_some()
+    }
+
+    pub fn clear_lazy(&self) {
+        self.lazy_net.set(None);
+    }
+
     pub fn new_fast_stream(
         family: net::AddressFamily,
         stream: crate::file::loopback::FastStream,
@@ -110,6 +156,7 @@ impl<'a> Socket<'a> {
             family,
             ipv6_only: Cell::new(true),
             native: RefCell::new(None),
+            lazy_net: Cell::new(None),
             connection: Cell::new(Connection::Connected),
             failed: Cell::new(false),
             received: RefCell::new(None),
@@ -171,11 +218,22 @@ impl<'a> Socket<'a> {
         if state.failed.get() {
             return Err(net::Error::Unavailable);
         }
-        Ok(state.native.borrow_mut().take().map(|native| Lease {
-            recovering: native.has_pending(),
-            native: Some(native),
-            description: Rc::clone(description),
-        }))
+        if let Some(native) = state.native.borrow_mut().take() {
+            return Ok(Some(Lease {
+                recovering: native.has_pending(),
+                native: Some(native),
+                description: Rc::clone(description),
+            }));
+        }
+        if let Some((client, euid)) = state.lazy_net.take() {
+            let native = client.start_socket_in_as(state.kind, state.family, euid)?;
+            return Ok(Some(Lease {
+                recovering: native.has_pending(),
+                native: Some(native),
+                description: Rc::clone(description),
+            }));
+        }
+        Ok(None)
     }
 
     pub fn state<'b>(description: &'b OpenFileDescription<'a>) -> &'b Self {
@@ -249,6 +307,12 @@ impl Watch {
         }
         if self.subscription.is_none() {
             if self.registration.is_none() {
+                if socket.native.borrow().is_none()
+                    && let Some((client, euid)) = socket.lazy_net.take()
+                {
+                    let native = client.start_socket_in_as(socket.kind, socket.family, euid)?;
+                    *socket.native.borrow_mut() = Some(native);
+                }
                 let native = socket.native.borrow();
                 let Some(native) = native.as_ref() else {
                     return Ok(None);

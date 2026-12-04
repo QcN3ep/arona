@@ -149,7 +149,7 @@ pub(crate) fn dispatch<'a>(
     info: TrapInfo,
     state: UserState,
     files: &fs::Client<'a>,
-    services: &crate::Services<'a>,
+    services: &'a crate::Services<'a>,
 ) -> Result<bool, Error> {
     let mut context = Context::from_restricted(process.machine, info, state);
     context.dirty_full_regs = false;
@@ -162,7 +162,7 @@ fn decode<'a>(
     index: usize,
     context: &mut Context,
     files: &fs::Client<'a>,
-    services: &crate::Services<'a>,
+    services: &'a crate::Services<'a>,
 ) -> Result<Outcome<'a>, Error> {
     let (number, arguments) = context.machine.syscall(&context.state);
     if !matches!(number, abi::FUTEX | abi::RT_SIGRETURN) {

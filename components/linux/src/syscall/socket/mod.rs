@@ -34,7 +34,7 @@ const MAX_STREAM: usize = 65536;
 
 pub(super) fn dispatch<'a>(
     process: &mut Process<'a>,
-    services: &crate::Services<'a>,
+    services: &'a crate::Services<'a>,
     number: usize,
     args: [usize; 6],
 ) -> Option<Outcome<'a>> {
@@ -179,8 +179,8 @@ fn connect(
 }
 
 fn create<'a>(
-    process: &Process<'_>,
-    services: &crate::Services<'a>,
+    process: &mut Process<'a>,
+    services: &'a crate::Services<'a>,
     args: [usize; 6],
 ) -> Result<Pending<'a>, Errno> {
     let family = match args[0] as i32 {
@@ -194,10 +194,13 @@ fn create<'a>(
         (2, 0 | 17) => net::SocketKind::Udp,
         _ => return Err(EPROTONOSUPPORT),
     };
-    let native = services
-        .net
-        .as_ref()
-        .ok_or(ENETUNREACH)?
+    let client = services.net.as_ref().ok_or(ENETUNREACH)?;
+    if kind == net::SocketKind::Tcp {
+        let state = Socket::new_lazy(family, kind, client, process.credentials.euid);
+        let fd = insert_socket(process, state, flags)?;
+        return Ok(Pending::Ready(fd));
+    }
+    let native = client
         .start_socket_in_as(kind, family, process.credentials.euid)
         .map_err(error)?;
     Ok(Pending::Create {
@@ -320,16 +323,7 @@ fn outcome(result: Result<Pending<'_>, Errno>) -> Outcome<'_> {
     }
 }
 
-fn install<'a>(
-    process: &mut Process<'a>,
-    native: net::Socket<'a>,
-    flags: u32,
-    connected: bool,
-    timeouts: [Option<u64>; 2],
-) -> SyscallResult {
-    let state = Socket::new(native, connected);
-    state.receive_timeout.set(timeouts[0]);
-    state.send_timeout.set(timeouts[1]);
+fn insert_socket<'a>(process: &mut Process<'a>, state: Socket<'a>, flags: u32) -> SyscallResult {
     process
         .files
         .insert(
@@ -344,6 +338,19 @@ fn install<'a>(
             0,
         )
         .ok_or(EMFILE)
+}
+
+fn install<'a>(
+    process: &mut Process<'a>,
+    native: net::Socket<'a>,
+    flags: u32,
+    connected: bool,
+    timeouts: [Option<u64>; 2],
+) -> SyscallResult {
+    let state = Socket::new(native, connected);
+    state.receive_timeout.set(timeouts[0]);
+    state.send_timeout.set(timeouts[1]);
+    insert_socket(process, state, flags)
 }
 
 pub(crate) fn error(error: net::Error) -> Errno {

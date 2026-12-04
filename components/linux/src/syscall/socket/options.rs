@@ -29,6 +29,13 @@ pub(super) fn dispatch<'a>(
             write,
         );
     }
+    if !write
+        && state.kind == net::SocketKind::Tcp
+        && state.is_lazy()
+        && matches!((level, name), (1, 7 | 8) | (6, 1))
+    {
+        return lazy_tcp_option(process, state, level, name, args);
+    }
     if !write && level == 1 && name == 3 {
         return Ok(Pending::Value(
             Output::new(process, args[3], args[4])?,
@@ -56,22 +63,15 @@ pub(super) fn dispatch<'a>(
         return Err(ENOPROTOOPT);
     }
     let action = if write {
-        if (args[4] as i32) < 4 {
-            return Err(EINVAL);
-        }
-        let bytes = wait::read_bytes(process, args[3], 4)?;
-        let value = i32::from_le_bytes(bytes.try_into().unwrap());
-        let value = match (level, name) {
-            (1, 2 | 9) | (6, 1) | (41, 26) => u32::from(value != 0),
-            (1, 7) if value >= 0 => (value as u32)
-                .saturating_mul(2)
-                .clamp(4608, i32::MAX as u32),
-            (1, 8) if value >= 0 => (value as u32).saturating_mul(2).clamp(256, i32::MAX as u32),
-            _ if value > 0 => value as u32,
-            _ => return Err(EINVAL),
-        };
+        let value = parse_option_value(process, args, level, name)?;
         let option = option.unwrap();
         mirror_option(state, option, value);
+        if state.kind == net::SocketKind::Tcp
+            && state.is_lazy()
+            && matches!((level, name), (1, 7 | 8) | (6, 1))
+        {
+            return Ok(Pending::Done);
+        }
         Action::SetOption(option, value)
     } else {
         Action::GetOption {
@@ -86,6 +86,47 @@ pub(super) fn dispatch<'a>(
         false,
         process,
     )?)))
+}
+
+fn lazy_tcp_option<'a>(
+    process: &Process<'a>,
+    state: &Socket<'_>,
+    level: u32,
+    name: u32,
+    args: [usize; 6],
+) -> Result<Pending<'a>, Errno> {
+    let val = match (level, name) {
+        (1, 7) => state.sndbuf.get() as i32,
+        (1, 8) => state.rcvbuf.get() as i32,
+        (6, 1) => state.tcp_nodelay.get() as i32,
+        _ => unreachable!(),
+    };
+    Ok(Pending::Bytes(
+        Output::new(process, args[3], args[4])?,
+        val.to_le_bytes().into(),
+    ))
+}
+
+fn parse_option_value(
+    process: &Process<'_>,
+    args: [usize; 6],
+    level: u32,
+    name: u32,
+) -> Result<u32, Errno> {
+    if (args[4] as i32) < 4 {
+        return Err(EINVAL);
+    }
+    let bytes = wait::read_bytes(process, args[3], 4)?;
+    let value = i32::from_le_bytes(bytes.try_into().unwrap());
+    match (level, name) {
+        (1, 2 | 9) | (6, 1) | (41, 26) => Ok(u32::from(value != 0)),
+        (1, 7) if value >= 0 => Ok((value as u32)
+            .saturating_mul(2)
+            .clamp(4608, i32::MAX as u32)),
+        (1, 8) if value >= 0 => Ok((value as u32).saturating_mul(2).clamp(256, i32::MAX as u32)),
+        _ if value > 0 => Ok(value as u32),
+        _ => Err(EINVAL),
+    }
 }
 
 fn mirror_option(state: &Socket<'_>, option: net::OptionName, value: u32) {

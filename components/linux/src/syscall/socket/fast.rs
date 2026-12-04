@@ -36,6 +36,7 @@ pub(crate) enum FastAction {
     StreamRecv(Receive),
     Accept { peer: Option<Output>, flags: u32 },
     UdpRecv(Receive),
+    ConnectRetry { dst: net::Endpoint, until: u64 },
 }
 
 fn new_op<'a>(
@@ -101,6 +102,15 @@ impl<'a> Operation<'a> {
         }
         match self.deadline.expired() {
             Ok(true) => {
+                if matches!(self.action, FastAction::ConnectRetry { .. }) {
+                    match wait::Deadline::new(process.supervisor, Some(2_000_000)) {
+                        Ok(deadline) => {
+                            self.deadline = deadline;
+                            return None;
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
                 let err = match &self.action {
                     FastAction::StreamSend(send) => {
                         if send.transferred > 0 {
@@ -130,7 +140,32 @@ fn poll_action(
         FastAction::StreamRecv(receive) => poll_stream_recv(process, state, receive),
         FastAction::Accept { peer, flags } => poll_accept(process, state, peer.as_ref(), *flags),
         FastAction::UdpRecv(receive) => poll_udp_recv(process, state, receive),
+        FastAction::ConnectRetry { dst, until } => poll_connect_retry(process, state, *dst, *until),
     }
+}
+
+fn poll_connect_retry(
+    process: &Process<'_>,
+    state: &Socket<'_>,
+    dst: net::Endpoint,
+    until: u64,
+) -> Option<Result<usize, Errno>> {
+    if let Some(Ok(stream)) =
+        process
+            .loopback
+            .borrow_mut()
+            .connect_tcp(state.family, state.local_endpoint.get(), dst)
+    {
+        *state.fast_stream.borrow_mut() = Some(stream);
+        state.connection.set(Connection::Connected);
+        state.clear_lazy();
+        return Some(Ok(0));
+    }
+    let now_ns = wait::now().unwrap_or(until);
+    if now_ns >= until {
+        return Some(Err(ECONNREFUSED));
+    }
+    None
 }
 
 fn poll_stream_send(
@@ -196,8 +231,23 @@ fn poll_stream_recv(
         return None;
     }
     let count = receive.buffers.total_length().min(pair.available());
-    let bytes = pair.snapshot(count);
-    let copied = match receive.buffers.scatter(process, &bytes) {
+    let copied = match pair.read_stream_with(count, |s1, s2| {
+        let copied1 = receive.buffers.scatter_at(process, 0, s1)?;
+        if copied1 == s1.len() && !s2.is_empty() {
+            match receive.buffers.scatter_at(process, copied1, s2) {
+                Ok(copied2) => Ok(copied1 + copied2),
+                Err(e) => {
+                    if copied1 > 0 {
+                        Ok(copied1)
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        } else {
+            Ok(copied1)
+        }
+    }) {
         Ok(c) => c,
         Err(e) => return Some(Err(e)),
     };
@@ -455,6 +505,30 @@ fn dispatch_stream_send<'a>(
     number: usize,
     args: [usize; 6],
 ) -> Result<super::Pending<'a>, Errno> {
+    if number == SENDTO
+        && args[4] == 0
+        && args[3] & !(super::DONTWAIT | super::NOSIGNAL) == 0
+        && args[2] > 0
+        && args[2] <= 4096
+    {
+        let stream_rc = state.fast_stream.borrow();
+        if let Some(stream) = stream_rc.as_ref()
+            && !stream.pair.write_broken()
+            && stream.pair.free() > 0
+        {
+            let length = args[2];
+            let to_copy = length.min(stream.pair.free());
+            let mut stack = [0u8; 4096];
+            if process
+                .address_space
+                .read(args[1], &mut stack[..to_copy])
+                .is_ok()
+            {
+                let n = stream.pair.send_stream(&stack[..to_copy]);
+                return Ok(super::Pending::Ready(n));
+            }
+        }
+    }
     let action = if number == SENDTO {
         let buffer = Buffer::Slice {
             address: args[1],
@@ -491,6 +565,38 @@ fn dispatch_stream_recv<'a>(
     number: usize,
     args: [usize; 6],
 ) -> Result<super::Pending<'a>, Errno> {
+    if number == RECVFROM
+        && args[4] == 0
+        && args[3] & !(super::DONTWAIT | message::PEEK) == 0
+        && args[2] > 0
+        && args[2] <= 4096
+    {
+        let stream_rc = state.fast_stream.borrow();
+        if let Some(stream) = stream_rc.as_ref()
+            && stream.pair.has_data()
+            && !stream.pair.read_closed()
+        {
+            let length = args[2];
+            let to_copy = length.min(stream.pair.available());
+            let mut stack = [0u8; 4096];
+            let _ = stream.pair.read_stream_with(to_copy, |s1, s2| {
+                stack[..s1.len()].copy_from_slice(s1);
+                stack[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+                to_copy
+            });
+            if process
+                .address_space
+                .write(args[1], &stack[..to_copy])
+                .is_ok()
+            {
+                let is_peek = args[3] & message::PEEK != 0;
+                if !is_peek {
+                    stream.pair.consume(to_copy);
+                }
+                return Ok(super::Pending::Ready(to_copy));
+            }
+        }
+    }
     let receive = if number == RECVFROM {
         let buffer = Buffer::Slice {
             address: args[1],
@@ -531,14 +637,40 @@ fn dispatch_tcp_connect<'a>(
     if address::check_family(dst, state).is_err() {
         return None;
     }
-    let stream = process
-        .loopback
-        .borrow_mut()
-        .connect_tcp(state.family, state.local_endpoint.get(), dst)?
-        .ok()?;
-    *state.fast_stream.borrow_mut() = Some(stream);
-    state.connection.set(Connection::Connected);
-    Some(Ok(super::Pending::Done))
+    let connect_result =
+        process
+            .loopback
+            .borrow_mut()
+            .connect_tcp(state.family, state.local_endpoint.get(), dst);
+    if let Some(Ok(stream)) = connect_result {
+        *state.fast_stream.borrow_mut() = Some(stream);
+        state.connection.set(Connection::Connected);
+        state.clear_lazy();
+        return Some(Ok(super::Pending::Done));
+    }
+    if connect_result.is_none()
+        && description.flags() & O_NONBLOCK == 0
+        && address::is_loopback(dst.address)
+    {
+        let now_ns = wait::now().ok()?;
+        if process
+            .loopback
+            .borrow_mut()
+            .was_recently_listening(dst.port, now_ns)
+        {
+            let op = Operation {
+                description,
+                action: FastAction::ConnectRetry {
+                    dst,
+                    until: now_ns.saturating_add(50_000_000),
+                },
+                nonblocking: false,
+                deadline: wait::Deadline::new(process.supervisor, Some(2_000_000)).ok()?,
+            };
+            return Some(Ok(super::Pending::Fast(Box::new(op))));
+        }
+    }
+    None
 }
 
 fn dispatch_accept<'a>(
@@ -581,6 +713,18 @@ fn dispatch_udp<'a>(
     }
 }
 
+fn ensure_udp_inbox(process: &Process<'_>, state: &Socket<'_>) {
+    if state.fast_udp.borrow().is_none() {
+        let inbox = crate::file::loopback::Table::register_ephemeral_udp(
+            &process.loopback,
+            state.family,
+            state.ipv6_only.get(),
+            state.rcvbuf.get() as usize,
+        );
+        *state.fast_udp.borrow_mut() = Some(inbox);
+    }
+}
+
 fn dispatch_udp_connect<'a>(
     process: &mut Process<'_>,
     state: &Socket<'_>,
@@ -606,15 +750,7 @@ fn dispatch_udp_connect<'a>(
     if !process.loopback.borrow().has_udp_target(dst) {
         return None;
     }
-    if state.fast_udp.borrow().is_none() {
-        let inbox = crate::file::loopback::Table::register_ephemeral_udp(
-            &process.loopback,
-            state.family,
-            state.ipv6_only.get(),
-            state.rcvbuf.get() as usize,
-        );
-        *state.fast_udp.borrow_mut() = Some(inbox);
-    }
+    ensure_udp_inbox(process, state);
     if let Some(inbox) = state.fast_udp.borrow().as_ref() {
         inbox.set_peer(Some(dst));
     }
@@ -653,12 +789,52 @@ fn dispatch_udp_name<'a>(
     }
 }
 
+fn send_udp_slice<'a>(
+    process: &Process<'_>,
+    state: &Socket<'_>,
+    args: [usize; 6],
+) -> Option<Result<super::Pending<'a>, Errno>> {
+    let length = args[2];
+    let dst = match address::optional_input(process, args[4], args[5]) {
+        Ok(d) => d.or_else(|| state.fast_udp_peer.get()),
+        Err(_) => return Some(Err(EFAULT)),
+    };
+    let Some(dst) = dst else {
+        return Some(Err(EDESTADDRREQ));
+    };
+    if address::check_family(dst, state).is_err() || !process.loopback.borrow().has_udp_target(dst)
+    {
+        return None;
+    }
+    ensure_udp_inbox(process, state);
+    let src = state.fast_udp.borrow().as_ref().unwrap().local();
+    let mut buf = process.loopback.borrow_mut().take_udp_buf(length);
+    if buf.capacity() < length && buf.try_reserve_exact(length - buf.len()).is_err() {
+        process.loopback.borrow_mut().recycle_udp_buf(buf);
+        return Some(Err(ENOMEM));
+    }
+    buf.resize(length, 0);
+    if process.address_space.read(args[1], &mut buf).is_err() {
+        process.loopback.borrow_mut().recycle_udp_buf(buf);
+        return Some(Err(EFAULT));
+    }
+    process.loopback.borrow().send_udp(src, dst, buf);
+    Some(Ok(super::Pending::Ready(length)))
+}
+
 fn dispatch_udp_send<'a>(
     process: &Process<'_>,
     state: &Socket<'_>,
     number: usize,
     args: [usize; 6],
 ) -> Option<Result<super::Pending<'a>, Errno>> {
+    if number == SENDTO
+        && args[2] > 0
+        && args[2] <= 65507
+        && args[3] & !(super::DONTWAIT | super::NOSIGNAL) == 0
+    {
+        return send_udp_slice(process, state, args);
+    }
     let action = if number == SENDTO {
         let buffer = Buffer::Slice {
             address: args[1],
@@ -676,15 +852,7 @@ fn dispatch_udp_send<'a>(
     if !process.loopback.borrow().has_udp_target(dst) {
         return None;
     }
-    if state.fast_udp.borrow().is_none() {
-        let inbox = crate::file::loopback::Table::register_ephemeral_udp(
-            &process.loopback,
-            state.family,
-            state.ipv6_only.get(),
-            state.rcvbuf.get() as usize,
-        );
-        *state.fast_udp.borrow_mut() = Some(inbox);
-    }
+    ensure_udp_inbox(process, state);
     let src = state.fast_udp.borrow().as_ref().unwrap().local();
     let len = send.bytes.len();
     process.loopback.borrow().send_udp(src, dst, send.bytes);
@@ -755,19 +923,86 @@ fn io_stream<'a>(
     write: bool,
     state: &Socket<'_>,
 ) -> Option<Result<super::Pending<'a>, Errno>> {
-    let nonblocking = description.flags() & O_NONBLOCK != 0;
     if write {
-        let data = buffer.import(process).ok()?;
-        let send = Send::stream(process, data).ok()?;
-        let op = new_op(
-            description,
-            FastAction::StreamSend(send),
-            nonblocking,
-            process,
-            true,
-        )
-        .ok()?;
-        return Some(Ok(super::Pending::Fast(Box::new(op))));
+        io_stream_write(process, description, buffer, state)
+    } else {
+        io_stream_read(process, description, buffer, state)
+    }
+}
+
+fn io_stream_write<'a>(
+    process: &Process<'a>,
+    description: Rc<OpenFileDescription<'a>>,
+    buffer: Buffer,
+    state: &Socket<'_>,
+) -> Option<Result<super::Pending<'a>, Errno>> {
+    let nonblocking = description.flags() & O_NONBLOCK != 0;
+    if let Buffer::Slice { address, length } = buffer
+        && length > 0
+        && length <= 4096
+    {
+        let stream_rc = state.fast_stream.borrow();
+        if let Some(stream) = stream_rc.as_ref()
+            && !stream.pair.write_broken()
+            && stream.pair.free() > 0
+        {
+            let to_copy = length.min(stream.pair.free());
+            let mut stack = [0u8; 4096];
+            if process
+                .address_space
+                .read(address, &mut stack[..to_copy])
+                .is_ok()
+            {
+                let n = stream.pair.send_stream(&stack[..to_copy]);
+                return Some(Ok(super::Pending::Ready(n)));
+            }
+        }
+    }
+    let data = buffer.import(process).ok()?;
+    let send = Send::stream(process, data).ok()?;
+    let op = new_op(
+        description,
+        FastAction::StreamSend(send),
+        nonblocking,
+        process,
+        true,
+    )
+    .ok()?;
+    Some(Ok(super::Pending::Fast(Box::new(op))))
+}
+
+fn io_stream_read<'a>(
+    process: &Process<'a>,
+    description: Rc<OpenFileDescription<'a>>,
+    buffer: Buffer,
+    state: &Socket<'_>,
+) -> Option<Result<super::Pending<'a>, Errno>> {
+    let nonblocking = description.flags() & O_NONBLOCK != 0;
+    if let Buffer::Slice { address, length } = buffer
+        && length > 0
+        && length <= 4096
+    {
+        let stream_rc = state.fast_stream.borrow();
+        if let Some(stream) = stream_rc.as_ref()
+            && stream.pair.has_data()
+            && !stream.pair.read_closed()
+        {
+            let to_copy = length.min(stream.pair.available());
+            let mut stack = [0u8; 4096];
+            let _ = stream.pair.read_stream_with(to_copy, |s1, s2| {
+                stack[..s1.len()].copy_from_slice(s1);
+                stack[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+                to_copy
+            });
+            if process
+                .address_space
+                .write(address, &stack[..to_copy])
+                .is_ok()
+            {
+                stream.pair.consume(to_copy);
+                return Some(Ok(super::Pending::Ready(to_copy)));
+            }
+        }
     }
     if state.fast_stream.borrow().as_ref()?.pair.read_closed() {
         return Some(Ok(super::Pending::Done));
@@ -800,10 +1035,23 @@ fn io_udp<'a>(
             return None;
         }
         let src = state.fast_udp.borrow().as_ref()?.local();
-        let bytes = buffer.import(process).ok()?.gather(process, 65507).ok()?;
-        let len = bytes.len();
+        let vectors = buffer.import(process).ok()?;
+        let len = vectors.total_length().min(65507);
+        let mut bytes = process.loopback.borrow_mut().take_udp_buf(len);
+        if bytes.capacity() < len {
+            bytes.try_reserve_exact(len - bytes.len()).ok()?;
+        }
+        bytes.resize(len, 0);
+        let copied = match vectors.read_at(process, 0, &mut bytes) {
+            Ok(c) => c,
+            Err(_) => {
+                process.loopback.borrow_mut().recycle_udp_buf(bytes);
+                return None;
+            }
+        };
+        bytes.truncate(copied);
         process.loopback.borrow().send_udp(src, dst, bytes);
-        return Some(Ok(super::Pending::Ready(len)));
+        return Some(Ok(super::Pending::Ready(copied)));
     }
     if buffer.import(process).ok()?.total_length() == 0 {
         return Some(Ok(super::Pending::Done));

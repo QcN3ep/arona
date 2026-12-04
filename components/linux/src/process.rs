@@ -378,7 +378,7 @@ impl<'a> Process<'a> {
         info: TrapInfo,
         state: UserState,
         files: &fs::Client<'a>,
-        services: &crate::Services<'a>,
+        services: &'a crate::Services<'a>,
     ) -> Result<(), Error> {
         if self.threads[index].exited {
             return Ok(());

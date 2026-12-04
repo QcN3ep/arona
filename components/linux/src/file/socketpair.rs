@@ -133,6 +133,10 @@ impl SocketPair {
             .capacity
     }
 
+    pub fn free(&self) -> usize {
+        self.endpoint.pair.borrow().peer(self.endpoint.index).free()
+    }
+
     pub fn set_capacity(&self, receive: bool, capacity: usize) -> Result<(), ()> {
         let mut pair = self.endpoint.pair.borrow_mut();
         let kind = pair.kind;
@@ -245,6 +249,15 @@ impl SocketPair {
                 message[..count.min(message.len())].to_vec()
             }),
         }
+    }
+
+    pub fn read_stream_with<R>(&self, max: usize, f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
+        let pair = self.endpoint.pair.borrow();
+        let local = pair.local(self.endpoint.index);
+        let (a, b) = local.stream.as_slices();
+        let first = a.len().min(max);
+        let second = b.len().min(max - first);
+        f(&a[..first], &b[..second])
     }
 
     /// Remove stream bytes or the whole front datagram.

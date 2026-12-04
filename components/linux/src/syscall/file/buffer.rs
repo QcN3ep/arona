@@ -197,7 +197,12 @@ impl IoVectors {
         })
     }
 
-    fn read_at(&self, process: &Process<'_>, offset: usize, output: &mut [u8]) -> SyscallResult {
+    pub(in crate::syscall) fn read_at(
+        &self,
+        process: &Process<'_>,
+        offset: usize,
+        output: &mut [u8],
+    ) -> SyscallResult {
         self.transfer(offset, output.len(), |address, copied, length| {
             process
                 .address_space

@@ -81,7 +81,7 @@ struct LoopContext<'a, 'b> {
     event_port: &'b Rc<Handle<Port>>,
     files: &'b fs::Client<'a>,
     machine: Machine,
-    services: &'b Services<'a>,
+    services: &'a Services<'a>,
     shared: &'b Shared,
 }
 
@@ -269,7 +269,9 @@ fn step_restricted<'a>(
                             let _ = runtime::thread::yield_now();
                         }
                     }
-                    finish_step(guests, picked.pid, ctx)?;
+                    if finish_step(guests, picked.pid, ctx)? {
+                        sched.rotate = true;
+                    }
                     Ok(false)
                 }
                 RestrictedExitKind::Interrupted => {
@@ -300,16 +302,16 @@ fn finish_step<'a>(
     guests: &mut Guests<'a>,
     pid: usize,
     ctx: &LoopContext<'a, '_>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     guests.adopt_children(pid)?;
     guests.sync_pid(pid)?;
     if !ctx.shared.namespace.ptys_empty() {
         ctx.shared.namespace.poll_terminals();
     }
     guests.check_deadlines(ctx.shared);
-    guests.finish_if_exited(pid, ctx.task)?;
+    let exited = guests.finish_if_exited(pid, ctx.task)?;
     guests.drain_woken(ctx.shared, ctx.files, ctx.services, ctx.task, false)?;
-    Ok(())
+    Ok(exited)
 }
 
 fn poll_events<'a>(

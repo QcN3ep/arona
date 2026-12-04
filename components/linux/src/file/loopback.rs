@@ -11,6 +11,8 @@ pub(crate) struct Table {
     next_port: u16,
     pub tcp_listeners: Vec<Rc<RefCell<TcpListener>>>,
     pub udp_inboxes: Vec<Rc<RefCell<UdpInbox>>>,
+    free_udp_bufs: Vec<Vec<u8>>,
+    recently_closed_tcp: Vec<(u16, u64)>,
 }
 
 impl Default for Table {
@@ -20,6 +22,8 @@ impl Default for Table {
             next_port: 49152,
             tcp_listeners: Vec::new(),
             udp_inboxes: Vec::new(),
+            free_udp_bufs: Vec::new(),
+            recently_closed_tcp: Vec::new(),
         }
     }
 }
@@ -73,10 +77,15 @@ pub(crate) struct TcpListenerHandle {
 
 impl Drop for TcpListenerHandle {
     fn drop(&mut self) {
-        let id = self.inner.borrow().id;
-        self.inner.borrow_mut().closed = true;
+        let (id, port) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.closed = true;
+            (inner.id, inner.local.port)
+        };
         if let Ok(mut table) = self.table.try_borrow_mut() {
             table.tcp_listeners.retain(|l| l.borrow().id != id);
+            let now = runtime::thread::now_ns().unwrap_or(0);
+            table.record_closed_tcp(port, now);
         }
     }
 }
@@ -150,9 +159,19 @@ impl UdpInboxHandle {
     }
 
     pub fn discard(&self) {
-        let mut inbox = self.inner.borrow_mut();
-        if let Some((_, data)) = inbox.queue.pop_front() {
-            inbox.used = inbox.used.saturating_sub(data.len());
+        let data = {
+            let mut inbox = self.inner.borrow_mut();
+            if let Some((_, data)) = inbox.queue.pop_front() {
+                inbox.used = inbox.used.saturating_sub(data.len());
+                Some(data)
+            } else {
+                None
+            }
+        };
+        if let Some(data) = data
+            && let Ok(mut table) = self.table.try_borrow_mut()
+        {
+            table.recycle_udp_buf(data);
         }
     }
 
@@ -220,6 +239,40 @@ fn map_addr_for_family(family: net::AddressFamily, addr: net::IpAddr) -> net::Ip
 }
 
 impl Table {
+    pub fn take_udp_buf(&mut self, len: usize) -> Vec<u8> {
+        if let Some(idx) = self.free_udp_bufs.iter().position(|b| b.capacity() >= len) {
+            self.free_udp_bufs.swap_remove(idx)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn recycle_udp_buf(&mut self, mut buf: Vec<u8>) {
+        if self.free_udp_bufs.len() < 16 && (1024..=65536).contains(&buf.capacity()) {
+            buf.clear();
+            self.free_udp_bufs.push(buf);
+        }
+    }
+
+    fn prune_closed_tcp(&mut self, now_ns: u64) {
+        self.recently_closed_tcp
+            .retain(|&(_, closed_at)| now_ns.saturating_sub(closed_at) <= 100_000_000);
+    }
+
+    pub fn record_closed_tcp(&mut self, port: u16, now_ns: u64) {
+        self.prune_closed_tcp(now_ns);
+        self.recently_closed_tcp.retain(|&(p, _)| p != port);
+        if self.recently_closed_tcp.len() >= 16 {
+            self.recently_closed_tcp.remove(0);
+        }
+        self.recently_closed_tcp.push((port, now_ns));
+    }
+
+    pub fn was_recently_listening(&mut self, port: u16, now_ns: u64) -> bool {
+        self.prune_closed_tcp(now_ns);
+        self.recently_closed_tcp.iter().any(|&(p, _)| p == port)
+    }
+
     pub fn register_tcp_listener(
         table: &Rc<RefCell<Self>>,
         family: net::AddressFamily,
