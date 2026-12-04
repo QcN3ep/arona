@@ -111,14 +111,6 @@ impl<'a> Walk<'a> {
         })
     }
 
-    pub fn starts_local(&self) -> bool {
-        if self.anchor.is_some() {
-            return false;
-        }
-        let first = self.pending.front().map_or(b".".as_slice(), Vec::as_slice);
-        local::contains(&join(&self.path, first))
-    }
-
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
             Phase::Local => None,

@@ -143,9 +143,7 @@ pub(super) fn start<'a>(
     })();
     Some(match operation {
         Ok(mut resolve) => {
-            if resolve.walks.iter().all(Walk::starts_local)
-                && let Some(result) = resolve.poll(process, index, files, services)
-            {
+            if let Some(result) = resolve.poll(process, index, files, services) {
                 Outcome::Complete(result)
             } else {
                 super::outcome(Ok(Pending::Resolve(Box::new(resolve))))
