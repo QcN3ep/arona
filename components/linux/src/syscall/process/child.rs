@@ -165,6 +165,7 @@ fn publish<'a>(
             exited: false,
             exit_status: 0,
         }],
+        restricted_pool: alloc::vec::Vec::new(),
         has_exited_threads: false,
         waits_dirty: true,
         files: process.files.fork(),

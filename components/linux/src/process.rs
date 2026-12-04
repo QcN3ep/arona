@@ -148,6 +148,7 @@ pub(crate) struct Process<'a> {
     pub address_space: AddressSpace,
     pub fast_filter: FastFilter,
     pub threads: Vec<Thread<'a>>,
+    pub restricted_pool: Vec<Handle<Restricted>>,
     pub has_exited_threads: bool,
     pub waits_dirty: bool,
     pub files: FileTable<'a>,
@@ -343,6 +344,7 @@ impl<'a> Process<'a> {
                 exited: false,
                 exit_status: 0,
             }],
+            restricted_pool: Vec::new(),
             has_exited_threads: false,
             waits_dirty: true,
             files,
@@ -503,7 +505,15 @@ impl<'a> Process<'a> {
             ExitStatus::decode(status)
         };
         self.namespace.remove_thread(self.threads[index].tid);
-        self.threads.swap_remove(index);
+        let removed = self.threads.swap_remove(index);
+        if !self.threads.is_empty()
+            && self.restricted_pool.len() < 16
+            && removed
+                .last_info
+                .is_none_or(|info| info.active_groups & runtime::register::FLOAT_ACTIVE == 0)
+        {
+            self.restricted_pool.push(removed.restricted);
+        }
         Ok(())
     }
 

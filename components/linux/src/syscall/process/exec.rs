@@ -338,6 +338,7 @@ fn replace(
         crate::memory::set_attached_task(0);
     }
     process.address_space = space;
+    process.restricted_pool.clear();
     process.threads.push(Thread {
         restricted,
         tid: process.pid,

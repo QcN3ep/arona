@@ -68,10 +68,13 @@ pub(super) fn clone(
         process.threads[index].nice,
         process.threads[index].priority,
     );
-    let restricted = process
-        .address_space
-        .create_restricted(entry)
-        .map_err(super::error)?;
+    let restricted = match process.restricted_pool.pop() {
+        Some(restricted) => restricted,
+        None => process
+            .address_space
+            .create_restricted(entry)
+            .map_err(super::error)?,
+    };
     let mut previous = arrayvec::ArrayVec::<(usize, [u8; 4]), 2>::new();
     for address in [
         (flags & PARENT_SETTID != 0).then_some(parent_tid),
