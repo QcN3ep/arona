@@ -871,23 +871,36 @@ impl Task {
         }
     }
 
-    pub(crate) fn find_fast_window(
+    pub(crate) fn with_fast_window<R>(
         &self,
         tag: u64,
         offset: u64,
         len: usize,
         writable: bool,
-    ) -> Option<FastWindow> {
+        f: impl FnOnce(&FastWindow) -> R,
+    ) -> Option<R> {
         let end = offset.checked_add(len as u64)?;
         let slots = self.0.fast_windows.lock();
-        for slot in slots.iter().flatten() {
-            let win_end = slot.base_offset.checked_add(slot.byte_len as u64)?;
-            if slot.tag == tag
+        let matches = |slot: &FastWindow| {
+            slot.tag == tag
                 && offset >= slot.base_offset
-                && end <= win_end
+                && slot
+                    .base_offset
+                    .checked_add(slot.byte_len as u64)
+                    .is_some_and(|win_end| end <= win_end)
                 && (!writable || slot.writable)
+        };
+        let sub = ((offset / 65536) % 16) as usize;
+        for bank in 0..4 {
+            if let Some(slot) = slots[bank * 16 + sub].as_ref()
+                && matches(slot)
             {
-                return Some(slot.clone());
+                return Some(f(slot));
+            }
+        }
+        for slot in slots.iter().flatten() {
+            if matches(slot) {
+                return Some(f(slot));
             }
         }
         None

@@ -159,18 +159,18 @@ pub(crate) fn try_fast_filter(
     if enabled == 0 || count == 0 {
         return None;
     }
-    let mut raw_rules = [0u8; FAST_MAX_RULES * FAST_RULE_BYTES];
-    let bytes_len = count * FAST_RULE_BYTES;
-    page.read_bytes(FAST_RULES_WORD_OFFSET * 8, &mut raw_rules[..bytes_len])
-        .ok()?;
-    for chunk in raw_rules[..bytes_len].chunks_exact(FAST_RULE_BYTES) {
-        let action = read_u64(chunk, 0);
-        let rule_nr = read_u64(chunk, 1);
+    for i in 0..count {
+        let rule_offset = FAST_RULES_WORD_OFFSET * 8 + i * FAST_RULE_BYTES;
+        let mut chunk = [0u8; FAST_RULE_BYTES];
+        page.read_bytes(rule_offset, &mut chunk[..16]).ok()?;
+        let rule_nr = read_u64(&chunk, 1);
         if rule_nr != syscall_nr {
             continue;
         }
-        let arg0_match = read_u64(chunk, 2);
-        let flags = read_u64(chunk, 3);
+        page.read_bytes(rule_offset + 16, &mut chunk[16..]).ok()?;
+        let action = read_u64(&chunk, 0);
+        let arg0_match = read_u64(&chunk, 2);
+        let flags = read_u64(&chunk, 3);
         if flags & FAST_FLAG_MATCH_ARG0 != 0 && arguments[0] as u64 != arg0_match {
             continue;
         }
@@ -184,8 +184,8 @@ pub(crate) fn try_fast_filter(
                 continue;
             }
         }
-        let param1 = read_u64(chunk, 4);
-        let param2 = read_u64(chunk, 5);
+        let param1 = read_u64(&chunk, 4);
+        let param2 = read_u64(&chunk, 5);
         return eval_rule(page, guest, action, param1, param2, arguments);
     }
     None
@@ -322,22 +322,23 @@ fn eval_window_io(
         }
         len
     };
-    let win = guest.find_fast_window(arguments[0] as u64, offset, to_copy, is_write)?;
-    let frame_offset = win
-        .byte_offset
-        .checked_add((offset - win.base_offset) as usize)?;
     let space = guest.user_address_space().ok()?;
-    space
-        .with_user_memory(arguments[1], to_copy, !is_write, |user| {
-            let data = crate::memory::MemoryBuffer::allocation(
-                &win.allocation,
-                frame_offset,
-                to_copy,
-                is_write,
-            )?;
-            data.copy_user(user, is_write)
-        })
-        .ok()?;
+    guest.with_fast_window(arguments[0] as u64, offset, to_copy, is_write, |win| {
+        let frame_offset = win
+            .byte_offset
+            .checked_add((offset - win.base_offset) as usize)?;
+        space
+            .with_user_memory(arguments[1], to_copy, !is_write, |user| {
+                let data = crate::memory::MemoryBuffer::allocation(
+                    &win.allocation,
+                    frame_offset,
+                    to_copy,
+                    is_write,
+                )?;
+                data.copy_user(user, is_write)
+            })
+            .ok()
+    })??;
     if !explicit {
         let next_cursor = offset.checked_add(to_copy as u64)?;
         page.write_bytes(FAST_HEADER_CURSOR * 8, &next_cursor.to_le_bytes())
