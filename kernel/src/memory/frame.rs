@@ -334,6 +334,34 @@ impl FrameAccessReference {
     }
 }
 
+impl Clone for FrameAccessReference {
+    fn clone(&self) -> Self {
+        let mut allocator = manager().allocator().lock();
+        allocator
+            .reference(self.allocation.head, self.allocation.kind)
+            .expect("frame allocation reference overflow during clone");
+        if self.access != FrameAccess::Read {
+            allocator
+                .reserve_access(
+                    self.allocation.head,
+                    self.frame,
+                    self.allocation.kind,
+                    self.access,
+                )
+                .expect("frame access conflict during clone");
+        }
+        drop(allocator);
+        Self::from_parts(
+            FrameAllocationReference {
+                head: self.allocation.head,
+                kind: self.allocation.kind,
+            },
+            self.frame,
+            self.access,
+        )
+    }
+}
+
 impl Drop for FrameAccessReference {
     fn drop(&mut self) {
         if self.access != FrameAccess::Read {

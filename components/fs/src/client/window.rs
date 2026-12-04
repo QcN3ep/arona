@@ -286,6 +286,30 @@ impl DataCache {
         Ok(self.state()?.is_some_and(|state| state.can_grow))
     }
 
+    pub fn with_cached_window<R>(
+        &self,
+        offset: usize,
+        writable: bool,
+        f: impl FnOnce(&runtime::Handle<FrameAllocation>, u64, usize, usize, bool, usize, u64) -> R,
+    ) -> Option<R> {
+        let state = self.state().ok()??;
+        let window = self.find(offset, state.epoch, writable, false)?;
+        if window.slices.len() == 1 {
+            let s = &window.slices[0];
+            Some(f(
+                &s.frames,
+                s.first,
+                window.base,
+                window.byte_len,
+                window.writable,
+                state.size,
+                state.epoch,
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<Option<usize>, Error> {
         let mut done = 0;
         let mut error = None;

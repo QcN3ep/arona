@@ -383,8 +383,8 @@ impl<'a> Process<'a> {
         if self.threads[index].exited {
             return Ok(());
         }
+        self.fast_filter.sync_cursor_back(self);
         self.threads[index].last_info = Some(info);
-        self.fast_filter.invalidate();
         let before = (
             self.resident_bytes(),
             self.address_space.mapped(),

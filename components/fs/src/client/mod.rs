@@ -261,6 +261,23 @@ impl File<'_> {
             .map_or(Ok(None), |data| data.size())
     }
 
+    pub fn with_cached_window<R>(
+        &self,
+        offset: usize,
+        writable: bool,
+        f: impl FnOnce(
+            &runtime::Handle<runtime::FrameAllocation>,
+            u64,
+            usize,
+            usize,
+            bool,
+            usize,
+            u64,
+        ) -> R,
+    ) -> Option<R> {
+        self.data().with_cached_window(offset, writable, f)
+    }
+
     pub fn channel(&self) -> &FileConnection {
         &self.channel
     }

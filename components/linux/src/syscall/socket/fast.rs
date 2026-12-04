@@ -828,11 +828,15 @@ fn dispatch_udp_send<'a>(
     number: usize,
     args: [usize; 6],
 ) -> Option<Result<super::Pending<'a>, Errno>> {
-    if number == SENDTO
-        && args[2] > 0
-        && args[2] <= 65507
-        && args[3] & !(super::DONTWAIT | super::NOSIGNAL) == 0
-    {
+    let maximum = if state.family == net::AddressFamily::Ipv4 {
+        65507
+    } else {
+        65487
+    };
+    if args[2] > maximum {
+        return Some(Err(EMSGSIZE));
+    }
+    if number == SENDTO && args[2] > 0 && args[3] & !(super::DONTWAIT | super::NOSIGNAL) == 0 {
         return send_udp_slice(process, state, args);
     }
     let action = if number == SENDTO {

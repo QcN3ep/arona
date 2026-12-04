@@ -4,8 +4,9 @@
 
 use super::error::CallError;
 use crate::{
+    hardware::mmu::PAGE_SIZE,
     memory::VirtRange,
-    task::{Object, ObjectReference, ObjectType, Task},
+    task::{FastWindow, Object, ObjectReference, ObjectType, Task},
     thread::Thread,
     trap::restricted::Restricted,
 };
@@ -138,6 +139,7 @@ pub(super) fn task(
             }
             Ok([0; 2])
         }
+        task::BIND_FAST_WINDOW => bind_fast_window(caller, target, args),
         task::DETACH_RESTRICTED => {
             if !caller.same(target) {
                 return Err(Error::Denied.into());
@@ -147,4 +149,52 @@ pub(super) fn task(
         }
         _ => Err(Error::Unsupported.into()),
     }
+}
+
+fn bind_fast_window(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {
+    let slot = (args[0] & 0xff) as usize;
+    let writable = (args[0] & (1 << 8)) != 0;
+    let tag = args[0] >> 16;
+    if args[1] == 0 {
+        target.bind_fast_window(slot, None)?;
+        return Ok([0; 2]);
+    }
+    let (object, rights) =
+        caller.with_handles(|table| table.lookup(Handle::from_raw(args[1])))??;
+    let ObjectReference::FrameAllocation(alloc) = object else {
+        return Err(Error::WrongType.into());
+    };
+    if !rights.contains(Rights::READ) || (writable && !rights.contains(Rights::WRITE)) {
+        return Err(Error::Denied.into());
+    }
+    let first_page = usize::try_from(args[2]).map_err(|_| Error::InvalidArgument)?;
+    let byte_len = usize::try_from(args[3]).map_err(|_| Error::InvalidArgument)?;
+    let base_offset = args[4];
+    let alloc_frames = usize::try_from(alloc.info().frames).map_err(|_| Error::InvalidArgument)?;
+    let alloc_byte_len = alloc_frames
+        .checked_mul(PAGE_SIZE)
+        .ok_or(Error::InvalidArgument)?;
+    let byte_offset = first_page
+        .checked_mul(PAGE_SIZE)
+        .ok_or(Error::InvalidArgument)?;
+    if byte_len == 0
+        || byte_offset
+            .checked_add(byte_len)
+            .ok_or(Error::InvalidArgument)?
+            > alloc_byte_len
+    {
+        return Err(Error::InvalidArgument.into());
+    }
+    target.bind_fast_window(
+        slot,
+        Some(FastWindow {
+            allocation: alloc,
+            byte_offset,
+            byte_len,
+            base_offset,
+            writable,
+            tag,
+        }),
+    )?;
+    Ok([0; 2])
 }

@@ -18,9 +18,10 @@ use crate::{
 };
 use abi::restricted::{
     ENTER_FULL, ENTER_REPLY, ENTER_RESUME, FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0,
-    FAST_FLAG_MATCH_ARG3, FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT,
-    FAST_RULE_RETURN_CONST, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE,
-    FAST_RULES_WORD_OFFSET,
+    FAST_FLAG_MATCH_ARG3, FAST_HEADER_CURSOR, FAST_HEADER_FILE_SIZE, FAST_IO_EXPLICIT_OFFSET,
+    FAST_IO_WRITE, FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_CURSOR_SEEK,
+    FAST_RULE_RETURN_CONST, FAST_RULE_WINDOW_IO, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK,
+    FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -256,6 +257,91 @@ fn eval_rule(
                 .ok()?;
             Some(0)
         }
+        FAST_RULE_CURSOR_SEEK => eval_cursor_seek(page, arguments),
+        FAST_RULE_WINDOW_IO => eval_window_io(page, guest, param1, arguments),
         _ => None,
     }
+}
+
+fn read_page_u64(page: &FrameAccessReference, byte_offset: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    page.read_bytes(byte_offset, &mut bytes).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn eval_cursor_seek(page: &FrameAccessReference, arguments: [usize; 6]) -> Option<u64> {
+    let cursor = read_page_u64(page, FAST_HEADER_CURSOR * 8)?;
+    let whence = arguments[2];
+    let new_pos = match whence {
+        0 => arguments[1] as i64,
+        1 => (cursor as i64).checked_add(arguments[1] as i64)?,
+        _ => return None,
+    };
+    if new_pos < 0 {
+        return None;
+    }
+    let new_pos = new_pos as u64;
+    page.write_bytes(FAST_HEADER_CURSOR * 8, &new_pos.to_le_bytes())
+        .ok()?;
+    Some(new_pos)
+}
+
+fn eval_window_io(
+    page: &FrameAccessReference,
+    guest: &Task,
+    param1: u64,
+    arguments: [usize; 6],
+) -> Option<u64> {
+    let is_write = param1 & FAST_IO_WRITE != 0;
+    let explicit = param1 & FAST_IO_EXPLICIT_OFFSET != 0;
+    let file_size = read_page_u64(page, FAST_HEADER_FILE_SIZE * 8)?;
+    let offset = if explicit {
+        let off = arguments[3] as i64;
+        if off < 0 {
+            return None;
+        }
+        off as u64
+    } else {
+        read_page_u64(page, FAST_HEADER_CURSOR * 8)?
+    };
+    let len = arguments[2];
+    if len == 0 {
+        return Some(0);
+    }
+    if len > PAGE_SIZE {
+        return None;
+    }
+    let to_copy = if !is_write {
+        if offset >= file_size {
+            return Some(0);
+        }
+        len.min((file_size - offset) as usize)
+    } else {
+        if offset.checked_add(len as u64)? > file_size {
+            return None;
+        }
+        len
+    };
+    let win = guest.find_fast_window(arguments[0] as u64, offset, to_copy, is_write)?;
+    let frame_offset = win
+        .byte_offset
+        .checked_add((offset - win.base_offset) as usize)?;
+    let space = guest.user_address_space().ok()?;
+    space
+        .with_user_memory(arguments[1], to_copy, !is_write, |user| {
+            let data = crate::memory::MemoryBuffer::allocation(
+                &win.allocation,
+                frame_offset,
+                to_copy,
+                is_write,
+            )?;
+            data.copy_user(user, is_write)
+        })
+        .ok()?;
+    if !explicit {
+        let next_cursor = offset.checked_add(to_copy as u64)?;
+        page.write_bytes(FAST_HEADER_CURSOR * 8, &next_cursor.to_le_bytes())
+            .ok()?;
+    }
+    Some(to_copy as u64)
 }

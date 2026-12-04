@@ -116,6 +116,10 @@ pub(super) fn dispatch<'a>(
     ) || (number == abi::OPENAT && arguments[2] as u32 & (3 | 0x40 | 0x200 | 0x400000) != 0)
     {
         process.stat_cache.borrow_mut().invalidate();
+        process.fast_filter.invalidate_fstat();
+    }
+    if number == abi::OPENAT && arguments[2] as u32 & 0x200 != 0 {
+        process.fast_filter.invalidate();
     }
     if let Some(outcome) = resolve::start(process, index, files, services, number, arguments) {
         return Some(outcome);
@@ -274,7 +278,13 @@ fn io_buffer(number: usize, arguments: &[usize; 6]) -> Buffer {
 }
 
 pub(super) fn close(process: &mut Process<'_>, raw: usize) -> SyscallResult {
-    process.files.close(fd(raw)?).then_some(0).ok_or(EBADF)
+    let closed = process.files.close(fd(raw)?);
+    if closed {
+        process.fast_filter.invalidate();
+        Ok(0)
+    } else {
+        Err(EBADF)
+    }
 }
 
 pub(super) fn duplicate(
@@ -288,7 +298,9 @@ pub(super) fn duplicate(
         .get(fd(raw)?)
         .ok_or(EBADF)?
         .duplicate(close_on_exec);
-    process.files.insert(descriptor, minimum).ok_or(EMFILE)
+    let new_fd = process.files.insert(descriptor, minimum).ok_or(EMFILE)?;
+    process.fast_filter.invalidate();
+    Ok(new_fd)
 }
 
 pub(super) fn dup3(
@@ -307,6 +319,7 @@ pub(super) fn dup3(
         .ok_or(EBADF)?
         .duplicate(flags as u32 & O_CLOEXEC != 0);
     process.files.replace(new, descriptor);
+    process.fast_filter.invalidate();
     Ok(new)
 }
 

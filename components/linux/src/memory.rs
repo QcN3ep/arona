@@ -790,6 +790,31 @@ impl AddressSpace {
         self.native.bind_fast_page(allocation)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_fast_window(
+        &self,
+        slot: u8,
+        writable: bool,
+        tag: u64,
+        allocation: Option<&Handle<FrameAllocation>>,
+        first_page: u64,
+        byte_len: u64,
+        base_offset: u64,
+    ) -> Result<(), Error> {
+        self.native
+            .task()
+            .bind_fast_window(
+                slot,
+                writable,
+                tag,
+                allocation,
+                first_page,
+                byte_len,
+                base_offset,
+            )
+            .map_err(Into::into)
+    }
+
     fn is_span_mapped(&self, address: usize, length: usize, write: bool) -> bool {
         if !self.is_attached() || length == 0 {
             return false;

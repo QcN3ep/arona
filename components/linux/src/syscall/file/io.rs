@@ -19,6 +19,7 @@ use alloc::{rc::Rc, vec::Vec};
 use runtime::{Call, Handle};
 
 pub(in crate::syscall) struct Read<'a> {
+    pub(in crate::syscall) fd: usize,
     description: Rc<OpenFileDescription<'a>>,
     buffers: IoVectors,
     transferred: usize,
@@ -37,6 +38,7 @@ pub(in crate::syscall) struct Seek<'a> {
 }
 
 pub(in crate::syscall) struct Write<'a> {
+    pub(in crate::syscall) fd: usize,
     description: Rc<OpenFileDescription<'a>>,
     buffers: IoVectors,
     chunk: Vec<u8>,
@@ -123,11 +125,18 @@ pub(in crate::syscall) fn read<'a>(
         OpenFileDescription::Epoll { .. } => return Outcome::Complete(Err(EINVAL)),
         OpenFileDescription::VirtualFile { .. } => unreachable!(),
     }
-    regular_read(process, &descriptor.description, buffer, offset)
+    regular_read(
+        process,
+        fd_raw as i32 as usize,
+        &descriptor.description,
+        buffer,
+        offset,
+    )
 }
 
 fn regular_read<'a>(
     process: &Process<'a>,
+    fd: usize,
     description: &Rc<OpenFileDescription<'a>>,
     buffer: Buffer,
     offset: Option<usize>,
@@ -145,6 +154,7 @@ fn regular_read<'a>(
             return Ok(None);
         }
         Ok(Some(Read {
+            fd,
             description: Rc::clone(description),
             buffers,
             transferred: 0,
@@ -156,7 +166,18 @@ fn regular_read<'a>(
     })();
     match operation {
         Ok(Some(mut operation)) => match operation.poll(process) {
-            Some(result) => Outcome::Complete(result),
+            Some(result) => {
+                if let Ok(count) = result
+                    && count > 0
+                {
+                    let io_offset = operation.io_offset_for_record();
+                    drop(operation);
+                    process
+                        .fast_filter
+                        .record_regular_io(process, fd, io_offset, false, 0);
+                }
+                Outcome::Complete(result)
+            }
             None => Outcome::Pending(super::super::Operation::File(Pending::Read(operation))),
         },
         Ok(None) => Outcome::Complete(Ok(0)),
@@ -429,8 +450,24 @@ pub(in crate::syscall) fn write<'a>(
         OpenFileDescription::Regular { .. } => {}
         OpenFileDescription::VirtualFile { .. } => unreachable!(),
     }
+    regular_write(
+        process,
+        fd_raw as i32 as usize,
+        &descriptor.description,
+        buffer,
+        offset,
+    )
+}
+
+fn regular_write<'a>(
+    process: &Process<'a>,
+    fd: usize,
+    description: &Rc<OpenFileDescription<'a>>,
+    buffer: Buffer,
+    offset: Option<usize>,
+) -> Outcome<'a> {
     let operation = (|| {
-        if descriptor.description.flags() & 3 == 0 {
+        if description.flags() & 3 == 0 {
             return Err(EBADF);
         }
         if offset.is_some_and(|offset| offset > i64::MAX as usize) {
@@ -441,7 +478,8 @@ pub(in crate::syscall) fn write<'a>(
             return Ok(None);
         }
         Ok(Some(Write {
-            description: Rc::clone(&descriptor.description),
+            fd,
+            description: Rc::clone(description),
             buffers,
             chunk: Vec::new(),
             transferred: 0,
@@ -455,7 +493,18 @@ pub(in crate::syscall) fn write<'a>(
     })();
     match operation {
         Ok(Some(mut operation)) => match operation.poll(process) {
-            Some(result) => Outcome::Complete(result),
+            Some(result) => {
+                if let Ok(count) = result
+                    && count > 0
+                {
+                    let io_offset = operation.io_offset_for_record();
+                    drop(operation);
+                    process
+                        .fast_filter
+                        .record_regular_io(process, fd, io_offset, true, 0);
+                }
+                Outcome::Complete(result)
+            }
             None => Outcome::Pending(super::super::Operation::File(Pending::Write(operation))),
         },
         Ok(None) => Outcome::Complete(Ok(0)),
@@ -487,6 +536,7 @@ pub(in crate::syscall) fn truncate<'a>(
         {
             return Err(EFBIG);
         }
+        process.fast_filter.invalidate();
         Ok(Pending::Truncate {
             request: file.start_truncate(length).map_err(filesystem_error)?,
             _description: Rc::clone(&descriptor.description),
@@ -708,19 +758,13 @@ impl Read<'_> {
         if total == 0 {
             return Some(Ok(0));
         }
-        let OpenFileDescription::Regular { file, .. } = self.description.as_ref() else {
+        let description = Rc::clone(&self.description);
+        let OpenFileDescription::Regular { file, .. } = description.as_ref() else {
             unreachable!()
         };
         while self.transferred < total {
             if self.request.is_none() {
-                let offset = if let Some(offset) = self.offset {
-                    offset.saturating_add(self.transferred)
-                } else {
-                    if self.position.is_none() {
-                        self.position = Some(self.description.position()?);
-                    }
-                    self.position.as_ref().unwrap().get()
-                };
+                let offset = self.current_offset()?;
                 let length = (total - self.transferred)
                     .min(CHUNK_SIZE)
                     .min((i64::MAX as usize).saturating_sub(offset));
@@ -754,34 +798,79 @@ impl Read<'_> {
                     Err(error) => return Some(Err(filesystem_error(error))),
                 }
             }
-            let bytes = match completion(self.request.as_mut().unwrap().try_complete())? {
-                Ok(bytes) => {
-                    self.request = None;
-                    bytes
-                }
-                Err(_) if self.transferred > 0 => {
-                    self.request = None;
-                    break;
-                }
-                Err(error) => return Some(Err(filesystem_error(error))),
-            };
-            if bytes.is_empty() {
-                break;
-            }
-            let copied = match self.buffers.scatter_at(process, self.transferred, &bytes) {
-                Ok(copied) => copied,
-                Err(_) if self.transferred > 0 => break,
+            match self.complete_pending(process)? {
+                Ok(true) => {}
+                Ok(false) => break,
                 Err(error) => return Some(Err(error)),
-            };
-            if let Some(position) = &self.position {
-                position.set(position.get() + copied);
-            }
-            self.transferred += copied;
-            if copied < bytes.len() || bytes.len() < self.requested {
-                break;
             }
         }
+        drop(description);
+        self.record_io(process);
         Some(Ok(self.transferred))
+    }
+
+    fn current_offset(&mut self) -> Option<usize> {
+        if let Some(offset) = self.offset {
+            Some(offset.saturating_add(self.transferred))
+        } else {
+            if self.position.is_none() {
+                self.position = Some(self.description.position()?);
+            }
+            Some(self.position.as_ref().unwrap().get())
+        }
+    }
+
+    fn complete_pending(
+        &mut self,
+        process: &Process<'_>,
+    ) -> Option<Result<bool, super::super::abi::Errno>> {
+        let bytes = match completion(self.request.as_mut().unwrap().try_complete())? {
+            Ok(bytes) => {
+                self.request = None;
+                bytes
+            }
+            Err(_) if self.transferred > 0 => {
+                self.request = None;
+                return Some(Ok(false));
+            }
+            Err(error) => return Some(Err(filesystem_error(error))),
+        };
+        if bytes.is_empty() {
+            return Some(Ok(false));
+        }
+        let copied = match self.buffers.scatter_at(process, self.transferred, &bytes) {
+            Ok(copied) => copied,
+            Err(_) if self.transferred > 0 => return Some(Ok(false)),
+            Err(error) => return Some(Err(error)),
+        };
+        if let Some(position) = &self.position {
+            position.set(position.get() + copied);
+        }
+        self.transferred += copied;
+        let done = copied < bytes.len() || bytes.len() < self.requested;
+        Some(Ok(!done))
+    }
+
+    fn record_io(&self, process: &Process<'_>) {
+        if self.transferred > 0 {
+            let io_offset = self.io_offset_for_record();
+            process
+                .fast_filter
+                .record_regular_io(process, self.fd, io_offset, false, 1);
+        }
+    }
+
+    fn io_offset_for_record(&self) -> usize {
+        match self.offset {
+            Some(offset) => offset,
+            None => self
+                .position
+                .as_ref()
+                .map(|pos| pos.get())
+                .or_else(|| self.description.position().map(|pos| pos.get()))
+                .unwrap_or(0)
+                .saturating_sub(self.transferred),
+        }
     }
 }
 
@@ -812,17 +901,17 @@ impl<'a> Write<'a> {
                             || self.capped
                             || self.transferred >= self.buffers.total_length()
                         {
-                            return self.finish(file);
+                            return self.finish(process, file);
                         }
                         continue;
                     }
                     Ok(None) => {}
-                    Err(_) if self.transferred > 0 => return self.finish(file),
+                    Err(_) if self.transferred > 0 => return self.finish(process, file),
                     Err(error) => return Some(Err(error)),
                 }
                 match self.start_next(process, file) {
                     Ok(true) => {}
-                    Ok(false) => return self.finish(file),
+                    Ok(false) => return self.finish(process, file),
                     Err(error) => return Some(Err(error)),
                 }
             }
@@ -831,7 +920,7 @@ impl<'a> Write<'a> {
                     Ok(count) => (self.current_offset(), count),
                     Err(_) if self.transferred > 0 => {
                         self.request = None;
-                        return self.finish(file);
+                        return self.finish(process, file);
                     }
                     Err(error) => return Some(Err(filesystem_error(error))),
                 },
@@ -839,16 +928,20 @@ impl<'a> Write<'a> {
                     Ok(result) => result,
                     Err(_) if self.transferred > 0 => {
                         self.request = None;
-                        return self.finish(file);
+                        return self.finish(process, file);
                     }
                     Err(error) => return Some(Err(filesystem_error(error))),
                 },
                 WriteRequest::Flush(request) => {
-                    return Some(
-                        completion(request.try_complete())?
-                            .map(|()| self.transferred)
-                            .map_err(filesystem_error),
-                    );
+                    let result = completion(request.try_complete())?
+                        .map(|()| self.transferred)
+                        .map_err(filesystem_error);
+                    if let Ok(count) = result
+                        && count > 0
+                    {
+                        self.record_io(process);
+                    }
+                    return Some(result);
                 }
             };
             self.request = None;
@@ -856,17 +949,20 @@ impl<'a> Write<'a> {
                 position.set(offset + count);
             }
             self.transferred += count;
-            let partial_gather =
-                self.chunk.len() < CHUNK_SIZE && self.transferred < self.buffers.total_length();
-            self.chunk.clear();
-            if count < self.requested
-                || self.capped
-                || partial_gather
-                || self.transferred >= self.buffers.total_length()
-            {
-                return self.finish(file);
+            if self.should_finish(count) {
+                return self.finish(process, file);
             }
         }
+    }
+
+    fn should_finish(&mut self, count: usize) -> bool {
+        let partial_gather =
+            self.chunk.len() < CHUNK_SIZE && self.transferred < self.buffers.total_length();
+        self.chunk.clear();
+        count < self.requested
+            || self.capped
+            || partial_gather
+            || self.transferred >= self.buffers.total_length()
     }
 
     fn copy_next(
@@ -979,7 +1075,7 @@ impl<'a> Write<'a> {
         }
     }
 
-    fn finish(&mut self, file: &fs::File<'_>) -> Option<SyscallResult> {
+    fn finish(&mut self, process: &Process<'_>, file: &fs::File<'_>) -> Option<SyscallResult> {
         if self.description.flags() & O_DSYNC != 0 && self.transferred > 0 {
             return match file.start_fsync() {
                 Ok(request) => {
@@ -989,7 +1085,30 @@ impl<'a> Write<'a> {
                 Err(error) => Some(Err(filesystem_error(error))),
             };
         }
+        self.record_io(process);
         Some(Ok(self.transferred))
+    }
+
+    fn io_offset_for_record(&self) -> usize {
+        match self.offset {
+            Some(offset) => offset,
+            None => self
+                .position
+                .as_ref()
+                .map(|pos| pos.get())
+                .or_else(|| self.description.position().map(|pos| pos.get()))
+                .unwrap_or(0)
+                .saturating_sub(self.transferred),
+        }
+    }
+
+    fn record_io(&self, process: &Process<'_>) {
+        if self.transferred > 0 {
+            let io_offset = self.io_offset_for_record();
+            process
+                .fast_filter
+                .record_regular_io(process, self.fd, io_offset, true, 1);
+        }
     }
 }
 impl Seek<'_> {

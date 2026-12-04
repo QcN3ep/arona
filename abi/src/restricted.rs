@@ -27,6 +27,16 @@ pub const FAST_RULE_WRITE_SINK: u64 = 2;
 pub const FAST_RULE_ZERO_SOURCE: u64 = 3;
 pub const FAST_RULE_COPY_OUT: u64 = 4;
 
+pub const FAST_HEADER_CURSOR: usize = 2;
+pub const FAST_HEADER_FILE_SIZE: usize = 3;
+pub const FAST_MAX_WINDOWS: usize = 64;
+
+pub const FAST_RULE_CURSOR_SEEK: u64 = 5;
+pub const FAST_RULE_WINDOW_IO: u64 = 6;
+
+pub const FAST_IO_WRITE: u64 = 1 << 0;
+pub const FAST_IO_EXPLICIT_OFFSET: u64 = 1 << 1;
+
 pub const FAST_FLAG_MATCH_ARG0: u64 = 1 << 0;
 pub const FAST_FLAG_EMPTY_CSTR_ARG1: u64 = 1 << 1;
 pub const FAST_FLAG_MATCH_ARG3: u64 = 1 << 2;

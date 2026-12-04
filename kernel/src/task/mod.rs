@@ -10,7 +10,7 @@ pub use handle::{Handle, HandleError, HandleTable, PreparedTransfer, Rights, Tra
 pub use lifecycle::allocated_task_records;
 pub use lifecycle::allocated_task_resources;
 pub use lifecycle::registered_tasks;
+pub(crate) use lifecycle::{FastWindow, reclaim_finished, thread_exited};
 pub use lifecycle::{Task, TaskError, TaskState};
-pub(crate) use lifecycle::{reclaim_finished, thread_exited};
 
 pub use object::{Clock, Entropy, Object, ObjectReference, ObjectType, SystemInfo};

@@ -2,6 +2,7 @@
 
 //! Task creation ownership, runtime resource reclamation, and exit waiting.
 
+use abi::restricted::FAST_MAX_WINDOWS;
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{
@@ -117,12 +118,24 @@ pub struct Task(HeapArc<TaskRecord>);
 
 const INACTIVE_SPACE_ROOT: u64 = u64::MAX;
 
+/// A capability-backed physical data window for fast-filter cursor I/O.
+#[derive(Clone)]
+pub(crate) struct FastWindow {
+    pub allocation: HeapArc<FrameAllocation>,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+    pub base_offset: u64,
+    pub writable: bool,
+    pub tag: u64,
+}
+
 struct TaskRecord {
     id: u64,
     space_root: AtomicU64,
     live: AtomicBool,
     supervised: AtomicBool,
     has_fast_page: AtomicBool,
+    fast_windows: Mutex<[Option<FastWindow>; FAST_MAX_WINDOWS]>,
     data: Mutex<TaskData>,
     resources: Mutex<Option<HeapBox<TaskResources>>>,
 }
@@ -823,7 +836,7 @@ impl Task {
                 let reference = allocation.access(
                     frame,
                     memory::ReferenceKind::Temporary,
-                    memory::FrameAccess::Read,
+                    memory::FrameAccess::Write,
                 )?;
                 Some(memory::manager().allocate_arc(reference)?)
             }
@@ -831,9 +844,53 @@ impl Task {
         };
         let mut guard = self.active_resources()?;
         let has = access.is_some();
+        if !has {
+            *self.0.fast_windows.lock() = [const { None }; FAST_MAX_WINDOWS];
+        }
         guard.as_mut().unwrap().fast_page = access;
         self.0.has_fast_page.store(has, Ordering::Release);
         Ok(())
+    }
+
+    pub(crate) fn bind_fast_window(
+        &self,
+        slot: usize,
+        window: Option<FastWindow>,
+    ) -> Result<(), MemoryError> {
+        let mut slots = self.0.fast_windows.lock();
+        if slot == 255 && window.is_none() {
+            for item in slots.iter_mut() {
+                *item = None;
+            }
+            Ok(())
+        } else if slot < FAST_MAX_WINDOWS {
+            slots[slot] = window;
+            Ok(())
+        } else {
+            Err(MemoryError::InvalidRequest)
+        }
+    }
+
+    pub(crate) fn find_fast_window(
+        &self,
+        tag: u64,
+        offset: u64,
+        len: usize,
+        writable: bool,
+    ) -> Option<FastWindow> {
+        let end = offset.checked_add(len as u64)?;
+        let slots = self.0.fast_windows.lock();
+        for slot in slots.iter().flatten() {
+            let win_end = slot.base_offset.checked_add(slot.byte_len as u64)?;
+            if slot.tag == tag
+                && offset >= slot.base_offset
+                && end <= win_end
+                && (!writable || slot.writable)
+            {
+                return Some(slot.clone());
+            }
+        }
+        None
     }
 
     pub(crate) fn fast_page(&self) -> Option<HeapArc<memory::FrameAccessReference>> {
@@ -1117,6 +1174,7 @@ impl TaskRegistry {
             live: AtomicBool::new(true),
             supervised: AtomicBool::new(false),
             has_fast_page: AtomicBool::new(false),
+            fast_windows: Mutex::new([const { None }; FAST_MAX_WINDOWS]),
             data: Mutex::new(TaskData {
                 state: TaskState::Created,
                 exit_waiters: None,
@@ -1208,6 +1266,7 @@ impl TaskRegistry {
                     self.first = next.clone();
                 }
                 let mut resources = task.0.resources.lock().take().unwrap();
+                *task.0.fast_windows.lock() = [const { None }; FAST_MAX_WINDOWS];
                 resources.next = None;
                 resources.reclaim_next = cleanup;
                 cleanup = Some(resources);
@@ -1324,6 +1383,7 @@ fn reclaim(mut cleanup: Option<HeapBox<TaskResources>>) {
         task.0
             .space_root
             .store(INACTIVE_SPACE_ROOT, Ordering::Release);
+        *task.0.fast_windows.lock() = [const { None }; FAST_MAX_WINDOWS];
         drop(resources);
         thread::finish_task_exit(&task, status);
     }

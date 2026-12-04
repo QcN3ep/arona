@@ -44,6 +44,7 @@ pub(super) fn invoke(
         task::RESTRICT_BOUNDS
         | task::CREATE_RESTRICTED
         | task::BIND_FAST_PAGE
+        | task::BIND_FAST_WINDOW
         | task::DETACH_RESTRICTED => super::restricted::task(caller, current, target, method, args),
         task::INSTALL => Ok([
             target

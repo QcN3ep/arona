@@ -18,9 +18,11 @@ use abi::{
 
 pub use abi::restricted::{
     FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0, FAST_FLAG_MATCH_ARG3, FAST_HEADER_COUNT,
-    FAST_HEADER_ENABLED, FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT,
-    FAST_RULE_RETURN_CONST, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE,
-    FAST_RULES_WORD_OFFSET, RESTRICTED_END, SUPERVISOR_BASE, SUPERVISOR_END,
+    FAST_HEADER_CURSOR, FAST_HEADER_ENABLED, FAST_HEADER_FILE_SIZE, FAST_IO_EXPLICIT_OFFSET,
+    FAST_IO_WRITE, FAST_MAX_RULES, FAST_MAX_WINDOWS, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT,
+    FAST_RULE_CURSOR_SEEK, FAST_RULE_RETURN_CONST, FAST_RULE_WINDOW_IO, FAST_RULE_WORDS,
+    FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET, RESTRICTED_END,
+    SUPERVISOR_BASE, SUPERVISOR_END,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +70,29 @@ impl Handle<Task> {
         unsafe {
             self.borrow()
                 .invoke(method::task::BIND_FAST_PAGE, [handle, 0, 0, 0, 0])
+        }?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_fast_window(
+        &self,
+        slot: u8,
+        writable: bool,
+        tag: u64,
+        allocation: Option<&Handle<FrameAllocation>>,
+        first_page: u64,
+        byte_len: u64,
+        base_offset: u64,
+    ) -> Result<(), Error> {
+        let slot_and_flags = u64::from(slot) | if writable { 1 << 8 } else { 0 } | (tag << 16);
+        let handle = allocation.map_or(0, |alloc| alloc.borrow().raw().raw());
+        // SAFETY: BIND_FAST_WINDOW takes only scalar arguments and an optional allocation handle, with no local buffers.
+        unsafe {
+            self.borrow().invoke(
+                method::task::BIND_FAST_WINDOW,
+                [slot_and_flags, handle, first_page, byte_len, base_offset],
+            )
         }?;
         Ok(())
     }

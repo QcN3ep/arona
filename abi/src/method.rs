@@ -121,6 +121,9 @@ methods!(task {
     BIND_FAST_PAGE = 47 => SET_TRAP (allocation_handle);
     /// Detaches any borrowed guest address space from the calling thread and restores the caller's Task space.
     DETACH_RESTRICTED = 48 => SET_TRAP ();
+    /// Binds or unbinds (allocation_handle == 0) a fast-filter data window slot on the target Task.
+    /// slot_and_flags: bits 0..8 = slot (0..16, or 255 to unbind all when handle == 0), bit 8 = writable.
+    BIND_FAST_WINDOW = 49 => SET_TRAP (slot_and_flags, allocation_handle, first_page, byte_len, base_offset);
 });
 methods!(memory {
     /// Copies bytes from the allocation to caller memory without changing ownership.
