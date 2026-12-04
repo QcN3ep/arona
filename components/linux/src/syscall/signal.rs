@@ -70,6 +70,14 @@ fn send(process: &Process<'_>, call: usize, args: [usize; 6]) -> SyscallResult {
             .map(|()| 0);
     }
     let selector = args[0] as i32;
+    if selector > 0 {
+        let target = selector as usize;
+        if !process.namespace.processes.borrow().contains_key(&target) {
+            return Err(ESRCH);
+        }
+        process.namespace.signal_process(target, info)?;
+        return Ok(0);
+    }
     let pids: Vec<_> = process
         .namespace
         .processes
@@ -79,7 +87,6 @@ fn send(process: &Process<'_>, call: usize, args: [usize; 6]) -> SyscallResult {
             let selected = match selector {
                 -1 => pid != process.pid && pid != 1,
                 0 => record.group == process.namespace.group(process.pid),
-                target if target > 0 => pid == target as usize,
                 target => record.group == target.unsigned_abs() as usize,
             };
             selected.then_some(pid)

@@ -72,6 +72,7 @@ struct Guests<'a> {
     control_ready: bool,
     sampler_ready: bool,
     broad_pids: BTreeSet<usize>,
+    runnable_pids: BTreeSet<usize>,
     min_deadline: Option<u64>,
 }
 
@@ -173,9 +174,8 @@ fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> 
     loop {
         if let Some(picked) = guests.pick_runnable(state.last, state.rotate) {
             state.rotate = false;
-            let switched = state.last != Some((picked.pid, picked.tid));
             state.last = Some((picked.pid, picked.tid));
-            if switched || state.slice_deadline == 0 {
+            if state.slice_deadline == 0 {
                 state.slice_deadline = next_slice()?;
             }
             let interrupted =
@@ -212,6 +212,7 @@ fn step_restricted<'a>(
         delivery::poll(&mut running.process, picked.index)?;
         running.process.reap_exited_threads()?;
         guests.sync_pid(picked.pid)?;
+        guests.refresh_runnable(picked.pid);
         guests.finish_if_exited(picked.pid, ctx.task)?;
         return Ok(false);
     }
@@ -269,6 +270,10 @@ fn step_restricted<'a>(
                             let _ = runtime::thread::yield_now();
                         }
                     }
+                    if use_slice && end_ns >= sched.slice_deadline {
+                        sched.rotate = true;
+                        sched.slice_deadline = next_slice()?;
+                    }
                     if finish_step(guests, picked.pid, ctx)? {
                         sched.rotate = true;
                     }
@@ -291,6 +296,7 @@ fn step_restricted<'a>(
         )) => {
             delivery::terminate(&mut running.process, 11)?;
             running.process.poll(ctx.files, ctx.services)?;
+            guests.refresh_runnable(picked.pid);
             guests.finish_if_exited(picked.pid, ctx.task)?;
             Ok(false)
         }
@@ -305,6 +311,7 @@ fn finish_step<'a>(
 ) -> Result<bool, Error> {
     guests.adopt_children(pid)?;
     guests.sync_pid(pid)?;
+    guests.refresh_runnable(pid);
     if !ctx.shared.namespace.ptys_empty() {
         ctx.shared.namespace.poll_terminals();
     }
@@ -617,20 +624,28 @@ impl<'a> Guests<'a> {
             control_ready: true,
             sampler_ready: false,
             broad_pids: BTreeSet::new(),
+            runnable_pids: BTreeSet::new(),
             min_deadline: None,
         })
     }
 
+    fn refresh_runnable(&mut self, pid: usize) {
+        if self.running.get(&pid).is_some_and(|r| r.process.runnable()) {
+            self.runnable_pids.insert(pid);
+        } else {
+            self.runnable_pids.remove(&pid);
+        }
+    }
+
     fn has_any_runnable(&self) -> bool {
-        self.running
-            .values()
-            .any(|running| running.process.runnable())
+        !self.runnable_pids.is_empty()
     }
 
     fn pick_runnable(&self, last: Option<(usize, usize)>, rotate: bool) -> Option<Picked> {
         if !rotate
-            && self.running.len() == 1
-            && let Some((&pid, running)) = self.running.iter().next()
+            && self.runnable_pids.len() == 1
+            && let Some(&pid) = self.runnable_pids.iter().next()
+            && let Some(running) = self.running.get(&pid)
             && running.process.threads.len() == 1
         {
             let stopped = running.process.signals.borrow().stopped;
@@ -651,7 +666,10 @@ impl<'a> Guests<'a> {
         let mut first_best: Option<Picked> = None;
         let mut after_last: Option<Picked> = None;
         let mut exact_last: Option<Picked> = None;
-        for (&pid, running) in &self.running {
+        for &pid in &self.runnable_pids {
+            let Some(running) = self.running.get(&pid) else {
+                continue;
+            };
             let stopped = running.process.signals.borrow().stopped;
             if stopped {
                 continue;
@@ -714,6 +732,7 @@ impl<'a> Guests<'a> {
             self.terminal_ready.insert(id);
         }
         self.running.insert(pid, running);
+        self.refresh_runnable(pid);
         self.sync_pid(pid)
     }
 
@@ -816,6 +835,7 @@ impl<'a> Guests<'a> {
         self.refresh_min_deadline();
         self.events.remove(Owner::Process(pid))?;
         self.broad_pids.remove(&pid);
+        self.runnable_pids.remove(&pid);
         let finished = self.running.remove(&pid).unwrap();
         let status = finished.process.status();
         finished.process.release_vfork();
@@ -861,6 +881,7 @@ impl<'a> Guests<'a> {
             self.refresh_min_deadline();
             self.events.remove(Owner::Process(pid))?;
             self.broad_pids.remove(&pid);
+            self.runnable_pids.remove(&pid);
             return Ok(false);
         };
         let mut progress = running.process.poll(files, services)?;
@@ -869,6 +890,7 @@ impl<'a> Guests<'a> {
         }
         self.adopt_children(pid)?;
         self.sync_pid(pid)?;
+        self.refresh_runnable(pid);
         progress |= self.finish_if_exited(pid, supervisor)?;
         Ok(progress)
     }
