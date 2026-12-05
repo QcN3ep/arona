@@ -56,9 +56,18 @@ impl Subscription {
         snapshot(&self.channel, deadline)
     }
     pub fn start_snapshot(&self) -> Result<PendingReadiness, Error> {
+        self.start_readiness(p::SNAPSHOT, &[])
+    }
+
+    /// Wait for a different readiness sequence. A newer wait on this
+    /// subscription supersedes the previous wait.
+    pub fn start_wait(&self, observed: Readiness) -> Result<PendingReadiness, Error> {
+        self.start_readiness(p::WAIT_READINESS, &[observed.sequence])
+    }
+
+    fn start_readiness(&self, tag: u64, words: &[u64]) -> Result<PendingReadiness, Error> {
         Ok(PendingCall::new(
-            self.channel
-                .start_call(&mut Message::new(p::SNAPSHOT, &[])?)?,
+            self.channel.start_call(&mut Message::new(tag, words)?)?,
             (),
             |(), response| {
                 super::status(response.tag)?;
@@ -69,6 +78,7 @@ impl Subscription {
             },
         ))
     }
+
     /// A service or socket-session exit wakes this wait through peer closure.
     pub fn wait(&self, observed: Readiness, mode: WaitMode) -> Result<Readiness, Error> {
         loop {

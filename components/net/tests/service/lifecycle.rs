@@ -14,15 +14,20 @@ pub fn run(client: &Client<'_>, output: &devmgr::uart::Session) {
     else {
         panic!("missing address");
     };
-    let (incoming, mut state) = listener.subscribe(launch::deadline()).unwrap();
+    let (incoming, initial) = listener.subscribe(launch::deadline()).unwrap();
+    drop(incoming.start_wait(initial).unwrap());
+    let mut replaced = incoming.start_wait(initial).unwrap();
+    let mut change = incoming.start_wait(initial).unwrap();
+    assert_eq!(replaced.wait(until()), Err(Error::Canceled));
     let mut peer = client.socket(SocketKind::Tcp, until()).unwrap();
     assert!(matches!(
         peer.perform(Request::Connect(address), until()),
         Ok(Completion::Done) | Err(Error::InProgress)
     ));
-    while !state.readable {
-        state = incoming.wait(state, until()).unwrap();
-    }
+    let state = change.wait(until()).unwrap();
+    assert!(state.readable);
+    let changed = incoming.start_wait(initial).unwrap().wait(until()).unwrap();
+    assert_eq!(changed, state);
     listener.start(Request::Accept).unwrap();
     ipc::wait_many(
         &[WaitItem::new(listener.call().unwrap(), ipc::READABLE)],

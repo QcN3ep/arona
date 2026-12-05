@@ -5,7 +5,7 @@
 use super::OpenFileDescription;
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
-use runtime::ipc::{self, WaitItem, WaitMode};
+use runtime::ipc::{self, WaitItem};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Connection {
@@ -59,10 +59,9 @@ pub(crate) struct Lease<'a> {
 pub(crate) struct Watch {
     registration: Option<net::PendingSubscription>,
     subscription: Option<net::Subscription>,
-    snapshot: Option<net::PendingReadiness>,
+    readiness: Option<net::PendingReadiness>,
     state: Option<net::Readiness>,
     last_state: Option<net::Readiness>,
-    refresh: Cell<bool>,
     read_epoch: u64,
     write_epoch: u64,
 }
@@ -264,7 +263,9 @@ impl Drop for Lease<'_> {
 
 impl Watch {
     pub fn invalidate(&mut self) {
+        self.registration = None;
         self.state = None;
+        self.readiness = None;
     }
 
     pub fn epochs(&self) -> (u64, u64) {
@@ -330,39 +331,29 @@ impl Watch {
             }
         }
         let subscription = self.subscription.as_ref().unwrap();
-        if self.refresh.replace(false) {
-            self.state = None;
+        if self.readiness.is_none() && self.state.is_none() {
+            self.readiness = Some(subscription.start_snapshot()?);
         }
-        if self.snapshot.is_none() {
-            match ipc::wait_many(
-                &[
-                    WaitItem::new(subscription.channel(), ipc::PEER_CLOSED),
-                    WaitItem::new(subscription.event(), 1),
-                ],
-                WaitMode::Poll,
-            ) {
-                Ok(ready) if ready.index == 0 => {
+        if let Some(readiness) = &mut self.readiness {
+            match readiness.try_complete() {
+                Ok(next) => {
+                    self.readiness = None;
+                    self.record_transition(next);
+                }
+                Err(net::Error::WouldBlock) => return Ok(self.state),
+                Err(
+                    net::Error::Unavailable
+                    | net::Error::Runtime(runtime::Error::Kernel(runtime::KernelError::ServerGone)),
+                ) => {
                     self.read_epoch = self.read_epoch.wrapping_add(1);
                     self.write_epoch = self.write_epoch.wrapping_add(1);
                     return Err(net::Error::Unavailable);
                 }
-                Ok(_) => self.state = None,
-                Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
-                Err(error) => return Err(error.into()),
-            }
-            if self.state.is_none() {
-                self.snapshot = Some(subscription.start_snapshot()?);
+                Err(error) => return Err(error),
             }
         }
-        if let Some(snapshot) = &mut self.snapshot {
-            match snapshot.try_complete() {
-                Err(net::Error::WouldBlock) => return Ok(None),
-                result => {
-                    let next = result?;
-                    self.snapshot = None;
-                    self.record_transition(next);
-                }
-            }
+        if let Some(state) = self.state {
+            self.readiness = Some(self.subscription.as_ref().unwrap().start_wait(state)?);
         }
         Ok(self.state)
     }
@@ -371,16 +362,8 @@ impl Watch {
         if let Some(registration) = &self.registration {
             items.push(WaitItem::new(registration.call(), ipc::READABLE));
         }
-        if let Some(snapshot) = &self.snapshot {
-            items.push(WaitItem::new(snapshot.call(), ipc::READABLE));
-        }
-        if let Some(subscription) = &self.subscription {
-            // wait_many consumes Event notifications. Refresh after the dispatcher wakes.
-            if self.snapshot.is_none() {
-                self.refresh.set(true);
-            }
-            items.push(WaitItem::new(subscription.channel(), ipc::PEER_CLOSED));
-            items.push(WaitItem::new(subscription.event(), 1));
+        if let Some(readiness) = &self.readiness {
+            items.push(WaitItem::new(readiness.call(), ipc::READABLE));
         }
     }
 }

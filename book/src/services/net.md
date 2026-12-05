@@ -70,6 +70,9 @@ A service failure closes its session channels, so pending calls and readiness wa
 `Socket::readiness` returns a non-consuming snapshot.
 Use `subscribe` to obtain an independent Event, a registration channel, and the initial snapshot.
 Dispatchers can use `start_subscribe` and `Subscription::start_snapshot` to collect these replies asynchronously.
+`Subscription::start_wait` returns the current snapshot when its sequence differs from the observed sequence.
+The Call stays pending while the sequence matches, and wakes when the sequence changes or the session closes.
+A newer sequence wait on the same subscription completes the earlier one with `Canceled`.
 Each registration lasts until its channel closes.
 Callbacks update adapter state, and the service forwards changes to client Events outside those callbacks.
 

@@ -32,7 +32,49 @@ struct Watcher {
     channel: Handle<Channel>,
     event: Handle<Event>,
     seen: Readiness,
+    wait: Option<(u64, Handle<Reply>)>,
 }
+
+impl Watcher {
+    fn request(
+        &mut self,
+        request: &ReceivedMessage,
+        reply: Handle<Reply>,
+        state: Readiness,
+    ) -> Result<(), Error> {
+        match (request.tag, request.words(), request.handles()) {
+            (p::SNAPSHOT, [], []) => reply_readiness(&reply, state),
+            (p::WAIT_READINESS, [sequence], []) => {
+                if let Some((_, previous)) = self.wait.replace((*sequence, reply)) {
+                    respond(&previous, super::code(Error::Canceled), &[])?;
+                }
+                Ok(())
+            }
+            _ => respond(&reply, super::code(Error::InvalidRequest), &[]),
+        }
+    }
+
+    fn publish(&mut self, state: Readiness) -> Result<(), Error> {
+        if self.seen != state {
+            self.event.signal(1)?;
+            self.seen = state;
+        }
+        if self
+            .wait
+            .as_ref()
+            .is_some_and(|(sequence, _)| *sequence != state.sequence)
+        {
+            let (_, reply) = self.wait.take().unwrap();
+            reply_readiness(&reply, state)?;
+        }
+        Ok(())
+    }
+}
+
+fn reply_readiness(reply: &Handle<Reply>, state: Readiness) -> Result<(), Error> {
+    respond(reply, 0, &[state.sequence, super::flags(state)])
+}
+
 struct Work {
     id: u64,
     stage: Stage,
@@ -148,19 +190,7 @@ impl Session {
             match watcher.channel.receive(WaitMode::Poll) {
                 Ok(mut request) => {
                     if let Some(reply) = request.take_reply() {
-                        let valid = request.tag == p::SNAPSHOT
-                            && request.words().is_empty()
-                            && request.handles().is_empty();
-                        let words = [state.sequence, super::flags(state)];
-                        respond(
-                            &reply,
-                            if valid {
-                                0
-                            } else {
-                                super::code(Error::InvalidRequest)
-                            },
-                            if valid { &words } else { &[] },
-                        )?;
+                        watcher.request(&request, reply, state)?;
                     }
                 }
                 Err(runtime::Error::Kernel(runtime::KernelError::EndOfStream)) => {
@@ -170,10 +200,7 @@ impl Session {
                 Err(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => {}
                 Err(error) => return Err(error.into()),
             }
-            if watcher.seen != state {
-                watcher.event.signal(1)?;
-                watcher.seen = state;
-            }
+            watcher.publish(state)?;
             index += 1;
         }
         Ok(true)
@@ -302,6 +329,7 @@ impl Session {
             channel,
             event,
             seen: state,
+            wait: None,
         });
         Ok(())
     }

@@ -331,13 +331,15 @@ impl<'a> Epoll<'a> {
             .and_then(|entry| entry.watch.take())
     }
 
-    pub fn return_watch(&self, id: u64, watch: socket::Watch) {
+    pub fn return_watch(&self, id: u64, mut watch: socket::Watch) {
         let Ok(mut inner) = self.inner.try_borrow_mut() else {
             return;
         };
         if let Some(entry) = inner.interests.iter_mut().find(|entry| entry.id == id)
             && entry.watch.is_none()
         {
+            // The next epoll call must sample the level after any intervening socket I/O.
+            watch.invalidate();
             entry.watch = Some(watch);
         }
     }

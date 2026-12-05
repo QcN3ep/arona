@@ -20,6 +20,7 @@ pub const SUBSCRIBE: u64 = 7;
 pub const TABLE: u64 = 8;
 // Submit with the RESULT reply held until the operation completes.
 pub const SUBMIT_RESULT: u64 = 9;
+pub const WAIT_READINESS: u64 = 10;
 pub const MAX_STREAM: usize = isize::MAX as usize;
 pub const MAX_DATAGRAM: usize = 65507;
 // lwIP includes the IP header in its 16-bit packet length.
