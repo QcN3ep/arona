@@ -118,16 +118,11 @@ fn raw(client: &Client<'_>, target: Endpoint) {
     p::push(&mut attach, server, p::OWNED_CHANNEL).unwrap();
     root.send(&mut attach, WaitMode::Poll).unwrap();
     let call = |message: &mut Message| channel.call(message, Some(launch::deadline())).unwrap();
-    let submit = |id, opcode, args: &[u64], frames: Option<Handle<runtime::FrameAllocation>>| {
-        let mut words = alloc::vec![id, opcode];
-        words.extend_from_slice(args);
-        let mut request = Message::new(p::SUBMIT, &words).unwrap();
-        if let Some(frames) = frames {
-            p::push(&mut request, frames, Rights::READ).unwrap();
-        }
-        assert_eq!(call(&mut request).tag, 0);
-    };
-    submit(1, p::CREATE, &[1, 4], None);
+    assert!(
+        submit(&channel, p::SUBMIT, 1, p::CREATE, &[1, 4], None)
+            .words()
+            .is_empty()
+    );
     assert_eq!(
         call(&mut Message::new(p::RESULT, &[1]).unwrap()).words(),
         [0, p::DONE]
@@ -139,10 +134,20 @@ fn raw(client: &Client<'_>, target: Endpoint) {
         .unwrap();
     frames.write(0, b"raw").unwrap();
     let [header, high, low] = p::endpoint(target);
-    submit(2, p::SEND_TO, &[0, 3, header, high, low], Some(frames));
-    submit(2, p::SEND_TO, &[0, 3, header, high, low], None);
-    let first = call(&mut Message::new(p::RESULT, &[2]).unwrap());
+    let args = [0, 3, header, high, low];
+    let first = submit(
+        &channel,
+        p::SUBMIT_RESULT,
+        2,
+        p::SEND_TO,
+        &args,
+        Some(frames),
+    );
     assert_eq!(first.words(), [0, p::COUNT, 3]);
+    assert_eq!(
+        submit(&channel, p::SUBMIT_RESULT, 2, p::SEND_TO, &args, None).words(),
+        first.words()
+    );
     assert_eq!(
         call(&mut Message::new(p::RESULT, &[2]).unwrap()).words(),
         first.words()
@@ -154,24 +159,16 @@ fn raw(client: &Client<'_>, target: Endpoint) {
     acknowledge(&channel, 2);
     acknowledge(&channel, 2);
     assert_ne!(call(&mut Message::new(p::RESULT, &[2]).unwrap()).tag, 0);
-    for (id, offset, length) in [(3, u64::MAX, 4), (4, 4095, 2), (5, 0, 65508)] {
-        let frames = process::task()
-            .allocate(1, Rights::READ | Rights::TRANSFER)
-            .unwrap();
-        submit(
-            id,
-            p::SEND_TO,
-            &[offset, length, header, high, low],
-            Some(frames),
-        );
-        assert_eq!(
-            call(&mut Message::new(p::RESULT, &[id]).unwrap()).words(),
-            [5]
-        );
-        acknowledge(&channel, id);
-    }
+    invalid_sends(&channel, [header, high, low]);
     // Cancel may observe either the unexecuted attempt or its retained result.
-    submit(6, p::BIND, &p::endpoint(Endpoint::loopback(0)), None);
+    submit(
+        &channel,
+        p::SUBMIT,
+        6,
+        p::BIND,
+        &p::endpoint(Endpoint::loopback(0)),
+        None,
+    );
     let canceled = call(&mut Message::new(p::CANCEL, &[6]).unwrap());
     assert!(matches!(canceled.words(), [0 | 1]));
     let result = call(&mut Message::new(p::RESULT, &[6]).unwrap());
@@ -185,6 +182,55 @@ fn raw(client: &Client<'_>, target: Endpoint) {
     );
     acknowledge(&channel, 6);
 }
+fn invalid_sends(channel: &Handle<Channel>, [header, high, low]: [u64; 3]) {
+    for (id, offset, length) in [(3, u64::MAX, 4), (4, 4095, 2), (5, 0, 65508)] {
+        let frames = process::task()
+            .allocate(1, Rights::READ | Rights::TRANSFER)
+            .unwrap();
+        let response = submit(
+            channel,
+            p::SUBMIT_RESULT,
+            id,
+            p::SEND_TO,
+            &[offset, length, header, high, low],
+            Some(frames),
+        );
+        assert_eq!(response.words(), [5]);
+        assert_eq!(
+            channel
+                .call(
+                    &mut Message::new(p::RESULT, &[id]).unwrap(),
+                    Some(launch::deadline()),
+                )
+                .unwrap()
+                .words(),
+            response.words()
+        );
+        acknowledge(channel, id);
+    }
+}
+
+fn submit(
+    channel: &Handle<Channel>,
+    tag: u64,
+    id: u64,
+    opcode: u64,
+    args: &[u64],
+    frames: Option<Handle<runtime::FrameAllocation>>,
+) -> runtime::ipc::ReceivedMessage {
+    let mut words = alloc::vec![id, opcode];
+    words.extend_from_slice(args);
+    let mut request = Message::new(tag, &words).unwrap();
+    if let Some(frames) = frames {
+        p::push(&mut request, frames, Rights::READ).unwrap();
+    }
+    let response = channel
+        .call(&mut request, Some(launch::deadline()))
+        .unwrap();
+    assert_eq!(response.tag, 0);
+    response
+}
+
 fn client_channel(client: &Client<'_>) -> Handle<Channel> {
     client.channel().try_clone(p::OWNED_CHANNEL).unwrap()
 }

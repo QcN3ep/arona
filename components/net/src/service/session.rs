@@ -184,8 +184,8 @@ impl Session {
         pending_reply: &mut Option<Handle<Reply>>,
     ) -> Result<(), Error> {
         let reply = pending_reply.as_ref().unwrap();
-        if request.tag == p::SUBMIT {
-            return self.submit(request, reply);
+        if matches!(request.tag, p::SUBMIT | p::SUBMIT_RESULT) {
+            return self.submit(request, pending_reply);
         }
         if request.tag == p::SUBSCRIBE {
             return self.subscribe(request, reply);
@@ -240,7 +240,7 @@ impl Session {
     fn submit(
         &mut self,
         request: &mut ReceivedMessage,
-        reply: &Handle<Reply>,
+        pending_reply: &mut Option<Handle<Reply>>,
     ) -> Result<(), Error> {
         let Some(&id) = request.words().first() else {
             return Err(Error::InvalidRequest);
@@ -248,11 +248,15 @@ impl Session {
         if id == 0 || id <= self.retired {
             return Err(Error::InvalidRequest);
         }
-        if let Some(work) = &self.work {
-            return if work.id == id {
-                respond(reply, 0, &[])
-            } else {
-                Err(Error::Busy)
+        let with_result = request.tag == p::SUBMIT_RESULT;
+        if let Some(work) = &mut self.work {
+            if work.id != id {
+                return Err(Error::Busy);
+            }
+            let reply = pending_reply.as_ref().unwrap();
+            return match &mut work.stage {
+                Stage::Done(result) if with_result => Output::respond(result, reply),
+                _ => respond(reply, 0, &[]),
             };
         }
         let stage = match Command::decode(
@@ -266,10 +270,13 @@ impl Session {
         self.work = Some(Work {
             id,
             stage,
-            reply: None,
+            reply: with_result.then(|| pending_reply.take().unwrap()),
             defer: true,
         });
-        respond(reply, 0, &[])
+        if let Some(reply) = pending_reply {
+            respond(reply, 0, &[])?;
+        }
+        Ok(())
     }
     fn subscribe(
         &mut self,

@@ -36,7 +36,11 @@ impl<'a> Socket<'a> {
         let next = id.checked_add(1).ok_or(Error::InvalidRequest)?;
         let mut words = [id, opcode, 0, 0, 0, 0, 0];
         words[2..2 + arguments.len()].copy_from_slice(arguments);
-        let mut message = Message::new(p::SUBMIT, &words[..2 + arguments.len()])?;
+        let tag = match opcode {
+            p::SHUTDOWN | p::CLOSE => p::SUBMIT,
+            _ => p::SUBMIT_RESULT,
+        };
+        let mut message = Message::new(tag, &words[..2 + arguments.len()])?;
         if let Some(frames) = frames {
             p::push(&mut message, frames, Rights::READ)?;
         }
@@ -107,7 +111,10 @@ impl<'a> Socket<'a> {
                 Ok(response) => response,
                 Err(
                     error @ runtime::Error::Kernel(
-                        runtime::KernelError::EndOfStream | runtime::KernelError::InvalidState,
+                        runtime::KernelError::EndOfStream
+                        | runtime::KernelError::InvalidState
+                        | runtime::KernelError::Cancelled
+                        | runtime::KernelError::ServerGone,
                     ),
                 ) => {
                     pending.call = None;
@@ -120,11 +127,12 @@ impl<'a> Socket<'a> {
             };
             pending.call = None;
             match pending.phase {
-                Phase::Submit => {
-                    super::empty(response)?;
+                Phase::Submit if response.words().is_empty() => {
                     pending.phase = Phase::Retrieve;
+                    super::empty(response)?;
                 }
-                Phase::Retrieve => {
+                Phase::Submit | Phase::Retrieve => {
+                    pending.phase = Phase::Retrieve;
                     super::status(response.tag)?;
                     pending.result = Some(decode(self.task, self.family, response));
                     pending.phase = Phase::Acknowledge;
