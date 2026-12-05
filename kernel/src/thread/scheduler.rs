@@ -653,7 +653,7 @@ impl Scheduler {
             return Err(ThreadError::InvalidState);
         }
         hardware::execution().validate_switch()?;
-        let kernel_window = thread.task().is_none()
+        let kernel_window = thread.task_ref().is_none()
             && !matches!(reason, SuspendReason::Exit(_))
             && !matches!(data.state, ThreadState::Dying(_));
         let arm_timer = kernel_window

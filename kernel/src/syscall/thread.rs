@@ -10,6 +10,7 @@ use abi::{Error, Rights, method::thread};
 pub(super) fn invoke(
     caller: &Task,
     target: &Thread,
+    is_current: bool,
     authority: Rights,
     method: u64,
     args: [u64; 5],
@@ -39,12 +40,12 @@ pub(super) fn invoke(
                 if !authority.contains(abi::thread::TERMINATE_SNAPSHOT_RIGHTS) {
                     return Err(Error::Denied.into());
                 }
-                if is_current(target) {
+                if is_current {
                     return Err(Error::InvalidState.into());
                 }
                 Some(caller.pin_user_memory(args[1] as usize, abi::thread::Snapshot::SIZE, true)?)
             };
-            if is_current(target) {
+            if is_current {
                 scheduler::terminate(target, args[0] as usize);
             } else {
                 target.terminate(args[0] as usize)?;
@@ -72,12 +73,12 @@ pub(super) fn invoke(
             Ok([0; 2])
         }
         thread::YIELD | thread::WAIT_MANY => {
-            if !is_current(target) {
+            if !is_current {
                 return Err(Error::Denied.into());
             }
             match method {
                 thread::WAIT_MANY => {
-                    return super::ipc::wait_many(&target.task().ok_or(Error::InvalidState)?, args);
+                    return super::ipc::wait_many(caller, args);
                 }
                 thread::YIELD => threads::yield_now()?,
                 _ => unreachable!(),
@@ -86,7 +87,4 @@ pub(super) fn invoke(
         }
         _ => Err(Error::Unsupported.into()),
     }
-}
-fn is_current(target: &Thread) -> bool {
-    threads::current().is_some_and(|current| current.same(target))
 }

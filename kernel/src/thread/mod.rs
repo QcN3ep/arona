@@ -249,7 +249,7 @@ impl Thread {
     }
 
     pub fn start(&self) -> Result<(), ThreadError> {
-        match self.task() {
+        match self.task_ref() {
             Some(task) => task.start_thread(self),
             None => scheduler::start(self),
         }
@@ -276,7 +276,8 @@ impl Thread {
 
     pub fn terminate(&self, status: usize) -> Result<(), ThreadError> {
         let _interrupts = InterruptGuard::new();
-        if self.task().is_none() || current().as_ref().is_some_and(|current| current.same(self)) {
+        if self.task_ref().is_none() || current().as_ref().is_some_and(|current| current.same(self))
+        {
             return Err(ThreadError::InvalidState);
         }
         scheduler::terminate(self, status);
@@ -286,8 +287,12 @@ impl Thread {
     }
 
     pub fn task(&self) -> Option<crate::task::Task> {
+        self.task_ref().cloned()
+    }
+
+    pub(crate) fn task_ref(&self) -> Option<&crate::task::Task> {
         match &self.0.kind {
-            ThreadKind::User(task) => Some(task.clone()),
+            ThreadKind::User(task) => Some(task),
             ThreadKind::Kernel { .. } => None,
         }
     }

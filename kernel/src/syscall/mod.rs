@@ -20,13 +20,19 @@ mod trap;
 use self::error::CallError;
 use crate::{
     task::{Object, ObjectReference},
-    thread as threads,
+    thread::Thread,
     trap::TrapOutcome,
 };
 use abi::{Error, Handle, Return, Rights, method};
 
-pub(crate) fn dispatch(handle: usize, arguments: [usize; 6], successor: usize) -> TrapOutcome {
+pub(crate) fn dispatch(
+    current: &Thread,
+    handle: usize,
+    arguments: [usize; 6],
+    successor: usize,
+) -> TrapOutcome {
     match invoke(
+        current,
         Handle::from_raw(handle as u64),
         arguments.map(|value| value as u64),
         successor,
@@ -47,12 +53,12 @@ pub(crate) fn dispatch(handle: usize, arguments: [usize; 6], successor: usize) -
 }
 
 fn invoke(
+    current: &Thread,
     handle: Handle,
     arguments: [u64; 6],
     successor: usize,
 ) -> Result<Option<Return>, CallError> {
-    let current = threads::current().ok_or(Error::InvalidState)?;
-    let caller = current.task().ok_or(Error::InvalidState)?;
+    let caller = current.task_ref().ok_or(Error::InvalidState)?;
     let self_rights = Rights::DUPLICATE
         | Rights::TRANSFER
         | Rights::WAIT
@@ -74,7 +80,7 @@ fn invoke(
         return Err(Error::InvalidArgument.into());
     }
     let values = match arguments[0] {
-        method::INFO => info::invoke(&caller, &object, rights, arguments[1..].try_into().unwrap())?,
+        method::INFO => info::invoke(caller, &object, rights, arguments[1..].try_into().unwrap())?,
         method::CLOSE => {
             if handle == Handle::CURRENT_THREAD {
                 return Err(Error::InvalidArgument.into());
@@ -97,29 +103,34 @@ fn invoke(
         _ => {
             let args = arguments[1..].try_into().unwrap();
             match object {
-                ObjectReference::Entropy(_) => entropy::generate(&caller, args)?,
+                ObjectReference::Entropy(_) => entropy::generate(caller, args)?,
                 ObjectReference::DeviceSet(target) => {
-                    device::catalog(&caller, &target, arguments[0], args)?
+                    device::catalog(caller, &target, arguments[0], args)?
                 }
                 ObjectReference::Device(target) => {
-                    device::invoke(&caller, &target, arguments[0], args)?
+                    device::invoke(caller, &target, arguments[0], args)?
                 }
                 ObjectReference::DmaDomain(target) => {
-                    dma::invoke(&caller, &target, arguments[0], args)?
+                    dma::invoke(caller, &target, arguments[0], args)?
                 }
                 ObjectReference::Task(target) => {
-                    task::invoke(&caller, &current, &target, rights, arguments[0], args)?
+                    task::invoke(caller, current, &target, rights, arguments[0], args)?
                 }
-                ObjectReference::Thread(target) => {
-                    thread::invoke(&caller, &target, rights, arguments[0], args)?
-                }
+                ObjectReference::Thread(target) => thread::invoke(
+                    caller,
+                    &target,
+                    current.same(&target),
+                    rights,
+                    arguments[0],
+                    args,
+                )?,
                 ObjectReference::TrapPort(target) => {
-                    return trap::invoke(&caller, &target, arguments[0], args).map(Some);
+                    return trap::invoke(caller, &target, arguments[0], args).map(Some);
                 }
                 ObjectReference::Restricted(target) => {
                     return restricted::invoke(
-                        &caller,
-                        &current,
+                        caller,
+                        current,
                         &target,
                         arguments[0],
                         args,
@@ -127,11 +138,11 @@ fn invoke(
                     );
                 }
                 ObjectReference::FrameAllocation(allocation) => {
-                    memory::frames(&caller, &allocation, arguments[0], args)?
+                    memory::frames(caller, &allocation, arguments[0], args)?
                 }
-                ObjectReference::KernelLog(target) => logger::read(&caller, &target, args)?,
+                ObjectReference::KernelLog(target) => logger::read(caller, &target, args)?,
                 object => {
-                    return ipc::invoke(&caller, handle, object, arguments[0], args).map(Some);
+                    return ipc::invoke(caller, handle, object, arguments[0], args).map(Some);
                 }
             }
         }

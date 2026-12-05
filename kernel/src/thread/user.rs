@@ -31,7 +31,7 @@ fn handle(trap: &Trap) -> UserAction {
     let Some(thread) = scheduler::current() else {
         return UserAction::Return(TrapOutcome::Stop);
     };
-    let Some(task) = thread.task() else {
+    let Some(task) = thread.task_ref() else {
         return UserAction::Return(TrapOutcome::Stop);
     };
     if let ThreadState::Dying(status) = thread.state() {
@@ -39,7 +39,7 @@ fn handle(trap: &Trap) -> UserAction {
         return UserAction::Exit(status);
     }
     if thread.is_in_restricted() {
-        return handle_restricted(&thread, &task, trap);
+        return handle_restricted(&thread, task, trap);
     }
     let Ok(port) = task.forwarding_port() else {
         return UserAction::Exit(FAULT_STATUS);
@@ -54,7 +54,7 @@ fn handle(trap: &Trap) -> UserAction {
             handle,
             arguments,
             successor,
-        } => crate::syscall::dispatch(handle, arguments, successor),
+        } => crate::syscall::dispatch(&thread, handle, arguments, successor),
         TrapEvent::TimerInterrupt => match scheduler::timer_interrupt() {
             Ok(()) => TrapOutcome::Resume,
             Err(error) => {
@@ -82,7 +82,7 @@ fn handle(trap: &Trap) -> UserAction {
             return UserAction::Exit(status);
         }
         if thread.is_in_restricted() && thread.should_exit_restricted() {
-            thread.exit_restricted_interrupted(&task);
+            thread.exit_restricted_interrupted(task);
             return UserAction::Return(TrapOutcome::Resume);
         }
         if let Some(port) = &port {
@@ -229,7 +229,7 @@ impl Thread {
     pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
         let _interrupts = InterruptGuard::new();
         let data = self.0.data.lock();
-        if self.task().is_none() || data.resources.is_none() {
+        if self.task_ref().is_none() || data.resources.is_none() {
             return Err(ForwardError::InvalidState);
         }
         Ok(hardware::execution().register_size(group)?)
@@ -252,7 +252,7 @@ impl Thread {
     pub fn set_registers(&self, groups: &[RegisterWrite<'_>]) -> Result<(), ForwardError> {
         let _interrupts = InterruptGuard::new();
         let space = self
-            .task()
+            .task_ref()
             .ok_or(ForwardError::InvalidState)?
             .address_space()
             .map_err(|_| ForwardError::InvalidState)?;
@@ -271,7 +271,7 @@ impl Thread {
     pub fn interrupt(&self) -> Result<(), ForwardError> {
         let _interrupts = InterruptGuard::new();
         let port = self
-            .task()
+            .task_ref()
             .ok_or(ForwardError::InvalidState)?
             .forwarding_port()?
             .ok_or(ForwardError::InvalidState)?;
