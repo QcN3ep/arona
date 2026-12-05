@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use spin::{Mutex, Once};
 
 use super::{
-    Handoff, Thread, ThreadError, ThreadKind, ThreadState, WaitOutcome, deadline::DeadlineQueue,
-    ready::ReadyQueue,
+    Handoff, Thread, ThreadError, ThreadKind, ThreadState, Wait, WaitOutcome,
+    deadline::DeadlineQueue, ready::ReadyQueue,
 };
 use crate::hardware::{
     self,
@@ -255,31 +255,34 @@ pub(super) fn preempt_if_requested() -> Result<(), ThreadError> {
 }
 
 pub(super) fn suspend(reason: SuspendReason) -> Result<(), ThreadError> {
-    suspend_inner(reason, None, &mut None)
+    suspend_inner(reason, None, None, &mut None).map(|_| ())
 }
 
 pub(super) fn suspend_notifying(
+    wait: &Wait,
     deadline: Option<u64>,
-    mut notify: Option<Handoff>,
-) -> Result<(), ThreadError> {
-    let result = suspend_inner(SuspendReason::Block, deadline, &mut notify);
-    if let Some(waker) = notify {
-        waker.wake();
-    }
-    result
+    notify: &mut Option<Handoff>,
+) -> Result<Option<WaitOutcome>, ThreadError> {
+    suspend_inner(SuspendReason::Block, Some(wait), deadline, notify)
 }
 
 fn suspend_inner(
     reason: SuspendReason,
+    wait: Option<&Wait>,
     deadline: Option<u64>,
     notify: &mut Option<Handoff>,
-) -> Result<(), ThreadError> {
+) -> Result<Option<WaitOutcome>, ThreadError> {
     let _interrupts = InterruptGuard::new();
-    let dispatcher = dispatcher()?;
-    let action = {
+    let (dispatcher, action) = {
         let mut scheduler = STATE.lock();
+        if let Some(wait) = wait
+            && let Some(outcome) = wait.completed_before_suspend(&mut scheduler, deadline)?
+        {
+            return Ok(Some(outcome));
+        }
+        let dispatcher = dispatcher()?;
         let (kernel_window, arm_timer) = scheduler.validate_suspend(reason)?;
-        if kernel_window {
+        let action = if kernel_window {
             if arm_timer {
                 scheduler.arm_timer()?;
             }
@@ -290,14 +293,14 @@ fn suspend_inner(
             STATE.lock().plan_suspend(reason, deadline, notify)?
         } else {
             scheduler.plan_suspend(reason, deadline, notify)?
-        }
+        };
+        (dispatcher, action)
     };
     match action {
-        SuspendAction::Stay => Ok(()),
+        SuspendAction::Stay => {}
         SuspendAction::Exited => {
             // SAFETY: Interrupts are disabled, no locks are held, and `STATE.exiting` retains the departing context and stack until the dispatcher reclaims them.
             dispatcher.switch_from_current()?;
-            Ok(())
         }
         SuspendAction::Idle {
             departing_id,
@@ -310,7 +313,6 @@ fn suspend_inner(
                 abort_to_departing(departing_id, ready, was_runnable, now);
                 return Err(error.into());
             }
-            Ok(())
         }
         SuspendAction::Switch {
             departing_id,
@@ -323,9 +325,9 @@ fn suspend_inner(
                 abort_to_departing(departing_id, ready, was_runnable, now);
                 return Err(error);
             }
-            Ok(())
         }
     }
+    Ok(None)
 }
 
 pub fn run_ready() -> Result<(), ThreadError> {
@@ -700,11 +702,9 @@ impl Scheduler {
             return Ok(SuspendAction::Exited);
         };
         let preferred = notify.take().and_then(|waker| {
-            let thread = waker.thread().clone();
-            let blocked = thread.0.data.lock().state == ThreadState::Blocked;
-            if self.finish_handoff(&waker, false) && blocked {
-                self.place_woken(&thread);
-                Some(thread)
+            if self.finish_handoff(&waker, false) {
+                self.place_woken(waker.thread());
+                Some(waker.thread().clone())
             } else {
                 None
             }

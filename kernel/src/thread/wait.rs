@@ -8,7 +8,7 @@ use super::{
     scheduler::{self, Scheduler},
 };
 use crate::{
-    hardware,
+    hardware::{self, cpu::InterruptGuard},
     memory::MemoryError,
     task::{Task, TaskState},
 };
@@ -212,81 +212,83 @@ impl Wait {
         deadline: Option<u64>,
         mut notify: Option<Handoff>,
     ) -> Result<WaitOutcome, ThreadError> {
-        let result = self.block_inner(deadline, &mut notify);
+        let result = scheduler::suspend_notifying(&self, deadline, &mut notify)
+            .and_then(|outcome| outcome.map_or_else(|| self.outcome(), Ok));
         if let Some(waker) = notify {
             waker.wake();
         }
         result
     }
 
-    fn block_inner(
+    pub(super) fn completed_before_suspend(
         &self,
+        scheduler: &mut Scheduler,
         deadline: Option<u64>,
-        notify: &mut Option<Handoff>,
-    ) -> Result<WaitOutcome, ThreadError> {
-        let completed = scheduler::with_scheduler(|scheduler| {
-            if !scheduler
-                .current
-                .as_ref()
-                .is_some_and(|thread| thread.same(&self.thread))
-            {
-                return Err(ThreadError::InvalidState);
-            }
-            let data = self.thread.0.data.lock();
-            if matches!(data.state, ThreadState::Dying(_)) {
-                return Err(ThreadError::Terminated);
-            }
-            if data.state != ThreadState::Running {
-                return Err(ThreadError::InvalidState);
-            }
-            let wait = data.wait.as_ref().ok_or(ThreadError::InvalidState)?;
-            if wait.generation != self.generation {
-                return Err(ThreadError::InvalidState);
-            }
-            let outcome = wait.outcome;
-            drop(data);
-            if let Some(outcome) = outcome {
-                return Ok(Some(outcome));
-            }
-            if let Some(deadline) = deadline
-                && deadline <= hardware::timer().now_ns()?
-            {
-                scheduler.finish_wait(&self.thread, self.generation, WaitOutcome::TimedOut);
-                return Ok(Some(WaitOutcome::TimedOut));
-            }
-            Ok(None)
-        })?;
-        if let Some(outcome) = completed {
-            return Ok(outcome);
+    ) -> Result<Option<WaitOutcome>, ThreadError> {
+        if !scheduler
+            .current
+            .as_ref()
+            .is_some_and(|thread| thread.same(&self.thread))
+        {
+            return Err(ThreadError::InvalidState);
         }
-        scheduler::suspend_notifying(deadline, notify.take())?;
-        scheduler::with_scheduler(|_| {
-            let data = self.thread.0.data.lock();
-            if matches!(data.state, ThreadState::Dying(_)) {
-                return Err(ThreadError::Terminated);
-            }
-            Ok(data.wait.as_ref().unwrap().outcome.unwrap())
-        })
+        let data = self.thread.0.data.lock();
+        if matches!(data.state, ThreadState::Dying(_)) {
+            return Err(ThreadError::Terminated);
+        }
+        if data.state != ThreadState::Running {
+            return Err(ThreadError::InvalidState);
+        }
+        let wait = data.wait.as_ref().ok_or(ThreadError::InvalidState)?;
+        if wait.generation != self.generation {
+            return Err(ThreadError::InvalidState);
+        }
+        let outcome = wait.outcome;
+        drop(data);
+        if outcome.is_none()
+            && let Some(deadline) = deadline
+            && deadline <= hardware::timer().now_ns()?
+        {
+            scheduler.finish_wait(&self.thread, self.generation, WaitOutcome::TimedOut);
+            return Ok(Some(WaitOutcome::TimedOut));
+        }
+        Ok(outcome)
+    }
+
+    fn outcome(&self) -> Result<WaitOutcome, ThreadError> {
+        let _interrupts = InterruptGuard::new();
+        let data = self.thread.0.data.lock();
+        if matches!(data.state, ThreadState::Dying(_)) {
+            return Err(ThreadError::Terminated);
+        }
+        Ok(data.wait.as_ref().unwrap().outcome.unwrap())
     }
 }
 
 impl Drop for Wait {
     fn drop(&mut self) {
         scheduler::with_scheduler(|scheduler| {
-            let data = self.thread.0.data.lock();
-            if data
+            let mut data = self.thread.0.data.lock();
+            let Some(wait) = data
                 .wait
                 .as_ref()
-                .is_none_or(|wait| wait.generation != self.generation)
-            {
+                .filter(|wait| wait.generation == self.generation)
+            else {
+                return;
+            };
+            let queued = data.deadline.queued;
+            let exit = wait.exit.is_some();
+            if !queued && !exit {
+                data.wait = None;
                 return;
             }
-            let queued = data.deadline.queued;
             drop(data);
             if queued {
                 scheduler.deadlines.remove(&self.thread);
             }
-            scheduler.remove_exit_wait(&self.thread);
+            if exit {
+                scheduler.remove_exit_wait(&self.thread);
+            }
             self.thread.0.data.lock().wait = None;
         });
     }
@@ -311,14 +313,17 @@ impl Waker {
 }
 
 impl Scheduler {
+    /// Completes the handoff and reports whether it made a blocked thread ready.
     pub(super) fn finish_handoff(&mut self, handoff: &Handoff, enqueue: bool) -> bool {
         match handoff {
-            Handoff::Waiting(waker) => self.finish_wait_ready(
-                &waker.thread,
-                waker.generation,
-                WaitOutcome::Notified,
-                enqueue,
-            ),
+            Handoff::Waiting(waker) => self
+                .finish_wait_ready(
+                    &waker.thread,
+                    waker.generation,
+                    WaitOutcome::Notified,
+                    enqueue,
+                )
+                .unwrap_or(false),
             Handoff::Interrupted(thread) => {
                 let mut data = thread.0.data.lock();
                 if data.state != ThreadState::Blocked || data.trapped.is_some() {
@@ -351,32 +356,36 @@ impl Scheduler {
 
     pub fn finish_wait(&mut self, thread: &Thread, generation: u64, outcome: WaitOutcome) -> bool {
         self.finish_wait_ready(thread, generation, outcome, true)
+            .is_some()
     }
 
-    pub(super) fn finish_wait_ready(
+    fn finish_wait_ready(
         &mut self,
         thread: &Thread,
         generation: u64,
         outcome: WaitOutcome,
         enqueue: bool,
-    ) -> bool {
-        let queued = {
-            let mut data = thread.0.data.lock();
-            let Some(wait) = data.wait.as_mut() else {
-                return false;
-            };
-            if wait.generation != generation || wait.outcome.is_some() {
-                return false;
-            }
-            wait.outcome = Some(outcome);
-            data.deadline.queued
-        };
-        if queued {
-            self.deadlines.remove(thread);
-        }
-        self.remove_exit_wait(thread);
+    ) -> Option<bool> {
         let mut data = thread.0.data.lock();
-        if data.state == ThreadState::Blocked {
+        let wait = data.wait.as_mut()?;
+        if wait.generation != generation || wait.outcome.is_some() {
+            return None;
+        }
+        wait.outcome = Some(outcome);
+        let exit = wait.exit.is_some();
+        let queued = data.deadline.queued;
+        if queued || exit {
+            drop(data);
+            if queued {
+                self.deadlines.remove(thread);
+            }
+            if exit {
+                self.remove_exit_wait(thread);
+            }
+            data = thread.0.data.lock();
+        }
+        let ready = data.state == ThreadState::Blocked;
+        if ready {
             data.state = ThreadState::Ready;
             drop(data);
             self.change_runnable(true);
@@ -384,7 +393,7 @@ impl Scheduler {
                 self.enqueue(thread.clone(), scheduler::Placement::Wake);
             }
         }
-        true
+        Some(ready)
     }
 
     pub fn finish_exit(&mut self, thread: &Thread, status: usize) {
