@@ -320,7 +320,16 @@ impl<'a> Operation<'a> {
                 return Ok(None);
             };
             let nonblocking = self.nonblocking || self.description.flags() & O_NONBLOCK != 0;
+            let socket = Socket::state(&self.description);
             match result {
+                // An empty receive queue on an idle TCP socket has no peer to wait for.
+                Err(net::Error::WouldBlock)
+                    if matches!(self.action, Action::Receive(_))
+                        && socket.kind == net::SocketKind::Tcp
+                        && socket.connection.get() == Connection::Initial =>
+                {
+                    return Err(ENOTCONN);
+                }
                 Err(net::Error::WouldBlock) if self.action.waitable() && !nonblocking => {
                     self.waiting = true;
                     self.watch.invalidate();

@@ -160,6 +160,11 @@ static void server(void) {
 
 static void refused(void) {
     long fd = socket_fd(0x800);
+    char byte;
+    CHECK(SC(207, fd, P(&byte), 1, 0x40, 0, 0) == -107);
+    struct address local = loopback(0);
+    CHECK(SC(200, fd, P(&local), sizeof(local)) == 0);
+    CHECK(SC(207, fd, P(&byte), 1, 0x40, 0, 0) == -107);
     unsigned char kind[2] = {0, 0x7f};
     unsigned length = 1;
     CHECK(SC(209, fd, 1, 3, P(kind), P(&length)) == 0);
@@ -182,6 +187,8 @@ static void refused(void) {
 static void fork_socket(void) {
     struct address address = loopback(0);
     long fd = listener(&address);
+    char byte;
+    CHECK(SC(207, fd, P(&byte), 1, 0x40, 0, 0) == -107);
     long copy = SC(23, fd);
     CHECK(copy >= 0);
     long child = SC(220, 17, 0, 0, 0, 0);
@@ -217,7 +224,6 @@ static void fork_socket(void) {
     CHECK(SC(72, accepted + 1, P(&readset), 0, 0, P(&zero), 0) == 1);
     CHECK(readset == (1UL << accepted));
     CHECK(SC(63, accepted, 0, 0) == 0);
-    char byte;
     CHECK(SC(207, accepted, P(&byte), 1, 2, 0, 0) == 1 && byte == 'X');
     CHECK(SC(63, accepted, P(&byte), 1) == 1 && byte == 'X');
     wait_child(child);
