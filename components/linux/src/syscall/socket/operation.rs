@@ -290,7 +290,9 @@ impl<'a> Operation<'a> {
                         EAGAIN
                     });
                 }
-                if self.action.waitable() {
+                // A nonblocking I/O attempt reports readiness itself. After WouldBlock,
+                // registering a watch returns the current state and covers subsequent changes.
+                if self.waiting || matches!(self.action, Action::Connect { .. }) {
                     let Some(ready) = self
                         .watch
                         .poll(Socket::state(&self.description))
