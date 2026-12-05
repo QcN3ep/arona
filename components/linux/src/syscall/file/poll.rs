@@ -4,7 +4,7 @@
 
 use super::Pending;
 use crate::{
-    file::OpenFileDescription,
+    file::{OpenFileDescription, socketpair::PollWake},
     process::Process,
     syscall::{
         Outcome,
@@ -27,6 +27,7 @@ pub(in crate::syscall) struct Poll<'a> {
     output: Output,
     deadline: Deadline,
     timeout: usize,
+    stream_wake: Option<Rc<PollWake>>,
 }
 
 struct Entry<'a> {
@@ -108,6 +109,7 @@ pub(super) fn start<'a>(
     }
     match Deadline::new(process.supervisor, duration) {
         Ok(deadline) => Outcome::Pending(super::super::Operation::File(Pending::Poll(Poll {
+            stream_wake: stream_poll_wake(process, &entries),
             entries,
             output,
             deadline,
@@ -115,6 +117,26 @@ pub(super) fn start<'a>(
         }))),
         Err(error) => Outcome::Complete(Err(error)),
     }
+}
+
+fn stream_poll_wake(process: &Process<'_>, entries: &[Entry<'_>]) -> Option<Rc<PollWake>> {
+    let mut wake = None;
+    for entry in entries.iter().filter(|entry| !entry.negative) {
+        let Some(OpenFileDescription::SocketPair { state, .. }) = entry.description.as_deref()
+        else {
+            return None;
+        };
+        let interest = wake.get_or_insert_with(|| {
+            Rc::new(PollWake {
+                pid: process.pid,
+                queue: Rc::clone(&process.namespace.woken),
+            })
+        });
+        if !state.watch_stream_poll(interest) {
+            return None;
+        }
+    }
+    wake
 }
 
 fn small_select(
@@ -426,6 +448,10 @@ pub(super) fn readiness(
 impl Poll<'_> {
     pub fn deadline(&self) -> Option<u64> {
         self.deadline.deadline()
+    }
+
+    pub(super) fn needs_broad_poll(&self) -> bool {
+        self.stream_wake.is_none()
     }
 
     pub fn interrupt(&self, process: &Process<'_>) -> SyscallResult {

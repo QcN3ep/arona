@@ -375,10 +375,12 @@ fn outcome<'a>(operation: Result<Pending<'a>, Errno>) -> Outcome<'a> {
 
 impl<'a> Pending<'a> {
     pub fn needs_broad_poll(&self) -> bool {
+        if let Self::Poll(operation) = self {
+            return operation.needs_broad_poll();
+        }
         matches!(
             self,
-            Self::Poll(_)
-                | Self::Eventfd(_)
+            Self::Eventfd(_)
                 | Self::Signalfd(_)
                 | Self::Timerfd(_)
                 | Self::Terminal(_)

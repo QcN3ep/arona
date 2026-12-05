@@ -3,7 +3,11 @@
 //! Local Unix socket pairs with independent stream or datagram directions.
 
 use super::OpenFileDescription;
-use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use alloc::{
+    collections::VecDeque,
+    rc::{Rc, Weak},
+    vec::Vec,
+};
 use core::{
     cell::{Cell, RefCell},
     sync::atomic::{AtomicU64, Ordering},
@@ -61,6 +65,13 @@ struct Direction {
     closed: bool,
     read_epoch: u64,
     write_epoch: u64,
+    pollers: Vec<Weak<PollWake>>,
+}
+
+/// Each pending poll owns one wake registration shared by its watched endpoints.
+pub(crate) struct PollWake {
+    pub pid: usize,
+    pub queue: Rc<RefCell<Vec<usize>>>,
 }
 
 impl SocketPair {
@@ -109,6 +120,24 @@ impl SocketPair {
         state
     }
 
+    pub(crate) fn watch_stream_poll(&self, wake: &Rc<PollWake>) -> bool {
+        if self.kind() != Kind::Stream {
+            return false;
+        }
+        let mut pair = self.endpoint.pair.borrow_mut();
+        let pollers = &mut pair.local_mut(self.endpoint.index).pollers;
+        pollers.retain(|poller| poller.strong_count() != 0);
+        let weak = Rc::downgrade(wake);
+        if pollers.iter().any(|poller| poller.ptr_eq(&weak)) {
+            return true;
+        }
+        if pollers.try_reserve(1).is_err() {
+            return false;
+        }
+        pollers.push(weak);
+        true
+    }
+
     pub fn kind(&self) -> Kind {
         self.endpoint.pair.borrow().kind
     }
@@ -146,6 +175,7 @@ impl SocketPair {
             1 - self.endpoint.index
         };
         let direction = pair.local_mut(index);
+        let was_full = direction.free() == 0;
         if kind == Kind::Stream {
             direction
                 .stream
@@ -154,6 +184,9 @@ impl SocketPair {
         }
         direction.capacity = capacity;
         direction.write_epoch = direction.write_epoch.wrapping_add(1);
+        if was_full && direction.free() != 0 {
+            pair.peer_mut(index).wake_pollers();
+        }
         Ok(())
     }
 
@@ -215,6 +248,8 @@ impl SocketPair {
                 peer.write_epoch = peer.write_epoch.wrapping_add(1);
             }
         }
+        pair.local_mut(self.endpoint.index).wake_pollers();
+        pair.peer_mut(self.endpoint.index).wake_pollers();
     }
 
     pub fn epochs(&self) -> (u64, u64) {
@@ -264,6 +299,7 @@ impl SocketPair {
     pub fn consume(&self, count: usize) {
         let mut pair = self.endpoint.pair.borrow_mut();
         let kind = pair.kind;
+        let was_full = pair.local(self.endpoint.index).free() == 0;
         let consumed = {
             let local = pair.local_mut(self.endpoint.index);
             match kind {
@@ -284,8 +320,12 @@ impl SocketPair {
             }
         };
         if consumed {
+            let writable = was_full && pair.local(self.endpoint.index).free() != 0;
             let peer = pair.peer_mut(self.endpoint.index);
             peer.write_epoch = peer.write_epoch.wrapping_add(1);
+            if writable {
+                peer.wake_pollers();
+            }
         }
     }
 
@@ -293,11 +333,15 @@ impl SocketPair {
         let index = self.endpoint.index;
         let mut pair = self.endpoint.pair.borrow_mut();
         let peer = pair.peer_mut(index);
+        let was_empty = peer.stream.is_empty();
         let count = peer.free().min(bytes.len());
         peer.stream.extend(&bytes[..count]);
         peer.used += count;
         if count > 0 {
             peer.read_epoch = peer.read_epoch.wrapping_add(1);
+            if was_empty {
+                peer.wake_pollers();
+            }
         }
         count
     }
@@ -357,6 +401,7 @@ impl Direction {
             closed: false,
             read_epoch: 0,
             write_epoch: 0,
+            pollers: Vec::new(),
         })
     }
 
@@ -377,6 +422,16 @@ impl Direction {
     fn free(&self) -> usize {
         self.capacity.saturating_sub(self.used)
     }
+
+    fn wake_pollers(&mut self) {
+        self.pollers.retain(|poller| {
+            let Some(poller) = poller.upgrade() else {
+                return false;
+            };
+            poller.queue.borrow_mut().push(poller.pid);
+            true
+        });
+    }
 }
 
 impl Drop for Endpoint {
@@ -386,5 +441,6 @@ impl Drop for Endpoint {
         let peer = pair.peer_mut(self.index);
         peer.read_epoch = peer.read_epoch.wrapping_add(1);
         peer.write_epoch = peer.write_epoch.wrapping_add(1);
+        peer.wake_pollers();
     }
 }
