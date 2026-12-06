@@ -61,12 +61,12 @@ required-features = ["baremetal"]
 
 [[test]]
 name = "kperf"
-path = "tests/kperf.rs"
+path = "tests/kperf/mod.rs"
 required-features = ["baremetal"]
 
 [[test]]
 name = "perf"
-path = "tests/perf.rs"
+path = "tests/perf/mod.rs"
 harness = false
 required-features = ["baremetal"]
 

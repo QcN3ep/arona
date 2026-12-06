@@ -3,7 +3,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[path = "device/pci.rs"]
 mod pci;
 use pci::{PciBar, configuration, pci_bar};
 

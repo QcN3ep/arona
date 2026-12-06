@@ -26,7 +26,7 @@ required-features = ["program"]
 
 [[test]]
 name = "device"
-path = "tests/device.rs"
+path = "tests/device/mod.rs"
 harness = false
 required-features = ["program"]
 

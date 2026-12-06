@@ -6,12 +6,10 @@
 #![test_runner(support::run)]
 #![reexport_test_harness_main = "test_main"]
 
-#[path = "kperf/ipc.rs"]
 mod ipc;
-#[path = "kperf/memory.rs"]
 mod memory;
-#[path = "kperf/setup.rs"]
 mod setup;
+#[path = "../support/mod.rs"]
 mod support;
 
 use core::sync::atomic::{AtomicUsize, Ordering};

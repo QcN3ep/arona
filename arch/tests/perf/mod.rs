@@ -5,7 +5,6 @@
 
 use arch::device::uart::Uart;
 
-#[path = "perf/mappings.rs"]
 mod mappings;
 
 #[cfg(target_arch = "riscv64")]
@@ -66,10 +65,10 @@ core::arch::global_asm!(
 );
 
 #[cfg(target_arch = "riscv64")]
-#[path = "riscv64/perf.rs"]
+#[path = "../riscv64/perf.rs"]
 mod isa;
 #[cfg(target_arch = "loongarch64")]
-#[path = "loongarch64/perf.rs"]
+#[path = "../loongarch64/perf.rs"]
 mod isa;
 
 #[cfg(target_arch = "riscv64")]
