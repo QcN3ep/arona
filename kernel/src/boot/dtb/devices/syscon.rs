@@ -4,7 +4,7 @@
 
 use crate::{
     DeviceProperty, DmaCapability, HardwareDeviceInfo, HardwareDeviceInstanceId, HardwareInfo,
-    boot::MAX_DEVICES,
+    hardware::info::MAX_DEVICES,
 };
 use arrayvec::ArrayVec;
 

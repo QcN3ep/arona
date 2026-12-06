@@ -61,6 +61,11 @@ impl Cpu for RiscvCpu {
         }
     }
 
+    fn io_fence(&self) {
+        // SAFETY: fence iorw, iorw only orders memory and I/O accesses without touching stack or registers.
+        unsafe { asm!("fence iorw, iorw", options(nostack, preserves_flags)) };
+    }
+
     fn halt(&self) -> ! {
         self.disable_interrupts();
         loop {

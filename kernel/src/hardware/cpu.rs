@@ -64,6 +64,9 @@ pub trait Cpu: Sync {
     /// Waits with interrupts disabled while allowing interrupts to be handled, returning with interrupts still disabled; spurious wakeups are permitted and pending interrupts are not lost.
     fn idle_until_interrupt(&self);
 
+    /// Orders device MMIO and coherent DMA memory accesses relative to each other.
+    fn io_fence(&self);
+
     /// Disables local interrupts and permanently stops the current control flow.
     fn halt(&self) -> !;
 }

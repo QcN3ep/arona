@@ -17,7 +17,7 @@ mod pci;
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 use kernel::{
     HardwareInfo, HardwareInterruptInfo,
     hardware::{
@@ -112,7 +112,7 @@ fn run_environment(_suite: &str) {
             .unwrap();
     }
     initialize_memory(hardware);
-    kernel::random::initialize(hardware.random_seed.as_ref());
+    kernel::random::initialize(hardware.random_seed.as_ref().map(|seed| &seed.0));
     let device = hardware
         .devices
         .iter()

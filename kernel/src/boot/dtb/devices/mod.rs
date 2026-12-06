@@ -12,7 +12,7 @@ use core::{fmt::Write, ops::Range};
 use crate::{
     DeviceIdentity, DeviceProperty, DmaCapability, DmaInfo, HardwareDeviceInfo,
     HardwareDeviceInstanceId, HardwareDeviceLocation, HardwareInfo, PciWindow,
-    boot::{MAX_DEVICE_PROPERTIES, MAX_DEVICES, MAX_MMIO_REGIONS},
+    hardware::info::{MAX_DEVICE_PROPERTIES, MAX_DEVICES, MAX_MMIO_REGIONS},
     memory::PhysRange,
 };
 use arrayvec::ArrayVec;

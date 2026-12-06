@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 
 mod mappings;
 

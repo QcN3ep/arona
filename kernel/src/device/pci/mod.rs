@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::{
     DeviceProperty, HardwareDeviceInfo, HardwareDeviceInstanceId, HardwareDeviceLocation,
-    HardwareInfo, PciWindow, hardware,
+    HardwareInfo, PciWindow,
     memory::{self, DeviceMapping, HeapArc, MemoryError, PhysRange},
 };
 
@@ -494,9 +494,7 @@ fn config(
         .checked_mul(4096)
         .and_then(|base| base.checked_add(register))
         .ok_or(DeviceError::InvalidArgument)?;
-    hardware::pci_config()
-        .read32(mapping, offset)
-        .map_err(DeviceError::Pci)
+    config::read32(mapping, offset)
 }
 
 fn write_config(
@@ -510,14 +508,8 @@ fn write_config(
         .checked_mul(4096)
         .and_then(|base| base.checked_add(register))
         .ok_or(DeviceError::InvalidArgument)?;
-    hardware::pci_config()
-        .write32(mapping, offset, value)
-        .map_err(DeviceError::Pci)?;
-    if hardware::pci_config()
-        .read32(mapping, offset)
-        .map_err(DeviceError::Pci)?
-        != value
-    {
+    config::write32(mapping, offset, value)?;
+    if config::read32(mapping, offset)? != value {
         return Err(DeviceError::InvalidArgument);
     }
     Ok(())

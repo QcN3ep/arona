@@ -2,7 +2,7 @@
 
 //! Exclusive context storage and its creation, restoration, and switching capability.
 
-use core::{alloc::Layout, convert::Infallible, sync::atomic::AtomicU64};
+use core::{alloc::Layout, convert::Infallible};
 
 use crate::memory::{self, HeapAllocation, MemoryError, VirtRange};
 
@@ -11,38 +11,6 @@ use super::{BindError, Slot, cpu::InterruptState};
 const MAX_CONTEXT_SIZE: usize = 4096;
 
 static SLOT: Slot<&'static dyn Execution> = Slot::new();
-
-/// Context identity (its stable storage address) owning the scalar FPU on the single supported processor.
-/// Architecture code must save a dirty owner before replacing it, with interrupts disabled.
-pub static FPU_OWNER: AtomicU64 = AtomicU64::new(0);
-
-/// Scalar floating-point storage kept independently of the trap frame.
-#[repr(C)]
-pub struct FloatingState {
-    pub registers: [u64; 32],
-    pub control: usize,
-    pub conditions: [u8; 8],
-    pub dirty: bool,
-    pub used: bool,
-}
-
-impl FloatingState {
-    pub const fn new() -> Self {
-        Self {
-            registers: [0; 32],
-            control: 0,
-            conditions: [0; 8],
-            dirty: false,
-            used: false,
-        }
-    }
-}
-
-impl Default for FloatingState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 pub fn bind(execution: &'static dyn Execution) -> Result<(), BindError> {
     SLOT.bind(execution)

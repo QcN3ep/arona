@@ -4,18 +4,16 @@
 
 mod console;
 pub mod dtb;
-mod hardware;
 mod image;
 pub mod initramfs;
 mod memory;
 mod program;
 
 pub use console::{BootConsoleMapping, register_early_console};
-pub use hardware::*;
 pub use image::*;
 pub use program::{BootData, BootProgram, ProgramSegment};
 
-use crate::thread::scheduler;
+use crate::{hardware::info::HardwareInfo, thread::scheduler};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BootInfo<'boot> {
@@ -27,12 +25,38 @@ pub struct BootInfo<'boot> {
     pub initramfs: Option<BootData>,
 }
 
+pub fn prepare_boot_info(
+    boot_cpu_id: u64,
+    kernel_image: KernelImage,
+    hardware: &mut HardwareInfo,
+) -> Result<BootInfo<'_>, &'static str> {
+    if !hardware
+        .cpus
+        .iter()
+        .any(|cpu| cpu.hardware_id == boot_cpu_id)
+    {
+        return Err("boot CPU is missing from the hardware description");
+    }
+    hardware.memory.reserve(
+        kernel_image.physical,
+        crate::memory::MemoryRegionState::Reserved,
+    )?;
+    Ok(BootInfo {
+        boot_cpu_id,
+        kernel_image,
+        early_console: None,
+        hardware,
+        init: None,
+        initramfs: None,
+    })
+}
+
 pub fn boot_kernel(info: BootInfo<'_>) -> ! {
     log::info!("Entering kernel");
     memory::initialize(&info)
         .unwrap_or_else(|error| panic!("failed to initialize memory: {error:?}"));
     log::info!("Memory initialized");
-    crate::random::initialize(info.hardware.random_seed.as_ref());
+    crate::random::initialize(info.hardware.random_seed.as_ref().map(|seed| &seed.0));
     let image = info.kernel_image;
     let stack = crate::memory::VirtRange {
         start: image.data.virtual_start

@@ -5,7 +5,7 @@
 use crate::{
     CpuInterruptRoute, CpuInterruptTarget, HardwareDeviceInfo, HardwareDeviceInstanceId,
     HardwareDeviceLocation, HardwareInfo, HardwareInterruptInfo, HardwareInterruptRoute,
-    InterruptPolarity, InterruptTrigger, MAX_CPU_INTERRUPT_ROUTES, boot::MAX_INTERRUPTS,
+    InterruptPolarity, InterruptTrigger, MAX_CPU_INTERRUPT_ROUTES, hardware::info::MAX_INTERRUPTS,
     memory::PhysRange,
 };
 use arrayvec::ArrayVec;

@@ -31,55 +31,9 @@ impl From<ThreadError> for ForwardError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TrapOrigin {
-    Kernel,
-    User,
-}
-
-pub use abi::trap::{ExceptionClass, FaultAccess};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TrapEvent {
-    Syscall {
-        handle: usize,
-        arguments: [usize; 6],
-        successor: usize,
-    },
-    PageFault {
-        address: usize,
-        access: FaultAccess,
-    },
-    TimerInterrupt,
-    ExternalInterrupt,
-    SoftwareInterrupt,
-    OtherInterrupt,
-    IllegalInstruction {
-        instruction: Option<u32>,
-    },
-    OtherException {
-        class: ExceptionClass,
-        address: Option<usize>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Trap {
-    pub origin: TrapOrigin,
-    pub pc: usize,
-    pub event: TrapEvent,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TrapOutcome {
-    Resume,
-    /// Used only for Syscall; arch writes the return registers and resumes at the successor.
-    Return {
-        status: usize,
-        values: [usize; 2],
-    },
-    Stop,
-}
+pub use crate::hardware::trap::{
+    ExceptionClass, FaultAccess, Trap, TrapEvent, TrapOrigin, TrapOutcome,
+};
 
 pub fn dispatch(trap: &Trap) -> TrapOutcome {
     if trap.origin == TrapOrigin::User {

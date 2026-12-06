@@ -38,7 +38,7 @@ crate::declare_hardware!(
     static MMU: paging::MmuBackend<Sv39> = paging::MmuBackend(Sv39) => kernel::hardware::mmu::bind
 );
 
-pub struct Sv39;
+struct Sv39;
 
 static ASIDS: Mutex<AsidState> = Mutex::new(AsidState::new());
 

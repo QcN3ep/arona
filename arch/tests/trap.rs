@@ -10,7 +10,7 @@ mod support;
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 use kernel::{
     hardware::{
         self,

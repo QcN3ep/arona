@@ -13,6 +13,40 @@ const MEMORY: u16 = 2;
 const MASTER: u16 = 4;
 const INTX_DISABLE: u16 = 1 << 10;
 
+pub(super) fn read16(mapping: &DeviceMapping, offset: usize) -> Result<u16, DeviceError> {
+    hardware::mmio::access()
+        .read16(mapping, offset)
+        .map(u16::from_le)
+        .map_err(DeviceError::Pci)
+}
+
+pub(super) fn write16(
+    mapping: &DeviceMapping,
+    offset: usize,
+    value: u16,
+) -> Result<(), DeviceError> {
+    hardware::mmio::access()
+        .write16(mapping, offset, value.to_le())
+        .map_err(DeviceError::Pci)
+}
+
+pub(super) fn read32(mapping: &DeviceMapping, offset: usize) -> Result<u32, DeviceError> {
+    hardware::mmio::access()
+        .read32(mapping, offset)
+        .map(u32::from_le)
+        .map_err(DeviceError::Pci)
+}
+
+pub(super) fn write32(
+    mapping: &DeviceMapping,
+    offset: usize,
+    value: u32,
+) -> Result<(), DeviceError> {
+    hardware::mmio::access()
+        .write32(mapping, offset, value.to_le())
+        .map_err(DeviceError::Pci)
+}
+
 pub(in crate::device) struct Configuration {
     mapping: HeapArc<DeviceMapping>,
     offset: usize,
@@ -50,27 +84,19 @@ impl Configuration {
     }
 
     pub(super) fn read(&self, offset: usize) -> Result<u32, DeviceError> {
-        hardware::pci_config()
-            .read32(&self.mapping, self.offset + offset)
-            .map_err(DeviceError::Pci)
+        read32(&self.mapping, self.offset + offset)
     }
 
     pub(super) fn write(&self, offset: usize, value: u32) -> Result<(), DeviceError> {
-        hardware::pci_config()
-            .write32(&self.mapping, self.offset + offset, value)
-            .map_err(DeviceError::Pci)
+        write32(&self.mapping, self.offset + offset, value)
     }
 
     fn read16(&self, offset: usize) -> Result<u16, DeviceError> {
-        hardware::pci_config()
-            .read16(&self.mapping, self.offset + offset)
-            .map_err(DeviceError::Pci)
+        read16(&self.mapping, self.offset + offset)
     }
 
     fn write16(&self, offset: usize, value: u16) -> Result<(), DeviceError> {
-        hardware::pci_config()
-            .write16(&self.mapping, self.offset + offset, value)
-            .map_err(DeviceError::Pci)
+        write16(&self.mapping, self.offset + offset, value)
     }
 
     pub(in crate::device) fn command(

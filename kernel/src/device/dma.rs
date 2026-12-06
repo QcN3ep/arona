@@ -7,6 +7,7 @@ use core::ops::Range;
 
 use super::{DeviceError, DeviceReference, DeviceState, Registry, registry};
 use crate::{
+    DmaCapability, HardwareDeviceInfo, HardwareDeviceLocation,
     hardware::{self, cpu::InterruptGuard, mmu::PAGE_SIZE},
     memory::{
         self, FrameAccess, FrameAccessReference, FrameAllocation, HeapArc, MemoryError, PhysRange,
@@ -14,6 +15,34 @@ use crate::{
     },
 };
 pub use abi::dma::{DmaDirection, DmaState};
+
+// TODO: Implement IOMMU isolation.
+
+pub(super) fn address_bits(device: &HardwareDeviceInfo) -> Option<u8> {
+    if !matches!(
+        device.location,
+        HardwareDeviceLocation::Pci { .. } | HardwareDeviceLocation::Platform
+    ) {
+        return None;
+    }
+    let DmaCapability::Present(info) = device.dma else {
+        return None;
+    };
+    (info.address_bits != 0 && info.address_bits <= 64 && info.isolation.is_none())
+        .then_some(info.address_bits)
+}
+
+fn bus_address(device: &HardwareDeviceInfo, range: PhysRange) -> Option<u64> {
+    let bits = address_bits(device)?;
+    // The kernel pins owned RAM frames before requesting their bus addresses.
+    // The supported bus windows have no DMA translation.
+    (range.start < range.end && (bits == 64 || range.end - 1 < (1u64 << bits)))
+        .then_some(range.start)
+}
+
+fn synchronize() {
+    hardware::cpu().io_fence();
+}
 
 /// # Safety
 ///
@@ -56,9 +85,7 @@ impl DeviceReference {
         let mut state = registry.state.lock();
         let grant = state.grant_mut(self)?;
         let hardware = registry.member(grant.group, device)?;
-        hardware::dma()
-            .address_bits(hardware)
-            .ok_or(DeviceError::Unsupported)?;
+        address_bits(hardware).ok_or(DeviceError::Unsupported)?;
         if grant
             .domains
             .iter()
@@ -117,7 +144,7 @@ impl DmaDomain {
             .try_reserve(1)
             .map_err(|_| MemoryError::NoMemory)?;
         let bus = mapping.bus;
-        hardware::dma().synchronize();
+        synchronize();
         domain.mappings.push(mapping);
         Ok(bus)
     }
@@ -132,7 +159,7 @@ impl DmaDomain {
             .iter()
             .position(|mapping| mapping.bus.start == address)
             .ok_or(DeviceError::InvalidArgument)?;
-        hardware::dma().synchronize();
+        synchronize();
         domain.mappings.swap_remove(index);
         Ok(())
     }
@@ -146,7 +173,7 @@ impl DmaDomain {
         if domain.mappings.is_empty() {
             return Err(DeviceError::InvalidArgument);
         }
-        hardware::dma().synchronize();
+        synchronize();
         domain.state = DmaState::Active;
         let device = domain.device;
         if let Err(error) = set_master(registry, &state, device) {
@@ -172,7 +199,7 @@ impl DmaDomain {
         if let Err(error) = set_master(registry, &state, device) {
             poison(registry, &mut state, self.0.id, error);
         }
-        hardware::dma().synchronize();
+        synchronize();
         Ok(())
     }
 
@@ -291,8 +318,7 @@ impl Mapping {
                 .checked_add(length)
                 .ok_or(DeviceError::InvalidArgument)?,
         };
-        let bus = hardware::dma()
-            .bus_address(&registry.device(device)?.hardware, physical)
+        let bus = bus_address(&registry.device(device)?.hardware, physical)
             .ok_or(DeviceError::Unsupported)?;
         Ok(Self {
             bus: PhysRange {

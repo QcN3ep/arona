@@ -6,15 +6,15 @@ use kernel::{
     CpuInterruptTarget, HardwareDeviceInfo, HardwareDeviceInstanceId, HardwareDeviceLocation,
     HardwareInfo, HardwareInterruptInfo, InterruptPolarity, InterruptTrigger,
     hardware::{
-        interrupt::{InterruptClaim, InterruptController, InterruptError, InterruptSource},
+        interrupt::{
+            Claims, InterruptClaim, InterruptController, InterruptError, InterruptSource,
+            LocalController,
+        },
         mmio::MmioMapper,
     },
 };
 
-use crate::{
-    device::mmio::Mmio,
-    interrupt::{Claims, LocalController},
-};
+use crate::mmio::Mmio;
 
 // REFERENCE: https://loongson.github.io/LoongArch-Documentation/Loongson-3A5000-usermanual-EN.html#extended-io-interrupts
 const NODEMAP: usize = 0x14a0;

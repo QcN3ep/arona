@@ -14,8 +14,8 @@ use uefi_raw::{
 };
 
 use super::cpu::CPU;
-use crate::boot::{console::EarlyConsole, dtb};
-use crate::device::uart::Uart;
+use crate::boot::{EarlyConsole, dtb};
+use crate::mmio::Uart;
 
 mod paging;
 

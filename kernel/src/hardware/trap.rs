@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use crate::{
-    memory::VirtRange,
-    trap::{Trap, TrapOutcome},
-};
+use crate::memory::VirtRange;
 
 use super::{BindError, Slot};
 
@@ -17,6 +14,56 @@ pub fn bind(trap: &'static dyn TrapControl) -> Result<(), BindError> {
 
 pub fn trap() -> &'static dyn TrapControl {
     SLOT.get()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrapOrigin {
+    Kernel,
+    User,
+}
+
+pub use abi::trap::{ExceptionClass, FaultAccess};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrapEvent {
+    Syscall {
+        handle: usize,
+        arguments: [usize; 6],
+        successor: usize,
+    },
+    PageFault {
+        address: usize,
+        access: FaultAccess,
+    },
+    TimerInterrupt,
+    ExternalInterrupt,
+    SoftwareInterrupt,
+    OtherInterrupt,
+    IllegalInstruction {
+        instruction: Option<u32>,
+    },
+    OtherException {
+        class: ExceptionClass,
+        address: Option<usize>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Trap {
+    pub origin: TrapOrigin,
+    pub pc: usize,
+    pub event: TrapEvent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrapOutcome {
+    Resume,
+    /// Used only for Syscall; arch writes the return registers and resumes at the successor.
+    Return {
+        status: usize,
+        values: [usize; 2],
+    },
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

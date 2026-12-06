@@ -31,7 +31,7 @@ use ::kernel::{
     },
     trap::{Trap, TrapEvent, TrapOrigin, TrapOutcome},
 };
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 
 #[cfg(target_arch = "riscv64")]
 #[path = "riscv64/execution.rs"]

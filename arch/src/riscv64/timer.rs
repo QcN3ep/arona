@@ -7,9 +7,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use kernel::hardware::timer::{Clock, Timer, TimerError};
-
-use crate::timer::LocalClock;
+use kernel::hardware::timer::{Clock, LocalClock, Timer, TimerError};
 
 // REFERENCE: https://github.com/riscv-non-isa/riscv-sbi-doc/blob/v2.0/src/ext-time.adoc
 const SBI_TIME: usize = 0x5449_4d45;

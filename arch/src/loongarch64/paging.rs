@@ -55,7 +55,7 @@ crate::declare_hardware!(
     static MMU: paging::MmuBackend<LoongArchMmu> = paging::MmuBackend(LoongArchMmu) => kernel::hardware::mmu::bind
 );
 
-pub struct LoongArchMmu;
+struct LoongArchMmu;
 
 static ASIDS: Mutex<AsidState> = Mutex::new(AsidState::new());
 

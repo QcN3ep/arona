@@ -74,13 +74,13 @@ unsafe extern "C" fn __wrap__start_native(cpu: usize, firmware: usize) -> ! {
     kernel::hardware::cpu().halt()
 }
 
-fn uart() -> arch::device::uart::Uart {
+fn uart() -> arch::mmio::Uart {
     #[cfg(target_arch = "riscv64")]
     const UART: usize = arch::riscv64::boot::UART_ADDRESS;
     #[cfg(target_arch = "loongarch64")]
     const UART: usize = arch::loongarch64::boot::UART_ADDRESS;
     // SAFETY: The boot UART mapping is valid and this single-CPU program owns it exclusively.
-    unsafe { arch::device::uart::Uart::new(UART) }
+    unsafe { arch::mmio::Uart::new(UART) }
 }
 
 #[panic_handler]

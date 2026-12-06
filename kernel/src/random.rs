@@ -13,11 +13,11 @@ static GENERATOR: Mutex<Option<ChaCha20>> = Mutex::new(None);
 
 /// Initialize once before starting user programs. Missing firmware entropy leaves
 /// random reads unavailable so callers can use a device entropy source.
-pub fn initialize(seed: Option<&crate::boot::RandomSeed>) {
+pub fn initialize(seed: Option<&[u8; 32]>) {
     if let Some(seed) = seed {
         let mut generator = GENERATOR.lock();
         assert!(generator.is_none(), "random generator already initialized");
-        *generator = Some(ChaCha20::new((&seed.0).into(), (&[0; 12]).into()));
+        *generator = Some(ChaCha20::new(seed.into(), (&[0; 12]).into()));
     }
 }
 

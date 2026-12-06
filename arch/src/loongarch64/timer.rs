@@ -7,9 +7,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use kernel::hardware::timer::{Clock, Timer, TimerError};
-
-use crate::timer::LocalClock;
+use kernel::hardware::timer::{Clock, LocalClock, Timer, TimerError};
 
 // REFERENCE: https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html
 const TIMER_INTERRUPT: usize = 1 << 11;

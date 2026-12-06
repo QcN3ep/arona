@@ -11,7 +11,7 @@ mod support;
 use core::marker::PhantomPinned;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 use kernel::{
     hardware::mmu::PAGE_SIZE,
     memory::{

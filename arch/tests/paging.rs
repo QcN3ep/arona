@@ -13,7 +13,7 @@ mod uart_tests;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 use kernel::{
     hardware::mmu::{
         MemoryType, Mmu, MmuError, PAGE_SIZE, PageAttributes, PageMapping, PagePermissions,

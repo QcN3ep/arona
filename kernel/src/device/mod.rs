@@ -44,7 +44,7 @@ pub enum DeviceError {
     Unsupported,
     Memory(MemoryError),
     Interrupt(InterruptError),
-    Pci(hardware::pci::PciConfigError),
+    Pci(hardware::mmio::MmioError),
 }
 
 impl From<MemoryError> for DeviceError {
@@ -165,7 +165,7 @@ impl DeviceSet {
                 .iter()
                 .filter(|property| property.device == hardware.instance_id)
                 .count(),
-            dma_address_bits: hardware::dma().address_bits(hardware).unwrap_or(0),
+            dma_address_bits: dma::address_bits(hardware).unwrap_or(0),
         })
     }
 
@@ -443,7 +443,7 @@ impl Registry {
                 || (devices[index].pci.is_none()
                     && (device.dma != DmaCapability::None
                         || device.location != HardwareDeviceLocation::Platform)
-                    && hardware::dma().address_bits(device).is_none())
+                    && dma::address_bits(device).is_none())
             {
                 let group = devices[index].group;
                 if group.is_some() {

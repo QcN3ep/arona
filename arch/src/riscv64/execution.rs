@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use core::{
-    alloc::Layout,
     arch::{asm, naked_asm},
-    convert::Infallible,
-    mem::{offset_of, size_of},
+    mem::offset_of,
     sync::atomic::Ordering,
 };
 
 use kernel::hardware::{
     cpu::{Cpu, InterruptState},
-    execution::{
-        ContextStart, ContextStorage, ContextTarget, Execution, ExecutionError, FPU_OWNER,
-        FloatingState, RegisterWrite, UserEntry,
-    },
+    execution::{ContextStart, ExecutionError},
 };
 
 use super::{
     cpu::CPU,
     trap::{self, TrapFrame},
 };
-use crate::execution::{
-    ContextStatus, EntryContext, SavedContext, pointer, validate_user_access, validate_user_entry,
+use crate::{
+    execution::{
+        ExecutionArch, ExecutionBackend, FPU_OWNER, FloatingState, SavedContext, claim_floating,
+        floating_ptr, flush_floating,
+    },
+    trap::EntryState,
 };
 
 const SIE: usize = 1 << 1;
@@ -33,7 +32,10 @@ const FS_CLEAN: usize = 2 << 13;
 const SUM: usize = 1 << 18;
 const MXR: usize = 1 << 19;
 
-crate::declare_hardware!(static EXECUTION: RiscvExecution = RiscvExecution => kernel::hardware::execution::bind);
+crate::declare_hardware!(
+    static EXECUTION: ExecutionBackend<RiscvArch> = ExecutionBackend::new()
+        => kernel::hardware::execution::bind
+);
 
 type Context = SavedContext<TrapFrame, KernelContinuation>;
 
@@ -47,193 +49,87 @@ struct KernelContinuation {
     saved: [usize; 12],
 }
 
-struct RiscvExecution;
+struct RiscvArch;
 
-fn user_entry_from_registers(
-    general: &abi::register::General,
-) -> Result<UserEntry, ExecutionError> {
-    if general.registers[0] != 0 {
-        return Err(ExecutionError::InvalidState);
-    }
-    validate_user_entry(
-        UserEntry {
-            pc: general.pc as usize,
-            stack_pointer: general.registers[2] as usize,
-            thread_pointer: general.registers[4] as usize,
-            argument: general.registers[10] as usize,
-        },
-        2,
-    )
-}
+impl ExecutionArch for RiscvArch {
+    type Frame = TrapFrame;
+    type Continuation = KernelContinuation;
 
-impl Execution for RiscvExecution {
-    fn context_layout(&self) -> Layout {
-        Layout::new::<Context>()
+    const FLOAT_REGISTER_SIZE: usize = abi::register::ScalarFloat::RISCV_SIZE;
+    const PC_ALIGNMENT: usize = 2;
+    const SP_REG: usize = 2;
+    const TP_REG: usize = 4;
+    const ARG_REG: usize = 10;
+
+    const SAVE_FLOATING: unsafe extern "C" fn(*mut FloatingState) = save_floating;
+    const SWITCH: unsafe extern "C" fn(*mut KernelContinuation, *const Context) = switch;
+    const RESTORE: unsafe extern "C" fn(*const Context) -> ! = restore;
+
+    fn trap_state() -> *mut EntryState {
+        core::ptr::addr_of_mut!(trap::STATE)
     }
 
-    fn register_groups(&self) -> &'static [u64] {
-        &[abi::register::GENERAL, abi::register::FLOAT]
-    }
-
-    fn register_size(&self, group: u64) -> Result<usize, ExecutionError> {
-        let byte_length = match group {
-            abi::register::GENERAL => abi::register::General::SIZE,
-            abi::register::FLOAT => abi::register::ScalarFloat::RISCV_SIZE,
-            _ => return Err(ExecutionError::InvalidRegisterGroup),
-        };
-        Ok(byte_length)
-    }
-
-    fn active_register_groups(&self, storage: &ContextStorage) -> Result<u64, ExecutionError> {
-        check_environment()?;
-        let context = user_context(storage)?;
-        // SAFETY: The context is retained on this processor with interrupts disabled.
-        let used = unsafe { (*crate::execution::floating_ptr(context)).used };
-        Ok(abi::register::GENERAL_ACTIVE | if used { abi::register::FLOAT_ACTIVE } else { 0 })
-    }
-
-    fn user_entry(&self, storage: &ContextStorage) -> Result<UserEntry, ExecutionError> {
-        check_environment()?;
-        let context = user_context(storage)?;
-        // SAFETY: The context is exclusively held on this processor with interrupts disabled.
-        let frame = unsafe { &(*context).frame };
-        user_entry_from_registers(&abi::register::General {
-            pc: frame.pc as u64,
-            registers: frame.registers.map(|register| register as u64),
-        })
-    }
-
-    fn read_registers(
-        &self,
-        storage: &ContextStorage,
-        group: u64,
-        output: &mut [u8],
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        let layout = self.register_size(group)?;
-        if output.len() != layout {
-            return Err(ExecutionError::InvalidState);
+    fn check_environment() -> Result<(), ExecutionError> {
+        if CPU.interrupt_state() != InterruptState::Disabled {
+            return Err(ExecutionError::InterruptsEnabled);
         }
-        let context = user_context(storage)?;
-        // SAFETY: The context is exclusively held on this processor with interrupts disabled.
-        let frame = unsafe { &(*context).frame };
-        if group == abi::register::GENERAL {
-            output.copy_from_slice(
-                &abi::register::General {
-                    pc: frame.pc as u64,
-                    registers: frame.registers.map(|register| register as u64),
-                }
-                .encode(),
-            );
-        } else {
-            // SAFETY: The owner and target are live contexts on this processor with interrupts and floating point disabled.
-            unsafe { crate::execution::sync_floating(context, save_floating) };
-            // SAFETY: The scalar state is initialized independently of whether this context has used the FPU.
-            let state = unsafe { &*crate::execution::floating_ptr(context) };
-            let floating = abi::register::ScalarFloat {
-                registers: state.registers,
-                control: state.control as u32,
-                conditions: state.conditions,
-            };
-            let (bytes, length) = floating
-                .encode(layout)
-                .map_err(|_| ExecutionError::InvalidState)?;
-            output.copy_from_slice(&bytes[..length]);
+        let status: usize;
+        // SAFETY: The current processor must allow reading sstatus.
+        unsafe {
+            asm!("csrr {}, sstatus", out(reg) status, options(nomem, nostack));
+        }
+        if status & (FS | VS) != 0 {
+            return Err(ExecutionError::ExtensionsEnabled);
+        }
+        // SAFETY: The entry state must be exclusively held by the current processor, and interrupts must be disabled during access.
+        let state = unsafe { &*core::ptr::addr_of!(trap::STATE) };
+        if state.handler.is_none() {
+            return Err(ExecutionError::NotInstalled);
+        }
+        if state.active > 1 {
+            return Err(ExecutionError::InvalidState);
         }
         Ok(())
     }
 
-    fn set_registers(
-        &self,
-        storage: &ContextStorage,
-        groups: &[RegisterWrite<'_>],
-        validate: &mut dyn FnMut(UserEntry) -> Result<(), ExecutionError>,
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        if groups.len() > self.register_groups().len() {
-            return Err(ExecutionError::InvalidRegisterGroup);
-        }
-        let context = user_context(storage)?;
-        // SAFETY: The context is exclusively held on this processor with interrupts disabled.
-        let frame = unsafe { &mut (*context).frame };
-        let (general, general_written, floating) = crate::execution::decode_registers(
-            groups,
-            abi::register::General {
-                pc: frame.pc as u64,
-                registers: frame.registers.map(|register| register as u64),
-            },
-            |group| self.register_size(group),
-        )?;
-        if let Some(floating) = &floating
-            && (floating.control & !0xff != 0
-                || floating.control >> 5 > 4
-                || floating.conditions != [0; 8])
+    fn is_user_frame(frame: &TrapFrame) -> bool {
+        frame.status & SPP == 0
+    }
+
+    fn frame_pc(frame: &TrapFrame) -> usize {
+        frame.pc
+    }
+
+    fn set_frame_pc(frame: &mut TrapFrame, pc: usize) {
+        frame.pc = pc;
+    }
+
+    fn frame_registers(frame: &TrapFrame) -> &[usize; 32] {
+        &frame.registers
+    }
+
+    fn frame_registers_mut(frame: &mut TrapFrame) -> &mut [usize; 32] {
+        &mut frame.registers
+    }
+
+    fn validate_floating(floating: &abi::register::ScalarFloat) -> Result<(), ExecutionError> {
+        if floating.control & !0xff != 0
+            || floating.control >> 5 > 4
+            || floating.conditions != [0; 8]
         {
             return Err(ExecutionError::InvalidState);
         }
-        let entry = user_entry_from_registers(&general)?;
-        validate(entry)?;
-        if general_written {
-            frame.pc = general.pc as usize;
-            frame.registers = general.registers.map(|register| register as usize);
-        }
-        if let Some(floating) = floating {
-            // Invalidate resident registers only after the entire update has passed validation.
-            // SAFETY: The context is exclusively held on this processor with interrupts disabled.
-            let fp = unsafe { crate::execution::floating_ptr(context) };
-            let _ = FPU_OWNER.compare_exchange(fp as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
-            // SAFETY: This context is exclusively held, and ownership has been revoked before replacing its saved scalar state.
-            unsafe {
-                *fp = FloatingState {
-                    registers: floating.registers,
-                    control: floating.control as usize,
-                    conditions: floating.conditions,
-                    dirty: false,
-                    used: true,
-                };
-            }
-            frame.status &= !FS;
-        }
         Ok(())
     }
 
-    fn set_syscall_return(
-        &self,
-        storage: &ContextStorage,
-        successor: usize,
-        value: u64,
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        let context = user_context(storage)?;
-        // SAFETY: The context is exclusively held on this processor with interrupts disabled.
-        let frame = unsafe { &mut (*context).frame };
-        validate_user_entry(
-            UserEntry {
-                pc: successor,
-                stack_pointer: frame.registers[2],
-                thread_pointer: frame.registers[4],
-                argument: value as usize,
-            },
-            2,
-        )?;
-        frame.pc = successor;
-        frame.registers[10] = value as usize;
-        Ok(())
+    fn clear_frame_floating(frame: &mut TrapFrame) {
+        frame.status &= !FS;
     }
 
-    fn initialize(
-        &self,
-        storage: &ContextStorage,
+    fn init_context(
+        destination: *mut Context,
         start: ContextStart,
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        let destination = pointer::<Context>(storage)?;
-        // SAFETY: The entry state must be exclusively held by the current processor with interrupts disabled.
-        let state = unsafe { &mut *core::ptr::addr_of_mut!(trap::STATE) };
-        if matches!(start, ContextStart::Current) && !state.context.is_null() {
-            return Err(ExecutionError::InvalidState);
-        }
-        let entry = EntryContext::initial(start, size_of::<TrapFrame>(), 2)?;
+    ) -> (TrapFrame, KernelContinuation) {
         let (status, gp, tp): (usize, usize, usize);
         // SAFETY: The current processor must allow reading the privileged status and kernel ABI registers.
         unsafe {
@@ -286,197 +182,8 @@ impl Execution for RiscvExecution {
                 frame.status = (frame.status & !SPP) | SPIE;
             }
         }
-        // SAFETY: destination must be stable storage exclusively owned by this context and allocated according to the declared layout.
-        unsafe {
-            destination.write(Context {
-                frame,
-                continuation,
-                entry,
-                status: ContextStatus::initial(start),
-                floating: FloatingState::new(),
-                active_floating: core::ptr::null_mut(),
-            });
-        }
-        if matches!(start, ContextStart::Current) {
-            state.context = destination.cast();
-        }
-        Ok(())
+        (frame, continuation)
     }
-
-    fn flush_floating(&self) -> Result<(), ExecutionError> {
-        check_environment()?;
-        // SAFETY: The owner is retained by its Context, with interrupts and floating point disabled on this processor.
-        unsafe { crate::execution::flush_floating(save_floating) };
-        Ok(())
-    }
-
-    fn retire_context(&self, storage: &ContextStorage) {
-        let Ok(context) = pointer::<Context>(storage) else {
-            return;
-        };
-        // SAFETY: The storage is being dropped/retired, so we clear FPU ownership if it matched this context's floating state.
-        unsafe {
-            let fp = core::ptr::addr_of_mut!((*context).floating) as u64;
-            let _ = FPU_OWNER.compare_exchange(fp, 0, Ordering::Relaxed, Ordering::Relaxed);
-        }
-    }
-
-    fn write_general_bytes(
-        &self,
-        storage: &ContextStorage,
-        bytes: &[u8; abi::register::General::SIZE],
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        let context = user_context(storage)?;
-        let general = abi::register::General::decode(bytes);
-        user_entry_from_registers(&general)?;
-        // SAFETY: The context is exclusively held on this processor with interrupts disabled.
-        unsafe {
-            (*context).frame.pc = general.pc as usize;
-            (*context).frame.registers = general.registers.map(|r| r as usize);
-        }
-        Ok(())
-    }
-
-    fn swap_restricted_enter(
-        &self,
-        current: &ContextStorage,
-        backup: &ContextStorage,
-        guest: &ContextStorage,
-        successor: usize,
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        let cur = user_context(current)?;
-        let bak = pointer::<Context>(backup)?;
-        let gst = pointer::<Context>(guest)?;
-        if cur == bak || cur == gst || bak == gst {
-            return Err(ExecutionError::InvalidState);
-        }
-        // SAFETY: The pointers are valid, pairwise distinct, and exclusive.
-        unsafe {
-            (*cur).frame.pc = successor;
-            core::ptr::copy_nonoverlapping(&(*cur).frame, &mut (*bak).frame, 1);
-            core::ptr::copy_nonoverlapping(&(*gst).frame, &mut (*cur).frame, 1);
-            (*cur).active_floating = core::ptr::addr_of_mut!((*gst).floating);
-        }
-        Ok(())
-    }
-
-    fn swap_restricted_exit(
-        &self,
-        current: &ContextStorage,
-        backup: &ContextStorage,
-        guest: &ContextStorage,
-        status: usize,
-        values: [usize; 2],
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        let cur = user_context(current)?;
-        let bak = pointer::<Context>(backup)?;
-        let gst = pointer::<Context>(guest)?;
-        if cur == bak || cur == gst || bak == gst {
-            return Err(ExecutionError::InvalidState);
-        }
-        // SAFETY: The pointers are valid, pairwise distinct, and exclusive.
-        unsafe {
-            core::ptr::copy_nonoverlapping(&(*cur).frame, &mut (*gst).frame, 1);
-            core::ptr::copy_nonoverlapping(&(*bak).frame, &mut (*cur).frame, 1);
-            (*cur).frame.registers[10] = status;
-            (*cur).frame.registers[11] = values[0];
-            (*cur).frame.registers[12] = values[1];
-            (*cur).active_floating = core::ptr::null_mut();
-        }
-        Ok(())
-    }
-
-    fn validate_switch(&self) -> Result<(), ExecutionError> {
-        check_environment()
-    }
-
-    fn switch(
-        &self,
-        current: &ContextStorage,
-        next: &ContextStorage,
-    ) -> Result<(), ExecutionError> {
-        check_environment()?;
-        // SAFETY: The environment check excludes concurrent entry-state access; Execution retains both contexts and stacks.
-        unsafe {
-            crate::execution::switch_context(
-                current,
-                next,
-                core::ptr::addr_of_mut!(trap::STATE),
-                switch,
-            )
-        }
-    }
-
-    fn switch_current(&self, next: ContextTarget) -> Result<(), ExecutionError> {
-        check_environment()?;
-        // SAFETY: The current entry state identifies the initialized context, and the target storage remains alive.
-        unsafe {
-            crate::execution::switch_current_context(
-                next,
-                core::ptr::addr_of_mut!(trap::STATE),
-                switch,
-            )
-        }
-    }
-
-    fn restore(
-        &self,
-        current: &ContextStorage,
-        next: &ContextStorage,
-    ) -> Result<Infallible, ExecutionError> {
-        check_environment()?;
-        // SAFETY: Execution retains both initialized contexts and the target stack through the non-returning restore.
-        unsafe {
-            crate::execution::restore_context(
-                current,
-                next,
-                core::ptr::addr_of_mut!(trap::STATE),
-                restore,
-            )
-        }
-    }
-}
-
-fn user_context(storage: &ContextStorage) -> Result<*mut Context, ExecutionError> {
-    let context = pointer::<Context>(storage)?;
-    // SAFETY: The context and entry state must be exclusively held by the current processor with interrupts disabled.
-    unsafe {
-        validate_user_access(
-            context,
-            (*context).status,
-            &*core::ptr::addr_of!(trap::STATE),
-        )?;
-        if (*context).frame.status & SPP != 0 {
-            return Err(ExecutionError::InvalidState);
-        }
-    }
-    Ok(context)
-}
-
-fn check_environment() -> Result<(), ExecutionError> {
-    if CPU.interrupt_state() != InterruptState::Disabled {
-        return Err(ExecutionError::InterruptsEnabled);
-    }
-    let status: usize;
-    // SAFETY: The current processor must allow reading sstatus.
-    unsafe {
-        asm!("csrr {}, sstatus", out(reg) status, options(nomem, nostack));
-    }
-    if status & (FS | VS) != 0 {
-        return Err(ExecutionError::ExtensionsEnabled);
-    }
-    // SAFETY: The entry state must be exclusively held by the current processor, and interrupts must be disabled during access.
-    let state = unsafe { &*core::ptr::addr_of!(trap::STATE) };
-    if state.handler.is_none() {
-        return Err(ExecutionError::NotInstalled);
-    }
-    if state.active > 1 {
-        return Err(ExecutionError::InvalidState);
-    }
-    Ok(())
 }
 
 // Traps installed before the first execution context still preserve privileged FPU use.
@@ -489,7 +196,7 @@ pub(super) fn capture_floating(frame: *mut TrapFrame) {
         let context = state.context.cast::<Context>();
         if (*frame).status & SPP == 0 {
             if !context.is_null() {
-                let fp = crate::execution::floating_ptr(context);
+                let fp = floating_ptr(context);
                 if FPU_OWNER.load(Ordering::Relaxed) == fp as u64 {
                     (*fp).dirty |= (*frame).status & FS == FS;
                 }
@@ -513,7 +220,7 @@ pub(super) fn handle_floating(frame: *mut TrapFrame) -> bool {
         {
             // stval may omit the instruction. Retry once with FS enabled; a genuine illegal
             // instruction traps again with FS enabled and reaches the ordinary handler.
-            crate::execution::claim_floating(context, save_floating, restore_floating);
+            claim_floating(context, save_floating, restore_floating);
             return true;
         }
     }
@@ -528,11 +235,11 @@ pub(super) extern "C" fn prepare_return(frame: *mut TrapFrame) {
             let context = (*core::ptr::addr_of!(trap::STATE)).context;
             let owner = !context.is_null() && {
                 let ctx = context.cast::<Context>();
-                FPU_OWNER.load(Ordering::Relaxed) == crate::execution::floating_ptr(ctx) as u64
+                FPU_OWNER.load(Ordering::Relaxed) == floating_ptr(ctx) as u64
             };
             (*frame).status = ((*frame).status & !FS) | if owner { FS_CLEAN } else { 0 };
         } else if (*frame).status & FS != 0 {
-            crate::execution::flush_floating(save_floating);
+            flush_floating(save_floating);
             restore_floating(core::ptr::addr_of!(KERNEL_FLOATING));
         }
     }

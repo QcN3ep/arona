@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 
 pub fn run(uart: &Uart) {
     struct Reentrant<'a>(&'a Uart);

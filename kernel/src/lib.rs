@@ -18,5 +18,9 @@ pub mod task;
 pub mod thread;
 pub mod trap;
 
-pub use boot::*;
+pub use boot::{
+    BootConsoleMapping, BootData, BootInfo, BootProgram, ImageSegment, KernelImage, ProgramSegment,
+    boot_kernel, register_early_console,
+};
+pub use hardware::info::*;
 pub use log;

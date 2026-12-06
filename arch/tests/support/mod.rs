@@ -2,7 +2,7 @@
 
 //! Select and report one test case over the boot console.
 
-use arch::device::uart::Uart;
+use arch::mmio::Uart;
 use testkit::{Case, CaseKind, perf::Perf};
 
 mod perf;

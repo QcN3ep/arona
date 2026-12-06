@@ -68,11 +68,11 @@ pub fn firmware(hardware: &mut HardwareInfo) -> Vec<Expected> {
     let base = memory_bus + 0x10_0000;
     let wide = prefetch_bus + 0x400_0000;
     let mapping = map_bus(hardware, host, first_bus);
-    let access = hardware::pci_config();
+    let access = hardware::mmio::access();
     let mut expected = Vec::new();
     let mut write = |slot: usize, offset: usize, value: u32| {
         access
-            .write32(&mapping, slot * 8 * 4096 + offset, value)
+            .write32(&mapping, slot * 8 * 4096 + offset, value.to_le())
             .unwrap();
         expected.push(Expected {
             bus: first_bus,
@@ -82,7 +82,7 @@ pub fn firmware(hardware: &mut HardwareInfo) -> Vec<Expected> {
             value,
         });
     };
-    let testdev = access.read32(&mapping, 8 * 4096).unwrap() == 0x0005_1b36;
+    let testdev = u32::from_le(access.read32(&mapping, 8 * 4096).unwrap()) == 0x0005_1b36;
     let (memory_bar, wide_bar) = if testdev { (0x10, 0x18) } else { (0x14, 0x20) };
     write(1, memory_bar, base as u32);
     write(1, wide_bar, wide as u32 | 0xc);
@@ -194,13 +194,15 @@ pub fn rollback(hardware: &mut HardwareInfo, expected: &[Expected]) {
         let mapping = map_bus(hardware, host, entry.bus);
         let base = entry.slot * 8 * 4096;
         assert_eq!(
-            hardware::pci_config()
-                .read32(&mapping, base + entry.offset)
-                .unwrap(),
+            u32::from_le(
+                hardware::mmio::access()
+                    .read32(&mapping, base + entry.offset)
+                    .unwrap()
+            ),
             entry.value
         );
         assert_eq!(
-            hardware::pci_config().read16(&mapping, base + 4).unwrap() & 0x407,
+            u16::from_le(hardware::mmio::access().read16(&mapping, base + 4).unwrap()) & 0x407,
             0x400
         );
     }

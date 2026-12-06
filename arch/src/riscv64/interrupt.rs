@@ -6,15 +6,15 @@ use kernel::{
     CpuInterruptTarget, HardwareDeviceInstanceId, HardwareInfo, HardwareInterruptInfo,
     InterruptPolarity, InterruptTrigger,
     hardware::{
-        interrupt::{InterruptClaim, InterruptController, InterruptError, InterruptSource},
+        interrupt::{
+            Claims, InterruptClaim, InterruptController, InterruptError, InterruptSource,
+            LocalController,
+        },
         mmio::MmioMapper,
     },
 };
 
-use crate::{
-    device::mmio::Mmio,
-    interrupt::{Claims, LocalController},
-};
+use crate::mmio::Mmio;
 
 // REFERENCE: https://github.com/riscv/riscv-plic-spec/blob/1.0.0/riscv-plic.adoc
 const ENABLE: u64 = 0x2000;
