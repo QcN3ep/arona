@@ -5,7 +5,7 @@ use kernel::{
     hardware::mmu::{PAGE_SIZE, PagePermissions},
     memory::{MappingOptions, MemoryError, VirtRange},
     task::{Task, TaskError},
-    trap::port::ForwardError,
+    trap::ForwardError,
 };
 
 pub(super) fn verify() {

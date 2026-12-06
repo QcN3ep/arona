@@ -2,13 +2,10 @@
 
 //! Trap handling and exit for user Threads.
 
-use super::{Thread, ThreadError, ThreadState, prepare_wait, scheduler};
+use super::{Thread, ThreadState, scheduler};
 use crate::{
     hardware::{self, cpu::InterruptGuard, execution::RegisterWrite},
-    trap::{
-        Trap, TrapEvent, TrapOutcome,
-        port::{Completion, ForwardError, TrapPortReference},
-    },
+    trap::{ForwardError, Trap, TrapEvent, TrapOutcome},
 };
 use abi::trap::TrapInfo;
 
@@ -40,14 +37,6 @@ fn handle(trap: &Trap) -> UserAction {
     }
     if thread.is_in_restricted() {
         return handle_restricted(&thread, task, trap);
-    }
-    let Ok(port) = task.forwarding_port() else {
-        return UserAction::Exit(FAULT_STATUS);
-    };
-    if let Some(port) = &port
-        && let Some(info) = forwarded_info(trap, thread.id())
-    {
-        return forward(&thread, port, info);
     }
     let outcome = match trap.event {
         TrapEvent::Syscall {
@@ -84,24 +73,6 @@ fn handle(trap: &Trap) -> UserAction {
         if thread.is_in_restricted() && thread.should_exit_restricted() {
             thread.exit_restricted_interrupted(task);
             return UserAction::Return(TrapOutcome::Resume);
-        }
-        if let Some(port) = &port {
-            let interrupted = core::mem::take(&mut thread.0.data.lock().interrupted);
-            if interrupted {
-                return forward(
-                    &thread,
-                    port,
-                    TrapInfo {
-                        thread: thread.id(),
-                        kind: TrapInfo::INTERRUPTED,
-                        pc: trap.pc as u64,
-                        successor: trap.pc as u64,
-                        detail: 0,
-                        address: 0,
-                        active_groups: 0,
-                    },
-                );
-            }
         }
     }
     UserAction::Return(outcome)
@@ -172,13 +143,6 @@ fn finish_restricted_return(thread: &Thread, supervisor: &crate::task::Task) -> 
     UserAction::Return(TrapOutcome::Resume)
 }
 
-fn forward(thread: &Thread, port: &TrapPortReference, info: TrapInfo) -> UserAction {
-    match thread.forward(port, info) {
-        Ok(()) => UserAction::Return(TrapOutcome::Resume),
-        Err(_) => UserAction::Exit(FAULT_STATUS),
-    }
-}
-
 fn forwarded_info(trap: &Trap, thread_id: u64) -> Option<TrapInfo> {
     let mut info = TrapInfo {
         thread: thread_id,
@@ -214,18 +178,6 @@ fn forwarded_info(trap: &Trap, thread_id: u64) -> Option<TrapInfo> {
 }
 
 impl Thread {
-    pub(crate) fn active_register_groups(&self) -> Result<u64, ForwardError> {
-        Ok(self
-            .0
-            .data
-            .lock()
-            .resources
-            .as_ref()
-            .ok_or(ForwardError::InvalidState)?
-            .context
-            .active_register_groups()?)
-    }
-
     pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
         let _interrupts = InterruptGuard::new();
         let data = self.0.data.lock();
@@ -266,164 +218,5 @@ impl Thread {
             .context
             .set_registers(groups, &mut |entry| space.validate_user_entry(entry))?;
         Ok(())
-    }
-
-    pub fn interrupt(&self) -> Result<(), ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let port = self
-            .task_ref()
-            .ok_or(ForwardError::InvalidState)?
-            .forwarding_port()?
-            .ok_or(ForwardError::InvalidState)?;
-        let mut data = self.0.data.lock();
-        if !matches!(data.state, ThreadState::Ready | ThreadState::Running)
-            || data.trapped.is_some()
-        {
-            return Err(ForwardError::InvalidState);
-        }
-        if data.state == ThreadState::Running {
-            data.interrupted = true;
-            return Ok(());
-        }
-        let generation = data
-            .generation
-            .checked_add(1)
-            .ok_or(ThreadError::GenerationExhausted)?;
-        let pc = data
-            .resources
-            .as_ref()
-            .ok_or(ForwardError::InvalidState)?
-            .context
-            .user_entry()?
-            .pc;
-        drop(data);
-        scheduler::suspend_interrupted(self, generation)?;
-        if let Err(error) = port.publish(
-            self.clone(),
-            generation,
-            TrapInfo {
-                thread: self.id(),
-                kind: TrapInfo::INTERRUPTED,
-                pc: pc as u64,
-                successor: pc as u64,
-                detail: 0,
-                address: 0,
-                active_groups: 0,
-            },
-            Completion::Interrupted,
-        ) {
-            self.cancel_trap(generation);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn has_trap(&self, generation: u64) -> bool {
-        let data = self.0.data.lock();
-        data.trapped == Some(generation)
-            && !matches!(data.state, ThreadState::Dying(_) | ThreadState::Dead(_))
-    }
-
-    pub(crate) fn trap_register_size(
-        &self,
-        generation: u64,
-        group: u64,
-    ) -> Result<usize, ForwardError> {
-        let data = self.0.data.lock();
-        if data.trapped != Some(generation)
-            || data.state != ThreadState::Blocked
-            || data.resources.is_none()
-        {
-            return Err(ForwardError::InvalidState);
-        }
-        Ok(hardware::execution().register_size(group)?)
-    }
-
-    pub(crate) fn trap_registers(
-        &self,
-        generation: u64,
-        group: u64,
-        output: &mut [u8],
-    ) -> Result<(), ForwardError> {
-        let data = self.0.data.lock();
-        if data.trapped != Some(generation) || data.state != ThreadState::Blocked {
-            return Err(ForwardError::InvalidState);
-        }
-        Ok(data
-            .resources
-            .as_ref()
-            .ok_or(ForwardError::InvalidState)?
-            .context
-            .read_registers(group, output)?)
-    }
-
-    pub(crate) fn resume_trap(
-        &self,
-        generation: u64,
-        groups: &[RegisterWrite<'_>],
-    ) -> Result<(), ForwardError> {
-        let mut data = self.0.data.lock();
-        if data.trapped != Some(generation) || data.state != ThreadState::Blocked {
-            return Err(ForwardError::InvalidState);
-        }
-        // A continuation can outlive its user stack or TLS mapping. The
-        // architecture validates the saved registers before restoring them.
-        data.resources
-            .as_ref()
-            .ok_or(ForwardError::InvalidState)?
-            .context
-            .set_registers(groups, &mut |_| Ok(()))?;
-        data.trapped = None;
-        Ok(())
-    }
-
-    pub(crate) fn cancel_trap(&self, generation: u64) {
-        if self.has_trap(generation) {
-            self.0.data.lock().trapped = None;
-            scheduler::terminate(self, FAULT_STATUS);
-            scheduler::reap_terminated();
-            crate::task::reclaim_finished();
-        }
-    }
-
-    pub(crate) fn reply_trap(
-        &self,
-        generation: u64,
-        successor: usize,
-        value: u64,
-    ) -> Result<(), ForwardError> {
-        let mut data = self.0.data.lock();
-        if data.trapped != Some(generation) || data.state != ThreadState::Blocked {
-            return Err(ForwardError::InvalidState);
-        }
-        data.resources
-            .as_ref()
-            .ok_or(ForwardError::InvalidState)?
-            .context
-            .set_syscall_return(successor, value)?;
-        data.trapped = None;
-        Ok(())
-    }
-
-    fn forward(&self, port: &TrapPortReference, info: TrapInfo) -> Result<(), ForwardError> {
-        let wait = prepare_wait()?;
-        let generation = wait.generation();
-        let waker = wait.waker();
-        {
-            let mut data = self.0.data.lock();
-            data.trapped = Some(generation);
-            data.interrupted = false;
-        }
-        let notify = match port.publish(self.clone(), generation, info, Completion::Waiting(waker))
-        {
-            Ok(notify) => notify,
-            Err(error) => {
-                self.0.data.lock().trapped = None;
-                return Err(error);
-            }
-        };
-        let result = wait.block_notifying(None, notify).map(|_| ());
-        self.0.data.lock().trapped = None;
-        result.map_err(|error: ThreadError| error.into())
     }
 }

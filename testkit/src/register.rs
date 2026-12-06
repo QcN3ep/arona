@@ -2,12 +2,9 @@
 
 //! State comparisons over the real context and trap port register interfaces.
 
-use kernel::{
-    hardware::{
-        self,
-        execution::{Context, ExecutionError, UserEntry},
-    },
-    trap::port::{ForwardError, TrapPortReference},
+use kernel::hardware::{
+    self,
+    execution::{Context, ExecutionError, UserEntry},
 };
 pub use runtime::register::UserState;
 
@@ -55,20 +52,6 @@ impl ContextState for Context {
             })
             .map_err(|_| ExecutionError::InvalidState)?
     }
-}
-
-pub fn read_trap(port: &TrapPortReference, token: u64) -> Result<UserState, ForwardError> {
-    read_state(|group, output| port.read_registers(token, group, output))
-}
-
-pub fn resume_trap(
-    port: &TrapPortReference,
-    token: u64,
-    state: &UserState,
-) -> Result<(), ForwardError> {
-    state
-        .with_groups(float_size(), |groups| port.resume_registers(token, groups))
-        .map_err(|_| ExecutionError::InvalidState)?
 }
 
 pub fn state_entry(state: &UserState) -> UserEntry {

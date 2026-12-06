@@ -61,7 +61,6 @@ rights! {
     FRAME_ALLOCATE = 18;
     INSTALL_HANDLE = 19;
     SET_TRAP = 20;
-    INTERRUPT = 21;
     READ_MEMORY = 23;
     WRITE_MEMORY = 24;
     SET_STATE = 25;

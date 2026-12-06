@@ -88,27 +88,3 @@ pub(crate) fn requests(
     }
     Ok(records)
 }
-
-pub(crate) fn read_trap_floating(port: abi::Handle, token: u64) -> Result<ScalarFloat, Error> {
-    let mut query = [0; 16];
-    query[..8].copy_from_slice(&token.to_le_bytes());
-    query[8..].copy_from_slice(&abi::register::FLOAT.to_le_bytes());
-    let mut bytes = [0; ScalarFloat::LOONGARCH_SIZE];
-    // SAFETY: The query stays borrowed and the output buffer stays exclusively borrowed for the call.
-    let [written, _] = unsafe {
-        crate::call::invoke(
-            port,
-            abi::method::INFO,
-            [
-                abi::info::trap_port::REGISTERS,
-                query.as_ptr() as u64,
-                query.len() as u64,
-                bytes.as_mut_ptr() as u64,
-                bytes.len() as u64,
-            ],
-        )
-    }?;
-    let written = usize::try_from(written).map_err(|_| Error::Protocol)?;
-    let bytes = bytes.get(..written).ok_or(Error::Protocol)?;
-    ScalarFloat::decode(bytes).map_err(|_| Error::Protocol)
-}

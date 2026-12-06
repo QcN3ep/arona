@@ -585,22 +585,6 @@ pub(crate) fn terminate(thread: &Thread, status: usize) {
     });
 }
 
-pub(crate) fn suspend_interrupted(thread: &Thread, generation: u64) -> Result<(), ThreadError> {
-    with_scheduler(|scheduler| {
-        let mut data = thread.0.data.lock();
-        if data.state != ThreadState::Ready || data.trapped.is_some() {
-            return Err(ThreadError::InvalidState);
-        }
-        data.generation = generation;
-        data.trapped = Some(generation);
-        data.state = ThreadState::Blocked;
-        drop(data);
-        scheduler.change_runnable(false);
-        scheduler.ready.remove(thread);
-        Ok(())
-    })
-}
-
 pub(crate) fn reap_terminated() {
     loop {
         let next = with_scheduler(|scheduler| {

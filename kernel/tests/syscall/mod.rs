@@ -3,26 +3,20 @@
 //! Native syscall scenarios run by the runtime program on real architecture backends.
 
 use runtime::{
-    Error, ObjectType, Rights,
-    ipc::WaitMode,
+    Error, Rights,
     memory::{MAX_BATCH, MapMode, MapRequest, Permissions, ProtectRequest},
     process::{self, SupervisedTask},
-    thread::{self, UserEntry},
-    trap::UserState,
 };
 
 const PAGE: usize = 4096;
 
 pub fn run() {
     batches();
-    spawn_thread();
 }
 
 fn batches() {
-    let port = process::task()
-        .trap_port(ObjectType::TrapPort.supported_rights())
-        .unwrap();
-    let child = SupervisedTask::new(process::task(), &port).unwrap();
+    let event = process::task().event(Rights::WAIT).unwrap();
+    let child = SupervisedTask::new_restricted(process::task()).unwrap();
     let frames = process::task()
         .allocate(
             (MAX_BATCH + 2) as u64,
@@ -98,7 +92,7 @@ fn batches() {
     let error = child.map_batch(&[invalid]).unwrap_err();
     assert_eq!(error.error, Error::Kernel(abi::Error::Denied));
     assert_eq!(error.completed, 0);
-    invalid.allocation = port.borrow().raw();
+    invalid.allocation = event.borrow().raw();
     let error = child.map_batch(&[invalid]).unwrap_err();
     assert_eq!(error.error, Error::Kernel(abi::Error::WrongType));
     assert_eq!(error.completed, 0);
@@ -120,72 +114,4 @@ fn batches() {
         child.unmap(start..start + PAGE).unwrap();
     }
     assert_eq!(frames.state().unwrap().mappings, 0);
-}
-
-fn spawn_thread() {
-    let port = process::task()
-        .trap_port(ObjectType::TrapPort.supported_rights())
-        .unwrap();
-    let child = SupervisedTask::new(process::task(), &port).unwrap();
-    let frames = process::task()
-        .allocate(3, Rights::READ_WRITE | Rights::MAP | Rights::EXECUTE)
-        .unwrap();
-    let text = child
-        .map(&frames, 0, 1, None, Permissions::ReadExecute)
-        .unwrap();
-    let stack = child
-        .map(&frames, 1, 2, None, Permissions::ReadWrite)
-        .unwrap();
-    let entry = UserEntry {
-        pc: text.start as u64,
-        stack_pointer: (stack.start + PAGE) as u64,
-        thread_pointer: stack.start as u64,
-        argument: 0,
-    };
-    let mut state = UserState {
-        pc: text.start,
-        ..Default::default()
-    };
-    // Both supported ISAs use register 2 or 3 for SP and register 2 or 4 for TP.
-    state.registers[2] = stack.start + PAGE;
-    state.registers[3] = stack.start + PAGE;
-    state.registers[4] = stack.start;
-    state.registers[20] = 0x1234;
-    let mut floating = runtime::register::ScalarFloat::default();
-    floating.registers[1] = 1.0f64.to_bits();
-    state.floating = Some(floating);
-    let rights = Rights::WAIT | Rights::READ | Rights::TERMINATE;
-    assert!(matches!(
-        child.spawn_thread(entry, &state, 0, rights),
-        Err(Error::Kernel(abi::Error::InvalidArgument))
-    ));
-    let mut invalid = state.clone();
-    invalid.pc = 0;
-    assert!(matches!(
-        child.spawn_thread(entry, &invalid, 37, rights),
-        Err(Error::Kernel(abi::Error::InvalidArgument))
-    ));
-    assert!(matches!(
-        port.receive(WaitMode::Poll),
-        Err(Error::Kernel(abi::Error::WouldBlock))
-    ));
-    assert_eq!(frames.state().unwrap().mappings, 3);
-    let (worker, id) = child.spawn_thread(entry, &state, 37, rights).unwrap();
-    assert_eq!(worker.id().unwrap(), id);
-    assert_eq!(worker.weight().unwrap(), 37);
-    let trap = port
-        .receive(WaitMode::Until(thread::now_ns().unwrap() + 2_000_000_000))
-        .unwrap();
-    assert_eq!(trap.info.thread, id);
-    assert_eq!(trap.info.kind, runtime::trap::TrapInfo::ILLEGAL_INSTRUCTION);
-    let mut actual = trap.state().unwrap();
-    trap.load_floating(&mut actual).unwrap();
-    assert_eq!(actual, state);
-    drop(trap);
-    assert_eq!(
-        worker
-            .wait(thread::now_ns().unwrap() + 2_000_000_000)
-            .unwrap(),
-        usize::MAX
-    );
 }

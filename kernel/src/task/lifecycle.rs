@@ -3,7 +3,6 @@
 //! Task creation ownership, runtime resource reclamation, and exit waiting.
 
 use abi::restricted::FAST_MAX_WINDOWS;
-use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{
     ops::Range,
@@ -26,7 +25,7 @@ use crate::{
         MemoryError, VirtRange,
     },
     thread::{self, Thread, ThreadError, ThreadState, scheduler},
-    trap::port::{ForwardError, TrapPort, TrapPortReference},
+    trap::ForwardError,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -133,7 +132,6 @@ struct TaskRecord {
     id: u64,
     space_root: AtomicU64,
     live: AtomicBool,
-    supervised: AtomicBool,
     has_fast_page: AtomicBool,
     fast_windows: Mutex<[Option<FastWindow>; FAST_MAX_WINDOWS]>,
     data: Mutex<TaskData>,
@@ -156,9 +154,7 @@ struct TaskResources {
     space: HeapArc<AddressSpace>,
     handles: HandleTable,
     threads: Option<Thread>,
-    trap: Option<TrapPortReference>,
     fast_page: Option<HeapArc<memory::FrameAccessReference>>,
-    ports: Vec<TrapPortReference>,
     next: Option<Task>,
     reclaim_next: Option<HeapBox<TaskResources>>,
 }
@@ -202,65 +198,6 @@ impl Task {
     fn active_space(&self) -> Result<HeapArc<AddressSpace>, TaskError> {
         let guard = self.active_resources()?;
         Ok(guard.as_ref().unwrap().space.clone())
-    }
-
-    pub fn create_trap_port(&self) -> Result<TrapPort, ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let port = TrapPort::new(self.clone())?;
-        {
-            let mut guard = self
-                .active_resources()
-                .map_err(|_| ForwardError::InvalidState)?;
-            let resources = guard.as_mut().unwrap();
-            if resources.trap.is_some() {
-                return Err(ForwardError::InvalidState);
-            }
-            resources
-                .ports
-                .try_reserve(1)
-                .map_err(|_| MemoryError::NoMemory)?;
-            resources.ports.push(port.reference());
-        }
-        Ok(port)
-    }
-
-    pub(crate) fn remove_trap_port(&self, port: &TrapPortReference) {
-        let mut guard = self.0.resources.lock();
-        if let Some(resources) = guard.as_mut() {
-            resources.ports.retain(|owned| !owned.same(port));
-        }
-    }
-
-    pub fn bind_trap(&self, port: &TrapPortReference) -> Result<(), ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let mut guard = self
-            .active_resources()
-            .map_err(|_| ForwardError::InvalidState)?;
-        let resources = guard.as_mut().unwrap();
-        if self.state() != TaskState::Created
-            || resources.trap.is_some()
-            || !resources.ports.is_empty()
-        {
-            return Err(ForwardError::InvalidState);
-        }
-        port.bind(self)?;
-        resources.trap = Some(port.clone());
-        self.0.supervised.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    pub(crate) fn forwarding_port(&self) -> Result<Option<TrapPortReference>, ForwardError> {
-        if !self.0.supervised.load(Ordering::Acquire) {
-            return if self.is_live() {
-                Ok(None)
-            } else {
-                Err(ForwardError::InvalidState)
-            };
-        }
-        let guard = self
-            .active_resources()
-            .map_err(|_| ForwardError::InvalidState)?;
-        Ok(guard.as_ref().unwrap().trap.clone())
     }
 
     pub fn new() -> Result<Self, TaskError> {
@@ -656,24 +593,15 @@ impl Task {
         self.receive_deliver(handle, capacity, mode, |_, _| Ok(()))
     }
 
-    pub(crate) fn receive_deliver_handoff(
+    pub(crate) fn receive_deliver(
         &self,
         handle: Handle,
         capacity: usize,
         mode: WaitMode,
-        handoff: Option<thread::Waker>,
         mut deliver: impl FnMut(&ReceivedMessage, &[super::HandleEntry]) -> Result<(), TaskError>,
     ) -> Result<ReceivedMessage, TaskError> {
-        let channel = match self.channel(handle, Rights::READ) {
-            Ok(channel) => channel,
-            Err(err) => {
-                if let Some(waker) = handoff {
-                    waker.wake();
-                }
-                return Err(err);
-            }
-        };
-        channel.receive_with_handoff(mode, capacity, handoff, |message, has_reply, entries| {
+        let channel = self.channel(handle, Rights::READ)?;
+        channel.receive_with(mode, capacity, |message, has_reply, entries| {
             self.get(handle, ObjectType::Channel, Rights::READ)?;
             let mut reservation = self.reserve_handles(entries.len())?;
             let response = ReceivedMessage::new(*message, reservation.handles.clone(), has_reply);
@@ -681,16 +609,6 @@ impl Task {
             reservation.publish_received(entries)?;
             Ok(response.handles().iter().copied().collect())
         })
-    }
-
-    pub(crate) fn receive_deliver(
-        &self,
-        handle: Handle,
-        capacity: usize,
-        mode: WaitMode,
-        deliver: impl FnMut(&ReceivedMessage, &[super::HandleEntry]) -> Result<(), TaskError>,
-    ) -> Result<ReceivedMessage, TaskError> {
-        self.receive_deliver_handoff(handle, capacity, mode, None, deliver)
     }
 
     fn channel(&self, handle: Handle, rights: Rights) -> Result<ChannelReference, TaskError> {
@@ -1185,7 +1103,6 @@ impl TaskRegistry {
             id,
             space_root: AtomicU64::new(space.root().address()),
             live: AtomicBool::new(true),
-            supervised: AtomicBool::new(false),
             has_fast_page: AtomicBool::new(false),
             fast_windows: Mutex::new([const { None }; FAST_MAX_WINDOWS]),
             data: Mutex::new(TaskData {
@@ -1202,9 +1119,7 @@ impl TaskRegistry {
             space,
             handles: HandleTable::new(),
             threads: None,
-            trap: None,
             fast_page: None,
-            ports: Vec::new(),
             next: None,
             reclaim_next: None,
         })
@@ -1300,12 +1215,6 @@ impl Drop for TaskRecord {
 
 impl Drop for TaskResources {
     fn drop(&mut self) {
-        for port in &self.ports {
-            port.close();
-        }
-        if let Some(port) = &self.trap {
-            port.unbind(&self.task);
-        }
         TASK_RESOURCES.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -1313,15 +1222,12 @@ impl Drop for TaskResources {
 pub(crate) fn thread_exited(thread: &Thread, status: usize) {
     let _interrupts = InterruptGuard::new();
     if let Some(task) = thread.task() {
-        let (empty, trap_port) = {
+        let empty = {
             let mut guard = task.0.resources.lock();
             let resources = guard.as_mut().expect("missing thread task");
             resources.remove_thread(thread);
-            (resources.threads.is_none(), resources.trap.clone())
+            resources.threads.is_none()
         };
-        if let Some(port) = trap_port {
-            port.remove_thread(thread);
-        }
         if empty && task.state() == TaskState::Active {
             TASKS
                 .lock()

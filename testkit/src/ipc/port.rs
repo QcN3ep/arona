@@ -4,12 +4,11 @@ use spin::Mutex;
 
 use abi::ipc::{PORT_ONCE, PortPacket};
 use kernel::{
-    hardware::{self, execution::UserEntry, mmu::PagePermissions},
+    hardware::{self},
     ipc::{
         Channel, Event, Message, PEER_CLOSED, Port, PortError, PortReference, READABLE, WaitItem,
         active_ports,
     },
-    memory::MappingOptions,
     task::{Object, Rights, Task},
     thread::{self, Thread, ThreadState},
 };
@@ -97,16 +96,6 @@ fn rebind_and_closed(_: usize) -> usize {
     ref_a.signal(0b01).unwrap();
     let mut out = [PortPacket::default(); 2];
     assert_eq!(port.try_wait(&mut out), Err(PortError::WouldBlock));
-    let dead_owner = Task::new().unwrap();
-    let closed_trap = dead_owner.create_trap_port().unwrap();
-    let trap_handle = task
-        .insert(Object::TrapPort(closed_trap), Rights::WAIT)
-        .unwrap();
-    dead_owner.terminate(0);
-    assert_eq!(
-        port.bind(&task, trap_handle, 1, READABLE, 0),
-        Err(PortError::Closed)
-    );
     ref_b.signal(0b10).unwrap();
     assert_eq!(port.try_wait(&mut out).unwrap(), 1);
     assert_eq!(
@@ -158,29 +147,8 @@ fn capacity_and_batches(_: usize) -> usize {
 
 fn deadlines_closure_and_traps(_: usize) -> usize {
     let owner = Task::new().unwrap();
-    let trap_port = owner.create_trap_port().unwrap();
-    let trap_handle = owner
-        .insert(Object::TrapPort(trap_port.clone()), Rights::WAIT)
-        .unwrap();
     let port = Port::new().unwrap();
-    port.bind(&owner, trap_handle, 77, READABLE, 0).unwrap();
-    let children = [owner.create_child().unwrap(), owner.create_child().unwrap()];
-    for child in &children {
-        child.bind_trap(&trap_port).unwrap();
-        let user = spawn_trappable_thread(child);
-        user.start().unwrap();
-        user.interrupt().unwrap();
-    }
     let mut out = [PortPacket::default(); 2];
-    assert_eq!(port.try_wait(&mut out).unwrap(), 1);
-    assert_eq!(out[0].key, 77);
-    let first = trap_port.try_receive().unwrap().commit();
-    assert_eq!(port.try_wait(&mut out).unwrap(), 1);
-    assert_eq!(out[0].key, 77);
-    let second = trap_port.try_receive().unwrap().commit();
-    assert_eq!(port.try_wait(&mut out), Err(PortError::WouldBlock));
-    trap_port.cancel(first).unwrap();
-    trap_port.cancel(second).unwrap();
     let now = hardware::timer().now_ns().unwrap();
     assert_eq!(
         port.wait_until(&mut out, now + 1_000_000),
@@ -208,30 +176,4 @@ fn deadlines_closure_and_traps(_: usize) -> usize {
     assert_eq!(port_ref.queue(1, 1), Err(PortError::Closed));
     owner.terminate(0);
     0
-}
-
-fn spawn_trappable_thread(task: &Task) -> Thread {
-    let code = task.allocate_frames(1).unwrap();
-    let stack = task.allocate_frames(1).unwrap();
-    let text = task
-        .map(
-            &code,
-            0..1,
-            MappingOptions::new(PagePermissions::ReadExecute),
-        )
-        .unwrap();
-    let stack_range = task
-        .map(
-            &stack,
-            0..1,
-            MappingOptions::new(PagePermissions::ReadWrite),
-        )
-        .unwrap();
-    task.create_thread(UserEntry {
-        pc: text.start,
-        stack_pointer: stack_range.end,
-        thread_pointer: stack_range.start,
-        argument: 0,
-    })
-    .unwrap()
 }

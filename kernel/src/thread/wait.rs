@@ -39,14 +39,12 @@ pub struct Waker {
 
 pub(crate) enum Handoff {
     Waiting(Waker),
-    Interrupted(Thread),
 }
 
 impl Handoff {
     pub(super) fn thread(&self) -> &Thread {
         match self {
             Self::Waiting(waker) => &waker.thread,
-            Self::Interrupted(thread) => thread,
         }
     }
 
@@ -184,10 +182,6 @@ impl ExitTarget {
 }
 
 impl Wait {
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
     pub fn waker(&self) -> Waker {
         Waker {
             thread: self.thread.clone(),
@@ -295,16 +289,6 @@ impl Drop for Wait {
 }
 
 impl Waker {
-    fn pending(&self) -> bool {
-        self.thread
-            .0
-            .data
-            .lock()
-            .wait
-            .as_ref()
-            .is_some_and(|wait| wait.generation == self.generation && wait.outcome.is_none())
-    }
-
     pub fn wake(&self) -> bool {
         scheduler::with_scheduler(|scheduler| {
             scheduler.finish_wait(&self.thread, self.generation, WaitOutcome::Notified)
@@ -324,19 +308,6 @@ impl Scheduler {
                     enqueue,
                 )
                 .unwrap_or(false),
-            Handoff::Interrupted(thread) => {
-                let mut data = thread.0.data.lock();
-                if data.state != ThreadState::Blocked || data.trapped.is_some() {
-                    return false;
-                }
-                data.state = ThreadState::Ready;
-                drop(data);
-                self.change_runnable(true);
-                if enqueue {
-                    self.enqueue(thread.clone(), scheduler::Placement::Wake);
-                }
-                true
-            }
         }
     }
 
@@ -517,33 +488,6 @@ impl<T> WaiterQueue<T> {
     pub(crate) fn wake_all(&mut self) {
         while let Some(waker) = self.pop_any() {
             waker.wake();
-        }
-    }
-}
-
-impl<T> WaiterQueue<Option<T>> {
-    pub(crate) fn handoff_deferred(&mut self, value: T) -> Result<Waker, T> {
-        for (_, waker, slot) in self.entries() {
-            if slot.is_none() && waker.pending() {
-                *slot = Some(value);
-                return Ok(waker.clone());
-            }
-        }
-        Err(value)
-    }
-
-    pub(crate) fn pending_deliveries(&mut self) -> usize {
-        self.entries()
-            .iter()
-            .filter(|(_, _, slot)| slot.is_some())
-            .count()
-    }
-
-    pub(crate) fn wake_one(&mut self) {
-        for (_, waker, slot) in self.entries() {
-            if slot.is_none() && waker.wake() {
-                break;
-            }
         }
     }
 }

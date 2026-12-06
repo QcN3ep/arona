@@ -5,7 +5,7 @@
 use crate::{BorrowedHandle, Error, Handle, HandleInfo, Rights, Task, Thread};
 use abi::method::{task, thread};
 pub use abi::thread::{
-    Lifecycle, ROUND_ROBIN_QUANTUM_NS, Scheduling, SchedulingPolicy, Snapshot, SpawnWord, UserEntry,
+    Lifecycle, ROUND_ROBIN_QUANTUM_NS, Scheduling, SchedulingPolicy, Snapshot, UserEntry,
 };
 use core::marker::PhantomData;
 
@@ -131,98 +131,6 @@ impl Handle<Task> {
         }?;
         // SAFETY: A successful CREATE_THREAD delivers an exclusive Thread handle.
         Ok(unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) })
-    }
-    /// Creates, initializes, and starts a thread in one call, returning its identity.
-    ///
-    /// # Safety
-    ///
-    /// When the target shares the caller's address space, the entry and register
-    /// state must reference live code and storage and an exclusive valid stack.
-    pub unsafe fn spawn_thread(
-        &self,
-        entry: UserEntry,
-        state: &crate::register::UserState,
-        weight: u32,
-        rights: Rights,
-    ) -> Result<(Handle<Thread>, u64), Error> {
-        // SAFETY: The caller supplies the same entry and storage guarantees.
-        unsafe { self.spawn_thread_initialized(entry, state, weight, rights, &[]) }
-    }
-
-    /// Creates and starts a thread after applying the bounded foreign-memory stores.
-    ///
-    /// # Safety
-    ///
-    /// The entry, registers, and any initialization affecting the caller's shared
-    /// storage must uphold the guarantees of [`Self::spawn_thread`].
-    pub unsafe fn spawn_thread_initialized(
-        &self,
-        entry: UserEntry,
-        state: &crate::register::UserState,
-        weight: u32,
-        rights: Rights,
-        words: &[SpawnWord],
-    ) -> Result<(Handle<Thread>, u64), Error> {
-        // SAFETY: The caller retains the entry, register, and initialization storage.
-        unsafe {
-            self.spawn_thread_scheduled(entry, state, Scheduling::fair(weight), rights, words)
-        }
-    }
-
-    /// Creates and starts a thread with its initial scheduling class.
-    ///
-    /// # Safety
-    ///
-    /// The entry, registers, and initialization stores must satisfy
-    /// [`Self::spawn_thread_initialized`].
-    pub unsafe fn spawn_thread_scheduled(
-        &self,
-        entry: UserEntry,
-        state: &crate::register::UserState,
-        scheduling: Scheduling,
-        rights: Rights,
-        words: &[SpawnWord],
-    ) -> Result<(Handle<Thread>, u64), Error> {
-        if words.len() > abi::thread::MAX_SPAWN_WORDS {
-            return Err(Error::Kernel(abi::Error::InvalidArgument));
-        }
-        let mut stores =
-            arrayvec::ArrayVec::<[u8; SpawnWord::SIZE], { abi::thread::MAX_SPAWN_WORDS }>::new();
-        stores.extend(words.iter().map(|word| word.encode()));
-        state.with_groups(crate::register::float_size()?, |groups| {
-            let records = crate::register::requests(groups)?;
-            let bytes = abi::thread::SpawnThread {
-                entry,
-                rights,
-                scheduling,
-                groups_address: if records.is_empty() {
-                    0
-                } else {
-                    records.as_ptr() as u64
-                },
-                groups_count: records.len() as u64,
-            }
-            .encode();
-            // SAFETY: The request, register records, and group contents remain borrowed until return.
-            let [raw, id] = unsafe {
-                self.borrow().invoke(
-                    task::SPAWN_THREAD,
-                    [
-                        bytes.as_ptr() as u64,
-                        if stores.is_empty() {
-                            0
-                        } else {
-                            stores.as_ptr() as u64
-                        },
-                        stores.len() as u64,
-                        0,
-                        0,
-                    ],
-                )
-            }?;
-            // SAFETY: A successful SPAWN_THREAD delivers exclusive ownership of a Thread handle.
-            Ok((unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) }, id))
-        })?
     }
 
     pub fn install<T: crate::Object>(
@@ -357,6 +265,40 @@ impl BorrowedHandle<'_, Thread> {
     pub fn state(&self) -> Result<(Lifecycle, usize), Error> {
         let snapshot = self.snapshot()?;
         Ok((snapshot.lifecycle, snapshot.status as usize))
+    }
+}
+
+impl Handle<Thread> {
+    pub fn id(&self) -> Result<u64, Error> {
+        Ok(self.borrow().query(abi::info::thread::IDENTITY)?[0])
+    }
+
+    pub fn set_registers(&self, groups: &[crate::register::Write<'_>]) -> Result<(), Error> {
+        let records = crate::register::requests(groups)?;
+        // SAFETY: The request records and the register slices they reference remain borrowed until the call returns.
+        unsafe {
+            self.borrow().invoke(
+                thread::SET_REGISTERS,
+                [
+                    if records.is_empty() {
+                        0
+                    } else {
+                        records.as_ptr() as u64
+                    },
+                    records.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        }?;
+        Ok(())
+    }
+
+    pub fn set_user_state(&self, state: &crate::register::UserState) -> Result<(), Error> {
+        state.with_groups(crate::register::float_size()?, |groups| {
+            self.set_registers(groups)
+        })?
     }
 }
 

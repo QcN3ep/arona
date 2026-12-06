@@ -7,7 +7,7 @@ use crate::{
     hardware,
     memory::MemoryError,
     task::{ObjectReference, Task},
-    trap::port::ForwardError,
+    trap::ForwardError,
 };
 use abi::{
     Error,
@@ -109,30 +109,20 @@ pub(super) fn info(
     target: &ObjectReference,
     args: [u64; 5],
 ) -> Result<[u64; 2], CallError> {
-    let (token, group) = match target {
-        ObjectReference::Thread(_) | ObjectReference::Restricted(_) => (
-            0,
-            u64::from_le_bytes(super::info::query(caller, args[1], args[2])?),
-        ),
-        ObjectReference::TrapPort(_) => {
-            let query: [u8; 16] = super::info::query(caller, args[1], args[2])?;
-            (
-                u64::from_le_bytes(query[..8].try_into().unwrap()),
-                u64::from_le_bytes(query[8..].try_into().unwrap()),
-            )
+    let group = match target {
+        ObjectReference::Thread(_) | ObjectReference::Restricted(_) => {
+            u64::from_le_bytes(super::info::query(caller, args[1], args[2])?)
         }
         _ => return Err(Error::Unsupported.into()),
     };
     let layout = match target {
         ObjectReference::Thread(thread) => thread.register_size(group)?,
-        ObjectReference::TrapPort(port) => port.register_size(token, group)?,
         ObjectReference::Restricted(restricted) => restricted.register_size(group)?,
         _ => unreachable!(),
     };
     with_bytes(layout, |bytes| {
         match target {
             ObjectReference::Thread(thread) => thread.read_registers(group, bytes)?,
-            ObjectReference::TrapPort(port) => port.read_registers(token, group, bytes)?,
             ObjectReference::Restricted(restricted) => restricted.read_registers(group, bytes)?,
             _ => unreachable!(),
         }

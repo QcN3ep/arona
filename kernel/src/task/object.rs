@@ -11,10 +11,7 @@ use crate::{
     logger::KernelLog,
     memory::{self, HeapArc},
     thread::Thread,
-    trap::{
-        port::{TrapPort, TrapPortReference},
-        restricted::Restricted,
-    },
+    trap::restricted::Restricted,
 };
 pub use abi::ObjectType;
 
@@ -128,8 +125,7 @@ referenced_payload!(
     Channel => ChannelReference,
     Event => EventReference,
     Port => PortReference,
-    Timer => TimerReference,
-    TrapPort => TrapPortReference
+    Timer => TimerReference
 );
 
 impl ObjectPayload for Reply {

@@ -36,7 +36,7 @@ fn rights_validation_and_operations() {
     assert!(combined.contains(Rights::MAP));
     assert!(!combined.contains(Rights::EXECUTE));
 
-    for unused_bit in [15, 22, 30, 63] {
+    for unused_bit in [15, 21, 22, 30, 63] {
         assert_eq!(Rights::from_bits(1 << unused_bit), None);
         assert_eq!(Rights::from_bits(combined.bits() | (1 << unused_bit)), None);
     }
@@ -47,6 +47,10 @@ fn rights_validation_and_operations() {
 fn object_type_and_supported_rights() {
     assert_eq!(ObjectType::from_raw(0), None);
     for raw in 1..=18 {
+        if raw == 12 {
+            assert_eq!(ObjectType::from_raw(raw), None);
+            continue;
+        }
         let kind = ObjectType::from_raw(raw).expect("valid object type");
         assert_eq!(kind as u64, raw);
     }
@@ -96,14 +100,6 @@ fn method_rights_and_argument_counts() {
     assert_eq!(
         method::required_rights(ObjectType::Channel, method::channel::CALL, 0),
         Some(Rights::READ_WRITE)
-    );
-    assert_eq!(
-        method::required_rights(ObjectType::Channel, method::channel::REPLY_RECEIVE, 0),
-        Some(Rights::READ_WRITE)
-    );
-    assert_eq!(
-        method::argument_count(ObjectType::Channel, method::channel::REPLY_RECEIVE),
-        Some(5)
     );
     assert_eq!(
         method::required_rights(ObjectType::Clock, method::channel::SEND, 0),

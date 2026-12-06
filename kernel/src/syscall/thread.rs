@@ -25,10 +25,6 @@ pub(super) fn invoke(
             )?;
             Ok([0; 2])
         }
-        thread::INTERRUPT => {
-            target.interrupt()?;
-            Ok([0; 2])
-        }
         thread::START => {
             target.start()?;
             Ok([0; 2])

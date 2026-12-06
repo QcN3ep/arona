@@ -2,14 +2,13 @@
 
 //! Object call numbers, parameter counts, and handle rights.
 //!
-//! Methods execute synchronously. Only Channel SEND/RECEIVE/CALL, TrapPort
-//! RECEIVE/RESUME_WAIT/REPLY_WAIT, Port WAIT, WAIT_MANY, and Thread TERMINATE with
-//! a completion output may block. A deadline is
+//! Methods execute synchronously. Only Channel SEND/RECEIVE/CALL, Port WAIT,
+//! WAIT_MANY, and Thread TERMINATE with a completion output may block. A deadline is
 //! absolute monotonic nanoseconds: zero polls and u64::MAX waits indefinitely. Waiting thread
 //! termination abandons the call. Unknown methods return Unsupported. Invalid
 //! inputs return InvalidArgument, missing rights return Denied, and invalid
 //! lifecycle states return InvalidState. Errors carry zero values except
-//! BufferTooSmall, batch completion counts, and CALL/RESUME_WAIT/REPLY_WAIT submission flags.
+//! BufferTooSmall, batch completion counts, and CALL submission flags.
 
 use crate::{ObjectType, Rights};
 
@@ -83,14 +82,6 @@ methods!(task {
     /// Copies bytes from the caller to another Task and returns the copied length.
     /// Writing the calling Task is Denied. Address and access failures return BadAddress.
     WRITE_MEMORY = 33 => WRITE_MEMORY (remote_address, local_address, length);
-    /// Returns an empty TrapPort owned by the target Task. A supervised Task
-    /// cannot own a port. Failure publishes no handle.
-    TRAP_PORT = 34 => SET_TRAP (handle_rights);
-    /// Binds a created Task to a different Task's port before it owns ports or starts.
-    /// Binding is single-use. Forwarded user events suspend the source thread.
-    /// Failed delivery or a dropped trap terminates the source thread.
-    /// Closing the last port owner terminates all Tasks still bound to it.
-    SET_TRAP = 35 => SET_TRAP (port_handle);
     /// Compares and exchanges one aligned writable u32, returning [previous, exchanged].
     /// The calling Task is Denied. Expected and desired must fit in u32. A mismatch is successful with exchanged=0.
     ATOMIC_COMPARE_EXCHANGE = 40 => WRITE_MEMORY (address, expected, desired);
@@ -102,13 +93,6 @@ methods!(task {
     /// Returns [completed, 0], including on error; earlier entries remain committed.
     /// The entire input is copied before any permission changes.
     PROTECT_BATCH = 42 => MAP_MEMORY (requests_address, request_count);
-    /// Creates, initializes registers and scheduling, and starts a thread from
-    /// one thread::SpawnThread record. Returns [handle, thread_id]. Failure
-    /// publishes no handle, thread, or initialization writes. Up to
-    /// thread::MAX_SPAWN_WORDS SpawnWord records initialize foreign Tasks before
-    /// execution; each Task capability requires WRITE_MEMORY. Optional bad
-    /// addresses are skipped; capability errors always fail.
-    SPAWN_THREAD = 43 => CREATE_THREAD (request_address, words_address, words_count);
     /// Returns a new cloned allocation handle from a source allocation.
     /// The source requires READ rights. Zero alignment allows scattered frames.
     /// Nonzero alignment requests contiguous frames. Failure retains no frames or handle.
@@ -146,7 +130,7 @@ methods!(thread {
     /// Waits on distinct sources until one is ready or the deadline expires.
     /// Each target requires WAIT. Events consume selected signal bits; other
     /// sources remain ready until their contents or lifecycle change.
-    /// Port and TrapPort are readable while their queues are nonempty. Empty waits
+    /// Port is readable while its queue is nonempty. Empty waits
     /// require a zero items address: polling returns WouldBlock, finite deadlines
     /// return TimedOut, and an infinite wait lasts until termination.
     /// Count must not exceed the caller's handle count plus CURRENT_THREAD.
@@ -154,46 +138,11 @@ methods!(thread {
     /// Writes register groups before START.
     /// Entries are register::WriteRequest records. The batch is applied atomically.
     SET_REGISTERS = 25 => SET_STATE (groups_address, groups_count);
-    /// Suspends a supervised runnable thread and delivers Interrupted. A running
-    /// thread receives it at the user return boundary. An unbound thread returns InvalidState.
-    INTERRUPT = 26 => INTERRUPT ();
     /// Sets the relative CPU weight, accepting 1..=u32::MAX.
     /// The default weight is 1024. Failure preserves the previous weight.
     SET_SCHEDULING = 32 => SET_STATE (weight);
     /// Applies one encoded thread::Scheduling value atomically.
     SET_POLICY = 33 => SET_STATE (scheduling);
-});
-
-methods!(trap_port {
-    /// Receives one TrapFrame, waiting up to deadline, and returns its byte size.
-    /// Zero output_address selects the calling thread's retained buffer.
-    /// Polling or timing out leaves queued events intact.
-    RECEIVE = 16 => READ (output_address, deadline);
-    /// Updates registers and resumes the delivered trap identified by token.
-    /// A nonzero general_address writes one General record with zero group arguments;
-    /// otherwise groups_address and groups_count supply register::WriteRequest records.
-    /// Failure preserves the delivered trap.
-    RESUME = 17 => SET_STATE (token, general_address, groups_address, groups_count);
-    /// Resumes token and receives the next TrapFrame, returning `[TrapFrame::SIZE, 1]`.
-    /// With zero groups_count, registers_address is an optional General record;
-    /// otherwise it addresses register::WriteRequest records, applied atomically.
-    /// Zero output_address selects the calling thread's retained buffer.
-    /// Errors report whether token was resumed in the second return value.
-    RESUME_WAIT = 18 => READ_SET_STATE (token, registers_address, output_address, deadline, groups_count);
-    /// Cancels an unresumed delivered trap identified by token and terminates its thread.
-    DROP = 19 => READ (token);
-    /// Sets only a delivered syscall's return register and PC to its recorded successor,
-    /// then resumes its thread. Other registers are preserved. Failure preserves token.
-    REPLY = 20 => SET_STATE (token, value);
-    /// Replies to a delivered syscall and waits for the next TrapFrame, returning
-    /// `[TrapFrame::SIZE, 1]`. Zero output_address selects the retained buffer.
-    /// Errors report whether token was consumed in the second return value.
-    REPLY_WAIT = 21 => READ_SET_STATE (token, value, output_address, deadline);
-    /// Binds resolved writable backing for one TrapFrame to the registering thread.
-    /// Only the owning Task can bind. Backing remains retained across virtual unmap
-    /// or replacement, until explicit unbind or port closure. An existing binding
-    /// must be removed first. Zero address and length unbind idempotently.
-    BUFFER = 22 => READ (address, length);
 });
 
 methods!(restricted {
@@ -217,10 +166,6 @@ methods!(channel {
     /// Submits a request and returns a Call handle for cancellation and waiting.
     /// Failure publishes no Call and leaves transferred capabilities with the caller.
     START_CALL = 19 => READ_WRITE (message_address);
-    /// Replies on reply_handle (when nonzero) and receives the next message from this channel.
-    /// Returns `[288, replied]` on success. Errors report reply submission in the second value;
-    /// BufferTooSmall reports the needed handle count in the first value.
-    REPLY_RECEIVE = 22 => READ_WRITE (reply_handle, reply_address, output_address, max_handles, deadline);
 });
 methods!(call {
     /// Copies an available reply and publishes its handles. WouldBlock leaves the Call
@@ -343,7 +288,6 @@ pub const fn required_rights(kind: ObjectType, method: u64, topic: u64) -> Optio
             ObjectType::Device => device::required(method),
             ObjectType::KernelLog => kernel_log::required(method),
             ObjectType::DmaDomain => dma::required(method),
-            ObjectType::TrapPort => trap_port::required(method),
             ObjectType::Restricted => restricted::required(method),
             ObjectType::Port => port::required(method),
             ObjectType::Entropy => entropy::required(method),
@@ -368,7 +312,6 @@ pub const fn argument_count(kind: ObjectType, method: u64) -> Option<usize> {
             ObjectType::Event => event::argument_count(method),
             ObjectType::Timer => timer::argument_count(method),
             ObjectType::KernelLog => kernel_log::argument_count(method),
-            ObjectType::TrapPort => trap_port::argument_count(method),
             ObjectType::Restricted => restricted::argument_count(method),
             ObjectType::Port => port::argument_count(method),
             ObjectType::DeviceSet => device_set::argument_count(method),

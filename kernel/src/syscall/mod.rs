@@ -15,7 +15,6 @@ mod register;
 mod restricted;
 mod task;
 mod thread;
-mod trap;
 
 use self::error::CallError;
 use crate::{
@@ -124,9 +123,6 @@ fn invoke(
                     arguments[0],
                     args,
                 )?,
-                ObjectReference::TrapPort(target) => {
-                    return trap::invoke(caller, &target, arguments[0], args).map(Some);
-                }
                 ObjectReference::Restricted(target) => {
                     return restricted::invoke(
                         caller,

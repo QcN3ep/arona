@@ -75,11 +75,6 @@ topics!(system {
     RUNNABLE_INTEGRAL = 17 => READ;
 });
 
-topics!(trap_port {
-    /// Queries u64 `{token, group_id}` and writes the ISA register record while the delivered trap is pending.
-    REGISTERS = 16 => READ;
-});
-
 topics!(restricted {
     /// Queries u64 `{group_id}` and writes the ISA register record for this Restricted context.
     REGISTERS = 16 => READ;
@@ -120,7 +115,6 @@ pub const fn required_rights(kind: ObjectType, topic: u64) -> Option<Rights> {
         ObjectType::DeviceSet | ObjectType::Device => device::required(topic),
         ObjectType::Clock => clock::required(topic),
         ObjectType::SystemInfo => system::required(topic),
-        ObjectType::TrapPort => trap_port::required(topic),
         ObjectType::Restricted => restricted::required(topic),
         _ => None,
     }

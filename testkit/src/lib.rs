@@ -56,7 +56,7 @@ pub fn run_process<P: Platform>() {
 }
 
 pub fn handle(trap: &Trap) -> TrapOutcome {
-    if syscall::active() || trap::active() {
+    if syscall::active() {
         return kernel::trap::dispatch(trap);
     }
     match trap.origin {

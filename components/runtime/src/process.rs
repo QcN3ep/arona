@@ -37,22 +37,6 @@ pub struct SupervisedTask {
 }
 
 impl SupervisedTask {
-    pub fn new(parent: &Handle<Task>, port: &Handle<crate::TrapPort>) -> Result<Self, Error> {
-        let rights = Rights::WAIT
-            .union(Rights::TERMINATE)
-            .union(Rights::CREATE_THREAD)
-            .union(Rights::FRAME_ALLOCATE)
-            .union(Rights::MAP_MEMORY)
-            .union(Rights::SET_TRAP)
-            .union(Rights::READ_MEMORY)
-            .union(Rights::WRITE_MEMORY);
-        let child = Self {
-            task: parent.create_task(rights)?,
-        };
-        child.task.bind_trap(port)?;
-        Ok(child)
-    }
-
     pub fn new_restricted(parent: &Handle<Task>) -> Result<Self, Error> {
         let rights = Rights::WAIT
             .union(Rights::TERMINATE)
@@ -166,44 +150,6 @@ impl SupervisedTask {
     ) -> Result<Handle<crate::Thread>, Error> {
         // SAFETY: The target must be a Task newly created by this builder and isolated from the caller.
         unsafe { self.task.create_thread(entry, rights) }
-    }
-    pub fn spawn_thread(
-        &self,
-        entry: UserEntry,
-        state: &crate::register::UserState,
-        weight: u32,
-        rights: Rights,
-    ) -> Result<(Handle<crate::Thread>, u64), Error> {
-        // SAFETY: The supervised Task has an address space isolated from the caller.
-        unsafe { self.task.spawn_thread(entry, state, weight, rights) }
-    }
-    pub fn spawn_thread_initialized(
-        &self,
-        entry: UserEntry,
-        state: &crate::register::UserState,
-        weight: u32,
-        rights: Rights,
-        words: &[crate::thread::SpawnWord],
-    ) -> Result<(Handle<crate::Thread>, u64), Error> {
-        // SAFETY: The target's code, stack, and initialization stores are isolated from the caller.
-        unsafe {
-            self.task
-                .spawn_thread_initialized(entry, state, weight, rights, words)
-        }
-    }
-    pub fn spawn_thread_scheduled(
-        &self,
-        entry: UserEntry,
-        state: &crate::register::UserState,
-        scheduling: crate::thread::Scheduling,
-        rights: Rights,
-        words: &[crate::thread::SpawnWord],
-    ) -> Result<(Handle<crate::Thread>, u64), Error> {
-        // SAFETY: The supervised Task owns code, stack, and initialization storage isolated from the caller.
-        unsafe {
-            self.task
-                .spawn_thread_scheduled(entry, state, scheduling, rights, words)
-        }
     }
 }
 

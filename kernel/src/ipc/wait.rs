@@ -70,7 +70,6 @@ pub(super) enum Source {
     Port(PortReference),
     Task(Task),
     Thread(thread::Thread),
-    TrapPort(crate::trap::port::TrapPortReference),
 }
 
 struct ResolvedItem {
@@ -430,7 +429,6 @@ impl Source {
             Self::Port(port) => port.register_observer(observer),
             Self::Task(task) => task.register_observer(observer),
             Self::Thread(thread) => thread.register_observer(observer),
-            Self::TrapPort(port) => port.register_observer(observer),
         }
     }
 
@@ -442,7 +440,6 @@ impl Source {
             Self::Port(port) => port.unregister_observer(observer),
             Self::Task(task) => task.unregister_observer(observer),
             Self::Thread(thread) => thread.unregister_observer(observer),
-            Self::TrapPort(port) => port.unregister_observer(observer),
         }
     }
 
@@ -455,7 +452,6 @@ impl Source {
             Self::Port(port) => port.identity(),
             Self::Task(task) => task.identity(),
             Self::Thread(thread) => thread.identity(),
-            Self::TrapPort(port) => port.identity(),
         }
     }
 
@@ -465,7 +461,6 @@ impl Source {
             Self::Channel(channel) => channel.readiness(condition_mask)?,
             Self::Event(event) => event.readiness(condition_mask)?,
             Self::Port(port) => port.readiness().map_err(|_| WaitManyError::Closed)?,
-            Self::TrapPort(port) => port.readiness().map_err(|_| WaitManyError::Closed)?,
             Self::Task(task) => {
                 if matches!(task.state(), TaskState::Dead(_)) {
                     EXITED
@@ -665,7 +660,6 @@ pub(super) fn source(
         }
         ObjectReference::Event(event) => Source::Event(event),
         ObjectReference::Port(port) if condition_mask == READABLE => Source::Port(port),
-        ObjectReference::TrapPort(port) if condition_mask == READABLE => Source::TrapPort(port),
         ObjectReference::Task(target) if condition_mask == EXITED => Source::Task(target),
         ObjectReference::Thread(target) if condition_mask == DEAD => Source::Thread(target),
         _ => return Err(WaitManyError::InvalidArgument),

@@ -177,7 +177,7 @@ mod kernel {
     #[testkit::ktest]
     fn traps() {
         initialize();
-        testkit::run_traps::<Platform>();
+        testkit::run_traps();
     }
 }
 

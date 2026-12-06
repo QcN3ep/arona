@@ -9,7 +9,6 @@ extern crate alloc;
 
 mod ipc;
 mod memory;
-mod trap;
 
 use testkit::{kperf, perf::Perf};
 

@@ -1,7 +1,35 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-pub mod port;
 pub mod restricted;
+
+use crate::{hardware::execution::ExecutionError, memory::MemoryError, thread::ThreadError};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForwardError {
+    Closed,
+    WouldBlock,
+    TimedOut,
+    InvalidState,
+    Memory(MemoryError),
+    Execution(ExecutionError),
+    Thread(ThreadError),
+}
+
+impl From<MemoryError> for ForwardError {
+    fn from(error: MemoryError) -> Self {
+        Self::Memory(error)
+    }
+}
+impl From<ExecutionError> for ForwardError {
+    fn from(error: ExecutionError) -> Self {
+        Self::Execution(error)
+    }
+}
+impl From<ThreadError> for ForwardError {
+    fn from(error: ThreadError) -> Self {
+        Self::Thread(error)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrapOrigin {

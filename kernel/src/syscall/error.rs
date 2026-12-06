@@ -37,7 +37,7 @@ ordinary_errors!(
     MemoryError,
     ThreadError,
     crate::memory::UserMemoryError,
-    crate::trap::port::ForwardError,
+    crate::trap::ForwardError,
     crate::ipc::EventError,
     crate::ipc::PortError,
     crate::ipc::TimerError,
@@ -72,9 +72,9 @@ impl From<crate::ipc::WaitManyError> for CallError {
     }
 }
 
-impl From<crate::trap::port::ForwardError> for Error {
-    fn from(error: crate::trap::port::ForwardError) -> Self {
-        use crate::trap::port::ForwardError;
+impl From<crate::trap::ForwardError> for Error {
+    fn from(error: crate::trap::ForwardError) -> Self {
+        use crate::trap::ForwardError;
         match error {
             ForwardError::Closed => Self::Closed,
             ForwardError::WouldBlock => Self::WouldBlock,

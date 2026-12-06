@@ -22,7 +22,6 @@ pub(super) fn invoke(
     if matches!(
         (target, args[0]),
         (ObjectReference::Thread(_), info::thread::REGISTERS)
-            | (ObjectReference::TrapPort(_), info::trap_port::REGISTERS)
             | (ObjectReference::Restricted(_), info::restricted::REGISTERS)
     ) {
         return super::register::info(caller, target, args);

@@ -14,7 +14,7 @@ use crate::{
     },
     memory::{self, FrameAccessReference, HeapArc, MemoryError},
     task::Task,
-    trap::port::ForwardError,
+    trap::ForwardError,
 };
 use abi::restricted::{
     ENTER_FULL, ENTER_REPLY, ENTER_RESUME, FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0,

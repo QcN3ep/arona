@@ -14,7 +14,7 @@ use crate::{
     ipc::{PortReference, wait::Observer},
     memory::{self, Frame},
     task::{Task, TaskError},
-    trap::{port::ForwardError, restricted::Restricted},
+    trap::{ForwardError, restricted::Restricted},
 };
 use abi::{
     Error,
