@@ -1,46 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use core::cell::Cell;
+use core::sync::atomic::Ordering;
 
-use super::{
-    Frame, FrameAccess, FrameAllocationInfo, FrameOwner, FramePool, FramePurpose,
-    MAX_MEMORY_REGIONS, MemoryError, MemoryRegion, MemoryRegionState, PhysRange, ReferenceKind,
+use super::metadata::{
+    ALLOC_FRAMES_WORD, DIRECT_WRITABLE, DUAL_WX_FRAMES, END, FLAGS_WORD, FrameMetadata,
+    FrameRecord, FrameState, KERNEL_POOL_FRAMES, MAX_WRITERS, ManagedRegion, ORDERS,
+    OWNER_TAG_WORD, PAGE_BITS, POOLS, REF2_EXEC_WORD, REFS_01_WORD, RUN_LENGTH_WORD, WRITERS_WORD,
+    is_dual_wx, read as read_metadata, write as write_metadata,
 };
-use crate::hardware::{self, mmu::PAGE_SIZE};
-
-pub(super) static DUAL_WX_FRAMES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-pub(super) fn has_dual_wx_frames() -> bool {
-    DUAL_WX_FRAMES.load(core::sync::atomic::Ordering::Acquire) != 0
-}
-
-fn is_dual_wx(writers_word: u64, executors: u64) -> bool {
-    writers_word != 0 && executors != 0
-}
-
-pub(super) const KERNEL_POOL_FRAMES: u64 = 32 * 1024 * 1024 / PAGE_SIZE as u64;
-
-const END: u64 = u64::MAX;
-const WORDS: usize = 8;
-const FLAGS_WORD: usize = 2;
-const DIRECT_WRITABLE: u64 = 1 << 32;
-const BORROWED: u64 = 1 << 33;
-const RUN_LENGTH_WORD: usize = 1;
-const ALLOC_FRAMES_WORD: usize = 3;
-const REFS_01_WORD: usize = 4;
-const REF2_EXEC_WORD: usize = 5;
-const WRITERS_WORD: usize = 6;
-const OWNER_TAG_WORD: usize = 7;
-const MAX_WRITERS: u64 = 0x1f_ffff;
-const REGION_WORDS: usize = 6;
-const REGIONS_PER_FRAME: usize = PAGE_SIZE / (REGION_WORDS * size_of::<u64>());
-const DIRECTORY_FRAMES: usize = MAX_MEMORY_REGIONS.div_ceil(REGIONS_PER_FRAME);
-const RECORDS_PER_FRAME: u64 = 64;
-const PAGE_BITS: usize = PAGE_SIZE.trailing_zeros() as usize;
-const ORDERS: usize = u64::BITS as usize - PAGE_BITS;
-const POOLS: usize = 2;
-const LIST_WORDS: usize = POOLS * ORDERS;
+use super::{
+    Frame, FrameAccess, FrameAllocationInfo, FrameOwner, FramePool, FramePurpose, MemoryRegion,
+    MemoryRegionState, PhysRange, ReferenceKind,
+};
+use crate::hardware::mmu::PAGE_SIZE;
+use crate::memory::MemoryError;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PoolStats {
@@ -58,68 +31,17 @@ pub struct MemoryStats {
 
 /// Free page frames are grouped into buddy blocks per managed region, pool, and order.
 /// A block of order `n` covers `1 << n` contiguous, naturally aligned page frames.
-pub(super) struct FrameAllocator {
+pub(in crate::memory) struct FrameAllocator {
     metadata: FrameMetadata,
     pools: [PoolStats; 2],
     free_orders: [u64; POOLS],
     reserved_frames: u64,
 }
 
-#[derive(Clone, Copy)]
-struct ManagedRegion {
-    range: PhysRange,
-    state: MemoryRegionState,
-    first: u64,
-    available_first: u64,
-    lists: u64,
-}
-
-struct FrameMetadata {
-    directory: [u64; DIRECTORY_FRAMES],
-    // Region descriptors only change during initialization; the allocator lock protects this cache.
-    cached_region: Cell<Option<(usize, ManagedRegion)>>,
-    cached_metadata_region: Cell<Option<ManagedRegion>>,
-    cached_page: Cell<Option<(u64, u64)>>,
-    region_count: usize,
-    directory_frames: u64,
-    list_frames: u64,
-    frames: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FrameState {
-    /// Interior page of a free buddy block; only block heads are linked into free lists.
-    Interior = 0,
-    Free = 1,
-    Owned = 2,
-    Referenced = 3,
-    Reserved = 4,
-    Metadata = 5,
-}
-
-#[derive(Clone, Copy)]
-struct FrameRecord {
-    next: u64,
-    // Free-list backlink while free, remaining contiguous run length while allocated.
-    previous: u64,
-    allocation: u64,
-    owner: u64,
-    state: FrameState,
-    pool: FramePool,
-    borrowed: bool,
-    purpose: FramePurpose,
-    frames: u64,
-    order: u64,
-    references: [u64; 3],
-    writers: [u64; 3],
-    executors: u64,
-    heap_tag: u64,
-}
-
 impl FrameAllocator {
     pub fn new(regions: &[MemoryRegion]) -> Result<Self, MemoryError> {
         let metadata = FrameMetadata::new(regions)?;
-        DUAL_WX_FRAMES.store(0, core::sync::atomic::Ordering::Release);
+        DUAL_WX_FRAMES.store(0, Ordering::Release);
         let mut allocator = Self {
             metadata,
             pools: [PoolStats::default(); 2],
@@ -476,9 +398,9 @@ impl FrameAllocator {
         let old_dual = is_dual_wx(w0 | w1 | w2, executors);
         let new_dual = is_dual_wx(nw0 | nw1 | nw2, next_executors);
         if !old_dual && new_dual {
-            DUAL_WX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Release);
+            DUAL_WX_FRAMES.fetch_add(1, Ordering::Release);
         } else if old_dual && !new_dual {
-            DUAL_WX_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Release);
+            DUAL_WX_FRAMES.fetch_sub(1, Ordering::Release);
         }
         Ok(())
     }
@@ -525,7 +447,7 @@ impl FrameAllocator {
         let flags = self.metadata.read_words::<1>(index, FLAGS_WORD)[0];
         let flags = (flags & !DIRECT_WRITABLE) | if writable { DIRECT_WRITABLE } else { 0 };
         let (address, offset) = self.metadata.location(index);
-        super::metadata::write(address, offset + FLAGS_WORD, &[flags])
+        write_metadata(address, offset + FLAGS_WORD, &[flags])
             .expect("failed to record direct-map permissions");
     }
 
@@ -588,9 +510,9 @@ impl FrameAllocator {
         }
         let new_dual = is_dual_wx(next_w0 | next_w1 | next_w2, next_executors);
         if !old_dual && new_dual {
-            DUAL_WX_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Release);
+            DUAL_WX_FRAMES.fetch_add(1, Ordering::Release);
         } else if old_dual && !new_dual {
-            DUAL_WX_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Release);
+            DUAL_WX_FRAMES.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -843,13 +765,13 @@ impl FrameAllocator {
 
     fn list_head(&self, region: ManagedRegion, pool: FramePool, order: usize) -> u64 {
         let mut words = [0];
-        super::metadata::read(region.lists, pool as usize * ORDERS + order, &mut words)
+        read_metadata(region.lists, pool as usize * ORDERS + order, &mut words)
             .expect("failed to read free list");
         words[0]
     }
 
     fn set_list_head(&mut self, region: ManagedRegion, pool: FramePool, order: usize, head: u64) {
-        super::metadata::write(region.lists, pool as usize * ORDERS + order, &[head])
+        write_metadata(region.lists, pool as usize * ORDERS + order, &[head])
             .expect("failed to write free list");
         if head != END {
             self.free_orders[pool as usize] |= 1 << order;
@@ -1035,468 +957,6 @@ impl FrameAllocator {
             self.reserved_frames -= 1;
         }
         Ok(())
-    }
-}
-
-impl FrameRecord {
-    fn new(state: FrameState, pool: FramePool) -> Self {
-        Self {
-            next: END,
-            previous: END,
-            allocation: END,
-            owner: 0,
-            state,
-            pool,
-            borrowed: false,
-            purpose: FramePurpose::Data,
-            frames: 0,
-            order: 0,
-            references: [0; 3],
-            writers: [0; 3],
-            executors: 0,
-            heap_tag: 0,
-        }
-    }
-
-    fn is_referenced(self) -> bool {
-        self.references.iter().any(|count| *count != 0)
-    }
-
-    fn allocation_head(self) -> Result<u64, MemoryError> {
-        if matches!(self.state, FrameState::Owned | FrameState::Referenced) {
-            Ok(self.allocation)
-        } else {
-            Err(MemoryError::InvalidFrame)
-        }
-    }
-
-    #[inline(always)]
-    fn words(self) -> [u64; WORDS] {
-        let alloc32 = if self.allocation == END {
-            0xffff_ffff
-        } else {
-            assert!(self.allocation < u32::MAX as u64);
-            self.allocation as u32
-        };
-        assert!(self.frames <= u32::MAX as u64);
-        let frames32 = self.frames as u32;
-        assert!(self.references[0] <= u32::MAX as u64);
-        assert!(self.references[1] <= u32::MAX as u64);
-        assert!(self.references[2] <= u32::MAX as u64);
-        assert!(self.executors <= u32::MAX as u64);
-        assert!(self.writers[0] <= MAX_WRITERS);
-        assert!(self.writers[1] <= MAX_WRITERS);
-        assert!(self.writers[2] <= MAX_WRITERS);
-        let owner_tag = match self.pool {
-            FramePool::Kernel => self.heap_tag,
-            FramePool::User => self.owner,
-        };
-        [
-            self.next,
-            self.previous,
-            self.state as u64
-                | (self.pool as u64) << 8
-                | (self.purpose as u64) << 16
-                | (self.order & 0xff) << 24
-                | if self.borrowed { BORROWED } else { 0 },
-            (alloc32 as u64) | ((frames32 as u64) << 32),
-            self.references[0] | (self.references[1] << 32),
-            self.references[2] | (self.executors << 32),
-            (self.writers[0] & 0x1f_ffff)
-                | ((self.writers[1] & 0x1f_ffff) << 21)
-                | ((self.writers[2] & 0x1f_ffff) << 42),
-            owner_tag,
-        ]
-    }
-
-    #[inline(always)]
-    fn from_words(words: [u64; WORDS]) -> Self {
-        let flags = words[2];
-        let state = FrameState::from_word(flags);
-        let pool = match (flags >> 8) & 0xff {
-            0 => FramePool::Kernel,
-            1 => FramePool::User,
-            _ => panic!("invalid frame pool"),
-        };
-        let purpose = match (flags >> 16) & 0xff {
-            0 => FramePurpose::Data,
-            1 => FramePurpose::PageTable,
-            2 => FramePurpose::Stack,
-            _ => panic!("invalid frame purpose"),
-        };
-        let alloc32 = words[3] & 0xffff_ffff;
-        let allocation = if alloc32 == 0xffff_ffff { END } else { alloc32 };
-        let frames = words[3] >> 32;
-        let references = [
-            words[4] & 0xffff_ffff,
-            words[4] >> 32,
-            words[5] & 0xffff_ffff,
-        ];
-        let executors = words[5] >> 32;
-        let w0 = words[6] & 0x1f_ffff;
-        let w1 = (words[6] >> 21) & 0x1f_ffff;
-        let w2 = (words[6] >> 42) & 0x1f_ffff;
-        let writers = [w0, w1, w2];
-        let owner_tag = words[7];
-        let (owner, heap_tag) = match pool {
-            FramePool::Kernel => (0, owner_tag),
-            FramePool::User => (owner_tag, 0),
-        };
-        Self {
-            next: words[0],
-            previous: words[1],
-            allocation,
-            owner,
-            state,
-            pool,
-            borrowed: flags & BORROWED != 0,
-            purpose,
-            frames,
-            order: (flags >> 24) & 0xff,
-            references,
-            writers,
-            executors,
-            heap_tag,
-        }
-    }
-}
-
-impl FrameState {
-    fn from_word(word: u64) -> Self {
-        match word & 0xff {
-            0 => Self::Interior,
-            1 => Self::Free,
-            2 => Self::Owned,
-            3 => Self::Referenced,
-            4 => Self::Reserved,
-            5 => Self::Metadata,
-            _ => panic!("invalid frame state"),
-        }
-    }
-}
-
-impl FrameMetadata {
-    fn new(regions: &[MemoryRegion]) -> Result<Self, MemoryError> {
-        if regions.len() > MAX_MEMORY_REGIONS {
-            return Err(MemoryError::InvalidRequest);
-        }
-        Self::validate(regions)?;
-        let (region_count, count, available) = Self::usage(regions)?;
-        let directory_frames = region_count.div_ceil(REGIONS_PER_FRAME) as u64;
-        let list_frames = region_count as u64;
-        let frames = directory_frames
-            .checked_add(list_frames)
-            .and_then(|frames| frames.checked_add(count.div_ceil(RECORDS_PER_FRAME)))
-            .ok_or(MemoryError::InvalidRequest)?;
-        if available.saturating_sub(frames) < KERNEL_POOL_FRAMES {
-            return Err(MemoryError::NoMemory);
-        }
-        let mut metadata = Self {
-            directory: [0; DIRECTORY_FRAMES],
-            cached_region: Cell::new(None),
-            cached_metadata_region: Cell::new(None),
-            cached_page: Cell::new(None),
-            region_count,
-            directory_frames,
-            list_frames,
-            frames,
-        };
-        metadata.initialize(regions)?;
-        Ok(metadata)
-    }
-
-    fn validate(regions: &[MemoryRegion]) -> Result<(), MemoryError> {
-        let mut previous_end = 0;
-        for region in regions {
-            let range = region.range;
-            if range.start >= range.end
-                || !range.start.is_multiple_of(PAGE_SIZE as u64)
-                || !range.end.is_multiple_of(PAGE_SIZE as u64)
-                || range.start < previous_end
-            {
-                return Err(MemoryError::InvalidRequest);
-            }
-            previous_end = range.end;
-        }
-        Ok(())
-    }
-
-    fn usage(regions: &[MemoryRegion]) -> Result<(usize, u64, u64), MemoryError> {
-        let mut region_count = 0usize;
-        let mut count = 0u64;
-        let mut available = 0u64;
-        for region in Self::input_regions(regions) {
-            region_count += 1;
-            count = count
-                .checked_add(region.frame_count())
-                .ok_or(MemoryError::InvalidRequest)?;
-            if region.state == MemoryRegionState::Available {
-                available += region.frame_count();
-            }
-        }
-        Ok((region_count, count, available))
-    }
-
-    fn initialize(&mut self, regions: &[MemoryRegion]) -> Result<(), MemoryError> {
-        self.zero(regions)?;
-        self.write_regions(regions)?;
-        self.initialize_lists()
-    }
-
-    fn zero(&mut self, regions: &[MemoryRegion]) -> Result<(), MemoryError> {
-        let mut remaining = self.frames;
-        let mut first = 0;
-        for region in Self::input_regions(regions) {
-            if region.state != MemoryRegionState::Available {
-                continue;
-            }
-            let prefix = remaining.min(region.frame_count());
-            for offset in 0..prefix {
-                let address = region.range.start + offset * PAGE_SIZE as u64;
-                if first < self.directory_frames {
-                    self.directory[first as usize] = address;
-                }
-                hardware::mmu().zero_frame(address)?;
-                first += 1;
-            }
-            remaining -= prefix;
-        }
-        Ok(())
-    }
-
-    fn write_regions(&self, regions: &[MemoryRegion]) -> Result<(), MemoryError> {
-        let mut first = 0;
-        let mut available_first = 0;
-        for (index, mut region) in Self::input_regions(regions).enumerate() {
-            region.first = first;
-            region.available_first = available_first;
-            region.lists = 0;
-            first += region.frame_count();
-            if region.state == MemoryRegionState::Available {
-                available_first += region.frame_count();
-            }
-            self.write_region(index, region)?;
-        }
-        Ok(())
-    }
-
-    fn initialize_lists(&self) -> Result<(), MemoryError> {
-        for index in 0..self.region_count {
-            let lists = self.metadata_address(self.directory_frames + index as u64);
-            let mut region = self.region(index);
-            region.lists = lists;
-            self.write_region(index, region)?;
-            super::metadata::write(lists, 0, &[END; LIST_WORDS])?;
-        }
-        Ok(())
-    }
-
-    fn input_regions(regions: &[MemoryRegion]) -> impl Iterator<Item = ManagedRegion> + '_ {
-        let limit = 1u64
-            .checked_shl(hardware::mmu().physical_address_bits())
-            .unwrap_or(!(PAGE_SIZE as u64 - 1));
-        regions.iter().filter_map(move |region| {
-            if matches!(
-                region.state,
-                MemoryRegionState::Reserved | MemoryRegionState::NoMap
-            ) {
-                return None;
-            }
-            let range = PhysRange {
-                start: region.range.start,
-                end: region.range.end.min(limit),
-            };
-            (range.start < range.end).then_some(ManagedRegion {
-                range,
-                state: region.state,
-                first: 0,
-                available_first: 0,
-                lists: 0,
-            })
-        })
-    }
-
-    fn write_region(&self, index: usize, region: ManagedRegion) -> Result<(), MemoryError> {
-        super::metadata::write(
-            self.directory[index / REGIONS_PER_FRAME],
-            (index % REGIONS_PER_FRAME) * REGION_WORDS,
-            &[
-                region.range.start,
-                region.range.end,
-                region.first,
-                u64::from(region.state == MemoryRegionState::BootReserved),
-                region.available_first,
-                region.lists,
-            ],
-        )?;
-        self.cached_region.set(Some((index, region)));
-        Ok(())
-    }
-
-    fn region(&self, index: usize) -> ManagedRegion {
-        if let Some((cached_index, region)) = self.cached_region.get()
-            && cached_index == index
-        {
-            return region;
-        }
-        let mut words = [0; REGION_WORDS];
-        super::metadata::read(
-            self.directory[index / REGIONS_PER_FRAME],
-            (index % REGIONS_PER_FRAME) * REGION_WORDS,
-            &mut words,
-        )
-        .expect("failed to read memory region");
-        let region = ManagedRegion {
-            range: PhysRange {
-                start: words[0],
-                end: words[1],
-            },
-            first: words[2],
-            available_first: words[4],
-            lists: words[5],
-            state: if words[3] == 0 {
-                MemoryRegionState::Available
-            } else {
-                MemoryRegionState::BootReserved
-            },
-        };
-        self.cached_region.set(Some((index, region)));
-        region
-    }
-
-    fn find_region(
-        &self,
-        before: impl Fn(ManagedRegion) -> bool,
-    ) -> Option<(usize, ManagedRegion)> {
-        let mut start = 0;
-        let mut end = self.region_count;
-        while start < end {
-            let middle = start + (end - start) / 2;
-            let region = self.region(middle);
-            if before(region) {
-                start = middle + 1;
-            } else {
-                end = middle;
-            }
-        }
-        (start < self.region_count).then(|| (start, self.region(start)))
-    }
-
-    fn index(&self, address: u64) -> Result<u64, MemoryError> {
-        if !address.is_multiple_of(PAGE_SIZE as u64) {
-            return Err(MemoryError::InvalidFrame);
-        }
-        if let Some((_, region)) = self.cached_region.get()
-            && region.range.start <= address
-            && address < region.range.end
-        {
-            return Ok(region.first + (address - region.range.start) / PAGE_SIZE as u64);
-        }
-        self.find_region(|region| region.range.end <= address)
-            .filter(|(_, region)| region.range.start <= address)
-            .map(|(_, region)| region.first + (address - region.range.start) / PAGE_SIZE as u64)
-            .ok_or(MemoryError::InvalidFrame)
-    }
-
-    fn physical_address(&self, index: u64) -> u64 {
-        let region = self.region_of(index);
-        region.range.start + (index - region.first) * PAGE_SIZE as u64
-    }
-
-    fn region_of(&self, index: u64) -> ManagedRegion {
-        if let Some((_, region)) = self.cached_region.get()
-            && region.first <= index
-            && index - region.first < region.frame_count()
-        {
-            return region;
-        }
-        self.find_region(|region| region.first + region.frame_count() <= index)
-            .map(|(_, region)| region)
-            .expect("frame index is outside managed memory")
-    }
-
-    fn metadata_address(&self, frame: u64) -> u64 {
-        if let Some(region) = self.cached_metadata_region.get()
-            && region.available_first <= frame
-            && frame - region.available_first < region.frame_count()
-        {
-            return region.range.start + (frame - region.available_first) * PAGE_SIZE as u64;
-        }
-        let (_, region) = self
-            .find_region(|region| {
-                let available = if region.state == MemoryRegionState::Available {
-                    region.frame_count()
-                } else {
-                    0
-                };
-                region.available_first + available <= frame
-            })
-            .expect("metadata frame is missing");
-        self.cached_metadata_region.set(Some(region));
-        region.range.start + (frame - region.available_first) * PAGE_SIZE as u64
-    }
-
-    fn location(&self, index: u64) -> (u64, usize) {
-        let frame = self.directory_frames + self.list_frames + (index >> 6);
-        let offset = ((index & 63) as usize) << 3;
-        if let Some((cached_frame, address)) = self.cached_page.get()
-            && cached_frame == frame
-        {
-            return (address, offset);
-        }
-        let physical = self.metadata_address(frame);
-        let page = Frame::new(physical).expect("unaligned metadata page");
-        if let Some(address) = super::MEMORY_MANAGER.direct_map.active_address(page) {
-            // Metadata pages remain reserved and writable after direct-map activation.
-            self.cached_page.set(Some((frame, address as u64)));
-            (address as u64, offset)
-        } else {
-            (physical, offset)
-        }
-    }
-
-    #[inline(always)]
-    fn read(&self, index: u64) -> FrameRecord {
-        FrameRecord::from_words(self.read_words(index, 0))
-    }
-
-    #[inline(always)]
-    fn write(&self, index: u64, record: FrameRecord) {
-        self.write_words(index, 0, &record.words());
-    }
-
-    #[inline(always)]
-    fn read_words<const N: usize>(&self, index: u64, field: usize) -> [u64; N] {
-        let (address, offset) = self.location(index);
-        let mut words = [0; N];
-        super::metadata::read(address, offset + field, &mut words)
-            .expect("failed to read frame metadata");
-        words
-    }
-
-    #[inline(always)]
-    fn write_words(&self, index: u64, field: usize, words: &[u64]) {
-        let (address, offset) = self.location(index);
-        // Allocation records and buddy links never change the retained hardware mapping.
-        // Keep its permission bit even when replacing all allocation-specific fields.
-        let flag = FLAGS_WORD.wrapping_sub(field);
-        if flag < words.len() {
-            let retained = self.read_words::<1>(index, FLAGS_WORD)[0] & DIRECT_WRITABLE;
-            let mut updated = [0; WORDS];
-            updated[..words.len()].copy_from_slice(words);
-            updated[flag] = (updated[flag] & !DIRECT_WRITABLE) | retained;
-            super::metadata::write(address, offset + field, &updated[..words.len()])
-                .expect("failed to write frame metadata");
-            return;
-        }
-        super::metadata::write(address, offset + field, words)
-            .expect("failed to write frame metadata");
-    }
-}
-
-impl ManagedRegion {
-    fn frame_count(&self) -> u64 {
-        (self.range.end - self.range.start) / PAGE_SIZE as u64
     }
 }
 

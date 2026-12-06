@@ -3,8 +3,120 @@
 use super::{
     AddressSpace, MappingJournal, MappingKind, MappingRecord, MappingRights, MemoryError, MmuError,
     PAGE_SIZE, PageAttributes, PageMapping, PagePermissions, PageTable, PageTableEntry,
-    PageTableState, PhysRange, VirtRange, hardware, pages,
+    PageTableState, PhysRange, VirtRange, hardware, manager, pages,
 };
+use crate::memory::HeapArc;
+
+/// # Safety
+///
+/// The shared kernel mapping must be retained during access and drop, and the memory manager's execution environment requirements must be met.
+#[derive(Debug)]
+pub struct DeviceMapping {
+    pub(super) pages: VirtRange,
+    pub(super) generation: u64,
+    physical: PhysRange,
+}
+
+impl DeviceMapping {
+    pub(crate) fn new(physical: PhysRange) -> Result<Self, MemoryError> {
+        let manager = manager();
+        let space = manager
+            .kernel_space
+            .get()
+            .ok_or(MemoryError::NotInitialized)?;
+        let envelope = physical
+            .page_envelope()
+            .map_err(|_| MemoryError::InvalidRequest)?;
+        if manager.direct_map.overlaps_ram(envelope) {
+            return Err(MemoryError::AccessConflict);
+        }
+        let (pages, generation) = space.map_device(envelope)?;
+        Ok(Self {
+            pages,
+            generation,
+            physical,
+        })
+    }
+
+    pub fn physical_range(&self) -> PhysRange {
+        self.physical
+    }
+
+    pub fn virtual_range(&self) -> VirtRange {
+        let offset = (self.physical.start % PAGE_SIZE as u64) as usize;
+        let start = self.pages.start + offset;
+        VirtRange {
+            start,
+            end: start + (self.physical.end - self.physical.start) as usize,
+        }
+    }
+}
+
+impl Drop for DeviceMapping {
+    fn drop(&mut self) {
+        if let Err(error) = manager()
+            .kernel_address_space()
+            .unmap_device(self.pages, self.generation)
+        {
+            log::error!("Failed to release device mapping: {error:?}");
+            hardware::cpu().halt();
+        }
+    }
+}
+
+pub(crate) struct UserDeviceMapping {
+    space: HeapArc<AddressSpace>,
+    pages: VirtRange,
+    generation: u64,
+    physical: PhysRange,
+}
+
+impl UserDeviceMapping {
+    pub(crate) fn new(
+        space: HeapArc<AddressSpace>,
+        physical: PhysRange,
+    ) -> Result<Self, MemoryError> {
+        if manager().direct_map.overlaps_ram(physical) {
+            return Err(MemoryError::AccessConflict);
+        }
+        let (pages, generation) = space.map_device(physical)?;
+        Ok(Self {
+            space,
+            pages,
+            generation,
+            physical,
+        })
+    }
+
+    pub(crate) fn belongs_to(&self, space: &HeapArc<AddressSpace>) -> bool {
+        HeapArc::ptr_eq(&self.space, space)
+    }
+
+    pub(crate) fn contains(&self, physical: PhysRange) -> bool {
+        self.physical.start <= physical.start && physical.end <= self.physical.end
+    }
+
+    pub(crate) fn range(&self, physical: PhysRange) -> VirtRange {
+        let start = self.pages.start + (physical.start - self.physical.start) as usize;
+        VirtRange {
+            start,
+            end: start + (physical.end - self.physical.start) as usize,
+        }
+    }
+
+    pub(crate) fn revoke(&self) -> Result<(), MemoryError> {
+        self.space.revoke_device(self.pages, self.generation)
+    }
+}
+
+impl Drop for UserDeviceMapping {
+    fn drop(&mut self) {
+        if let Err(error) = self.space.unmap_device(self.pages, self.generation) {
+            log::error!("Failed to release user device mapping: {error:?}");
+            hardware::cpu().halt();
+        }
+    }
+}
 
 impl AddressSpace {
     pub(super) fn protect_device(
@@ -56,7 +168,7 @@ impl AddressSpace {
         })
     }
 
-    pub(in super::super) fn map_device(
+    pub(in crate::memory) fn map_device(
         &self,
         physical: PhysRange,
     ) -> Result<(VirtRange, u64), MemoryError> {
@@ -147,7 +259,7 @@ impl AddressSpace {
         Ok((range, generation))
     }
 
-    pub(in super::super) fn unmap_device(
+    pub(in crate::memory) fn unmap_device(
         &self,
         pages: VirtRange,
         generation: u64,
@@ -169,7 +281,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    pub(in super::super) fn revoke_device(
+    pub(in crate::memory) fn revoke_device(
         &self,
         pages: VirtRange,
         generation: u64,

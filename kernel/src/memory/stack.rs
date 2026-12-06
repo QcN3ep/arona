@@ -2,7 +2,7 @@
 
 //! Kernel stack with an unmapped guard page.
 
-use super::{FrameOwner, FramePurpose, MemoryError, VirtRange, manager, mapping::OwnedMapping};
+use super::{FrameOwner, FramePurpose, MemoryError, VirtRange, manager, virt::OwnedMapping};
 use arrayvec::ArrayVec;
 use spin::Mutex;
 
@@ -29,7 +29,7 @@ impl KernelStack {
                 mapping: Some(mapping),
             });
         }
-        let backing = manager().allocate(FrameOwner::Kernel, FramePurpose::Stack, frames)?;
+        let backing = manager().allocate_frames(FrameOwner::Kernel, FramePurpose::Stack, frames)?;
         let (guard, mapping) = manager().kernel_address_space().map_stack(&backing)?;
         Ok(Self {
             mapping: Some(StackMapping { guard, mapping }),

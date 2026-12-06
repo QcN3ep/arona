@@ -161,19 +161,24 @@ fn prepare(
         )
         .map_err(|_| "failed to install initial clock")?;
     let argument = range.end - ProcessStart::SIZE;
-    MemoryBuffer::allocation(&stack, argument - range.start, ProcessStart::SIZE, true)
-        .and_then(|buffer| {
-            buffer.write(
-                0,
-                &ProcessStart {
-                    task: task_handle,
-                    bootstrap: Some(bootstrap),
-                    clock: Some(clock),
-                }
-                .encode(),
-            )
-        })
-        .map_err(|_| "failed to write process start record")?;
+    MemoryBuffer::allocation(
+        stack.as_frames(),
+        argument - range.start,
+        ProcessStart::SIZE,
+        true,
+    )
+    .and_then(|buffer| {
+        buffer.write(
+            0,
+            &ProcessStart {
+                task: task_handle,
+                bootstrap: Some(bootstrap),
+                clock: Some(clock),
+            }
+            .encode(),
+        )
+    })
+    .map_err(|_| "failed to write process start record")?;
     let thread = task
         .create_thread(UserEntry {
             pc: program.entry(),
@@ -266,7 +271,7 @@ fn bootstrap(
 
 fn copy(data: BootData, allocation: &FrameAllocation, offset: usize) -> Result<(), &'static str> {
     let length = data.len()?;
-    let output = MemoryBuffer::allocation(allocation, offset, length, true)
+    let output = MemoryBuffer::allocation(allocation.as_frames(), offset, length, true)
         .map_err(|_| "failed to access program frames")?;
     let mut buffer = [0; PAGE_SIZE];
     for offset in (0..length).step_by(buffer.len()) {

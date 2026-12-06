@@ -6,7 +6,7 @@ use arrayvec::ArrayVec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
-use super::{Frame, FrameAllocation, FrameOwner, FramePurpose, MemoryError, VirtRange, manager};
+use super::{Frame, FrameOwner, FramePurpose, MemoryError, OwnedFrames, VirtRange, manager};
 use crate::hardware::{
     self,
     mmu::{
@@ -32,7 +32,7 @@ pub(super) struct PageTable {
 
 pub(super) struct PageTableState {
     root: Frame,
-    backing: FrameAllocation,
+    backing: OwnedFrames,
     shared_kernel: Option<&'static PageTable>,
     supervisor_slots: Option<[Frame; 2]>,
     borrowed_supervisor: bool,
@@ -66,7 +66,8 @@ impl PageTable {
         } else {
             0
         }) as u64;
-        let backing = manager().allocate(FrameOwner::Kernel, FramePurpose::PageTable, frames)?;
+        let backing =
+            manager().allocate_frames(FrameOwner::Kernel, FramePurpose::PageTable, frames)?;
         let root = backing.frames().next().expect("empty root allocation");
         let mut state = PageTableState {
             root,
@@ -157,7 +158,7 @@ impl PageTable {
             return Ok(());
         }
         let l2 = state.l2_table(true)?.unwrap();
-        let alloc = manager().allocate(FrameOwner::Kernel, FramePurpose::PageTable, 2)?;
+        let alloc = manager().allocate_frames(FrameOwner::Kernel, FramePurpose::PageTable, 2)?;
         let mut frames = alloc.frames();
         let f0 = frames.next().expect("supervisor slot 0");
         let f1 = frames.next().expect("supervisor slot 1");
@@ -254,7 +255,7 @@ impl PageTableState {
                 table = next;
                 continue;
             }
-            let next = manager().allocate(FrameOwner::Kernel, FramePurpose::PageTable, 1)?;
+            let next = manager().allocate_frames(FrameOwner::Kernel, FramePurpose::PageTable, 1)?;
             let frame = next.frames().next().expect("empty table allocation");
             write_table_entry(
                 table,
@@ -282,8 +283,11 @@ impl PageTableState {
             match read_table_entry(self.root, 0, 3)? {
                 PageTableEntry::Table(frame) => return Ok(Some(frame)),
                 PageTableEntry::Empty if allocate => {
-                    let alloc =
-                        manager().allocate(FrameOwner::Kernel, FramePurpose::PageTable, 1)?;
+                    let alloc = manager().allocate_frames(
+                        FrameOwner::Kernel,
+                        FramePurpose::PageTable,
+                        1,
+                    )?;
                     let frame = alloc.frames().next().expect("empty l2 table allocation");
                     write_table_entry(self.root, 0, 3, PageTableEntry::Table(frame))?;
                     self.backing.merge(alloc);
@@ -360,7 +364,7 @@ impl PageTableState {
         }
         let branched = walk.level != leaf_level;
         if branched {
-            let allocation = manager().allocate(
+            let allocation = manager().allocate_frames(
                 FrameOwner::Kernel,
                 FramePurpose::PageTable,
                 (walk.level - leaf_level) as u64,

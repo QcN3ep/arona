@@ -2,7 +2,8 @@
 
 use core::ops::BitOr;
 
-use super::{Frame, FrameAllocation, FrameOwner, FramePurpose, MemoryError, VirtRange, manager};
+use super::super::{FrameOwner, FramePurpose};
+use super::{Frame, MemoryError, OwnedFrames, VirtRange, manager};
 use crate::hardware::mmu::{MemoryType, PAGE_SIZE, PageAttributes, PageMapping, PagePermissions};
 
 const NIL: u64 = u64::MAX;
@@ -129,7 +130,7 @@ impl MappingKind {
     }
 }
 
-pub(super) struct OwnedMapping {
+pub(in crate::memory) struct OwnedMapping {
     pub range: VirtRange,
     pub generation: u64,
 }
@@ -199,7 +200,7 @@ impl MappingRecord {
 pub(super) struct MappingIndex {
     root: u64,
     free: u64,
-    backing: Option<FrameAllocation>,
+    backing: Option<OwnedFrames>,
 }
 
 #[derive(Clone, Copy)]
@@ -701,7 +702,8 @@ impl MappingIndex {
 
     fn allocate_node(&mut self) -> Result<u64, MemoryError> {
         if self.free == NIL {
-            let allocation = manager().allocate(FrameOwner::Kernel, FramePurpose::Data, 1)?;
+            let allocation =
+                manager().allocate_frames(FrameOwner::Kernel, FramePurpose::Data, 1)?;
             let frame = allocation.frames().next().unwrap();
             {
                 let allocator = manager().allocator().lock();
@@ -948,12 +950,14 @@ fn align(address: usize, alignment: usize) -> Option<usize> {
 fn read(address: u64, words: &mut [u64]) {
     let base = address & !(PAGE_SIZE as u64 - 1);
     let offset = address as usize % PAGE_SIZE / size_of::<u64>();
-    super::metadata::read(base, offset, words).expect("failed to read mapping metadata");
+    crate::memory::phys::metadata::read(base, offset, words)
+        .expect("failed to read mapping metadata");
 }
 
 #[inline(always)]
 fn write(address: u64, words: &[u64]) {
     let base = address & !(PAGE_SIZE as u64 - 1);
     let offset = address as usize % PAGE_SIZE / size_of::<u64>();
-    super::metadata::write(base, offset, words).expect("failed to write mapping metadata");
+    crate::memory::phys::metadata::write(base, offset, words)
+        .expect("failed to write mapping metadata");
 }

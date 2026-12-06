@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 mod device;
-mod mapping;
+mod index;
+mod ops;
 mod user;
 
 use core::{
@@ -10,20 +11,20 @@ use core::{
 };
 use spin::Mutex;
 
+pub use device::DeviceMapping;
+pub(crate) use device::UserDeviceMapping;
+pub(in crate::memory) use index::OwnedMapping;
+pub use index::{MappingInfo, MappingOptions, MappingRights};
 pub(crate) use user::UserMemory;
 
 use super::{
     Frame, FrameAccess, FrameAccessReference, FrameAllocation, FrameAllocationReference,
-    HUGE_PAGE_FRAMES, HUGE_PAGE_SIZE, MemoryBuffer, MemoryError, PhysRange, ReferenceKind,
-    UserMemoryError, VirtRange,
+    HUGE_PAGE_FRAMES, HUGE_PAGE_SIZE, MemoryBuffer, MemoryError, OwnedFrames, PhysRange,
+    ReferenceKind, UserMemoryError, VirtRange,
     direct_map::{DirectMap, DirectMapLayout},
-    frame_allocator::FrameAllocator,
     manager,
-    mapping::{
-        MappingIndex, MappingInfo, MappingJournal, MappingKind, MappingOptions, MappingRecord,
-        MappingRights, OwnedMapping,
-    },
     paging::{PageTable, PageTableState},
+    phys::FrameAllocator,
 };
 use crate::hardware::{
     self,
@@ -34,6 +35,7 @@ use crate::hardware::{
         PageTableEntry,
     },
 };
+use index::{MappingIndex, MappingJournal, MappingKind, MappingRecord};
 
 pub const USER_ADDRESS_RANGE: VirtRange = VirtRange {
     start: 0x1_0000,

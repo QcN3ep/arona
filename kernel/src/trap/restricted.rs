@@ -332,8 +332,12 @@ fn eval_window_io(
     let space = guest.user_address_space().ok()?;
     space
         .with_user_memory(arguments[1], to_copy, !is_write, |user| {
-            let data =
-                memory::MemoryBuffer::allocation(&win.allocation, frame_offset, to_copy, is_write)?;
+            let data = memory::MemoryBuffer::allocation(
+                win.allocation.as_frames(),
+                frame_offset,
+                to_copy,
+                is_write,
+            )?;
             data.copy_user(user, is_write)
         })
         .ok()?;

@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-mod address_space;
 mod buffer;
 mod direct_map;
-mod frame;
-mod frame_allocator;
-mod heap_allocator;
-mod mapping;
-mod metadata;
-mod mmio;
+mod heap;
 mod paging;
-mod region;
+mod phys;
 mod stack;
+mod virt;
+mod vmo;
 
 use core::alloc::Layout;
 use core::pin::Pin;
@@ -20,24 +16,27 @@ use spin::{Mutex, Once};
 
 use crate::hardware::mmu::MmuError;
 use direct_map::DirectMap;
-use frame_allocator::FrameAllocator;
-use heap_allocator::HeapAllocator;
+use heap::HeapAllocator;
+use phys::FrameAllocator;
 
 pub(crate) use buffer::{MemoryBuffer, UserMemoryError};
 
-pub use address_space::{AddressSpace, USER_ADDRESS_RANGE, allocated_address_spaces};
-pub use frame::{
-    Frame, FrameAccess, FrameAccessReference, FrameAllocation, FrameAllocationInfo,
-    FrameAllocationReference, FrameOwner, FramePool, FramePurpose, Frames, ReferenceKind,
-    ReservedRangeReference,
+pub use heap::{HeapAllocation, HeapArc, HeapBox, HeapStats};
+pub(crate) use phys::OwnedFrames;
+pub use phys::{
+    Frame, FrameAccess, FrameAccessReference, FrameAllocationInfo, FrameAllocationReference,
+    FrameOwner, FramePool, FramePurpose, Frames, MAX_MEMORY_REGIONS, MemoryRegion,
+    MemoryRegionState, MemoryStats, PhysRange, PoolStats, ReferenceKind, ReservedRangeReference,
+    VirtRange,
 };
-pub use frame_allocator::{MemoryStats, PoolStats};
-pub use heap_allocator::{HeapAllocation, HeapArc, HeapBox, HeapStats};
-pub use mapping::{MappingInfo, MappingOptions, MappingRights};
-pub use mmio::DeviceMapping;
-pub(crate) use mmio::UserDeviceMapping;
-pub use region::{MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionState, PhysRange, VirtRange};
 pub use stack::KernelStack;
+pub(crate) use virt::UserDeviceMapping;
+pub use virt::{
+    AddressSpace, DeviceMapping, MappingInfo, MappingOptions, MappingRights, USER_ADDRESS_RANGE,
+    allocated_address_spaces,
+};
+pub use vmo::Vmo;
+pub use vmo::Vmo as FrameAllocation;
 
 pub use abi::memory::HUGE_PAGE_SIZE;
 
@@ -171,16 +170,27 @@ impl MemoryManager {
         stack::reclaim() + self.heap_allocator.reclaim()
     }
 
+    pub(super) fn allocate_frames(
+        &self,
+        owner: FrameOwner,
+        purpose: FramePurpose,
+        frames: u64,
+    ) -> Result<OwnedFrames, MemoryError> {
+        let head = self.allocator().lock().allocate(owner, purpose, frames)?;
+        let allocation = OwnedFrames::new(head);
+        self.zero_frames(&allocation)?;
+        Ok(allocation)
+    }
+
     pub fn allocate(
         &self,
         owner: FrameOwner,
         purpose: FramePurpose,
         frames: u64,
-    ) -> Result<FrameAllocation, MemoryError> {
-        let head = self.allocator().lock().allocate(owner, purpose, frames)?;
-        let allocation = FrameAllocation::new(head);
-        self.zero_allocation(&allocation)?;
-        Ok(allocation)
+    ) -> Result<Vmo, MemoryError> {
+        Ok(Vmo::from_frames(
+            self.allocate_frames(owner, purpose, frames)?,
+        ))
     }
 
     /// Allocates a physically contiguous block of `frames` page frames aligned to `alignment` bytes.
@@ -188,30 +198,42 @@ impl MemoryManager {
     /// `frames` and `alignment` must be powers of two, and `alignment` must be a multiple of the
     /// page size. The returned block is aligned to at least its own size, and every page frame is
     /// zeroed before it is returned.
+    pub(super) fn allocate_contiguous_frames(
+        &self,
+        owner: FrameOwner,
+        purpose: FramePurpose,
+        frames: u64,
+        alignment: u64,
+    ) -> Result<OwnedFrames, MemoryError> {
+        let head = self
+            .allocator()
+            .lock()
+            .allocate_contiguous(owner, purpose, frames, alignment)?;
+        let allocation = OwnedFrames::new(head);
+        self.zero_frames(&allocation)?;
+        Ok(allocation)
+    }
+
     pub fn allocate_contiguous(
         &self,
         owner: FrameOwner,
         purpose: FramePurpose,
         frames: u64,
         alignment: u64,
-    ) -> Result<FrameAllocation, MemoryError> {
-        let head = self
-            .allocator()
-            .lock()
-            .allocate_contiguous(owner, purpose, frames, alignment)?;
-        let allocation = FrameAllocation::new(head);
-        self.zero_allocation(&allocation)?;
-        Ok(allocation)
+    ) -> Result<Vmo, MemoryError> {
+        Ok(Vmo::from_frames(self.allocate_contiguous_frames(
+            owner, purpose, frames, alignment,
+        )?))
     }
 
     pub fn clone_frames(
         &self,
         owner: FrameOwner,
-        source: &FrameAllocation,
+        source: &Vmo,
         source_offset: u64,
         frames: u64,
         alignment: u64,
-    ) -> Result<FrameAllocation, MemoryError> {
+    ) -> Result<Vmo, MemoryError> {
         if frames == 0
             || source_offset
                 .checked_add(frames)
@@ -231,7 +253,7 @@ impl MemoryManager {
                 alignment,
             )?
         };
-        let destination = FrameAllocation::new(head);
+        let destination = OwnedFrames::new(head);
         let mmu = crate::hardware::mmu();
         let src_frames = source
             .frames()
@@ -259,10 +281,10 @@ impl MemoryManager {
                 mmu.write_frame_bytes(dst_frame.address(), 0, &bytes)?;
             }
         }
-        Ok(destination)
+        Ok(Vmo::from_frames(destination))
     }
 
-    fn zero_allocation(&self, allocation: &FrameAllocation) -> Result<(), MemoryError> {
+    fn zero_frames(&self, allocation: &OwnedFrames) -> Result<(), MemoryError> {
         let mmu = crate::hardware::mmu();
         if self.direct_map.is_active() {
             let allocator = self.allocator().lock();

@@ -5,10 +5,10 @@ use core::ops::Range;
 use super::{
     AddressSpace, AddressSpaceState, Frame, FrameAccess, FrameAllocation, FrameAllocationReference,
     FrameAllocator, HUGE_PAGE_FRAMES, HUGE_PAGE_SIZE, MappingJournal, MappingKind, MappingOptions,
-    MappingRecord, MappingRights, MemoryError, MemoryType, MmuError, OwnedMapping, PAGE_SIZE,
-    PageAttributes, PageMapping, PagePermissions, PageTable, PageTableEntry, PageTableState,
-    ReferenceKind, VirtRange, hardware, leaf_size, manager, pages, validate_alignment,
-    write_record_leaves,
+    MappingRecord, MappingRights, MemoryError, MemoryType, MmuError, OwnedFrames, OwnedMapping,
+    PAGE_SIZE, PageAttributes, PageMapping, PagePermissions, PageTable, PageTableEntry,
+    PageTableState, ReferenceKind, VirtRange, hardware, leaf_size, manager, pages,
+    validate_alignment, write_record_leaves,
 };
 
 #[derive(Clone, Copy)]
@@ -57,7 +57,7 @@ impl AddressSpace {
 
     pub(in super::super) fn map_owned(
         &self,
-        allocation: &FrameAllocation,
+        allocation: &OwnedFrames,
         frames: Range<u64>,
         options: MappingOptions,
     ) -> Result<OwnedMapping, MemoryError> {
@@ -88,7 +88,7 @@ impl AddressSpace {
 
     pub(in super::super) fn map_stack(
         &self,
-        allocation: &FrameAllocation,
+        allocation: &OwnedFrames,
     ) -> Result<(VirtRange, OwnedMapping), MemoryError> {
         if self.table.is_user() {
             return Err(MemoryError::InvalidRequest);

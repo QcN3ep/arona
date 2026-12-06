@@ -1,13 +1,82 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU64, Ordering};
+mod buddy;
+pub(in crate::memory) mod metadata;
 
-use super::{MemoryError, PhysRange, manager};
+use core::marker::PhantomData;
+
+use super::{MemoryError, manager};
 use crate::hardware::{
     self,
     mmu::{PAGE_SIZE, PagePermissions},
 };
+
+pub(in crate::memory) use buddy::FrameAllocator;
+pub use buddy::{MemoryStats, PoolStats};
+pub(in crate::memory) use metadata::has_dual_wx_frames;
+
+pub const MAX_MEMORY_REGIONS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryRegion {
+    pub range: PhysRange,
+    pub state: MemoryRegionState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MemoryRegionState {
+    Available,
+    /// Reserved during boot; reclaimable once confirmed unused.
+    BootReserved,
+    /// Always reserved.
+    Reserved,
+    /// Always reserved and must never be mapped.
+    NoMap,
+}
+
+/// Interval `[start, end)` of physical byte addresses; a valid interval must satisfy `start < end`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VirtRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl VirtRange {
+    pub fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+impl PhysRange {
+    /// Returns the 4 KiB page envelope covering the entire range.
+    pub fn page_envelope(self) -> Result<Self, &'static str> {
+        if self.start >= self.end {
+            return Err("physical range is empty");
+        }
+        Ok(Self {
+            start: self.start & !4095,
+            end: self.end.checked_add(4095).ok_or("page envelope overflow")? & !4095,
+        })
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
 
 /// Address identifier of a physical page frame; does not guarantee that the backing memory is alive.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -102,16 +171,15 @@ pub struct FrameAllocationInfo {
 }
 
 #[must_use]
-pub struct FrameAllocation {
-    pub(super) head: u64,
-    handle_owners: AtomicU64,
+pub(crate) struct OwnedFrames {
+    pub(in crate::memory) head: u64,
 }
 
 /// The allocation is returned to the pool only after the owner and all references are released.
 #[must_use]
 pub struct FrameAllocationReference {
-    pub(super) head: u64,
-    pub(super) kind: ReferenceKind,
+    pub(in crate::memory) head: u64,
+    pub(in crate::memory) kind: ReferenceKind,
 }
 
 #[must_use]
@@ -134,41 +202,20 @@ pub struct Frames<'frame> {
 
 #[must_use]
 pub struct ReservedRangeReference {
-    pub(super) range: PhysRange,
+    pub(in crate::memory) range: PhysRange,
 }
 
-impl FrameAllocation {
-    pub(super) const fn new(head: u64) -> Self {
-        Self {
-            head,
-            handle_owners: AtomicU64::new(0),
-        }
+impl OwnedFrames {
+    pub(in crate::memory) const fn new(head: u64) -> Self {
+        Self { head }
     }
 
-    pub(crate) fn retain_handle(&self) -> Result<(), MemoryError> {
-        self.handle_owners
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_add(1)
-            })
-            .map(|_| ())
-            .map_err(|_| MemoryError::ReferenceOverflow)
-    }
-
-    pub(crate) fn release_handle(&self) {
-        let previous = self.handle_owners.fetch_sub(1, Ordering::Relaxed);
-        assert!(previous != 0, "frame handle ownership underflow");
-    }
-
-    pub(crate) fn handle_owners(&self) -> u64 {
-        self.handle_owners.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn merge(&mut self, other: Self) {
+    pub(in crate::memory) fn merge(&mut self, other: Self) {
         manager().allocator().lock().merge(self.head, other.head);
         core::mem::forget(other);
     }
 
-    pub(super) fn detach(&mut self, frame: Frame) -> Self {
+    pub(in crate::memory) fn detach(&mut self, frame: Frame) -> Self {
         let (remaining, head) = manager().allocator().lock().detach(self.head, frame);
         self.head = remaining;
         Self::new(head)
@@ -200,7 +247,7 @@ impl FrameAllocation {
     }
 }
 
-impl Drop for FrameAllocation {
+impl Drop for OwnedFrames {
     fn drop(&mut self) {
         manager().release_owner(self.head);
     }
@@ -240,7 +287,7 @@ impl FrameAllocationReference {
 }
 
 impl FrameAccessReference {
-    pub(super) const fn from_parts(
+    pub(in crate::memory) const fn from_parts(
         allocation: FrameAllocationReference,
         frame: Frame,
         access: FrameAccess,
@@ -260,7 +307,7 @@ impl FrameAccessReference {
         manager().direct_map.active_address(self.frame)
     }
 
-    pub(super) fn writable(&self) -> bool {
+    pub(in crate::memory) fn writable(&self) -> bool {
         self.access.writable()
     }
 
@@ -330,7 +377,7 @@ impl FrameAccessReference {
         Ok(previous)
     }
 
-    pub(super) fn synchronize_written_code(&self) -> Result<(), MemoryError> {
+    pub(in crate::memory) fn synchronize_written_code(&self) -> Result<(), MemoryError> {
         if manager().allocator().lock().has_executors(self.frame) {
             hardware::mmu().synchronize_frame(self.frame)?;
         }

@@ -9,8 +9,8 @@ pub use allocator_api2::boxed::Box as HeapBox;
 pub use triomphe::Arc as HeapArc;
 
 use super::{
-    Frame, FrameAccess, FrameAllocation, FrameOwner, FramePurpose, MappingOptions, MemoryError,
-    ReferenceKind, manager, mapping::OwnedMapping,
+    Frame, FrameAccess, FrameOwner, FramePurpose, MappingOptions, MemoryError, OwnedFrames,
+    ReferenceKind, manager, virt::OwnedMapping,
 };
 use crate::hardware::mmu::{PAGE_SIZE, PagePermissions};
 
@@ -288,7 +288,8 @@ impl HeapAllocatorState {
             .map(|size| size & !(PAGE_SIZE - 1))
             .ok_or(MemoryError::NoMemory)?;
         let frames = length / PAGE_SIZE;
-        let backing = manager().allocate(FrameOwner::Kernel, FramePurpose::Data, frames as u64)?;
+        let backing =
+            manager().allocate_frames(FrameOwner::Kernel, FramePurpose::Data, frames as u64)?;
         let mut start = u64::MAX;
         let mut end = 0;
         for frame in backing.frames() {
@@ -407,7 +408,7 @@ impl SlabAllocator {
     }
 
     fn create(&mut self, class: usize) -> Result<u64, MemoryError> {
-        let backing = manager().allocate(FrameOwner::Kernel, FramePurpose::Data, 1)?;
+        let backing = manager().allocate_frames(FrameOwner::Kernel, FramePurpose::Data, 1)?;
         let frame = backing.frames().next().unwrap();
         let access = backing.access(frame, ReferenceKind::Temporary, FrameAccess::Write)?;
         let address = access
@@ -546,7 +547,7 @@ impl SlabAllocator {
 
     fn allocate_record(&mut self) -> Result<u64, MemoryError> {
         if self.free_records == NIL {
-            let backing = manager().allocate(FrameOwner::Kernel, FramePurpose::Data, 1)?;
+            let backing = manager().allocate_frames(FrameOwner::Kernel, FramePurpose::Data, 1)?;
             let frame = backing.frames().next().unwrap();
             {
                 let allocator = manager().allocator().lock();
@@ -596,7 +597,7 @@ impl SlabAllocator {
         }
         if header.occupied == 0 {
             self.unlink_free_metadata(page);
-            drop(FrameAllocation::new(header.backing));
+            drop(OwnedFrames::new(header.backing));
             self.metadata_frames -= 1;
         }
     }
@@ -697,7 +698,7 @@ fn read<const N: usize>(address: u64) -> [u64; N] {
     let base = address & !(PAGE_SIZE as u64 - 1);
     let offset = address as usize % PAGE_SIZE / size_of::<u64>();
     let mut words = [0; N];
-    super::metadata::read(base, offset, &mut words).expect("failed to read slab metadata");
+    super::phys::metadata::read(base, offset, &mut words).expect("failed to read slab metadata");
     words
 }
 
@@ -705,7 +706,7 @@ fn read<const N: usize>(address: u64) -> [u64; N] {
 fn write(address: u64, words: &[u64]) {
     let base = address & !(PAGE_SIZE as u64 - 1);
     let offset = address as usize % PAGE_SIZE / size_of::<u64>();
-    super::metadata::write(base, offset, words).expect("failed to write slab metadata");
+    super::phys::metadata::write(base, offset, words).expect("failed to write slab metadata");
 }
 
 fn size_class(layout: Layout) -> Option<usize> {
@@ -725,7 +726,7 @@ const fn cache_index(page_addr: usize) -> usize {
 }
 
 fn release_direct_backing(head: u64) {
-    let backing = FrameAllocation::new(head);
+    let backing = OwnedFrames::new(head);
     for frame in backing.frames() {
         manager().allocator().lock().release_access(
             frame,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use super::address_space::UserMemory;
-use super::{FrameAccess, FrameAccessReference, FrameAllocation, MemoryError, ReferenceKind};
+use super::virt::UserMemory;
+use super::{FrameAccess, FrameAccessReference, MemoryError, OwnedFrames, ReferenceKind};
 use crate::hardware::mmu::PAGE_SIZE;
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
@@ -71,7 +71,7 @@ impl MemoryBuffer {
     }
 
     pub(crate) fn allocation(
-        allocation: &FrameAllocation,
+        allocation: &OwnedFrames,
         offset: usize,
         length: usize,
         write: bool,

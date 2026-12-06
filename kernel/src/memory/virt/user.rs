@@ -387,7 +387,7 @@ impl<'a> UserMemory<'a> {
     }
 
     fn synchronize(&self, offset: usize, length: usize) -> Result<(), MemoryError> {
-        if length == 0 || !super::super::frame_allocator::has_dual_wx_frames() {
+        if length == 0 || !super::super::phys::has_dual_wx_frames() {
             return Ok(());
         }
         let start = (self.range.start % PAGE_SIZE + offset) / PAGE_SIZE;

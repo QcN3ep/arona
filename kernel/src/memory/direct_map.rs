@@ -7,10 +7,9 @@ use spin::{Mutex, Once};
 
 use super::{
     AddressSpace, Frame, MAX_MEMORY_REGIONS, MemoryError, MemoryRegion, MemoryRegionState,
-    PhysRange, VirtRange,
-    frame_allocator::FrameAllocator,
-    manager,
+    PhysRange, VirtRange, manager,
     paging::{PageTable, PageTableState},
+    phys::FrameAllocator,
 };
 use crate::hardware::{
     self,
