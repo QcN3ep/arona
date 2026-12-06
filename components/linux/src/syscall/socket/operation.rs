@@ -80,6 +80,13 @@ impl<'a> Pending<'a> {
         }
     }
 
+    pub fn needs_broad_poll(&self) -> bool {
+        match self {
+            Self::Local(operation) => operation.needs_broad_poll(),
+            _ => true,
+        }
+    }
+
     pub fn take_progress(&mut self) -> bool {
         match self {
             Self::Operation(operation) => core::mem::take(&mut operation.progress),
@@ -97,7 +104,13 @@ impl<'a> Pending<'a> {
                 Err(error) => Some(operation.action.failure(error)),
                 Ok(value) => value.map(Ok),
             },
-            Self::Local(operation) => operation.poll(process),
+            Self::Local(operation) => {
+                let result = operation.poll(process);
+                if result.is_none() {
+                    operation.watch_blocked(process);
+                }
+                result
+            }
             Self::Fast(operation) => operation.poll(process),
             Self::Create { native, flags } => match native.as_mut().unwrap().try_complete() {
                 Err(net::Error::WouldBlock) if native.as_ref().unwrap().has_pending() => None,

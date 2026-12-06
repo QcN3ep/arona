@@ -78,7 +78,8 @@ impl<'a> Operation<'a> {
     fn needs_broad_poll(&self) -> bool {
         match self {
             Self::File(operation) => operation.needs_broad_poll(),
-            Self::Signal(_) | Self::Socket(_) | Self::Mqueue(_) => true,
+            Self::Socket(operation) => operation.needs_broad_poll(),
+            Self::Signal(_) | Self::Mqueue(_) => true,
             Self::WaitChild(_)
             | Self::Futex(_)
             | Self::Exec(_)

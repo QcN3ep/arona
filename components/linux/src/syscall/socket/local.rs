@@ -6,7 +6,7 @@ use super::{DONTWAIT, NOSIGNAL, Output, check_flags, message, peer_output};
 use crate::{
     file::{
         Descriptor, O_NONBLOCK, OpenFileDescription,
-        socketpair::{SendError, SocketPair},
+        socketpair::{Kind, PollWake, SendError, SocketPair},
     },
     process::Process,
     syscall::{
@@ -24,6 +24,7 @@ pub(crate) struct Operation<'a> {
     action: LocalAction,
     nonblocking: bool,
     deadline: Deadline,
+    stream_wake: Option<Rc<PollWake>>,
 }
 
 enum LocalAction {
@@ -49,8 +50,8 @@ pub(super) fn create(process: &mut Process<'_>, args: [usize; 6]) -> SyscallResu
         return Err(EINVAL);
     }
     let kind = match raw & !allowed {
-        1 => crate::file::socketpair::Kind::Stream,
-        2 => crate::file::socketpair::Kind::Datagram,
+        1 => Kind::Stream,
+        2 => Kind::Datagram,
         _ => return Err(EPROTONOSUPPORT),
     };
     if args[2] != 0 {
@@ -232,7 +233,7 @@ fn send(
     let pair = SocketPair::state(description);
     let buffers = buffer.import(process)?;
     match pair.kind() {
-        crate::file::socketpair::Kind::Datagram => {
+        Kind::Datagram => {
             let total = buffers.total_length();
             if total > pair.send_capacity() {
                 return Err(EMSGSIZE);
@@ -243,9 +244,7 @@ fn send(
             }
             Ok(LocalAction::Send(message::Send::snapshot(bytes)))
         }
-        crate::file::socketpair::Kind::Stream => {
-            Ok(LocalAction::Send(message::Send::stream(process, buffers)?))
-        }
+        Kind::Stream => Ok(LocalAction::Send(message::Send::stream(process, buffers)?)),
     }
 }
 
@@ -313,8 +312,8 @@ fn options<'a>(
     }
     let value = match (level, name) {
         (1, 3) => match pair.kind() {
-            crate::file::socketpair::Kind::Stream => 1,
-            crate::file::socketpair::Kind::Datagram => 2,
+            Kind::Stream => 1,
+            Kind::Datagram => 2,
         },
         (1, 4) => 0,
         (1, 7) => pair.send_capacity(),
@@ -348,11 +347,30 @@ impl<'a> Operation<'a> {
             action,
             nonblocking,
             deadline: Deadline::new(process.supervisor, duration)?,
+            stream_wake: None,
         })
     }
 
     pub fn deadline(&self) -> Option<u64> {
         self.deadline.deadline()
+    }
+
+    pub(super) fn watch_blocked(&mut self, process: &Process<'_>) {
+        let pair = SocketPair::state(&self.description);
+        if self.stream_wake.is_some() || pair.kind() != Kind::Stream {
+            return;
+        }
+        let wake = Rc::new(PollWake {
+            pid: process.pid,
+            queue: Rc::clone(&process.namespace.woken),
+        });
+        if pair.watch_stream_poll(&wake) {
+            self.stream_wake = Some(wake);
+        }
+    }
+
+    pub(super) fn needs_broad_poll(&self) -> bool {
+        self.stream_wake.is_none()
     }
 
     pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
@@ -378,7 +396,7 @@ impl<'a> Operation<'a> {
                 LocalAction::Send(send) => {
                     if pair.write_broken() {
                         Some(Err(EPIPE))
-                    } else if pair.kind() == crate::file::socketpair::Kind::Stream {
+                    } else if pair.kind() == Kind::Stream {
                         let count = pair.send_stream(&send.bytes[send.offset..]);
                         if count == 0 && send.offset != send.bytes.len() {
                             None
@@ -427,13 +445,13 @@ impl Receive {
         buffer: Buffer,
         peer: Option<Output>,
         flags: usize,
-        kind: crate::file::socketpair::Kind,
+        kind: Kind,
     ) -> Result<Self, Errno> {
         check_flags(
             flags,
             DONTWAIT
                 | message::PEEK
-                | if kind == crate::file::socketpair::Kind::Datagram {
+                | if kind == Kind::Datagram {
                     message::TRUNC
                 } else {
                     0
@@ -466,10 +484,10 @@ impl Receive {
             Ok(copied) => copied,
             Err(error) => return Some(Err(error)),
         };
-        if kind == crate::file::socketpair::Kind::Datagram && copied != count {
+        if kind == Kind::Datagram && copied != count {
             return Some(Err(EFAULT));
         }
-        let truncated = kind == crate::file::socketpair::Kind::Datagram && length < available;
+        let truncated = kind == Kind::Datagram && length < available;
         if let Err(error) = self.output(process, truncated) {
             return Some(Err(error));
         }
@@ -477,7 +495,7 @@ impl Receive {
             pair.consume(copied);
         }
         Some(Ok(
-            if kind == crate::file::socketpair::Kind::Datagram && self.flags & message::TRUNC != 0 {
+            if kind == Kind::Datagram && self.flags & message::TRUNC != 0 {
                 available
             } else {
                 copied

@@ -68,7 +68,7 @@ struct Direction {
     pollers: Vec<Weak<PollWake>>,
 }
 
-/// Each pending poll owns one wake registration shared by its watched endpoints.
+/// A pending operation owns its wake registration while it watches socket endpoints.
 pub(crate) struct PollWake {
     pub pid: usize,
     pub queue: Rc<RefCell<Vec<usize>>>,
@@ -136,6 +136,14 @@ impl SocketPair {
         }
         pollers.push(weak);
         true
+    }
+
+    pub(crate) fn wake_stream_waiters(&self) {
+        self.endpoint
+            .pair
+            .borrow_mut()
+            .local_mut(self.endpoint.index)
+            .wake_pollers();
     }
 
     pub fn kind(&self) -> Kind {

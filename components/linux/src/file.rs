@@ -453,10 +453,14 @@ impl<'a> OpenFileDescription<'a> {
         | Self::VirtualDirectory { flags, .. }
         | Self::MessageQueue { flags, .. }
         | Self::MqueueFile { flags, .. }) = self;
-        flags.set(
-            (flags.get() & !(O_APPEND | O_NONBLOCK | O_ASYNC))
-                | (value & (O_APPEND | O_NONBLOCK | O_ASYNC)),
-        );
+        let mask = O_APPEND | O_NONBLOCK | O_ASYNC;
+        let previous = flags.replace((flags.get() & !mask) | (value & mask));
+        if previous & O_NONBLOCK == 0
+            && value & O_NONBLOCK != 0
+            && let Self::SocketPair { state, .. } = self
+        {
+            state.wake_stream_waiters();
+        }
     }
 
     /// Whether the description carries only path identity: it answers status queries and
