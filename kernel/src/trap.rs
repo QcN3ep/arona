@@ -97,7 +97,6 @@ pub fn dispatch(trap: &Trap) -> TrapOutcome {
     if trap.event == TrapEvent::ExternalInterrupt {
         return external_interrupt();
     }
-    // TODO: Hook up page fault handling.
     log::error!(
         "Unhandled {:?} trap at {:#x}: {:?}",
         trap.origin,

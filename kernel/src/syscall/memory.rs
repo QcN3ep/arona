@@ -63,16 +63,10 @@ pub(super) fn task(
             Ok([0; 2])
         }
         task::PROTECT => {
-            if args[3..] != [0; 2] {
-                return Err(Error::InvalidArgument.into());
-            }
             target.protect(range(args[0], args[1])?, permissions(args[2])?)?;
             Ok([0; 2])
         }
         task::RESERVE => {
-            if args[3..] != [0; 2] {
-                return Err(Error::InvalidArgument.into());
-            }
             let range = target.reserve(
                 args[0] as usize,
                 args[1] as usize,

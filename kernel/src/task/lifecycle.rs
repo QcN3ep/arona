@@ -436,14 +436,16 @@ impl Task {
         mode: WaitMode,
     ) -> Result<(Call, Option<thread::Waker>), TaskError> {
         let deadline = mode.deadline();
-        let _interrupts = InterruptGuard::new();
         let channel = self.channel(handle, Rights::READ | Rights::WRITE)?;
-        self.active_resources()?
-            .as_ref()
-            .unwrap()
-            .handles
-            .validate_transfer::<{ MESSAGE_HANDLES - 1 }>(transfers)?;
-        let (call, reply) = Call::new(self, deadline)?;
+        let (call, reply) = {
+            let _interrupts = InterruptGuard::new();
+            self.active_resources()?
+                .as_ref()
+                .unwrap()
+                .handles
+                .validate_transfer::<{ MESSAGE_HANDLES - 1 }>(transfers)?;
+            Call::new(self, deadline)?
+        };
         let mut reply = Some(reply);
         let handoff = channel.send_with_handoff(message, mode, true, || {
             let guard = self.active_resources()?;
@@ -775,7 +777,12 @@ impl Task {
         slot: usize,
         window: Option<FastWindow>,
     ) -> Result<(), MemoryError> {
+        self.ensure_live()
+            .map_err(|_| MemoryError::InvalidRequest)?;
         let mut slots = self.0.fast_windows.lock();
+        if !self.is_live() {
+            return Err(MemoryError::InvalidRequest);
+        }
         if slot == 255 && window.is_none() {
             for item in slots.iter_mut() {
                 *item = None;
@@ -789,14 +796,21 @@ impl Task {
         }
     }
 
-    pub(crate) fn with_fast_window<R>(
+    pub(crate) fn has_fast_window(&self, tag: u64, writable: bool) -> bool {
+        let slots = self.0.fast_windows.lock();
+        slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.tag == tag && (!writable || slot.writable))
+    }
+
+    pub(crate) fn fast_window(
         &self,
         tag: u64,
         offset: u64,
         len: usize,
         writable: bool,
-        f: impl FnOnce(&FastWindow) -> R,
-    ) -> Option<R> {
+    ) -> Option<FastWindow> {
         let end = offset.checked_add(len as u64)?;
         let slots = self.0.fast_windows.lock();
         let matches = |slot: &FastWindow| {
@@ -813,12 +827,12 @@ impl Task {
             if let Some(slot) = slots[bank * 16 + sub].as_ref()
                 && matches(slot)
             {
-                return Some(f(slot));
+                return Some(slot.clone());
             }
         }
         for slot in slots.iter().flatten() {
             if matches(slot) {
-                return Some(f(slot));
+                return Some(slot.clone());
             }
         }
         None

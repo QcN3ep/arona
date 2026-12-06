@@ -2,6 +2,18 @@
 
 mod restricted;
 
+use kernel::memory;
+
 pub fn run() {
-    restricted::verify();
+    let manager = memory::manager();
+    manager.reclaim_heap();
+    let before = manager.stats();
+    let heap = manager.heap_stats();
+    crate::run_thread(|_| {
+        restricted::verify();
+        0
+    });
+    manager.reclaim_heap();
+    assert_eq!(manager.stats(), before);
+    assert_eq!(manager.heap_stats(), heap);
 }

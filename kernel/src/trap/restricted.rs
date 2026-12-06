@@ -274,7 +274,9 @@ fn eval_cursor_seek(page: &FrameAccessReference, arguments: [usize; 6]) -> Optio
     let whence = arguments[2];
     let new_pos = match whence {
         0 => arguments[1] as i64,
-        1 => (cursor as i64).checked_add(arguments[1] as i64)?,
+        1 => i64::try_from(cursor)
+            .ok()?
+            .checked_add(arguments[1] as i64)?,
         _ => return None,
     };
     if new_pos < 0 {
@@ -304,16 +306,17 @@ fn eval_window_io(
     } else {
         read_page_u64(page, FAST_HEADER_CURSOR * 8)?
     };
+    let tag = arguments[0] as u64;
     let len = arguments[2];
     if len == 0 {
-        return Some(0);
+        return guest.has_fast_window(tag, is_write).then_some(0);
     }
     if len > PAGE_SIZE {
         return None;
     }
     let to_copy = if !is_write {
         if offset >= file_size {
-            return Some(0);
+            return guest.has_fast_window(tag, false).then_some(0);
         }
         len.min((file_size - offset) as usize)
     } else {
@@ -322,23 +325,18 @@ fn eval_window_io(
         }
         len
     };
+    let win = guest.fast_window(tag, offset, to_copy, is_write)?;
+    let frame_offset = win
+        .byte_offset
+        .checked_add((offset - win.base_offset) as usize)?;
     let space = guest.user_address_space().ok()?;
-    guest.with_fast_window(arguments[0] as u64, offset, to_copy, is_write, |win| {
-        let frame_offset = win
-            .byte_offset
-            .checked_add((offset - win.base_offset) as usize)?;
-        space
-            .with_user_memory(arguments[1], to_copy, !is_write, |user| {
-                let data = memory::MemoryBuffer::allocation(
-                    &win.allocation,
-                    frame_offset,
-                    to_copy,
-                    is_write,
-                )?;
-                data.copy_user(user, is_write)
-            })
-            .ok()
-    })??;
+    space
+        .with_user_memory(arguments[1], to_copy, !is_write, |user| {
+            let data =
+                memory::MemoryBuffer::allocation(&win.allocation, frame_offset, to_copy, is_write)?;
+            data.copy_user(user, is_write)
+        })
+        .ok()?;
     if !explicit {
         let next_cursor = offset.checked_add(to_copy as u64)?;
         page.write_bytes(FAST_HEADER_CURSOR * 8, &next_cursor.to_le_bytes())

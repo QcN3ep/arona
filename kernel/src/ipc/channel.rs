@@ -284,6 +284,7 @@ impl ChannelReference {
         has_reply: bool,
         mut transfer: impl FnMut() -> Result<MessageHandles, E>,
     ) -> Result<Option<Waker>, E> {
+        let mut pending_handles: Option<MessageHandles> = None;
         loop {
             let (wait, mut registration) = {
                 let _interrupts = InterruptGuard::new();
@@ -294,30 +295,43 @@ impl ChannelReference {
                 if state.credits[1 - self.side] == 0 {
                     return Err(ChannelError::PeerClosed.into());
                 }
-                let direction = &mut state.directions[self.side];
-                if direction.messages.len() < CAPACITY {
-                    // Handle transfer acquires the task resource, handle table, and Channel locks in order.
-                    drop(state);
-                    let handles = match transfer() {
-                        Ok(handles) => handles,
-                        Err(error) => {
-                            self.channel.lock().directions[self.side].senders.wake_one();
-                            return Err(error);
+                if state.directions[self.side].messages.len() < CAPACITY {
+                    let handles = if let Some(handles) = pending_handles.take() {
+                        handles
+                    } else {
+                        // Handle transfer acquires the task resource, handle table, and Channel locks in order.
+                        drop(state);
+                        let handles = match transfer() {
+                            Ok(handles) => handles,
+                            Err(error) => {
+                                self.channel.lock().directions[self.side].senders.wake_one();
+                                return Err(error);
+                            }
+                        };
+                        state = self.channel.lock();
+                        if state.credits[self.side] == 0 {
+                            return Err(ChannelError::Closed.into());
                         }
+                        if state.credits[1 - self.side] == 0 {
+                            return Err(ChannelError::PeerClosed.into());
+                        }
+                        handles
                     };
-                    let mut state = self.channel.lock();
-                    let direction = &mut state.directions[self.side];
-                    direction.messages.push_back(QueuedMessage {
-                        message,
-                        handles,
-                        has_reply,
-                    });
-                    QUEUED_MESSAGES.fetch_add(1, Ordering::Relaxed);
-                    let handoff = direction.receivers.pop_one();
-                    let observers = state.observer_mask();
-                    drop(state);
-                    self.notify_observers(observers);
-                    return Ok(handoff);
+                    if state.directions[self.side].messages.len() < CAPACITY {
+                        let direction = &mut state.directions[self.side];
+                        direction.messages.push_back(QueuedMessage {
+                            message,
+                            handles,
+                            has_reply,
+                        });
+                        QUEUED_MESSAGES.fetch_add(1, Ordering::Relaxed);
+                        let handoff = direction.receivers.pop_one();
+                        let observers = state.observer_mask();
+                        drop(state);
+                        self.notify_observers(observers);
+                        return Ok(handoff);
+                    }
+                    pending_handles = Some(handles);
                 }
                 self.register(&mut state, self.side, Condition::Writable, mode)?
             };
@@ -379,6 +393,11 @@ impl ChannelReference {
                             Ok(handles) => handles,
                             Err(error) => {
                                 let mut state = self.channel.lock();
+                                if state.credits[self.side] == 0 {
+                                    drop(state);
+                                    drop(queued);
+                                    return Err(error);
+                                }
                                 let direction = &mut state.directions[incoming];
                                 direction.messages.push_front(queued);
                                 direction.receivers.wake_one();

@@ -162,7 +162,12 @@ impl PageTable {
         let f0 = frames.next().expect("supervisor slot 0");
         let f1 = frames.next().expect("supervisor slot 1");
         write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Table(f0))?;
-        write_table_entry(l2, SUPERVISOR_L2_START + 1, 2, PageTableEntry::Table(f1))?;
+        if let Err(error) =
+            write_table_entry(l2, SUPERVISOR_L2_START + 1, 2, PageTableEntry::Table(f1))
+        {
+            let _ = write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Empty);
+            return Err(error);
+        }
         state.backing.merge(alloc);
         state.supervisor_slots = Some([f0, f1]);
         self.is_supervisor.store(true, Ordering::Release);
@@ -180,13 +185,17 @@ impl PageTable {
         }
         let l2 = state.l2_table(true)?.unwrap();
         write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Table(slots[0]))?;
-        write_table_entry(
+        if let Err(error) = write_table_entry(
             l2,
             SUPERVISOR_L2_START + 1,
             2,
             PageTableEntry::Table(slots[1]),
-        )?;
+        ) {
+            let _ = write_table_entry(l2, SUPERVISOR_L2_START, 2, PageTableEntry::Empty);
+            return Err(error);
+        }
         state.borrowed_supervisor = true;
+        hardware::mmu().invalidate_address_space(self.tlb_tag());
         Ok(())
     }
 

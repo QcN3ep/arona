@@ -151,7 +151,7 @@ impl HeapAllocator {
         if layout.size() == 0 {
             return;
         }
-        if let Some(class) = size_class(layout) {
+        let capacity = if let Some(class) = size_class(layout) {
             let page_addr = address & !(PAGE_SIZE - 1);
             let cache_idx = cache_index(page_addr);
             let mut state = self.state.lock();
@@ -170,34 +170,29 @@ impl HeapAllocator {
                 state.slabs.page_cache[cache_idx] = (page_addr, class as u8, tag);
                 tag
             };
-            state.slabs.release_in_class(class, address, record);
-            state.allocations -= 1;
-            state.requested_bytes -= layout.size();
-            state.allocated_bytes -= class_size(class);
+            state.release_storage(
+                address,
+                layout.size(),
+                class_size(class),
+                ReleaseStorage::Slab(class, record),
+            );
             return;
-        }
-        let capacity = layout.size().next_multiple_of(PAGE_SIZE);
-        let mut state = self.state.lock();
-        if let Some(frame) = manager().direct_map.frame_for_address(address) {
+        } else {
+            layout.size().next_multiple_of(PAGE_SIZE)
+        };
+        let storage = if let Some(frame) = manager().direct_map.frame_for_address(address) {
             let head = manager()
                 .allocator()
                 .lock()
                 .allocation_head(frame)
                 .expect("missing direct heap backing");
-            release_direct_backing(head);
+            ReleaseStorage::Direct(head)
         } else {
-            manager()
-                .kernel_address_space()
-                .unmap_owned_range(super::VirtRange {
-                    start: address,
-                    end: address + capacity,
-                })
-                .expect("failed to unmap heap allocation");
-        }
-        state.mapped_frames -= capacity / PAGE_SIZE;
-        state.allocations -= 1;
-        state.requested_bytes -= layout.size();
-        state.allocated_bytes -= capacity;
+            ReleaseStorage::Mapped(None)
+        };
+        self.state
+            .lock()
+            .release_storage(address, layout.size(), capacity, storage);
     }
 
     pub fn stats(&self) -> HeapStats {
@@ -222,42 +217,64 @@ impl HeapAllocator {
     }
 
     fn release(&self, allocation: &HeapAllocation) {
-        if matches!(allocation.storage, HeapStorage::Empty) {
-            return;
-        }
-        let mut state = self.state.lock();
-        match &allocation.storage {
-            HeapStorage::Slab(record) => state.slabs.release_in_class(
-                size_class(allocation.layout).unwrap(),
-                allocation.address,
-                *record,
-            ),
-            HeapStorage::Direct(head) => {
-                release_direct_backing(*head);
-                state.mapped_frames -= allocation.capacity() / PAGE_SIZE;
+        let storage = match &allocation.storage {
+            HeapStorage::Empty => return,
+            HeapStorage::Slab(record) => {
+                ReleaseStorage::Slab(size_class(allocation.layout).unwrap(), *record)
             }
-            HeapStorage::Mapped(generation) => {
-                manager()
-                    .kernel_address_space()
-                    .unmap_owned(&OwnedMapping {
-                        range: super::VirtRange {
-                            start: allocation.address,
-                            end: allocation.address + allocation.capacity(),
-                        },
-                        generation: *generation,
-                    })
-                    .expect("failed to unmap heap allocation");
-                state.mapped_frames -= allocation.capacity() / PAGE_SIZE;
-            }
-            HeapStorage::Empty => unreachable!(),
-        }
-        state.allocations -= 1;
-        state.requested_bytes -= allocation.layout.size();
-        state.allocated_bytes -= allocation.capacity();
+            HeapStorage::Direct(head) => ReleaseStorage::Direct(*head),
+            HeapStorage::Mapped(generation) => ReleaseStorage::Mapped(Some(*generation)),
+        };
+        self.state.lock().release_storage(
+            allocation.address,
+            allocation.layout.size(),
+            allocation.capacity(),
+            storage,
+        );
     }
 }
 
+enum ReleaseStorage {
+    Slab(usize, u64),
+    Direct(u64),
+    Mapped(Option<u64>),
+}
+
 impl HeapAllocatorState {
+    fn release_storage(
+        &mut self,
+        address: usize,
+        requested: usize,
+        capacity: usize,
+        storage: ReleaseStorage,
+    ) {
+        match storage {
+            ReleaseStorage::Slab(class, record) => {
+                self.slabs.release_in_class(class, address, record);
+            }
+            ReleaseStorage::Direct(head) => {
+                release_direct_backing(head);
+                self.mapped_frames -= capacity / PAGE_SIZE;
+            }
+            ReleaseStorage::Mapped(generation) => {
+                let range = super::VirtRange {
+                    start: address,
+                    end: address + capacity,
+                };
+                match generation {
+                    Some(generation) => manager()
+                        .kernel_address_space()
+                        .unmap_owned(&OwnedMapping { range, generation }),
+                    None => manager().kernel_address_space().unmap_owned_range(range),
+                }
+                .expect("failed to unmap heap allocation");
+                self.mapped_frames -= capacity / PAGE_SIZE;
+            }
+        }
+        self.allocations -= 1;
+        self.requested_bytes -= requested;
+        self.allocated_bytes -= capacity;
+    }
     fn allocate(&mut self, layout: Layout) -> Result<(usize, HeapStorage), MemoryError> {
         if let Some(class) = size_class(layout) {
             return self

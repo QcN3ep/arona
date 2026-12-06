@@ -41,6 +41,9 @@ fn terminate_with_snapshot() {
         )
         .unwrap();
     worker.start().unwrap();
+    while worker.snapshot().unwrap().cpu_ns == 0 {
+        thread::yield_now().unwrap();
+    }
     for rights in [
         Rights::TERMINATE,
         Rights::TERMINATE | Rights::READ,

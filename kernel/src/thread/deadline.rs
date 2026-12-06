@@ -2,25 +2,45 @@
 
 //! Allocation-free deadline ordering using links owned by waiting threads.
 
-use super::Thread;
+use super::{
+    Thread,
+    tree::{self, TreeOps},
+};
 
 #[derive(Default)]
 pub(super) struct Links {
-    children: [Option<Thread>; 2],
-    red: bool,
+    node: tree::Node,
     pub queued: bool,
     at: u64,
 }
 
+struct DeadlineOps;
+
+impl TreeOps for DeadlineOps {
+    type Key = (u64, u64);
+
+    fn key(thread: &Thread) -> Self::Key {
+        (thread.0.data.lock().deadline.at, thread.id())
+    }
+
+    fn with_node<R>(thread: &Thread, f: impl FnOnce(&tree::Node) -> R) -> R {
+        f(&thread.0.data.lock().deadline.node)
+    }
+
+    fn with_node_mut<R>(thread: &Thread, f: impl FnOnce(&mut tree::Node) -> R) -> R {
+        f(&mut thread.0.data.lock().deadline.node)
+    }
+}
+
 pub(super) struct DeadlineQueue {
-    root: Option<Thread>,
+    tree: tree::Tree<DeadlineOps>,
     first: Option<Thread>,
 }
 
 impl DeadlineQueue {
     pub const fn new() -> Self {
         Self {
-            root: None,
+            tree: tree::Tree::new(),
             first: None,
         }
     }
@@ -30,39 +50,31 @@ impl DeadlineQueue {
             let mut data = thread.0.data.lock();
             assert!(!data.deadline.queued);
             data.deadline.queued = true;
-            data.deadline.red = true;
+            data.deadline.node.red = true;
             data.deadline.at = at;
         }
-        let key = node_key(&thread);
+        let key = DeadlineOps::key(&thread);
         if self
             .first
             .as_ref()
-            .is_none_or(|first| key < node_key(first))
+            .is_none_or(|first| key < DeadlineOps::key(first))
         {
             self.first = Some(thread.clone());
         }
-        self.root = Some(insert(self.root.take(), thread, key));
-        set_red(self.root.as_ref().unwrap(), false);
+        self.tree.insert(thread, key);
     }
 
     pub fn remove(&mut self, thread: &Thread) {
-        let key = node_key(thread);
+        let key = DeadlineOps::key(thread);
         assert!(thread.0.data.lock().deadline.queued);
-        let root = self.root.take().expect("missing deadline root");
-        if !is_red(&child(&root, 0)) && !is_red(&child(&root, 1)) {
-            set_red(&root, true);
-        }
-        self.root = remove(root, key);
-        if let Some(root) = &self.root {
-            set_red(root, false);
-        }
-        self.first = self.root.clone().map(minimum);
+        self.tree.remove(key);
+        self.first = self.tree.minimum();
         thread.0.data.lock().deadline = Links::default();
     }
 
     pub fn pop_due(&mut self, now: u64) -> Option<Thread> {
         let first = self.first.clone()?;
-        if node_key(&first).0 > now {
+        if DeadlineOps::key(&first).0 > now {
             return None;
         }
         self.remove(&first);
@@ -70,150 +82,6 @@ impl DeadlineQueue {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        self.first.as_ref().map(|first| node_key(first).0)
+        self.first.as_ref().map(|first| DeadlineOps::key(first).0)
     }
-}
-
-fn node_key(thread: &Thread) -> (u64, u64) {
-    (thread.0.data.lock().deadline.at, thread.id())
-}
-
-fn child(thread: &Thread, direction: usize) -> Option<Thread> {
-    thread.0.data.lock().deadline.children[direction].clone()
-}
-
-fn take_child(thread: &Thread, direction: usize) -> Option<Thread> {
-    thread.0.data.lock().deadline.children[direction].take()
-}
-
-fn set_child(thread: &Thread, direction: usize, child: Option<Thread>) {
-    thread.0.data.lock().deadline.children[direction] = child;
-}
-
-fn is_red(thread: &Option<Thread>) -> bool {
-    thread
-        .as_ref()
-        .is_some_and(|thread| thread.0.data.lock().deadline.red)
-}
-
-fn set_red(thread: &Thread, red: bool) {
-    thread.0.data.lock().deadline.red = red;
-}
-
-fn minimum(mut thread: Thread) -> Thread {
-    while let Some(left) = child(&thread, 0) {
-        thread = left;
-    }
-    thread
-}
-
-// REFERENCE: https://www.cs.princeton.edu/~rs/talks/LLRB/LLRB.pdf
-// Child links own their subtrees. Rotations transfer ownership without parent links or cycles.
-fn rotate(root: Thread, direction: usize) -> Thread {
-    let next = take_child(&root, 1 - direction).unwrap();
-    set_child(&root, 1 - direction, take_child(&next, direction));
-    let red = root.0.data.lock().deadline.red;
-    set_red(&next, red);
-    set_red(&root, true);
-    set_child(&next, direction, Some(root));
-    next
-}
-
-fn flip(root: &Thread) {
-    {
-        let mut data = root.0.data.lock();
-        data.deadline.red = !data.deadline.red;
-    }
-    for direction in 0..2 {
-        let node = child(root, direction).unwrap();
-        let mut data = node.0.data.lock();
-        data.deadline.red = !data.deadline.red;
-    }
-}
-
-fn balance(mut root: Thread) -> Thread {
-    if is_red(&child(&root, 1)) {
-        root = rotate(root, 0);
-    }
-    if is_red(&child(&root, 0)) && is_red(&child(&child(&root, 0).unwrap(), 0)) {
-        root = rotate(root, 1);
-    }
-    if is_red(&child(&root, 0)) && is_red(&child(&root, 1)) {
-        flip(&root);
-    }
-    root
-}
-
-fn insert(root: Option<Thread>, thread: Thread, key: (u64, u64)) -> Thread {
-    let Some(root) = root else { return thread };
-    let direction = usize::from(key >= node_key(&root));
-    let subtree = insert(take_child(&root, direction), thread, key);
-    set_child(&root, direction, Some(subtree));
-    balance(root)
-}
-
-fn move_red_left(mut root: Thread) -> Thread {
-    flip(&root);
-    if is_red(&child(&child(&root, 1).unwrap(), 0)) {
-        let right = rotate(take_child(&root, 1).unwrap(), 1);
-        set_child(&root, 1, Some(right));
-        root = rotate(root, 0);
-        flip(&root);
-    }
-    root
-}
-
-fn move_red_right(mut root: Thread) -> Thread {
-    flip(&root);
-    if is_red(&child(&child(&root, 0).unwrap(), 0)) {
-        root = rotate(root, 1);
-        flip(&root);
-    }
-    root
-}
-
-fn take_minimum(mut root: Thread) -> (Thread, Option<Thread>) {
-    let Some(left) = child(&root, 0) else {
-        return (root, None);
-    };
-    if !is_red(&Some(left.clone())) && !is_red(&child(&left, 0)) {
-        root = move_red_left(root);
-    }
-    let (first, remaining) = take_minimum(take_child(&root, 0).unwrap());
-    set_child(&root, 0, remaining);
-    (first, Some(balance(root)))
-}
-
-fn remove(mut root: Thread, key: (u64, u64)) -> Option<Thread> {
-    if key < node_key(&root) {
-        let left = child(&root, 0).expect("missing deadline thread");
-        if !is_red(&Some(left.clone())) && !is_red(&child(&left, 0)) {
-            root = move_red_left(root);
-        }
-        let remaining = remove(take_child(&root, 0).unwrap(), key);
-        set_child(&root, 0, remaining);
-    } else {
-        if is_red(&child(&root, 0)) {
-            root = rotate(root, 1);
-        }
-        if key == node_key(&root) && child(&root, 1).is_none() {
-            return None;
-        }
-        let right = child(&root, 1).expect("missing deadline thread");
-        if !is_red(&Some(right.clone())) && !is_red(&child(&right, 0)) {
-            root = move_red_right(root);
-        }
-        if key == node_key(&root) {
-            let (next, remaining) = take_minimum(take_child(&root, 1).unwrap());
-            set_child(&next, 0, take_child(&root, 0));
-            set_child(&next, 1, remaining);
-            let red = root.0.data.lock().deadline.red;
-            set_red(&next, red);
-            root = next;
-        } else {
-            let remaining = remove(take_child(&root, 1).unwrap(), key);
-            set_child(&root, 1, remaining);
-        }
-    }
-    Some(balance(root))
 }

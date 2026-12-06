@@ -33,6 +33,30 @@ pub(super) struct ActiveRestricted {
     pub(super) has_wake_port: bool,
 }
 
+pub(crate) struct EnterRequest<'a> {
+    pub(crate) supervisor: &'a Task,
+    pub(crate) restricted: &'a Restricted,
+    pub(crate) flags: u64,
+    pub(crate) general_bytes: Option<&'a [u8; General::SIZE]>,
+    pub(crate) reply_value: u64,
+    pub(crate) output_address: usize,
+    pub(crate) deadline: Option<u64>,
+    pub(crate) wake_port: Option<PortReference>,
+    pub(crate) successor: usize,
+}
+
+struct CommitEnter<'a> {
+    supervisor: &'a Task,
+    restricted: &'a Restricted,
+    guest: Task,
+    guest_space: &'a memory::AddressSpace,
+    slots: [Frame; 2],
+    output_address: usize,
+    deadline: Option<u64>,
+    has_wake_port: bool,
+    successor: usize,
+}
+
 impl Thread {
     pub(crate) fn is_in_restricted(&self) -> bool {
         self.0.data.lock().active_restricted.is_some()
@@ -112,27 +136,19 @@ impl Thread {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enter_restricted(
         &self,
-        supervisor: &Task,
-        restricted: &Restricted,
-        flags: u64,
-        general_bytes: Option<&[u8; General::SIZE]>,
-        reply_value: u64,
-        output_address: usize,
-        deadline: Option<u64>,
-        wake_port: Option<PortReference>,
-        successor: usize,
+        request: EnterRequest<'_>,
     ) -> Result<Option<[u64; 2]>, ForwardError> {
         let _interrupts = InterruptGuard::new();
-        let slots = supervisor
+        let slots = request
+            .supervisor
             .address_space()
             .map_err(|_| ForwardError::InvalidState)?
             .supervisor_slots()
             .ok_or(ForwardError::InvalidState)?;
-        let guest = restricted.task().clone();
-        if guest.same(supervisor) || !guest.is_live() {
+        let guest = request.restricted.task().clone();
+        if guest.same(request.supervisor) || !guest.is_live() {
             return Err(ForwardError::InvalidState);
         }
         let guest_space = guest
@@ -141,33 +157,37 @@ impl Thread {
         if guest_space.bounds().end > SUPERVISOR_BASE as usize {
             return Err(ForwardError::InvalidState);
         }
-        let has_wake_port = wake_port.is_some();
-        let wake_ready = self.sync_wake_port(wake_port)?;
-        let deadline_ready = match deadline {
+        let has_wake_port = request.wake_port.is_some();
+        let wake_ready = self.sync_wake_port(request.wake_port)?;
+        let deadline_ready = match request.deadline {
             Some(deadline) => hardware::timer().now_ns().map_err(ThreadError::from)? >= deadline,
             None => false,
         };
         self.ensure_backup_ready()?;
-        restricted.begin_enter(flags, general_bytes, reply_value)?;
+        request.restricted.begin_enter(
+            request.flags,
+            request.general_bytes,
+            request.reply_value,
+        )?;
         if deadline_ready || wake_ready {
-            restricted.finish_exit(0);
+            request.restricted.finish_exit(0);
             return Ok(Some([self.interrupted_flags(&guest), 0]));
         }
-        if let Err(error) = self.commit_enter(
-            supervisor,
-            restricted,
+        if let Err(error) = self.commit_enter(CommitEnter {
+            supervisor: request.supervisor,
+            restricted: request.restricted,
             guest,
-            &guest_space,
+            guest_space: &guest_space,
             slots,
-            output_address,
-            deadline,
+            output_address: request.output_address,
+            deadline: request.deadline,
             has_wake_port,
-            successor,
-        ) {
-            restricted.abort_enter();
+            successor: request.successor,
+        }) {
+            request.restricted.abort_enter();
             return Err(error);
         }
-        if deadline.is_some() {
+        if request.deadline.is_some() {
             let _ = scheduler::refresh_timer();
         }
         Ok(None)
@@ -199,33 +219,21 @@ impl Thread {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn commit_enter(
-        &self,
-        supervisor: &Task,
-        restricted: &Restricted,
-        guest: Task,
-        guest_space: &memory::AddressSpace,
-        slots: [Frame; 2],
-        output_address: usize,
-        deadline: Option<u64>,
-        has_wake_port: bool,
-        successor: usize,
-    ) -> Result<(), ForwardError> {
+    fn commit_enter(&self, enter: CommitEnter<'_>) -> Result<(), ForwardError> {
         let previous = self.0.data.lock().attached_guest.take();
         if let Some(prev) = previous
-            && !prev.same(&guest)
+            && !prev.same(&enter.guest)
             && prev.is_live()
         {
             let _ = prev
                 .address_space()
                 .and_then(|space| space.detach_supervisor().map_err(Into::into));
         }
-        guest_space.detach_supervisor()?;
-        if !guest.is_active_space()
-            && let Err(error) = guest.activate()
+        enter.guest_space.detach_supervisor()?;
+        if !enter.guest.is_active_space()
+            && let Err(error) = enter.guest.activate()
         {
-            let _ = supervisor.activate();
+            let _ = enter.supervisor.activate();
             return Err(error.into());
         }
         let mut data = self.0.data.lock();
@@ -238,21 +246,23 @@ impl Thread {
             .restricted_backup
             .as_ref()
             .ok_or(ForwardError::InvalidState)?;
-        let swap = restricted.with_context(|gst| cur.swap_restricted_enter(backup, gst, successor));
+        let swap = enter
+            .restricted
+            .with_context(|gst| cur.swap_restricted_enter(backup, gst, enter.successor));
         if let Err(error) = swap {
             drop(data);
-            let _ = supervisor.activate();
+            let _ = enter.supervisor.activate();
             return Err(error.into());
         }
-        data.attached_guest = Some(guest.clone());
+        data.attached_guest = Some(enter.guest.clone());
         data.active_restricted = Some(ActiveRestricted {
-            restricted: restricted.clone(),
-            guest,
-            supervisor_slots: slots,
-            output_address,
-            deadline,
+            restricted: enter.restricted.clone(),
+            guest: enter.guest,
+            supervisor_slots: enter.slots,
+            output_address: enter.output_address,
+            deadline: enter.deadline,
             deadline_expired: false,
-            has_wake_port,
+            has_wake_port: enter.has_wake_port,
         });
         Ok(())
     }

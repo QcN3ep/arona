@@ -157,6 +157,8 @@ impl CallReference {
         }
         if state.expired()? {
             state.finish(Err(ChannelError::TimedOut));
+            drop(state);
+            self.notify();
             return Err(ChannelError::InvalidState);
         }
         let message = commit(&mut state.entries);

@@ -6,6 +6,7 @@ mod deadline;
 mod ready;
 mod restricted;
 pub mod scheduler;
+mod tree;
 mod user;
 mod wait;
 
@@ -24,6 +25,7 @@ use crate::{
     memory::{self, HeapArc, KernelStack, MemoryError},
 };
 
+pub(crate) use restricted::EnterRequest;
 pub use scheduler::{current, exit, yield_now};
 pub(crate) use user::handle_trap;
 pub(crate) use wait::{Handoff, WaiterQueue, finish_task_exit, wait_for_task, wake_one_waiter};
@@ -316,6 +318,7 @@ impl Thread {
     }
 
     pub fn is_waiting_for_exit(&self) -> bool {
+        let _interrupts = InterruptGuard::new();
         self.0
             .data
             .lock()

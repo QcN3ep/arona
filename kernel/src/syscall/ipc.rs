@@ -262,9 +262,6 @@ fn port_wait(caller: &Task, port: &PortReference, args: [u64; 5]) -> Result<Retu
 }
 
 pub(super) fn wait_many(caller: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {
-    if args[3..] != [0; 2] {
-        return Err(Error::InvalidArgument.into());
-    }
     let count = usize::try_from(args[1]).map_err(|_| Error::InvalidArgument)?;
     if count == 0 {
         if args[0] != 0 {

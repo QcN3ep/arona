@@ -65,32 +65,35 @@ impl Buffer {
 
     fn publish(&self, level: log::Level, timestamp_ns: Option<u64>, target: &str, message: &str) {
         let mut bytes = [0; MAX_RECORD_SIZE];
-        let ring = self.ring.try_lock();
+        let Some(mut ring) = self.ring.try_lock() else {
+            return;
+        };
         // Allocate sequence numbers under the lock so published records remain increasing.
-        let sequence = self
-            .sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1).filter(|next| *next < u64::MAX)
-            });
-        if let (Some(mut ring), Ok(sequence)) = (ring, sequence) {
-            let length = Record {
-                sequence: sequence + 1,
-                timestamp_ns,
-                level: match level {
-                    log::Level::Error => abi::logger::Level::Error,
-                    log::Level::Warn => abi::logger::Level::Warn,
-                    log::Level::Info => abi::logger::Level::Info,
-                    log::Level::Debug => abi::logger::Level::Debug,
-                    log::Level::Trace => abi::logger::Level::Trace,
-                },
-                truncated: false,
-                target,
-                message,
-            }
-            .encode(&mut bytes)
-            .expect("log record exceeds its capacity");
-            ring.push(&bytes[..length]);
+        let Ok(sequence) =
+            self.sequence
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    value.checked_add(1).filter(|next| *next < u64::MAX)
+                })
+        else {
+            return;
+        };
+        let length = Record {
+            sequence: sequence + 1,
+            timestamp_ns,
+            level: match level {
+                log::Level::Error => abi::logger::Level::Error,
+                log::Level::Warn => abi::logger::Level::Warn,
+                log::Level::Info => abi::logger::Level::Info,
+                log::Level::Debug => abi::logger::Level::Debug,
+                log::Level::Trace => abi::logger::Level::Trace,
+            },
+            truncated: false,
+            target,
+            message,
         }
+        .encode(&mut bytes)
+        .expect("log record exceeds its capacity");
+        ring.push(&bytes[..length]);
     }
 
     pub fn read(&self, cursor: u64, output: &mut [u8]) -> Result<usize, ReadError> {

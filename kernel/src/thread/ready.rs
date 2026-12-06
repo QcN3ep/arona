@@ -2,19 +2,39 @@
 
 //! Allocation-free red-black tree of runnable threads, ordered by virtual runtime.
 
-use super::Thread;
+use super::{
+    Thread,
+    tree::{self, TreeOps},
+};
 
 #[derive(Default)]
 pub(super) struct Links {
-    children: [Option<Thread>; 2],
-    red: bool,
+    node: tree::Node,
     queued: bool,
     sequence: u64,
     cached_key: (u8, i128, u64),
 }
 
+struct ReadyOps;
+
+impl TreeOps for ReadyOps {
+    type Key = (u8, i128, u64);
+
+    fn key(thread: &Thread) -> Self::Key {
+        thread.0.data.lock().ready.cached_key
+    }
+
+    fn with_node<R>(thread: &Thread, f: impl FnOnce(&tree::Node) -> R) -> R {
+        f(&thread.0.data.lock().ready.node)
+    }
+
+    fn with_node_mut<R>(thread: &Thread, f: impl FnOnce(&mut tree::Node) -> R) -> R {
+        f(&mut thread.0.data.lock().ready.node)
+    }
+}
+
 pub(super) struct ReadyQueue {
-    root: Option<Thread>,
+    tree: tree::Tree<ReadyOps>,
     first: Option<Thread>,
     first_key: Option<(u8, i128, u64)>,
     min_fair_vruntime: Option<i128>,
@@ -27,7 +47,7 @@ pub(super) struct ReadyQueue {
 impl ReadyQueue {
     pub const fn new() -> Self {
         Self {
-            root: None,
+            tree: tree::Tree::new(),
             first: None,
             first_key: None,
             min_fair_vruntime: None,
@@ -47,15 +67,15 @@ impl ReadyQueue {
     }
 
     pub fn first_fair(&self) -> Option<Thread> {
-        let mut node = self.root.clone();
+        let mut node = self.tree.root().cloned();
         let mut first = None;
         while let Some(thread) = node {
             let data = thread.0.data.lock();
             if data.scheduling.priority == 0 {
                 first = Some(thread.clone());
-                node = data.ready.children[0].clone();
+                node = data.ready.node.children[0].clone();
             } else {
-                node = data.ready.children[1].clone();
+                node = data.ready.node.children[1].clone();
             }
         }
         first
@@ -78,7 +98,7 @@ impl ReadyQueue {
             let mut data = thread.0.data.lock();
             assert!(!data.ready.queued);
             data.ready.queued = true;
-            data.ready.red = true;
+            data.ready.node.red = true;
             if data.scheduling.priority == 0 {
                 self.weight += u64::from(data.fair.weight());
                 self.fair_count += 1;
@@ -100,24 +120,16 @@ impl ReadyQueue {
             self.first = Some(thread.clone());
             self.first_key = Some(key);
         }
-        self.root = Some(insert(self.root.take(), thread, key));
-        set_red(self.root.as_ref().unwrap(), false);
+        self.tree.insert(thread, key);
         self.count += 1;
     }
 
     pub fn remove(&mut self, thread: &Thread) {
-        let key = node_key(thread);
+        let key = ReadyOps::key(thread);
         assert!(thread.0.data.lock().ready.queued);
-        let root = self.root.take().expect("missing ready root");
-        if !is_red(&child(&root, 0)) && !is_red(&child(&root, 1)) {
-            set_red(&root, true);
-        }
-        self.root = remove(root, key);
-        if let Some(root) = &self.root {
-            set_red(root, false);
-        }
-        self.first = self.root.clone().map(minimum);
-        self.first_key = self.first.as_ref().map(node_key);
+        self.tree.remove(key);
+        self.first = self.tree.minimum();
+        self.first_key = self.first.as_ref().map(ReadyOps::key);
         self.count -= 1;
         let mut data = thread.0.data.lock();
         if data.scheduling.priority == 0 {
@@ -129,9 +141,8 @@ impl ReadyQueue {
                 self.min_fair_vruntime = self.first_fair().map(|t| t.0.data.lock().fair.vruntime);
             }
         }
-        data.ready.children = [None, None];
+        data.ready.node = tree::Node::default();
         data.ready.queued = false;
-        data.ready.red = false;
     }
 
     pub fn pop(&mut self) -> Option<Thread> {
@@ -142,8 +153,8 @@ impl ReadyQueue {
 }
 
 pub(super) fn precedes(left: &Thread, right: &Thread) -> bool {
-    let left = node_key(left);
-    let right = node_key(right);
+    let left = key(&left.0.data.lock());
+    let right = ReadyOps::key(right);
     left.0 < right.0 || left.0 == 255 && right.0 == 255 && left.1 <= right.1
 }
 
@@ -154,148 +165,4 @@ fn key(data: &super::ThreadData) -> (u8, i128, u64) {
         if priority == 0 { data.fair.vruntime } else { 0 },
         data.ready.sequence,
     )
-}
-
-fn node_key(thread: &Thread) -> (u8, i128, u64) {
-    thread.0.data.lock().ready.cached_key
-}
-
-fn child(thread: &Thread, direction: usize) -> Option<Thread> {
-    thread.0.data.lock().ready.children[direction].clone()
-}
-
-fn take_child(thread: &Thread, direction: usize) -> Option<Thread> {
-    thread.0.data.lock().ready.children[direction].take()
-}
-
-fn set_child(thread: &Thread, direction: usize, child: Option<Thread>) {
-    thread.0.data.lock().ready.children[direction] = child;
-}
-
-fn is_red(thread: &Option<Thread>) -> bool {
-    thread
-        .as_ref()
-        .is_some_and(|thread| thread.0.data.lock().ready.red)
-}
-
-fn set_red(thread: &Thread, red: bool) {
-    thread.0.data.lock().ready.red = red;
-}
-
-fn minimum(mut thread: Thread) -> Thread {
-    while let Some(left) = child(&thread, 0) {
-        thread = left;
-    }
-    thread
-}
-
-// REFERENCE: https://www.cs.princeton.edu/~rs/talks/LLRB/LLRB.pdf
-// Child links own their subtrees. Rotations transfer ownership without parent links or cycles.
-fn rotate(root: Thread, direction: usize) -> Thread {
-    let next = take_child(&root, 1 - direction).unwrap();
-    set_child(&root, 1 - direction, take_child(&next, direction));
-    let red = root.0.data.lock().ready.red;
-    set_red(&next, red);
-    set_red(&root, true);
-    set_child(&next, direction, Some(root));
-    next
-}
-
-fn flip(root: &Thread) {
-    {
-        let mut data = root.0.data.lock();
-        data.ready.red = !data.ready.red;
-    }
-    for direction in 0..2 {
-        let node = child(root, direction).unwrap();
-        let mut data = node.0.data.lock();
-        data.ready.red = !data.ready.red;
-    }
-}
-
-fn balance(mut root: Thread) -> Thread {
-    if is_red(&child(&root, 1)) {
-        root = rotate(root, 0);
-    }
-    if is_red(&child(&root, 0)) && is_red(&child(&child(&root, 0).unwrap(), 0)) {
-        root = rotate(root, 1);
-    }
-    if is_red(&child(&root, 0)) && is_red(&child(&root, 1)) {
-        flip(&root);
-    }
-    root
-}
-
-fn insert(root: Option<Thread>, thread: Thread, key: (u8, i128, u64)) -> Thread {
-    let Some(root) = root else { return thread };
-    let direction = usize::from(key >= node_key(&root));
-    let subtree = insert(take_child(&root, direction), thread, key);
-    set_child(&root, direction, Some(subtree));
-    balance(root)
-}
-
-fn move_red_left(mut root: Thread) -> Thread {
-    flip(&root);
-    if is_red(&child(&child(&root, 1).unwrap(), 0)) {
-        let right = rotate(take_child(&root, 1).unwrap(), 1);
-        set_child(&root, 1, Some(right));
-        root = rotate(root, 0);
-        flip(&root);
-    }
-    root
-}
-
-fn move_red_right(mut root: Thread) -> Thread {
-    flip(&root);
-    if is_red(&child(&child(&root, 0).unwrap(), 0)) {
-        root = rotate(root, 1);
-        flip(&root);
-    }
-    root
-}
-
-fn take_minimum(mut root: Thread) -> (Thread, Option<Thread>) {
-    let Some(left) = child(&root, 0) else {
-        return (root, None);
-    };
-    if !is_red(&Some(left.clone())) && !is_red(&child(&left, 0)) {
-        root = move_red_left(root);
-    }
-    let (first, remaining) = take_minimum(take_child(&root, 0).unwrap());
-    set_child(&root, 0, remaining);
-    (first, Some(balance(root)))
-}
-
-fn remove(mut root: Thread, key: (u8, i128, u64)) -> Option<Thread> {
-    if key < node_key(&root) {
-        let left = child(&root, 0).expect("missing ready thread");
-        if !is_red(&Some(left.clone())) && !is_red(&child(&left, 0)) {
-            root = move_red_left(root);
-        }
-        let remaining = remove(take_child(&root, 0).unwrap(), key);
-        set_child(&root, 0, remaining);
-    } else {
-        if is_red(&child(&root, 0)) {
-            root = rotate(root, 1);
-        }
-        if key == node_key(&root) && child(&root, 1).is_none() {
-            return None;
-        }
-        let right = child(&root, 1).expect("missing ready thread");
-        if !is_red(&Some(right.clone())) && !is_red(&child(&right, 0)) {
-            root = move_red_right(root);
-        }
-        if key == node_key(&root) {
-            let (next, remaining) = take_minimum(take_child(&root, 1).unwrap());
-            set_child(&next, 0, take_child(&root, 0));
-            set_child(&next, 1, remaining);
-            let red = root.0.data.lock().ready.red;
-            set_red(&next, red);
-            root = next;
-        } else {
-            let remaining = remove(take_child(&root, 1).unwrap(), key);
-            set_child(&root, 1, remaining);
-        }
-    }
-    Some(balance(root))
 }

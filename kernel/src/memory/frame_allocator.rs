@@ -1075,9 +1075,10 @@ impl FrameRecord {
         let alloc32 = if self.allocation == END {
             0xffff_ffff
         } else {
-            assert!(self.allocation <= u32::MAX as u64);
+            assert!(self.allocation < u32::MAX as u64);
             self.allocation as u32
         };
+        assert!(self.frames <= u32::MAX as u64);
         let frames32 = self.frames as u32;
         assert!(self.references[0] <= u32::MAX as u64);
         assert!(self.references[1] <= u32::MAX as u64);

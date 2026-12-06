@@ -27,9 +27,6 @@ pub struct BootInfo<'boot> {
     pub initramfs: Option<BootData>,
 }
 
-/// # Safety
-///
-/// `info` and its fields must be valid and consistent with the actual hardware; the current processor must be in the execution environment required to run the kernel.
 pub fn boot_kernel(info: BootInfo<'_>) -> ! {
     log::info!("Entering kernel");
     memory::initialize(&info)

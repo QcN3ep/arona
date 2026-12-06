@@ -7,7 +7,7 @@ use crate::{
     hardware::mmu::PAGE_SIZE,
     memory::VirtRange,
     task::{FastWindow, Object, ObjectReference, ObjectType, Task},
-    thread::Thread,
+    thread::{EnterRequest, Thread},
     trap::restricted::Restricted,
 };
 use abi::{
@@ -83,9 +83,9 @@ fn enter(
     } else {
         None
     };
-    let early = current.enter_restricted(
-        caller,
-        target,
+    let early = current.enter_restricted(EnterRequest {
+        supervisor: caller,
+        restricted: target,
         flags,
         general_bytes,
         reply_value,
@@ -93,7 +93,7 @@ fn enter(
         deadline,
         wake_port,
         successor,
-    )?;
+    })?;
     Ok(early.map(Return::success))
 }
 
@@ -129,7 +129,7 @@ pub(super) fn task(
             } else {
                 let (object, rights) =
                     caller.with_handles(|table| table.lookup(Handle::from_raw(args[0])))??;
-                if !rights.contains(Rights::READ) {
+                if !rights.contains(Rights::READ | Rights::WRITE) {
                     return Err(Error::Denied.into());
                 }
                 let ObjectReference::FrameAllocation(allocation) = object else {
@@ -152,6 +152,9 @@ pub(super) fn task(
 }
 
 fn bind_fast_window(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {
+    if args[0] & 0xfe00 != 0 {
+        return Err(Error::InvalidArgument.into());
+    }
     let slot = (args[0] & 0xff) as usize;
     let writable = (args[0] & (1 << 8)) != 0;
     let tag = args[0] >> 16;
