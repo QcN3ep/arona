@@ -3,14 +3,14 @@
 //! Parse the address windows and interrupt routing of the generic ECAM host bridge.
 
 use super::{DeviceNode, instance_id, interrupts};
+use crate::{
+    HardwareDeviceLocation, HardwareInfo, PciAddressSpace, PciInfo, PciInterruptRoute, PciMsiMap,
+    PciWindow,
+};
 use arrayvec::ArrayVec;
 use fdt::properties::{
     pci::{PciAddress, PciAddressSpace as FdtAddressSpace},
     values::U32List,
-};
-use kernel::{
-    HardwareDeviceLocation, HardwareInfo, PciAddressSpace, PciInfo, PciInterruptRoute, PciMsiMap,
-    PciWindow,
 };
 
 use super::super::{

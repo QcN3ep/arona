@@ -9,14 +9,14 @@ pub mod syscon;
 
 use core::{fmt::Write, ops::Range};
 
-use arrayvec::ArrayVec;
-use fdt::properties::{Compatible, values::PropertyValue};
-use kernel::{
+use crate::{
     DeviceIdentity, DeviceProperty, DmaCapability, DmaInfo, HardwareDeviceInfo,
     HardwareDeviceInstanceId, HardwareDeviceLocation, HardwareInfo, PciWindow,
     boot::{MAX_DEVICE_PROPERTIES, MAX_DEVICES, MAX_MMIO_REGIONS},
     memory::PhysRange,
 };
+use arrayvec::ArrayVec;
+use fdt::properties::{Compatible, values::PropertyValue};
 
 use super::{
     Dtb, Result,
@@ -361,11 +361,13 @@ fn endian(hardware: &HardwareInfo, device: &HardwareDeviceInfo) -> Result<Regist
     if u8::from(big) + u8::from(little) + u8::from(native) > 1 {
         return Err("conflicting register endianness".into());
     }
-    Ok(if big || native && cfg!(target_endian = "big") {
-        RegisterEndian::Big
-    } else {
-        RegisterEndian::Little
-    })
+    Ok(
+        if big || native && const { u16::from_ne_bytes([0, 1]) == 1 } {
+            RegisterEndian::Big
+        } else {
+            RegisterEndian::Little
+        },
+    )
 }
 
 fn validate_addresses(

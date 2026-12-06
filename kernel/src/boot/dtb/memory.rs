@@ -2,11 +2,11 @@
 
 //! Merge firmware RAM and reserved entries to produce a non-overlapping region table covering all RAM.
 
-use arrayvec::ArrayVec;
-use kernel::{
+use crate::{
     MemoryInfo,
     memory::{MemoryRegion, MemoryRegionState, PhysRange},
 };
+use arrayvec::ArrayVec;
 
 use super::{
     Dtb, Result,

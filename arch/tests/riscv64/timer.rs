@@ -8,7 +8,7 @@ use core::arch::naked_asm;
 pub unsafe fn configure_timer(cpu: usize, dtb: usize) -> Option<u64> {
     let address = arch::riscv64::boot::firmware_address(dtb);
     // SAFETY: The caller guarantees the firmware DTB stays mapped and immutable in the boot firmware window.
-    let parsed = unsafe { arch::boot::dtb::Dtb::new(address as *const u8) }.unwrap();
+    let parsed = unsafe { arch::boot::dtb::from_raw(address as *const u8) }.unwrap();
     if parsed.riscv_has_extension(cpu as u64, "sstc").unwrap() {
         // SAFETY: The firmware DTB advertises `sstc` for the executing hart.
         unsafe { arch::riscv64::enable_sstc() };

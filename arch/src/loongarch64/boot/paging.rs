@@ -19,7 +19,7 @@ const VALID: usize = 1;
 const DIRTY: usize = 1 << 1;
 const CACHED: usize = 1 << 4;
 const HUGE: usize = 1 << 6;
-const NO_EXECUTE: usize = 1 << 62;
+const HUGE_NO_EXECUTE: usize = 1 << 10;
 
 #[repr(C, align(4096))]
 struct PageTable {
@@ -137,7 +137,7 @@ impl PageTables {
         self.kernel_l1.map(
             UART_BASE,
             UART_PHYSICAL_BASE,
-            VALID | DIRTY | HUGE | NO_EXECUTE,
+            VALID | DIRTY | HUGE | HUGE_NO_EXECUTE,
         );
     }
 }

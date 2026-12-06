@@ -208,7 +208,10 @@ pub(crate) fn validate_user_entry(
     {
         return Err(ExecutionError::InvalidEntry);
     }
-    if entry.stack_pointer == 0 || !valid_address(entry.stack_pointer, true) {
+    if entry.stack_pointer == 0
+        || !valid_address(entry.stack_pointer, true)
+        || !entry.stack_pointer.is_multiple_of(size_of::<usize>())
+    {
         return Err(ExecutionError::InvalidStack);
     }
     Ok(entry)

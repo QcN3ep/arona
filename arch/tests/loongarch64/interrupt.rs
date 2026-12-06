@@ -46,7 +46,7 @@ pub fn boot(system_table: usize, _unused: usize) -> (u64, Dtb<'static>, Option<P
     // SAFETY: The firmware DTB must be fully readable within the firmware window and remain unchanged.
     (
         cpu_id as u64 & 0x1ff,
-        unsafe { Dtb::new((FIRMWARE | dtb) as *const u8) }.unwrap(),
+        unsafe { arch::boot::dtb::from_raw((FIRMWARE | dtb) as *const u8) }.unwrap(),
         program,
     )
 }

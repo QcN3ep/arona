@@ -8,7 +8,7 @@ use kernel::{
 };
 
 use super::cpu::CPU;
-use crate::boot::{console::EarlyConsole, dtb::Dtb};
+use crate::boot::{console::EarlyConsole, dtb};
 use crate::device::uart::Uart;
 
 mod paging;
@@ -27,8 +27,6 @@ pub const fn firmware_address(dtb: usize) -> usize {
 // SAFETY: The address must correspond to the 16550 UART on QEMU virt with byte width and stride of 1, and normal access must be exclusive to this instance.
 pub(super) static EARLY_CONSOLE: EarlyConsole =
     EarlyConsole::new(unsafe { Uart::new(UART_ADDRESS) });
-
-unsafe extern "C" {}
 
 // REFERENCE: https://docs.riscv.org/reference/isa/priv/supervisor.html
 
@@ -88,7 +86,7 @@ pub unsafe extern "C" fn _start_native(hartid: usize, dtb: usize) -> ! {
     // SAFETY: HARDWARE_INFO must be accessed exclusively for the lifetime of the mutable borrow.
     let hardware = unsafe { &mut *core::ptr::addr_of_mut!(HARDWARE_INFO) };
     // SAFETY: dtb must point to a complete DTB that remains readable and unchanged during parsing.
-    let tree = unsafe { Dtb::new(firmware_address(dtb) as *const u8) }
+    let tree = unsafe { dtb::from_raw(firmware_address(dtb) as *const u8) }
         .unwrap_or_else(|error| panic!("failed to read DTB: {error}"));
     let dtb_range = PhysRange {
         start: dtb as u64,

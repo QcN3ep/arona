@@ -3,6 +3,7 @@
 //! Boot data definitions and kernel entry.
 
 mod console;
+pub mod dtb;
 mod hardware;
 mod image;
 pub mod initramfs;

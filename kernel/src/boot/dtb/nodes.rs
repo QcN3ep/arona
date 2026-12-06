@@ -2,6 +2,7 @@
 
 //! Traverse enabled nodes, preserving the current ancestor path and completing bus address translation.
 
+use crate::memory::PhysRange;
 use arrayvec::ArrayVec;
 use fdt::{
     helpers::UnalignedFallibleNode,
@@ -9,7 +10,6 @@ use fdt::{
     parsing::{NoPanic, unaligned::UnalignedParser},
     properties::{Status, cells::CellSizes, ranges::Ranges, reg::Reg, values::PropertyValue},
 };
-use kernel::memory::PhysRange;
 
 use super::{Result, range};
 

@@ -2,14 +2,14 @@
 
 //! Parse platform device interrupt inputs and associate them with controllers in the device table.
 
-use arrayvec::ArrayVec;
-use fdt::properties::values::U32List;
-use kernel::{
+use crate::{
     CpuInterruptRoute, CpuInterruptTarget, HardwareDeviceInfo, HardwareDeviceInstanceId,
     HardwareDeviceLocation, HardwareInfo, HardwareInterruptInfo, HardwareInterruptRoute,
     InterruptPolarity, InterruptTrigger, MAX_CPU_INTERRUPT_ROUTES, boot::MAX_INTERRUPTS,
     memory::PhysRange,
 };
+use arrayvec::ArrayVec;
+use fdt::properties::values::U32List;
 
 use super::super::{
     Dtb, Result,

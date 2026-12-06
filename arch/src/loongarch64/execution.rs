@@ -172,11 +172,11 @@ impl Execution for LoongArchExecution {
         if let Some(floating) = floating {
             // Invalidate resident registers only after the entire update has passed validation.
             // SAFETY: The context is exclusively held on this processor with interrupts disabled.
-            let fp = unsafe { core::ptr::addr_of_mut!((*context).floating) };
+            let fp = unsafe { crate::execution::floating_ptr(context) };
             let _ = FPU_OWNER.compare_exchange(fp as u64, 0, Ordering::Relaxed, Ordering::Relaxed);
             // SAFETY: This context is exclusively held, and ownership has been revoked before replacing its saved scalar state.
             unsafe {
-                (*context).floating = FloatingState {
+                *fp = FloatingState {
                     registers: floating.registers,
                     control: floating.control as usize,
                     conditions: floating.conditions,
@@ -335,7 +335,10 @@ impl Execution for LoongArchExecution {
         let cur = user_context(current)?;
         let bak = pointer::<Context>(backup)?;
         let gst = pointer::<Context>(guest)?;
-        // SAFETY: The pointers are valid and exclusive.
+        if cur == bak || cur == gst || bak == gst {
+            return Err(ExecutionError::InvalidState);
+        }
+        // SAFETY: The pointers are valid, pairwise distinct, and exclusive.
         unsafe {
             (*cur).frame.pc = successor;
             core::ptr::copy_nonoverlapping(&(*cur).frame, &mut (*bak).frame, 1);
@@ -357,7 +360,10 @@ impl Execution for LoongArchExecution {
         let cur = user_context(current)?;
         let bak = pointer::<Context>(backup)?;
         let gst = pointer::<Context>(guest)?;
-        // SAFETY: The pointers are valid and exclusive.
+        if cur == bak || cur == gst || bak == gst {
+            return Err(ExecutionError::InvalidState);
+        }
+        // SAFETY: The pointers are valid, pairwise distinct, and exclusive.
         unsafe {
             core::ptr::copy_nonoverlapping(&(*cur).frame, &mut (*gst).frame, 1);
             core::ptr::copy_nonoverlapping(&(*bak).frame, &mut (*cur).frame, 1);
@@ -475,12 +481,7 @@ pub(super) extern "C" fn capture(frame: *mut TrapFrame) -> *mut TrapFrame {
                 }
             }
         } else if (*frame).extensions & 1 != 0 {
-            let floating = if context.is_null() {
-                core::ptr::addr_of_mut!(KERNEL_FLOATING)
-            } else {
-                crate::execution::floating_ptr(context)
-            };
-            save_floating(floating);
+            save_floating(core::ptr::addr_of_mut!(KERNEL_FLOATING));
         }
         capture_frame(frame, state)
     }
@@ -518,15 +519,7 @@ pub(super) extern "C" fn prepare_return(frame: *mut TrapFrame) {
             (*frame).extensions = usize::from(owner);
         } else if (*frame).extensions & 1 != 0 {
             crate::execution::flush_floating(save_floating);
-            let context = (*core::ptr::addr_of!(trap::STATE))
-                .context
-                .cast::<Context>();
-            let floating = if context.is_null() {
-                core::ptr::addr_of!(KERNEL_FLOATING)
-            } else {
-                crate::execution::floating_ptr(context)
-            };
-            restore_floating(floating);
+            restore_floating(core::ptr::addr_of!(KERNEL_FLOATING));
         }
     }
 }

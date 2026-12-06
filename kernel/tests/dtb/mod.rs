@@ -3,31 +3,74 @@
 mod devices;
 mod memory;
 
-use super::{BOOT_CPU_ID, image};
-
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
 };
 
-use arch::boot::{
-    dtb::{
+use kernel::{
+    BootInfo, CpuInfo, CpuInterruptTarget, DeviceUsePolicy, DmaCapability, HardwareDeviceInfo,
+    HardwareDeviceInstanceId, HardwareDeviceLocation, HardwareInfo, ImageSegment,
+    InterruptPolarity, InterruptTrigger, KernelImage, PciAddressSpace,
+    boot::dtb::{
         Dtb,
         devices::{RegisterEndian, syscon::SysconInfo},
     },
-    prepare_boot_info,
-};
-use kernel::{
-    CpuInfo, CpuInterruptTarget, DeviceUsePolicy, DmaCapability, HardwareDeviceInfo,
-    HardwareDeviceInstanceId, HardwareDeviceLocation, HardwareInfo, InterruptPolarity,
-    InterruptTrigger, PciAddressSpace,
     memory::{MemoryRegion, MemoryRegionState, PhysRange},
 };
 
+const BOOT_CPU_ID: u64 = 7;
+
+fn image(physical: PhysRange) -> KernelImage {
+    let segment = |start, end| ImageSegment {
+        physical: PhysRange { start, end },
+        virtual_start: 0xffff_8000_0000_0000 + start as usize,
+    };
+    KernelImage {
+        physical,
+        text: segment(physical.start + 4096, physical.start + 2 * 4096),
+        rodata: segment(physical.start + 2 * 4096, physical.start + 3 * 4096),
+        data: segment(physical.start + 3 * 4096, physical.end),
+        boot_tables: PhysRange {
+            start: physical.end - 2 * 4096,
+            end: physical.end - 4096,
+        },
+        boot_stack: PhysRange {
+            start: physical.end - 4096,
+            end: physical.end,
+        },
+    }
+}
+
+fn prepare_boot_info(
+    boot_cpu_id: u64,
+    kernel_image: KernelImage,
+    hardware: &mut HardwareInfo,
+) -> Result<BootInfo<'_>, &'static str> {
+    if !hardware
+        .cpus
+        .iter()
+        .any(|cpu| cpu.hardware_id == boot_cpu_id)
+    {
+        return Err("boot CPU is missing from the hardware description");
+    }
+    hardware
+        .memory
+        .reserve(kernel_image.physical, MemoryRegionState::Reserved)?;
+    Ok(BootInfo {
+        boot_cpu_id,
+        kernel_image,
+        early_console: None,
+        hardware,
+        init: None,
+        initramfs: None,
+    })
+}
+
 // dtc -I dts -O dtb -o arch/tests/fixtures/boot.dtb arch/tests/fixtures/boot.dts
-const DTB: &[u8] = include_bytes!("../../fixtures/boot.dtb");
-const LOONGARCH_DTB: &[u8] = include_bytes!("../../fixtures/loongarch.dtb");
-const RISCV_DTB: &[u8] = include_bytes!("../../fixtures/riscv.dtb");
+const DTB: &[u8] = include_bytes!("../../../arch/tests/fixtures/boot.dtb");
+const LOONGARCH_DTB: &[u8] = include_bytes!("../../../arch/tests/fixtures/loongarch.dtb");
+const RISCV_DTB: &[u8] = include_bytes!("../../../arch/tests/fixtures/riscv.dtb");
 
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -188,29 +231,13 @@ fn dtb_produces_complete_boot_data() {
 }
 
 #[test]
-fn pointer_and_slice_inputs_produce_the_same_hardware() {
-    #[repr(align(8))]
-    struct AlignedDtb([u8; DTB.len()]);
-    let blob = AlignedDtb(DTB.try_into().unwrap());
-    let from_slice = Dtb::from_bytes(&blob.0).unwrap();
-    assert_eq!(from_slice.total_size(), DTB.len());
-    // SAFETY: blob must cover the complete DTB and remain readable and unchanged while from_ptr is alive.
-    let from_ptr = unsafe { Dtb::new(blob.0.as_ptr()) }.unwrap();
-    let mut expected = Box::new(const { HardwareInfo::new() });
-    let mut actual = Box::new(const { HardwareInfo::new() });
-    from_slice.dump(&mut expected).unwrap();
-    from_ptr.dump(&mut actual).unwrap();
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn conversion_runs_with_a_64_kib_stack() {
     let mut hardware = Box::new(const { HardwareInfo::new() });
     std::thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(move || {
             Dtb::from_bytes(DTB).unwrap().dump(&mut hardware).unwrap();
-            Dtb::from_bytes(include_bytes!("../../fixtures/nested.dtb"))
+            Dtb::from_bytes(include_bytes!("../../../arch/tests/fixtures/nested.dtb"))
                 .unwrap()
                 .dump(&mut hardware)
                 .unwrap();
@@ -231,7 +258,7 @@ fn conversion_runs_with_a_64_kib_stack() {
 #[test]
 fn deep_buses_translate_addresses_and_inherit_interrupt_parents() {
     // dtc -I dts -O dtb -o arch/tests/fixtures/nested.dtb arch/tests/fixtures/nested.dts
-    let hardware = parse_hardware(include_bytes!("../../fixtures/nested.dtb"));
+    let hardware = parse_hardware(include_bytes!("../../../arch/tests/fixtures/nested.dtb"));
     let plic = hardware
         .devices
         .iter()
@@ -265,7 +292,7 @@ fn deep_buses_translate_addresses_and_inherit_interrupt_parents() {
 #[test]
 fn device_ids_follow_full_paths_and_preserve_compatible_order() {
     // dtc -I dts -O dtb -o arch/tests/fixtures/ordering.dtb arch/tests/fixtures/ordering.dts
-    let hardware = parse_hardware(include_bytes!("../../fixtures/ordering.dtb"));
+    let hardware = parse_hardware(include_bytes!("../../../arch/tests/fixtures/ordering.dtb"));
     let [bus, uart, virtio] = hardware.devices.as_slice() else {
         panic!("expected bus, UART and Virtio devices");
     };
@@ -316,8 +343,8 @@ fn dtb_conversion_does_not_allocate() {
         DTB,
         LOONGARCH_DTB,
         RISCV_DTB,
-        include_bytes!("../../fixtures/nested.dtb").as_slice(),
-        include_bytes!("../../fixtures/ordering.dtb").as_slice(),
+        include_bytes!("../../../arch/tests/fixtures/nested.dtb").as_slice(),
+        include_bytes!("../../../arch/tests/fixtures/ordering.dtb").as_slice(),
     ] {
         ALLOCATIONS.set(Some(0));
         Dtb::from_bytes(bytes).unwrap().dump(&mut hardware).unwrap();
@@ -481,7 +508,9 @@ fn assert_loongarch_pci_and_uarts(
 #[test]
 fn loongarch_dtb_preserves_register_spaces_and_interrupt_routes() {
     // dtc -I dts -O dtb -o arch/tests/fixtures/loongarch.dtb arch/tests/fixtures/loongarch.dts
-    let compact = parse_hardware(include_bytes!("../../fixtures/loongarch-pci.dtb"));
+    let compact = parse_hardware(include_bytes!(
+        "../../../arch/tests/fixtures/loongarch-pci.dtb"
+    ));
     assert_eq!(compact.pci.interrupts.len(), 16);
     for route in &compact.pci.interrupts {
         assert_eq!(

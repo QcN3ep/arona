@@ -9,6 +9,63 @@ use arch::device::uart::Uart;
 mod mappings;
 
 #[cfg(target_arch = "riscv64")]
+macro_rules! perf_wrapper {
+    ($name:ident, $start:literal, $end:literal, $body:path) => {
+        #[unsafe(naked)]
+        pub extern "C" fn $name() -> usize {
+            core::arch::naked_asm!(
+                ".option push",
+                ".option norvc",
+                ".option norelax",
+                "addi sp, sp, -16",
+                "sd ra, 0(sp)",
+                concat!(".global ", $start),
+                concat!(".set ", $start, ", ."),
+                "nop",
+                "call {body}",
+                concat!(".global ", $end),
+                concat!(".set ", $end, ", ."),
+                "nop",
+                "ld ra, 0(sp)",
+                "addi sp, sp, 16",
+                "ret",
+                ".option pop",
+                body = sym $body,
+            );
+        }
+    };
+}
+
+#[cfg(target_arch = "loongarch64")]
+macro_rules! perf_wrapper {
+    ($name:ident, $start:literal, $end:literal, $body:path) => {
+        #[unsafe(naked)]
+        pub extern "C" fn $name() -> usize {
+            core::arch::naked_asm!(
+                "addi.d $sp, $sp, -16",
+                "st.d $ra, $sp, 0",
+                concat!(".global ", $start),
+                concat!(".set ", $start, ", ."),
+                "nop",
+                "bl {body}",
+                concat!(".global ", $end),
+                concat!(".set ", $end, ", ."),
+                "nop",
+                "ld.d $ra, $sp, 0",
+                "addi.d $sp, $sp, 16",
+                "jr $ra",
+                body = sym $body,
+            );
+        }
+    };
+}
+
+core::arch::global_asm!(
+    ".global __arona_perf_context_address",
+    ".equ __arona_perf_context_address, 0x11000",
+);
+
+#[cfg(target_arch = "riscv64")]
 #[path = "riscv64/perf.rs"]
 mod isa;
 #[cfg(target_arch = "loongarch64")]

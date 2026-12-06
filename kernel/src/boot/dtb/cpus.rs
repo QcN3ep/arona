@@ -2,8 +2,8 @@
 
 //! Build a sorted processor list, read timebase frequency, and query RISC-V ISA extensions from enabled CPU nodes.
 
+use crate::{CpuInfo, boot::MAX_CPUS};
 use arrayvec::ArrayVec;
-use kernel::{CpuInfo, boot::MAX_CPUS};
 
 use super::{
     Dtb, Result,

@@ -14,7 +14,7 @@ use uefi_raw::{
 };
 
 use super::cpu::CPU;
-use crate::boot::{console::EarlyConsole, dtb::Dtb};
+use crate::boot::{console::EarlyConsole, dtb};
 use crate::device::uart::Uart;
 
 mod paging;
@@ -34,8 +34,6 @@ pub const UART_ADDRESS: usize = paging::UART_BASE + 0x1e0;
 // SAFETY: The address must correspond to the QEMU virt 16550 UART whose byte width and stride are both 1, and ordinary accesses must be exclusive to this instance.
 pub(super) static EARLY_CONSOLE: EarlyConsole =
     EarlyConsole::new(unsafe { Uart::new(UART_ADDRESS) });
-
-unsafe extern "C" {}
 
 // REFERENCE: https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html
 
@@ -118,7 +116,7 @@ pub unsafe extern "C" fn _start_native(system_table: usize) -> ! {
     // SAFETY: HARDWARE_INFO must be exclusively accessible for the duration of the mutable borrow.
     let hardware = unsafe { &mut *core::ptr::addr_of_mut!(HARDWARE_INFO) };
     // SAFETY: `dtb` must point to a complete DTB that remains readable and unchanged during parsing.
-    let tree = unsafe { Dtb::new(firmware_address(dtb, 1024 * 1024) as *const u8) }
+    let tree = unsafe { dtb::from_raw(firmware_address(dtb, 1024 * 1024) as *const u8) }
         .unwrap_or_else(|error| panic!("failed to read DTB: {error}"));
     let dtb_range = PhysRange {
         start: dtb as u64,

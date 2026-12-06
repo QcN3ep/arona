@@ -7,13 +7,13 @@ pub mod devices;
 mod memory;
 mod nodes;
 
+use crate::{HardwareInfo, memory::PhysRange};
 use fdt::{Fdt, FdtError, FdtHeader, nodes::AsNode, properties::PHandle};
-use kernel::{HardwareInfo, memory::PhysRange};
 
 use nodes::{Node, Nodes};
 
 type Result<T> = core::result::Result<T, Error>;
-const MAX_DTB_SIZE: usize = 1024 * 1024;
+pub const MAX_DTB_SIZE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Error {
@@ -58,22 +58,6 @@ pub struct Dtb<'a> {
 }
 
 impl<'a> Dtb<'a> {
-    /// # Safety
-    ///
-    /// `dtb` must point to a complete DTB, and its memory must remain readable and unchanged within `'a`.
-    pub unsafe fn new(dtb: *const u8) -> Result<Self> {
-        if dtb.is_null() || !(dtb as usize).is_multiple_of(8) {
-            return Err("invalid DTB pointer".into());
-        }
-        // SAFETY: The DTB header must be readable and u32-aligned.
-        let size = u32::from_be(unsafe { dtb.add(4).cast::<u32>().read() }) as usize;
-        if size > MAX_DTB_SIZE {
-            return Err("FDT exceeds 1 MiB".into());
-        }
-        // SAFETY: The `size` bytes starting at `dtb` must remain readable and unchanged within `'a`.
-        Self::from_bytes(unsafe { core::slice::from_raw_parts(dtb, size) })
-    }
-
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
         let header = bytes.get(..40).ok_or("invalid FDT header")?;
         let words = header.as_chunks::<4>().0;
@@ -144,7 +128,7 @@ impl<'a> Dtb<'a> {
             hardware.random_seed = seed
                 .value
                 .get(..32)
-                .map(|bytes| kernel::RandomSeed(bytes.try_into().unwrap()));
+                .map(|bytes| crate::RandomSeed(bytes.try_into().unwrap()));
         }
         hardware.timebase_frequency_hz = cpus::parse(&self, &mut hardware.cpus)?;
         memory::parse(&self, &mut hardware.memory)?;

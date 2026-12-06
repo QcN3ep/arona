@@ -4,7 +4,7 @@
 
 use super::super::{Dtb, Result, nodes::property};
 use super::{DeviceNode, instance_id};
-use kernel::ConsoleInfo;
+use crate::ConsoleInfo;
 
 pub(super) fn console(dtb: &Dtb<'_>, nodes: &[DeviceNode<'_>]) -> Result<Option<ConsoleInfo>> {
     let Some(chosen) = dtb.root.child("chosen")? else {

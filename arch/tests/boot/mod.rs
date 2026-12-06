@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-mod dtb;
-
 use arch::boot::prepare_boot_info;
 use kernel::{
     CpuInfo, HardwareInfo, ImageSegment, KernelImage,
@@ -112,4 +110,22 @@ fn preserves_image_layout_and_reserves_its_backing() {
         );
         assert_eq!(hardware.memory, before);
     }
+}
+
+#[test]
+fn pointer_and_slice_inputs_produce_the_same_hardware() {
+    const DTB: &[u8] = include_bytes!("../fixtures/boot.dtb");
+
+    #[repr(align(8))]
+    struct AlignedDtb([u8; DTB.len()]);
+    let blob = AlignedDtb(DTB.try_into().unwrap());
+    let from_slice = arch::boot::dtb::Dtb::from_bytes(&blob.0).unwrap();
+    assert_eq!(from_slice.total_size(), DTB.len());
+    // SAFETY: blob must cover the complete DTB and remain readable and unchanged while from_ptr is alive.
+    let from_ptr = unsafe { arch::boot::dtb::from_raw(blob.0.as_ptr()) }.unwrap();
+    let mut expected = Box::new(const { HardwareInfo::new() });
+    let mut actual = Box::new(const { HardwareInfo::new() });
+    from_slice.dump(&mut expected).unwrap();
+    from_ptr.dump(&mut actual).unwrap();
+    assert_eq!(actual, expected);
 }

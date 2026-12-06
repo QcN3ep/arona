@@ -26,7 +26,7 @@ fn run(perf: &mut Perf, case: fn(&mut Perf)) {
         let firmware = super::FIRMWARE.load(core::sync::atomic::Ordering::Relaxed);
         let address = arch::riscv64::boot::firmware_address(firmware);
         // SAFETY: The boot branch retains the firmware's immutable DTB mapping.
-        let parsed = unsafe { arch::boot::dtb::Dtb::new(address as *const u8) }.unwrap();
+        let parsed = unsafe { arch::boot::dtb::from_raw(address as *const u8) }.unwrap();
         if parsed.riscv_has_extension(cpu as u64, "sstc").unwrap() {
             // SAFETY: The firmware DTB advertises `sstc` for the executing hart.
             unsafe { arch::riscv64::enable_sstc() };

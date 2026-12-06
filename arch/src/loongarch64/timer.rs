@@ -2,22 +2,28 @@
 
 //! LoongArch stable counter and local timer.
 
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-use kernel::hardware::timer::{Timer, TimerError};
+use kernel::hardware::timer::{Clock, Timer, TimerError};
 
-use crate::timer::{Clock, LocalClock};
+use crate::timer::LocalClock;
 
 // REFERENCE: https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html
 const TIMER_INTERRUPT: usize = 1 << 11;
 
 crate::declare_hardware!(
-    static TIMER: LoongArchTimer = LoongArchTimer { clock: LocalClock::new() }
-        => kernel::hardware::timer::bind
+    static TIMER: LoongArchTimer = LoongArchTimer {
+        clock: LocalClock::new(),
+        max_interval: AtomicU64::new(0),
+    } => kernel::hardware::timer::bind
 );
 
 struct LoongArchTimer {
     clock: LocalClock,
+    max_interval: AtomicU64,
 }
 
 impl Timer for LoongArchTimer {
@@ -36,7 +42,8 @@ impl Timer for LoongArchTimer {
             if frequency_hz.is_some_and(|value| value != frequency) {
                 return Err(TimerError::InvalidFrequency);
             }
-            max_interval()?;
+            let interval = max_interval()?;
+            self.max_interval.store(interval, Ordering::Relaxed);
             disarm();
             Clock::new(frequency, counter())
         })
@@ -62,7 +69,7 @@ impl Timer for LoongArchTimer {
                 .checked_add(3)
                 .ok_or(TimerError::DeadlineOutOfRange)?
                 & !3;
-            if delay > max_interval()? {
+            if delay > self.max_interval.load(Ordering::Relaxed) {
                 return Err(TimerError::DeadlineOutOfRange);
             }
             // SAFETY: The current processor must exclusively own the local timer and the timer interrupt bit in ECFG.

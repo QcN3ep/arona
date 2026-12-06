@@ -2,11 +2,11 @@
 
 //! Interpret system controller registers and poweroff/reboot operations on demand.
 
-use arrayvec::ArrayVec;
-use kernel::{
+use crate::{
     DeviceProperty, DmaCapability, HardwareDeviceInfo, HardwareDeviceInstanceId, HardwareInfo,
     boot::MAX_DEVICES,
 };
+use arrayvec::ArrayVec;
 
 use super::super::Result;
 use super::{RegisterEndian, attribute, resolve};

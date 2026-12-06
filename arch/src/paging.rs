@@ -81,11 +81,18 @@ pub(crate) trait Format: Sync + Sized {
             (*table).write(WINDOW_INDEX, entry);
         }
         self.invalidate_address(PAGE_TABLE_WINDOW, None);
-        let result = operation(PAGE_TABLE_WINDOW);
-        // SAFETY: The physical access window lock must be held.
-        unsafe { (*table).write(WINDOW_INDEX, 0) };
-        self.invalidate_address(PAGE_TABLE_WINDOW, None);
-        Ok(result)
+        let _window = WindowGuard(self);
+        Ok(operation(PAGE_TABLE_WINDOW))
+    }
+}
+
+struct WindowGuard<'a, F: Format>(&'a F);
+
+impl<F: Format> Drop for WindowGuard<'_, F> {
+    fn drop(&mut self) {
+        // SAFETY: The physical access window lock is held for the lifetime of this guard.
+        unsafe { (*core::ptr::addr_of_mut!(PAGE_TABLE_WINDOW_TABLE)).write(WINDOW_INDEX, 0) };
+        self.0.invalidate_address(PAGE_TABLE_WINDOW, None);
     }
 }
 
@@ -191,45 +198,6 @@ impl PageTable {
     }
 }
 
-pub(crate) fn window_table_physical() -> u64 {
-    // SAFETY: The linker emits this physical address as one immutable word in kernel rodata.
-    unsafe { _kernel_window_table }
-}
-
-pub(crate) fn read_frame<F: Format>(
-    format: &F,
-    address: u64,
-    offset: usize,
-    words: &mut [u64],
-) -> Result<(), MmuError> {
-    if offset > ENTRIES || words.len() > ENTRIES - offset {
-        return Err(MmuError::InvalidRange);
-    }
-    format.with_frame(address, PagePermissions::ReadOnly, |address| {
-        // SAFETY: The window must map the complete page frame read-only, and no write reference may conflict during access.
-        let page = unsafe { &*(address as *const PageTable) };
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = page.read(offset + index);
-        }
-    })
-}
-
-pub(crate) fn write_frame<F: Format>(
-    format: &F,
-    address: u64,
-    offset: usize,
-    words: &[u64],
-) -> Result<(), MmuError> {
-    if offset > ENTRIES || words.len() > ENTRIES - offset {
-        return Err(MmuError::InvalidRange);
-    }
-    format.with_table(address, |page| {
-        for (index, word) in words.iter().enumerate() {
-            page.write(offset + index, *word);
-        }
-    })
-}
-
 fn validate_mapped_frame(
     mmu: &dyn Mmu,
     address: usize,
@@ -248,79 +216,11 @@ fn validate_mapped_frame(
     Ok(())
 }
 
-pub(crate) fn read_mapped_frame(
-    mmu: &dyn Mmu,
-    address: usize,
-    offset: usize,
-    words: &mut [u64],
-) -> Result<(), MmuError> {
-    validate_mapped_frame(mmu, address, offset, words.len())?;
-    let mut index = 0;
-    while index < words.len() {
-        let pointer = (address + (offset + index) * size_of::<u64>()) as *const u64;
-        // SAFETY: The mapping must remain readable, and the access must not conflict with an active write reference.
-        words[index] = unsafe { pointer.read_volatile() };
-        index += 1;
-    }
-    Ok(())
-}
-
-pub(crate) fn write_mapped_frame(
-    mmu: &dyn Mmu,
-    address: usize,
-    offset: usize,
-    words: &[u64],
-) -> Result<(), MmuError> {
-    validate_mapped_frame(mmu, address, offset, words.len())?;
-    let mut index = 0;
-    while index < words.len() {
-        let pointer = (address + (offset + index) * size_of::<u64>()) as *mut u64;
-        // SAFETY: The mapping must remain writable, and the access must not conflict with an active Rust reference.
-        unsafe { pointer.write_volatile(words[index]) };
-        index += 1;
-    }
-    Ok(())
-}
-
-pub(crate) fn zero_mapped_frame(mmu: &dyn Mmu, address: usize) -> Result<(), MmuError> {
-    validate_mapped_frame(mmu, address, 0, ENTRIES)?;
-    zero_page(address);
-    Ok(())
-}
-
-pub(crate) fn mapped_atomic_words(
-    mmu: &dyn Mmu,
-    address: usize,
-) -> Result<&[AtomicU64; PAGE_WORDS], MmuError> {
-    validate_mapped_frame(mmu, address, 0, PAGE_WORDS)?;
-    // SAFETY: The caller retains the writable normal memory mapping and excludes conflicting references and non-atomic accesses for the borrow.
-    Ok(unsafe { &*(address as *const [AtomicU64; PAGE_WORDS]) })
-}
-
 pub(crate) fn zero_page(address: usize) {
     for offset in (0..PAGE_SIZE).step_by(size_of::<[u64; 8]>()) {
         // SAFETY: The caller owns the writable page exclusively; each store covers eight aligned words within it.
         unsafe { ((address + offset) as *mut [u64; 8]).write([0; 8]) };
     }
-}
-
-pub(crate) fn compare_exchange_u32(
-    mmu: &dyn Mmu,
-    address: usize,
-    byte_offset: usize,
-    expected: u32,
-    new: u32,
-) -> Result<Option<u32>, MmuError> {
-    if !byte_offset.is_multiple_of(4) || byte_offset > PAGE_SIZE - 4 {
-        return Err(MmuError::InvalidAlignment);
-    }
-    validate_mapped_frame(mmu, address, byte_offset / size_of::<u64>(), 1)?;
-    let pointer = (address + byte_offset) as *const core::sync::atomic::AtomicU32;
-    // SAFETY: The direct-mapped normal page stays valid while the frame access
-    // reference is held, and the offset is checked to be one aligned word.
-    let result =
-        unsafe { &*pointer }.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire);
-    Ok(result.ok())
 }
 
 pub(crate) fn validate_physical<F: Format>(address: u64) -> Result<(), MmuError> {
@@ -353,65 +253,11 @@ pub(crate) fn validate_code_range(range: &Range<usize>, bits: u32) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn layout<F: Format>() -> PageTableLayout {
-    PageTableLayout {
-        levels: F::LEVELS,
-        index_bits: 9,
-        window: TableWindow {
-            virtual_address: PAGE_TABLE_WINDOW,
-            table: Frame::new(window_table_physical()).expect("unaligned table window"),
-            level: 1,
-        },
-    }
-}
-
 fn validate_entry<F: Format>(index: usize, level: usize) -> Result<(), MmuError> {
     if index >= ENTRIES || level >= F::LEVELS {
         return Err(MmuError::InvalidRange);
     }
     Ok(())
-}
-
-pub(crate) fn read_entry<F: Format>(
-    format: &F,
-    table: Frame,
-    index: usize,
-    level: usize,
-) -> Result<PageTableEntry, MmuError> {
-    validate_entry::<F>(index, level)?;
-    let mut words = [0];
-    read_frame(format, table.address(), index, &mut words)?;
-    decode_entry(format, words[0], level)
-}
-
-fn validate_mapped_table<F: Format>(
-    address: usize,
-    offset: usize,
-    length: usize,
-) -> Result<(), MmuError> {
-    if !is_canonical(address, F::VIRTUAL_BITS) {
-        return Err(MmuError::InvalidAddress);
-    }
-    if !address.is_multiple_of(PAGE_SIZE) {
-        return Err(MmuError::InvalidAlignment);
-    }
-    if offset > ENTRIES || length > ENTRIES - offset {
-        return Err(MmuError::InvalidRange);
-    }
-    Ok(())
-}
-
-pub(crate) fn read_mapped_entry<F: Format>(
-    format: &F,
-    table: usize,
-    index: usize,
-    level: usize,
-) -> Result<PageTableEntry, MmuError> {
-    validate_entry::<F>(index, level)?;
-    validate_mapped_table::<F>(table, index, 1)?;
-    // SAFETY: The caller retains the readable mapped table frame and serializes page table access.
-    let entry = unsafe { ((table + index * size_of::<u64>()) as *const u64).read_volatile() };
-    decode_entry(format, entry, level)
 }
 
 fn verify_kernel_entries<F: Format>(
@@ -425,41 +271,6 @@ fn verify_kernel_entries<F: Format>(
         ) {
             return Err(MmuError::InvalidTable);
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn copy_kernel_entries<F: Format>(
-    format: &F,
-    source: Frame,
-    destination: Frame,
-) -> Result<(), MmuError> {
-    let mut entries = [0; ENTRIES / 2];
-    read_frame(format, source.address(), ENTRIES / 2, &mut entries)?;
-    verify_kernel_entries(format, &entries)?;
-    write_frame(format, destination.address(), ENTRIES / 2, &entries)
-}
-
-pub(crate) fn copy_mapped_kernel_entries<F: Format>(
-    format: &F,
-    source: usize,
-    destination: usize,
-) -> Result<(), MmuError> {
-    validate_mapped_table::<F>(source, ENTRIES / 2, ENTRIES / 2)?;
-    validate_mapped_table::<F>(destination, ENTRIES / 2, ENTRIES / 2)?;
-    let mut entries = [0; ENTRIES / 2];
-    {
-        // SAFETY: The caller retains the readable source root table mapping.
-        let src = unsafe { &*(source as *const PageTable) };
-        for (index, slot) in entries.iter_mut().enumerate() {
-            *slot = src.read(ENTRIES / 2 + index);
-        }
-    }
-    verify_kernel_entries(format, &entries)?;
-    // SAFETY: The caller retains the writable destination root table mapping exclusively.
-    let dst = unsafe { &mut *(destination as *mut PageTable) };
-    for (index, &entry) in entries.iter().enumerate() {
-        dst.write(ENTRIES / 2 + index, entry);
     }
     Ok(())
 }
@@ -481,54 +292,6 @@ fn decode_entry<F: Format>(
         Ok(PageTableEntry::Table(
             Frame::new(address).ok_or(MmuError::InvalidAlignment)?,
         ))
-    }
-}
-
-pub(crate) fn walk_mapped<F: Format>(
-    format: &F,
-    root: Frame,
-    address: usize,
-    physical_start: u64,
-    mapping: Range<usize>,
-) -> Result<PageWalk, MmuError> {
-    validate_physical::<F>(root.address())?;
-    if !is_canonical(address, F::VIRTUAL_BITS) {
-        return Err(MmuError::InvalidAddress);
-    }
-    let mut walk = PageWalk {
-        tables: [None; MAX_PAGE_TABLE_LEVELS],
-        level: F::LEVELS - 1,
-        entry: PageTableEntry::Empty,
-    };
-    let mut table = root;
-    loop {
-        walk.tables[walk.level] = Some(table);
-        let slot =
-            (address >> (PAGE_SIZE.trailing_zeros() as usize + 9 * walk.level)) & (ENTRIES - 1);
-        let offset = table
-            .address()
-            .checked_sub(physical_start)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or(MmuError::InvalidAddress)?;
-        let mapped = mapping
-            .start
-            .checked_add(offset)
-            .filter(|mapped| {
-                mapped
-                    .checked_add(PAGE_SIZE)
-                    .is_some_and(|end| end <= mapping.end)
-            })
-            .ok_or(MmuError::InvalidAddress)?;
-        // SAFETY: The supplied mapping covers the validated table page, and caller-retained page-table serialization excludes concurrent software writes.
-        let entry = unsafe { ((mapped + slot * size_of::<u64>()) as *const u64).read_volatile() };
-        walk.entry = decode_entry(format, entry, walk.level)?;
-        match walk.entry {
-            PageTableEntry::Table(next) if walk.level > 0 => {
-                table = next;
-                walk.level -= 1;
-            }
-            _ => return Ok(walk),
-        }
     }
 }
 
@@ -559,31 +322,6 @@ fn check_table_empty<F: Format>(
     Ok(true)
 }
 
-pub(crate) fn table_is_empty<F: Format>(
-    format: &F,
-    table: Frame,
-    level: usize,
-) -> Result<bool, MmuError> {
-    validate_entry::<F>(0, level)?;
-    format.with_frame(table.address(), PagePermissions::ReadOnly, |address| {
-        // SAFETY: The window maps the complete table read-only, and page table access is serialized by the caller.
-        let page = unsafe { &*(address as *const PageTable) };
-        check_table_empty(format, page, level)
-    })?
-}
-
-pub(crate) fn mapped_table_is_empty<F: Format>(
-    format: &F,
-    table: usize,
-    level: usize,
-) -> Result<bool, MmuError> {
-    validate_entry::<F>(0, level)?;
-    validate_mapped_table::<F>(table, 0, ENTRIES)?;
-    // SAFETY: The caller retains the readable mapped table frame and serializes page table access.
-    let page = unsafe { &*(table as *const PageTable) };
-    check_table_empty(format, page, level)
-}
-
 fn encode_entry<F: Format>(
     format: &F,
     level: usize,
@@ -611,39 +349,21 @@ fn encode_entry<F: Format>(
     }
 }
 
-pub(crate) fn write_entry<F: Format>(
-    format: &F,
-    table: Frame,
-    index: usize,
-    level: usize,
-    entry: PageTableEntry,
-) -> Result<(), MmuError> {
-    validate_entry::<F>(index, level)?;
-    let encoded = encode_entry(format, level, entry)?;
-    format.with_table(table.address(), |table| table.write(index, encoded))
-}
-
-pub(crate) fn write_mapped_entry<F: Format>(
-    format: &F,
-    table: usize,
-    index: usize,
-    level: usize,
-    entry: PageTableEntry,
-) -> Result<(), MmuError> {
-    validate_entry::<F>(index, level)?;
-    validate_mapped_table::<F>(table, index, 1)?;
-    let encoded = encode_entry(format, level, entry)?;
-    // SAFETY: The caller retains the writable mapped table frame and serializes page table access.
-    let page = unsafe { &mut *(table as *mut PageTable) };
-    page.write(index, encoded);
-    Ok(())
-}
-
 pub(crate) struct MmuBackend<F>(pub F);
 
 impl<F: Format> Mmu for MmuBackend<F> {
     fn layout(&self) -> PageTableLayout {
-        layout::<F>()
+        // SAFETY: The linker emits this physical address as one immutable word in kernel rodata.
+        let window_table = unsafe { _kernel_window_table };
+        PageTableLayout {
+            levels: F::LEVELS,
+            index_bits: 9,
+            window: TableWindow {
+                virtual_address: PAGE_TABLE_WINDOW,
+                table: Frame::new(window_table).expect("unaligned table window"),
+                level: 1,
+            },
+        }
     }
 
     fn read_entry(
@@ -652,11 +372,17 @@ impl<F: Format> Mmu for MmuBackend<F> {
         index: usize,
         level: usize,
     ) -> Result<PageTableEntry, MmuError> {
-        read_entry(&self.0, table, index, level)
+        validate_entry::<F>(index, level)?;
+        let mut words = [0];
+        self.read_frame(table.address(), index, &mut words)?;
+        decode_entry(&self.0, words[0], level)
     }
 
     fn copy_kernel_entries(&self, source: Frame, destination: Frame) -> Result<(), MmuError> {
-        copy_kernel_entries(&self.0, source, destination)
+        let mut entries = [0; ENTRIES / 2];
+        self.read_frame(source.address(), ENTRIES / 2, &mut entries)?;
+        verify_kernel_entries(&self.0, &entries)?;
+        self.write_frame(destination.address(), ENTRIES / 2, &entries)
     }
 
     fn walk_mapped(
@@ -666,7 +392,46 @@ impl<F: Format> Mmu for MmuBackend<F> {
         physical_start: u64,
         mapping: Range<usize>,
     ) -> Result<PageWalk, MmuError> {
-        walk_mapped(&self.0, root, address, physical_start, mapping)
+        validate_physical::<F>(root.address())?;
+        if !is_canonical(address, F::VIRTUAL_BITS) {
+            return Err(MmuError::InvalidAddress);
+        }
+        let mut walk = PageWalk {
+            tables: [None; MAX_PAGE_TABLE_LEVELS],
+            level: F::LEVELS - 1,
+            entry: PageTableEntry::Empty,
+        };
+        let mut table = root;
+        loop {
+            walk.tables[walk.level] = Some(table);
+            let slot =
+                (address >> (PAGE_SIZE.trailing_zeros() as usize + 9 * walk.level)) & (ENTRIES - 1);
+            let offset = table
+                .address()
+                .checked_sub(physical_start)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or(MmuError::InvalidAddress)?;
+            let mapped = mapping
+                .start
+                .checked_add(offset)
+                .filter(|mapped| {
+                    mapped
+                        .checked_add(PAGE_SIZE)
+                        .is_some_and(|end| end <= mapping.end)
+                })
+                .ok_or(MmuError::InvalidAddress)?;
+            // SAFETY: The supplied mapping covers the validated table page, and caller-retained page-table serialization excludes concurrent software writes.
+            let entry =
+                unsafe { ((mapped + slot * size_of::<u64>()) as *const u64).read_volatile() };
+            walk.entry = decode_entry(&self.0, entry, walk.level)?;
+            match walk.entry {
+                PageTableEntry::Table(next) if walk.level > 0 => {
+                    table = next;
+                    walk.level -= 1;
+                }
+                _ => return Ok(walk),
+            }
+        }
     }
 
     fn write_entry(
@@ -676,11 +441,20 @@ impl<F: Format> Mmu for MmuBackend<F> {
         level: usize,
         entry: PageTableEntry,
     ) -> Result<(), MmuError> {
-        write_entry(&self.0, table, index, level, entry)
+        validate_entry::<F>(index, level)?;
+        let encoded = encode_entry(&self.0, level, entry)?;
+        self.0
+            .with_table(table.address(), |table| table.write(index, encoded))
     }
 
     fn table_is_empty(&self, table: Frame, level: usize) -> Result<bool, MmuError> {
-        table_is_empty(&self.0, table, level)
+        validate_entry::<F>(0, level)?;
+        self.0
+            .with_frame(table.address(), PagePermissions::ReadOnly, |address| {
+                // SAFETY: The window maps the complete table read-only, and page table access is serialized by the caller.
+                let page = unsafe { &*(address as *const PageTable) };
+                check_table_empty(&self.0, page, level)
+            })?
     }
 
     fn read_mapped_entry(
@@ -689,7 +463,11 @@ impl<F: Format> Mmu for MmuBackend<F> {
         index: usize,
         level: usize,
     ) -> Result<PageTableEntry, MmuError> {
-        read_mapped_entry(&self.0, table, index, level)
+        validate_entry::<F>(index, level)?;
+        validate_mapped_frame(self, table, index, 1)?;
+        // SAFETY: The caller retains the readable mapped table frame and serializes page table access.
+        let entry = unsafe { ((table + index * size_of::<u64>()) as *const u64).read_volatile() };
+        decode_entry(&self.0, entry, level)
     }
 
     fn write_mapped_entry(
@@ -699,11 +477,21 @@ impl<F: Format> Mmu for MmuBackend<F> {
         level: usize,
         entry: PageTableEntry,
     ) -> Result<(), MmuError> {
-        write_mapped_entry(&self.0, table, index, level, entry)
+        validate_entry::<F>(index, level)?;
+        validate_mapped_frame(self, table, index, 1)?;
+        let encoded = encode_entry(&self.0, level, entry)?;
+        // SAFETY: The caller retains the writable mapped table frame and serializes page table access.
+        let page = unsafe { &mut *(table as *mut PageTable) };
+        page.write(index, encoded);
+        Ok(())
     }
 
     fn mapped_table_is_empty(&self, table: usize, level: usize) -> Result<bool, MmuError> {
-        mapped_table_is_empty(&self.0, table, level)
+        validate_entry::<F>(0, level)?;
+        validate_mapped_frame(self, table, 0, ENTRIES)?;
+        // SAFETY: The caller retains the readable mapped table frame and serializes page table access.
+        let page = unsafe { &*(table as *const PageTable) };
+        check_table_empty(&self.0, page, level)
     }
 
     fn copy_mapped_kernel_entries(
@@ -711,7 +499,23 @@ impl<F: Format> Mmu for MmuBackend<F> {
         source: usize,
         destination: usize,
     ) -> Result<(), MmuError> {
-        copy_mapped_kernel_entries(&self.0, source, destination)
+        validate_mapped_frame(self, source, ENTRIES / 2, ENTRIES / 2)?;
+        validate_mapped_frame(self, destination, ENTRIES / 2, ENTRIES / 2)?;
+        let mut entries = [0; ENTRIES / 2];
+        {
+            // SAFETY: The caller retains the readable source root table mapping.
+            let src = unsafe { &*(source as *const PageTable) };
+            for (index, slot) in entries.iter_mut().enumerate() {
+                *slot = src.read(ENTRIES / 2 + index);
+            }
+        }
+        verify_kernel_entries(&self.0, &entries)?;
+        // SAFETY: The caller retains the writable destination root table mapping exclusively.
+        let dst = unsafe { &mut *(destination as *mut PageTable) };
+        for (index, &entry) in entries.iter().enumerate() {
+            dst.write(ENTRIES / 2 + index, entry);
+        }
+        Ok(())
     }
 
     fn read_frame(
@@ -720,7 +524,17 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &mut [u64],
     ) -> Result<(), MmuError> {
-        read_frame(&self.0, physical_address, offset, words)
+        if offset > ENTRIES || words.len() > ENTRIES - offset {
+            return Err(MmuError::InvalidRange);
+        }
+        self.0
+            .with_frame(physical_address, PagePermissions::ReadOnly, |address| {
+                // SAFETY: The window must map the complete page frame read-only, and no write reference may conflict during access.
+                let page = unsafe { &*(address as *const PageTable) };
+                for (index, word) in words.iter_mut().enumerate() {
+                    *word = page.read(offset + index);
+                }
+            })
     }
 
     fn write_frame(
@@ -729,7 +543,14 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &[u64],
     ) -> Result<(), MmuError> {
-        write_frame(&self.0, physical_address, offset, words)
+        if offset > ENTRIES || words.len() > ENTRIES - offset {
+            return Err(MmuError::InvalidRange);
+        }
+        self.0.with_table(physical_address, |page| {
+            for (index, word) in words.iter().enumerate() {
+                page.write(offset + index, *word);
+            }
+        })
     }
 
     fn read_frame_bytes(
@@ -792,11 +613,15 @@ impl<F: Format> Mmu for MmuBackend<F> {
     }
 
     fn zero_mapped_frame(&self, address: usize) -> Result<(), MmuError> {
-        zero_mapped_frame(self, address)
+        validate_mapped_frame(self, address, 0, ENTRIES)?;
+        zero_page(address);
+        Ok(())
     }
 
     fn mapped_atomic_words(&self, address: usize) -> Result<&[AtomicU64; PAGE_WORDS], MmuError> {
-        mapped_atomic_words(self, address)
+        validate_mapped_frame(self, address, 0, PAGE_WORDS)?;
+        // SAFETY: The caller retains the writable normal memory mapping and excludes conflicting references and non-atomic accesses for the borrow.
+        Ok(unsafe { &*(address as *const [AtomicU64; PAGE_WORDS]) })
     }
 
     fn read_mapped_frame(
@@ -805,7 +630,15 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &mut [u64],
     ) -> Result<(), MmuError> {
-        read_mapped_frame(self, address, offset, words)
+        validate_mapped_frame(self, address, offset, words.len())?;
+        let mut index = 0;
+        while index < words.len() {
+            let pointer = (address + (offset + index) * size_of::<u64>()) as *const u64;
+            // SAFETY: The mapping must remain readable, and the access must not conflict with an active write reference.
+            words[index] = unsafe { pointer.read_volatile() };
+            index += 1;
+        }
+        Ok(())
     }
 
     fn write_mapped_frame(
@@ -814,7 +647,15 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         words: &[u64],
     ) -> Result<(), MmuError> {
-        write_mapped_frame(self, address, offset, words)
+        validate_mapped_frame(self, address, offset, words.len())?;
+        let mut index = 0;
+        while index < words.len() {
+            let pointer = (address + (offset + index) * size_of::<u64>()) as *mut u64;
+            // SAFETY: The mapping must remain writable, and the access must not conflict with an active Rust reference.
+            unsafe { pointer.write_volatile(words[index]) };
+            index += 1;
+        }
+        Ok(())
     }
 
     fn compare_exchange_u32(
@@ -824,7 +665,20 @@ impl<F: Format> Mmu for MmuBackend<F> {
         expected: u32,
         new: u32,
     ) -> Result<Option<u32>, MmuError> {
-        compare_exchange_u32(self, address, byte_offset, expected, new)
+        if !byte_offset.is_multiple_of(4) || byte_offset > PAGE_SIZE - 4 {
+            return Err(MmuError::InvalidAlignment);
+        }
+        validate_mapped_frame(self, address, byte_offset / size_of::<u64>(), 1)?;
+        let pointer = (address + byte_offset) as *const core::sync::atomic::AtomicU32;
+        // SAFETY: The direct-mapped normal page stays valid while the frame access
+        // reference is held, and the offset is checked to be one aligned word.
+        let result = unsafe { &*pointer }.compare_exchange(
+            expected,
+            new,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Ok(result.ok())
     }
 
     fn device_memory_type(&self) -> MemoryType {

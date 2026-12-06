@@ -193,7 +193,7 @@ impl Format for LoongArchMmu {
         } else if let Some(asid) = state.current(tag) {
             // SAFETY: The address is canonical and the ASID belongs to this generation.
             unsafe {
-                asm!("dbar 0", "invtlb 0x5, {asid}, {address}",
+                asm!("dbar 0", "invtlb 0x5, {asid}, {address}", "ibar 0",
                     asid = in(reg) usize::from(asid), address = in(reg) address, options(nostack));
             }
         }
@@ -210,7 +210,7 @@ impl Format for LoongArchMmu {
         } else if let Some(asid) = state.current(tag) {
             // SAFETY: This ASID belongs to the current local allocation generation.
             unsafe {
-                asm!("dbar 0", "invtlb 0x4, {asid}, $zero",
+                asm!("dbar 0", "invtlb 0x4, {asid}, $zero", "ibar 0",
                     asid = in(reg) usize::from(asid), options(nostack));
             }
         }
@@ -245,9 +245,11 @@ impl Format for LoongArchMmu {
             } else {
                 match flush {
                     TlbFlush::AddressSpace => {
-                        asm!("invtlb 0x4, {asid}, $zero", asid = in(reg) usize::from(asid), options(nostack));
+                        asm!("invtlb 0x4, {asid}, $zero", "ibar 0", asid = in(reg) usize::from(asid), options(nostack));
                     }
-                    TlbFlush::NonGlobal => asm!("invtlb 0x3, $zero, $zero", options(nostack)),
+                    TlbFlush::NonGlobal => {
+                        asm!("invtlb 0x3, $zero, $zero", "ibar 0", options(nostack));
+                    }
                     TlbFlush::None | TlbFlush::All => {}
                 }
             }
@@ -308,7 +310,7 @@ fn initialize_mmu() -> u16 {
             options(nostack),
         );
     }
-    let bits = (asid >> 16) & 0xff;
+    let bits = ((asid >> 16) & 0xff).min(16);
     if bits == 0 {
         0
     } else {

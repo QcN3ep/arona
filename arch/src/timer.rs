@@ -2,96 +2,12 @@
 
 //! Local counter state and nanosecond conversion.
 
-use kernel::hardware::{self, cpu::InterruptState, timer::TimerError};
+use kernel::hardware::{
+    self,
+    cpu::InterruptState,
+    timer::{Clock, TimerError},
+};
 use spin::{Mutex, MutexGuard};
-
-const NANOS_PER_SECOND: u128 = 1_000_000_000;
-const NANOS_PER_SEC_U64: u64 = 1_000_000_000;
-
-pub(crate) struct Clock {
-    frequency_hz: u64,
-    initial_ticks: u64,
-    last_ticks: u64,
-    whole_seconds: u64,
-    rem_ticks: u64,
-    elapsed_ticks: u128,
-}
-
-impl Clock {
-    pub fn new(frequency_hz: u64, ticks: u64) -> Result<Self, TimerError> {
-        if frequency_hz == 0 {
-            return Err(TimerError::InvalidFrequency);
-        }
-        Ok(Self {
-            frequency_hz,
-            initial_ticks: ticks,
-            last_ticks: ticks,
-            whole_seconds: 0,
-            rem_ticks: 0,
-            elapsed_ticks: 0,
-        })
-    }
-
-    pub fn frequency_hz(&self) -> u64 {
-        self.frequency_hz
-    }
-
-    pub fn calibration(&self) -> (u64, u64) {
-        (self.frequency_hz, self.initial_ticks)
-    }
-
-    pub fn now_ns(&mut self, ticks: u64) -> u64 {
-        self.sample(ticks);
-        if self.frequency_hz <= u64::MAX / NANOS_PER_SEC_U64 {
-            let ns_rem = (self.rem_ticks * NANOS_PER_SEC_U64) / self.frequency_hz;
-            self.whole_seconds
-                .saturating_mul(NANOS_PER_SEC_U64)
-                .saturating_add(ns_rem)
-        } else {
-            (self.elapsed_ticks.saturating_mul(NANOS_PER_SECOND) / self.frequency_hz as u128)
-                .min(u64::MAX as u128) as u64
-        }
-    }
-
-    pub fn ticks_until(&mut self, deadline_ns: u64, ticks: u64) -> Result<u64, TimerError> {
-        self.sample(ticks);
-        let target = if self.frequency_hz
-            <= (u64::MAX - (NANOS_PER_SEC_U64 - 1)) / (NANOS_PER_SEC_U64 - 1)
-        {
-            let d_sec = deadline_ns / NANOS_PER_SEC_U64;
-            let d_rem = deadline_ns % NANOS_PER_SEC_U64;
-            let rem_ticks = (d_rem * self.frequency_hz).div_ceil(NANOS_PER_SEC_U64);
-            u128::from(d_sec) * u128::from(self.frequency_hz) + u128::from(rem_ticks)
-        } else {
-            (deadline_ns as u128 * self.frequency_hz as u128).div_ceil(NANOS_PER_SECOND)
-        };
-        u64::try_from(target.saturating_sub(self.elapsed_ticks))
-            .map_err(|_| TimerError::DeadlineOutOfRange)
-    }
-
-    fn sample(&mut self, ticks: u64) {
-        let delta = ticks.wrapping_sub(self.last_ticks);
-        self.last_ticks = ticks;
-        self.elapsed_ticks = self.elapsed_ticks.saturating_add(u128::from(delta));
-
-        let to_next = self.frequency_hz - self.rem_ticks;
-        if delta < to_next {
-            self.rem_ticks += delta;
-        } else if delta - to_next < self.frequency_hz {
-            self.rem_ticks = delta - to_next;
-            self.whole_seconds = self.whole_seconds.saturating_add(1);
-        } else if let Some(sum) = self.rem_ticks.checked_add(delta) {
-            self.whole_seconds = self.whole_seconds.saturating_add(sum / self.frequency_hz);
-            self.rem_ticks = sum % self.frequency_hz;
-        } else {
-            let total = u128::from(self.rem_ticks) + u128::from(delta);
-            let freq = u128::from(self.frequency_hz);
-            let secs = (total / freq).min(u128::from(u64::MAX)) as u64;
-            self.whole_seconds = self.whole_seconds.saturating_add(secs);
-            self.rem_ticks = (total % freq) as u64;
-        }
-    }
-}
 
 pub(crate) struct LocalClock {
     clock: Mutex<Option<Clock>>,

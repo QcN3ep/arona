@@ -13,6 +13,10 @@ workspace = true
 name = "kernel"
 
 [[test]]
+name = "dtb"
+path = "tests/dtb/mod.rs"
+
+[[test]]
 name = "hardware"
 path = "tests/hardware/mod.rs"
 
@@ -25,6 +29,7 @@ abi = { package = "arona-abi", path = "../abi" }
 allocator-api2 = { version = "0.2.21", default-features = false, features = ["alloc"] }
 arrayvec = { version = "0.7.6", default-features = false }
 chacha20 = { version = "0.9", default-features = false }
+fdt = "0.2.0-alpha3"
 log = { version = "0.4.34", default-features = false }
 spin = { version = "0.9.9", default-features = false, features = ["mutex", "once", "rwlock", "spin_mutex"] }
 triomphe = { version = "0.1.17", default-features = false }

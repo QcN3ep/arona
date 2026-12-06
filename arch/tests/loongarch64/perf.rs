@@ -2,24 +2,12 @@
 
 use core::arch::{global_asm, naked_asm};
 
-#[unsafe(naked)]
-pub extern "C" fn source() -> usize {
-    naked_asm!(
-        "addi.d $sp, $sp, -16",
-        "st.d $ra, $sp, 0",
-        ".global __arona_perf_source_start",
-        ".set __arona_perf_source_start, .",
-        "nop",
-        "bl {body}",
-        ".global __arona_perf_source_end",
-        ".set __arona_perf_source_end, .",
-        "nop",
-        "ld.d $ra, $sp, 0",
-        "addi.d $sp, $sp, 16",
-        "jr $ra",
-        body = sym super::source_body,
-    );
-}
+perf_wrapper!(
+    source,
+    "__arona_perf_source_start",
+    "__arona_perf_source_end",
+    super::source_body
+);
 
 #[unsafe(naked)]
 pub extern "C" fn empty() -> usize {
@@ -230,21 +218,14 @@ pub fn switch_space(mut root: usize) {
     let _ = root;
 }
 
-#[unsafe(naked)]
-pub extern "C" fn mappings() -> usize {
-    naked_asm!(
-        "addi.d $sp, $sp, -16", "st.d $ra, $sp, 0",
-        ".global __arona_perf_mappings_start", ".set __arona_perf_mappings_start, .", "nop",
-        "bl {body}",
-        ".global __arona_perf_mappings_end", ".set __arona_perf_mappings_end, .", "nop",
-        "ld.d $ra, $sp, 0", "addi.d $sp, $sp, 16", "jr $ra",
-        body = sym super::mappings::run,
-    );
-}
+perf_wrapper!(
+    mappings,
+    "__arona_perf_mappings_start",
+    "__arona_perf_mappings_end",
+    super::mappings::run
+);
 
 global_asm!(
-    ".global __arona_perf_context_address",
-    ".equ __arona_perf_context_address, 0x11000",
     ".pushsection .text.perf.images,\"ax\"",
     ".global __arona_perf_image_a",
     ".type __arona_perf_image_a,@function",

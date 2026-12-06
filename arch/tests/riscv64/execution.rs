@@ -17,15 +17,10 @@ pub fn set_floating_control(state: &mut UserState, id: usize) {
 }
 
 pub fn frequency(dtb: usize) -> Option<u64> {
-    let pointer = arch::riscv64::boot::firmware_address(dtb) as *const u32;
+    let pointer = arch::riscv64::boot::firmware_address(dtb) as *const u8;
     // SAFETY: The firmware DTB must be fully mapped into the boot firmware window and remain unchanged during parsing.
-    let tree = unsafe { fdt::Fdt::from_ptr_fallible(pointer) }.unwrap();
-    tree.root()
-        .unwrap()
-        .cpus()
-        .unwrap()
-        .common_timebase_frequency()
-        .unwrap()
+    let tree = unsafe { arch::boot::dtb::from_raw(pointer) }.unwrap();
+    tree.timebase_frequency().unwrap()
 }
 
 pub fn set_floating_enabled(enabled: bool) {
