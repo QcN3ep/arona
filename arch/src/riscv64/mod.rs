@@ -3,7 +3,7 @@
 //! RISC-V 64 ISA implementation.
 
 pub mod boot;
-mod cpu;
+pub(crate) mod cpu;
 mod execution;
 mod interrupt;
 mod paging;

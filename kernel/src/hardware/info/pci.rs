@@ -32,7 +32,7 @@ impl PciBar {
 use arrayvec::ArrayVec;
 
 use super::{HardwareDeviceInstanceId, HardwareInterruptInfo};
-use crate::memory::PhysRange;
+use crate::hardware::memory::PhysRange;
 
 pub const MAX_PCI_BARS: usize = 6;
 pub const MAX_PCI_INTERRUPT_ROUTES: usize = 64;

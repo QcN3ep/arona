@@ -176,11 +176,11 @@ fn layouts() {
                 let address = allocation.address() + offset;
                 let page = address & !(PAGE_SIZE - 1);
                 let word = address % PAGE_SIZE / size_of::<u64>();
-                hardware::mmu()
+                hardware::memory()
                     .write_mapped_frame(page, word, &[offset as u64 + 1])
                     .unwrap();
                 let mut value = [0];
-                hardware::mmu()
+                hardware::memory()
                     .read_mapped_frame(page, word, &mut value)
                     .unwrap();
                 assert_eq!(value, [offset as u64 + 1]);
@@ -294,7 +294,7 @@ fn fragmented() {
         .allocate_heap(Layout::from_size_align(4 * PAGE_SIZE, PAGE_SIZE).unwrap())
         .unwrap();
     for index in 0..4 {
-        hardware::mmu()
+        hardware::memory()
             .write_mapped_frame(
                 allocation.address() + index * PAGE_SIZE,
                 0,
@@ -304,7 +304,7 @@ fn fragmented() {
     }
     for index in 0..4 {
         let mut value = [0];
-        hardware::mmu()
+        hardware::memory()
             .read_mapped_frame(allocation.address() + index * PAGE_SIZE, 0, &mut value)
             .unwrap();
         assert_eq!(value, [index as u64 + 1]);
@@ -318,7 +318,7 @@ fn fragmented() {
 fn write(allocation: &HeapAllocation, value: u64) {
     let page = allocation.address() & !(PAGE_SIZE - 1);
     let offset = allocation.address() % PAGE_SIZE / size_of::<u64>();
-    hardware::mmu()
+    hardware::memory()
         .write_mapped_frame(page, offset, &[value])
         .unwrap();
 }
@@ -327,7 +327,7 @@ fn read(allocation: &HeapAllocation) -> u64 {
     let page = allocation.address() & !(PAGE_SIZE - 1);
     let offset = allocation.address() % PAGE_SIZE / size_of::<u64>();
     let mut words = [0];
-    hardware::mmu()
+    hardware::memory()
         .read_mapped_frame(page, offset, &mut words)
         .unwrap();
     words[0]

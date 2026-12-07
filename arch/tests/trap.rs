@@ -235,37 +235,41 @@ fn handle(trap: &Trap) -> TrapOutcome {
         }
         TrapEvent::PageFault { address, access } => {
             assert_eq!(trap.origin, TrapOrigin::User);
-            let expected = match address {
-                0x30000 => FaultAccess::Read,
-                0x31000 => FaultAccess::Write,
-                0x32000 => FaultAccess::Execute,
-                _ => panic!("unexpected fault address: {address:#x}"),
-            };
-            assert_eq!(access, expected);
-            let mmu = hardware::mmu();
-            let leaf = Frame::new(USER_LEAF.load(Ordering::Relaxed) as u64).unwrap();
-            let PageTableEntry::Mapping(mut mapping) =
-                mmu.read_entry(leaf, address / PAGE_SIZE, 0).unwrap()
-            else {
-                panic!("missing test mapping");
-            };
-            mapping.attributes.user_accessible = true;
-            if access == FaultAccess::Execute {
-                mapping.attributes.permissions = PagePermissions::ReadExecute;
-            }
-            mmu.write_entry(
-                leaf,
-                address / PAGE_SIZE,
-                0,
-                PageTableEntry::Mapping(mapping),
-            )
-            .unwrap();
-            mmu.invalidate_page(address, None).unwrap();
-            PAGE_FAULTS.fetch_add(1, Ordering::Relaxed);
-            TrapOutcome::Resume
+            handle_user_page_fault(address, access)
         }
         _ => panic!("unexpected trap: {trap:?}"),
     }
+}
+
+fn handle_user_page_fault(address: usize, access: FaultAccess) -> TrapOutcome {
+    let expected = match address {
+        0x30000 => FaultAccess::Read,
+        0x31000 => FaultAccess::Write,
+        0x32000 => FaultAccess::Execute,
+        _ => panic!("unexpected fault address: {address:#x}"),
+    };
+    assert_eq!(access, expected);
+    let mmu = hardware::mmu();
+    let leaf = Frame::new(USER_LEAF.load(Ordering::Relaxed) as u64).unwrap();
+    let PageTableEntry::Mapping(mut mapping) =
+        mmu.read_entry(leaf, address / PAGE_SIZE, 0).unwrap()
+    else {
+        panic!("missing test mapping");
+    };
+    mapping.attributes.user_accessible = true;
+    if access == FaultAccess::Execute {
+        mapping.attributes.permissions = PagePermissions::ReadExecute;
+    }
+    mmu.write_entry(
+        leaf,
+        address / PAGE_SIZE,
+        0,
+        PageTableEntry::Mapping(mapping),
+    )
+    .unwrap();
+    mmu.invalidate_page(address, None).unwrap();
+    PAGE_FAULTS.fetch_add(1, Ordering::Relaxed);
+    TrapOutcome::Resume
 }
 
 fn enter_user() -> ! {

@@ -66,7 +66,7 @@ impl ExecutionArch for RiscvArch {
     const RESTORE: unsafe extern "C" fn(*const Context) -> ! = restore;
 
     fn trap_state() -> *mut EntryState {
-        core::ptr::addr_of_mut!(trap::STATE)
+        trap::state_ptr()
     }
 
     fn check_environment() -> Result<(), ExecutionError> {
@@ -82,14 +82,7 @@ impl ExecutionArch for RiscvArch {
             return Err(ExecutionError::ExtensionsEnabled);
         }
         // SAFETY: The entry state must be exclusively held by the current processor, and interrupts must be disabled during access.
-        let state = unsafe { &*core::ptr::addr_of!(trap::STATE) };
-        if state.handler.is_none() {
-            return Err(ExecutionError::NotInstalled);
-        }
-        if state.active > 1 {
-            return Err(ExecutionError::InvalidState);
-        }
-        Ok(())
+        unsafe { trap::check_entry_state() }
     }
 
     fn is_user_frame(frame: &TrapFrame) -> bool {
@@ -192,8 +185,7 @@ static mut KERNEL_FLOATING: FloatingState = FloatingState::new();
 pub(super) fn capture_floating(frame: *mut TrapFrame) {
     // SAFETY: The entry has disabled interrupts and floating point; the frame and installed context belong exclusively to this processor.
     unsafe {
-        let state = &*core::ptr::addr_of!(trap::STATE);
-        let context = state.context.cast::<Context>();
+        let context = trap::active_context::<Context>();
         if (*frame).status & SPP == 0 {
             if !context.is_null() {
                 let fp = floating_ptr(context);
@@ -210,9 +202,7 @@ pub(super) fn capture_floating(frame: *mut TrapFrame) {
 pub(super) fn handle_floating(frame: *mut TrapFrame) -> bool {
     // SAFETY: The normal trap entry owns this frame and its live context, with interrupts and floating point disabled.
     unsafe {
-        let context = (*core::ptr::addr_of!(trap::STATE))
-            .context
-            .cast::<Context>();
+        let context = trap::active_context::<Context>();
         if !context.is_null()
             && (*frame).status & SPP == 0
             && (*frame).cause == 2
@@ -232,11 +222,9 @@ pub(super) extern "C" fn prepare_return(frame: *mut TrapFrame) {
     unsafe {
         disable_floating();
         if (*frame).status & SPP == 0 {
-            let context = (*core::ptr::addr_of!(trap::STATE)).context;
-            let owner = !context.is_null() && {
-                let ctx = context.cast::<Context>();
-                FPU_OWNER.load(Ordering::Relaxed) == floating_ptr(ctx) as u64
-            };
+            let context = trap::active_context::<Context>();
+            let owner = !context.is_null()
+                && FPU_OWNER.load(Ordering::Relaxed) == floating_ptr(context) as u64;
             (*frame).status = ((*frame).status & !FS) | if owner { FS_CLEAN } else { 0 };
         } else if (*frame).status & FS != 0 {
             flush_floating(save_floating);

@@ -256,6 +256,13 @@ fn run_execution(manager: &'static MemoryManager) {
     assert_eq!(hardware::cpu().interrupt_state(), InterruptState::Disabled);
     assert!(!isa::floating_enabled());
     let retired = context(RETIRED.load(Ordering::Relaxed));
+    verify_retired_and_validation(retired);
+    uart()
+        .write(format_args!("Execution tests passed\n"))
+        .unwrap();
+}
+
+fn verify_retired_and_validation(retired: &Context) {
     assert_eq!(retired.user_state(), Err(ExecutionError::InvalidState));
     assert_eq!(
         retired.switch_to(context(1)),
@@ -280,9 +287,6 @@ fn run_execution(manager: &'static MemoryManager) {
         Err(ExecutionError::ExtensionsEnabled)
     );
     isa::set_floating_enabled(false);
-    uart()
-        .write(format_args!("Execution tests passed\n"))
-        .unwrap();
 }
 
 struct Platform;

@@ -656,26 +656,7 @@ impl Scheduler {
         let now = hardware::timer().now_ns()?;
         self.account_current(now);
         if let Some(deadline) = deadline {
-            let thread = self
-                .current
-                .as_ref()
-                .expect("missing current thread")
-                .clone();
-            let data = thread.0.data.lock();
-            let generation = data
-                .wait
-                .as_ref()
-                .filter(|wait| data.state == ThreadState::Running && wait.outcome.is_none())
-                .map(|wait| wait.generation);
-            drop(data);
-            if let Some(generation) = generation {
-                if deadline <= now {
-                    self.finish_wait(&thread, generation, WaitOutcome::TimedOut);
-                } else {
-                    // Register only when committing an actual block, under the same scheduler lock.
-                    self.deadlines.insert(thread, deadline);
-                }
-            }
+            self.arm_suspend_deadline(deadline, now);
         }
         let thread = self.current.take().expect("missing current thread");
         let departing_id = thread.id();
@@ -685,26 +666,7 @@ impl Scheduler {
             }
             return Ok(SuspendAction::Exited);
         };
-        let preferred = notify.take().and_then(|waker| {
-            if self.finish_handoff(&waker, false) {
-                self.place_woken(waker.thread());
-                Some(waker.thread().clone())
-            } else {
-                None
-            }
-        });
-        let next = if let Some(preferred) = preferred {
-            let first = self.ready.first();
-            if first.is_none_or(|first| super::ready::precedes(&preferred, first)) {
-                Some(preferred)
-            } else {
-                self.ready.push(preferred);
-                self.pop_next()
-            }
-        } else {
-            self.pop_next()
-        };
-        let Some(next) = next else {
+        let Some(next) = self.pick_next_after_suspend(notify) else {
             if let Err(error) = self.arm_timer_at(now) {
                 self.current = Some(self.restore_departing(departing_id, ready, was_runnable, now));
                 return Err(error);
@@ -742,6 +704,51 @@ impl Scheduler {
             now,
             prepared,
         })
+    }
+
+    fn arm_suspend_deadline(&mut self, deadline: u64, now: u64) {
+        let thread = self
+            .current
+            .as_ref()
+            .expect("missing current thread")
+            .clone();
+        let data = thread.0.data.lock();
+        let generation = data
+            .wait
+            .as_ref()
+            .filter(|wait| data.state == ThreadState::Running && wait.outcome.is_none())
+            .map(|wait| wait.generation);
+        drop(data);
+        if let Some(generation) = generation {
+            if deadline <= now {
+                self.finish_wait(&thread, generation, WaitOutcome::TimedOut);
+            } else {
+                // Register only when committing an actual block, under the same scheduler lock.
+                self.deadlines.insert(thread, deadline);
+            }
+        }
+    }
+
+    fn pick_next_after_suspend(&mut self, notify: &mut Option<Handoff>) -> Option<Thread> {
+        let preferred = notify.take().and_then(|waker| {
+            if self.finish_handoff(&waker, false) {
+                self.place_woken(waker.thread());
+                Some(waker.thread().clone())
+            } else {
+                None
+            }
+        });
+        if let Some(preferred) = preferred {
+            let first = self.ready.first();
+            if first.is_none_or(|first| super::ready::precedes(&preferred, first)) {
+                Some(preferred)
+            } else {
+                self.ready.push(preferred);
+                self.pop_next()
+            }
+        } else {
+            self.pop_next()
+        }
     }
 
     fn commit_suspend(

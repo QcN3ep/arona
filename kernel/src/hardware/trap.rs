@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use crate::memory::VirtRange;
+use super::memory::VirtRange;
 
 use super::{BindError, Slot};
 

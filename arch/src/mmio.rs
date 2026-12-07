@@ -102,55 +102,55 @@ impl<M: Borrow<DeviceMapping>> Mmio<M> {
 
     pub fn read8(&self, offset: u64) -> Result<u8, MmioError> {
         let address = self.address(offset, 1)?;
-        hardware::cpu().io_fence();
+        crate::io_fence();
         // SAFETY: The retained mapping covers this readable 8-bit device register.
         let value = unsafe { (address as *const u8).read_volatile() };
-        hardware::cpu().io_fence();
+        crate::io_fence();
         Ok(value)
     }
 
     pub fn write8(&self, offset: u64, value: u8) -> Result<(), MmioError> {
         let address = self.address(offset, 1)?;
-        hardware::cpu().io_fence();
+        crate::io_fence();
         // SAFETY: The address must be an exclusively writable 8-bit device register.
         unsafe { (address as *mut u8).write_volatile(value) };
-        hardware::cpu().io_fence();
+        crate::io_fence();
         Ok(())
     }
 
     pub fn read16(&self, offset: u64) -> Result<u16, MmioError> {
         let address = self.address(offset, 2)?;
-        hardware::cpu().io_fence();
+        crate::io_fence();
         // SAFETY: The retained mapping covers this aligned, readable 16-bit device register.
         let value = unsafe { (address as *const u16).read_volatile() };
-        hardware::cpu().io_fence();
+        crate::io_fence();
         Ok(value)
     }
 
     pub fn write16(&self, offset: u64, value: u16) -> Result<(), MmioError> {
         let address = self.address(offset, 2)?;
-        hardware::cpu().io_fence();
+        crate::io_fence();
         // SAFETY: The retained mapping covers this aligned, writable 16-bit device register.
         unsafe { (address as *mut u16).write_volatile(value) };
-        hardware::cpu().io_fence();
+        crate::io_fence();
         Ok(())
     }
 
     pub fn read32(&self, offset: u64) -> Result<u32, MmioError> {
         let address = self.address(offset, 4)?;
-        hardware::cpu().io_fence();
+        crate::io_fence();
         // SAFETY: The address must be a persistently readable 32-bit device register.
         let value = unsafe { (address as *const u32).read_volatile() };
-        hardware::cpu().io_fence();
+        crate::io_fence();
         Ok(value)
     }
 
     pub fn write32(&self, offset: u64, value: u32) -> Result<(), MmioError> {
         let address = self.address(offset, 4)?;
-        hardware::cpu().io_fence();
+        crate::io_fence();
         // SAFETY: The address must be an exclusively writable 32-bit device register.
         unsafe { (address as *mut u32).write_volatile(value) };
-        hardware::cpu().io_fence();
+        crate::io_fence();
         Ok(())
     }
 
@@ -232,15 +232,15 @@ impl Uart {
     fn read_register(&self, offset: usize) -> u8 {
         // SAFETY: The address must lie within persistently readable UART registers.
         let value = unsafe { ((self.base + offset) as *const u8).read_volatile() };
-        hardware::cpu().io_fence();
+        crate::io_fence();
         value
     }
 
     fn write_register(&self, offset: usize, value: u8) {
-        hardware::cpu().io_fence();
+        crate::io_fence();
         // SAFETY: The address must lie within persistently writable UART registers.
         unsafe { ((self.base + offset) as *mut u8).write_volatile(value) };
-        hardware::cpu().io_fence();
+        crate::io_fence();
     }
 }
 

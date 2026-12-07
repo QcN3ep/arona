@@ -11,6 +11,7 @@ use crate::hardware::{
     mmu::{PAGE_SIZE, PagePermissions},
 };
 
+pub use crate::hardware::memory::{Frame, PhysRange};
 pub(in crate::memory) use buddy::FrameAllocator;
 pub use buddy::{MemoryStats, PoolStats};
 pub(in crate::memory) use metadata::has_dual_wx_frames;
@@ -32,68 +33,6 @@ pub enum MemoryRegionState {
     Reserved,
     /// Always reserved and must never be mapped.
     NoMap,
-}
-
-/// Interval `[start, end)` of physical byte addresses; a valid interval must satisfy `start < end`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PhysRange {
-    pub start: u64,
-    pub end: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VirtRange {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl VirtRange {
-    pub fn contains(self, other: Self) -> bool {
-        self.start <= other.start && other.end <= self.end
-    }
-
-    pub fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
-    }
-}
-
-impl PhysRange {
-    /// Returns the 4 KiB page envelope covering the entire range.
-    pub fn page_envelope(self) -> Result<Self, &'static str> {
-        if self.start >= self.end {
-            return Err("physical range is empty");
-        }
-        Ok(Self {
-            start: self.start & !4095,
-            end: self.end.checked_add(4095).ok_or("page envelope overflow")? & !4095,
-        })
-    }
-
-    pub fn contains(self, other: Self) -> bool {
-        self.start <= other.start && other.end <= self.end
-    }
-
-    pub fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
-    }
-}
-
-/// Address identifier of a physical page frame; does not guarantee that the backing memory is alive.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Frame(u64);
-
-impl Frame {
-    pub const fn new(address: u64) -> Option<Self> {
-        if address.is_multiple_of(PAGE_SIZE as u64) {
-            Some(Self(address))
-        } else {
-            None
-        }
-    }
-
-    pub const fn address(self) -> u64 {
-        self.0
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -313,7 +252,7 @@ impl FrameAccessReference {
 
     pub fn read(&self, word_offset: usize, words: &mut [u64]) -> Result<(), MemoryError> {
         if let Some(address) = self.virtual_address() {
-            hardware::mmu().read_mapped_frame(address, word_offset, words)?;
+            hardware::memory().read_mapped_frame(address, word_offset, words)?;
         } else {
             hardware::mmu().read_frame(self.frame.address(), word_offset, words)?;
         }
@@ -325,7 +264,7 @@ impl FrameAccessReference {
             return Err(MemoryError::AccessConflict);
         }
         if let Some(address) = self.virtual_address() {
-            hardware::mmu().write_mapped_frame(address, word_offset, words)?;
+            hardware::memory().write_mapped_frame(address, word_offset, words)?;
         } else {
             hardware::mmu().write_frame(self.frame.address(), word_offset, words)?;
         }
@@ -334,7 +273,7 @@ impl FrameAccessReference {
 
     pub(crate) fn read_bytes(&self, offset: usize, bytes: &mut [u8]) -> Result<(), MemoryError> {
         if let Some(address) = self.virtual_address() {
-            hardware::mmu().read_mapped_bytes(address, offset, bytes)?;
+            hardware::memory().read_mapped_bytes(address, offset, bytes)?;
         } else {
             hardware::mmu().read_frame_bytes(self.frame.address(), offset, bytes)?;
         }
@@ -346,7 +285,7 @@ impl FrameAccessReference {
             return Err(MemoryError::AccessConflict);
         }
         if let Some(address) = self.virtual_address() {
-            hardware::mmu().write_mapped_bytes(address, offset, bytes)?;
+            hardware::memory().write_mapped_bytes(address, offset, bytes)?;
         } else {
             hardware::mmu().write_frame_bytes(self.frame.address(), offset, bytes)?;
         }
@@ -370,7 +309,8 @@ impl FrameAccessReference {
             return Err(MemoryError::InvalidRequest);
         }
         let address = self.virtual_address().ok_or(MemoryError::InvalidRequest)?;
-        let previous = hardware::mmu().compare_exchange_u32(address, byte_offset, expected, new)?;
+        let previous =
+            hardware::memory().compare_exchange_u32(address, byte_offset, expected, new)?;
         if previous.is_some() {
             self.synchronize_written_code()?;
         }

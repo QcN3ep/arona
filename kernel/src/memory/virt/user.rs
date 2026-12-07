@@ -265,62 +265,7 @@ impl<'a> UserMemory<'a> {
         let pages = if let Some(p) = Self::try_soft_tlb(state, range, first, write) {
             p
         } else {
-            if state.soft_tlb.is_none() && manager().direct_map.is_active() {
-                state.soft_tlb = manager().allocate_box([SoftTlbEntry::default(); 64]).ok();
-            }
-            let mut p = UserPages::new((range.end - first).div_ceil(PAGE_SIZE))?;
-            let page_shift = PAGE_SIZE.trailing_zeros();
-            space.table.edit(|table| {
-                let mut cached: Option<MappingRecord> = None;
-                for page in (first..range.end).step_by(PAGE_SIZE) {
-                    let record = match cached.filter(|record| page < record.range.end) {
-                        Some(record) => record,
-                        None => state.mappings.get(page).ok_or(MemoryError::NotMapped)?,
-                    };
-                    if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
-                        return Err(MemoryError::InvalidRequest);
-                    }
-                    cached = Some(record);
-                    let walk = table.walk(page)?;
-                    let PageTableEntry::Mapping(mapping) = walk.entry else {
-                        return Err(MemoryError::NotMapped);
-                    };
-                    let permissions = mapping.attributes.permissions;
-                    if !mapping.attributes.user_accessible
-                        || mapping.attributes.memory_type != MemoryType::Normal
-                        || (write && !permissions.writable())
-                        || (!write
-                            && matches!(
-                                permissions,
-                                PagePermissions::NoAccess | PagePermissions::ExecuteOnly
-                            ))
-                    {
-                        return Err(MemoryError::AccessConflict);
-                    }
-                    let leaf_size =
-                        PAGE_SIZE << (hardware::mmu().layout().index_bits * walk.level as u32);
-                    let frame = Frame::new(mapping.physical_address + (page % leaf_size) as u64)
-                        .ok_or(MemoryError::InvalidFrame)?;
-                    let mapped = manager()
-                        .direct_map
-                        .active_address(frame)
-                        .ok_or(MemoryError::NotInitialized)?;
-                    if let Some(tlb) = state.soft_tlb.as_mut() {
-                        let vpn = page >> page_shift;
-                        let idx = ((vpn as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
-                        tlb[idx] = SoftTlbEntry {
-                            generation: state.tlb_generation,
-                            vpn,
-                            mapped,
-                            frame: frame.address(),
-                            writable: permissions.writable(),
-                        };
-                    }
-                    p.push(UserPage { frame, mapped });
-                }
-                Ok::<_, MemoryError>(())
-            })?;
-            p
+            Self::resolve_pages(space, state, range, first, write)?
         };
         Ok(Self {
             _state: state,
@@ -328,6 +273,71 @@ impl<'a> UserMemory<'a> {
             range,
             write,
         })
+    }
+
+    fn resolve_pages(
+        space: &AddressSpace,
+        state: &mut AddressSpaceState,
+        range: VirtRange,
+        first: usize,
+        write: bool,
+    ) -> Result<UserPages, MemoryError> {
+        if state.soft_tlb.is_none() && manager().direct_map.is_active() {
+            state.soft_tlb = manager().allocate_box([SoftTlbEntry::default(); 64]).ok();
+        }
+        let mut pages = UserPages::new((range.end - first).div_ceil(PAGE_SIZE))?;
+        let page_shift = PAGE_SIZE.trailing_zeros();
+        space.table.edit(|table| {
+            let mut cached: Option<MappingRecord> = None;
+            for page in (first..range.end).step_by(PAGE_SIZE) {
+                let record = match cached.filter(|record| page < record.range.end) {
+                    Some(record) => record,
+                    None => state.mappings.get(page).ok_or(MemoryError::NotMapped)?,
+                };
+                if !matches!(record.kind, MappingKind::Mapped | MappingKind::Huge) {
+                    return Err(MemoryError::InvalidRequest);
+                }
+                cached = Some(record);
+                let walk = table.walk(page)?;
+                let PageTableEntry::Mapping(mapping) = walk.entry else {
+                    return Err(MemoryError::NotMapped);
+                };
+                let permissions = mapping.attributes.permissions;
+                if !mapping.attributes.user_accessible
+                    || mapping.attributes.memory_type != MemoryType::Normal
+                    || (write && !permissions.writable())
+                    || (!write
+                        && matches!(
+                            permissions,
+                            PagePermissions::NoAccess | PagePermissions::ExecuteOnly
+                        ))
+                {
+                    return Err(MemoryError::AccessConflict);
+                }
+                let leaf_size =
+                    PAGE_SIZE << (hardware::mmu().layout().index_bits * walk.level as u32);
+                let frame = Frame::new(mapping.physical_address + (page % leaf_size) as u64)
+                    .ok_or(MemoryError::InvalidFrame)?;
+                let mapped = manager()
+                    .direct_map
+                    .active_address(frame)
+                    .ok_or(MemoryError::NotInitialized)?;
+                if let Some(tlb) = state.soft_tlb.as_mut() {
+                    let vpn = page >> page_shift;
+                    let idx = ((vpn as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+                    tlb[idx] = SoftTlbEntry {
+                        generation: state.tlb_generation,
+                        vpn,
+                        mapped,
+                        frame: frame.address(),
+                        writable: permissions.writable(),
+                    };
+                }
+                pages.push(UserPage { frame, mapped });
+            }
+            Ok::<_, MemoryError>(())
+        })?;
+        Ok(pages)
     }
 
     fn page(&self, address: usize) -> UserPage {
@@ -353,7 +363,7 @@ impl<'a> UserMemory<'a> {
             let inside = position % PAGE_SIZE;
             let count = (bytes.len() - done).min(PAGE_SIZE - inside);
             // SAFETY: The address-space guard retains the validated readable normal-memory frames; the kernel output is disjoint.
-            hardware::mmu().read_mapped_bytes(
+            hardware::memory().read_mapped_bytes(
                 page.mapped,
                 inside,
                 &mut bytes[done..done + count],
@@ -375,9 +385,11 @@ impl<'a> UserMemory<'a> {
             let inside = position % PAGE_SIZE;
             let count = (bytes.len() - done).min(PAGE_SIZE - inside);
             // SAFETY: The address-space guard retains writable normal-memory references; the kernel input is disjoint.
-            if let Err(error) =
-                hardware::mmu().write_mapped_bytes(page.mapped, inside, &bytes[done..done + count])
-            {
+            if let Err(error) = hardware::memory().write_mapped_bytes(
+                page.mapped,
+                inside,
+                &bytes[done..done + count],
+            ) {
                 self.synchronize(offset, done + count)?;
                 return Err(error.into());
             }
@@ -412,7 +424,7 @@ impl<'a> UserMemory<'a> {
         }
         let page = self.page(self.range.start);
         // SAFETY: The guard retains writable normal memory, the aligned word lies within one page, and the architecture serializes its accesses.
-        let previous = hardware::mmu().compare_exchange_u32(
+        let previous = hardware::memory().compare_exchange_u32(
             page.mapped,
             self.range.start % PAGE_SIZE,
             expected,
@@ -485,7 +497,7 @@ impl<'a> UserMemory<'a> {
                 if !frame.writable() {
                     return Err(MemoryError::AccessConflict);
                 }
-                hardware::mmu().copy_mapped_bytes(
+                hardware::memory().copy_mapped_bytes(
                     user_mapped,
                     user_offset,
                     frame_mapped,
@@ -494,7 +506,7 @@ impl<'a> UserMemory<'a> {
                 )?;
                 frame.synchronize_written_code()?;
             } else {
-                let result = hardware::mmu().copy_mapped_bytes(
+                let result = hardware::memory().copy_mapped_bytes(
                     frame_mapped,
                     frame_offset,
                     user_mapped,
@@ -534,7 +546,7 @@ impl<'a> UserMemory<'a> {
                 .min(PAGE_SIZE - source % PAGE_SIZE)
                 .min(PAGE_SIZE - destination % PAGE_SIZE);
             // SAFETY: Both guards retain the prevalidated permissions and frames; the physical frame sets are disjoint.
-            if let Err(error) = hardware::mmu().copy_mapped_bytes(
+            if let Err(error) = hardware::memory().copy_mapped_bytes(
                 self.page(source).mapped,
                 source % PAGE_SIZE,
                 output.page(destination).mapped,

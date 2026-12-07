@@ -62,8 +62,7 @@ impl Cpu for RiscvCpu {
     }
 
     fn io_fence(&self) {
-        // SAFETY: fence iorw, iorw only orders memory and I/O accesses without touching stack or registers.
-        unsafe { asm!("fence iorw, iorw", options(nostack, preserves_flags)) };
+        io_fence();
     }
 
     fn halt(&self) -> ! {
@@ -73,4 +72,9 @@ impl Cpu for RiscvCpu {
             unsafe { asm!("wfi", options(nomem, nostack)) };
         }
     }
+}
+
+pub(crate) fn io_fence() {
+    // SAFETY: fence iorw, iorw only orders memory and I/O accesses without touching stack or registers.
+    unsafe { asm!("fence iorw, iorw", options(nostack, preserves_flags)) };
 }

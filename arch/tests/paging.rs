@@ -162,16 +162,19 @@ fn run_tagged_roots(mmu: &dyn Mmu, first: &Tables, second: &Tables, data: u64) {
     mmu.switch_root(first.root, Some(&first_tag)).unwrap();
     assert_eq!(read_test(), 41);
     let mut word = [0];
-    mmu.read_mapped_frame(TEST_ADDRESS, 0, &mut word).unwrap();
+    let memory = kernel::hardware::memory();
+    memory
+        .read_mapped_frame(TEST_ADDRESS, 0, &mut word)
+        .unwrap();
     assert_eq!(word, [41]);
-    mmu.write_mapped_frame(TEST_ADDRESS, 0, &[42]).unwrap();
+    memory.write_mapped_frame(TEST_ADDRESS, 0, &[42]).unwrap();
     assert_eq!(read_test(), 42);
     assert_eq!(
-        mmu.write_mapped_frame(TEST_ADDRESS, PAGE_SIZE / 8, &[1]),
+        memory.write_mapped_frame(TEST_ADDRESS, PAGE_SIZE / 8, &[1]),
         Err(MmuError::InvalidRange)
     );
     assert_eq!(
-        mmu.read_mapped_frame(TEST_ADDRESS + 1, 0, &mut word),
+        memory.read_mapped_frame(TEST_ADDRESS + 1, 0, &mut word),
         Err(MmuError::InvalidAlignment)
     );
     mmu.invalidate_page(TEST_ADDRESS, Some(&unused_tag))
@@ -200,7 +203,9 @@ fn run_tagged_roots(mmu: &dyn Mmu, first: &Tables, second: &Tables, data: u64) {
     assert_eq!(read_test(), 73);
     mmu.switch_root(first.root, Some(&first_tag)).unwrap();
     assert_eq!(read_test(), 73);
-    mmu.read_mapped_frame(TEST_ADDRESS, 0, &mut word).unwrap();
+    memory
+        .read_mapped_frame(TEST_ADDRESS, 0, &mut word)
+        .unwrap();
     assert_eq!(word, [73]);
     mmu.switch_root(second.root, Some(&second_tag)).unwrap();
     first
@@ -478,8 +483,9 @@ fn run_mapped_tables(mmu: &dyn Mmu, first: &Tables, data: u64) {
     let total = PAGE_SIZE / size_of::<u64>();
     let upper = total / 2;
     let branch = PageTableEntry::Table(first.leaf);
-    mmu.zero_mapped_frame(src_root).unwrap();
-    mmu.zero_mapped_frame(dst_root).unwrap();
+    let memory = kernel::hardware::memory();
+    memory.zero_mapped_frame(src_root).unwrap();
+    memory.zero_mapped_frame(dst_root).unwrap();
     for slot in upper..total {
         mmu.write_mapped_entry(src_root, slot, levels - 1, branch)
             .unwrap();
@@ -512,8 +518,8 @@ fn run_mapped_tables(mmu: &dyn Mmu, first: &Tables, data: u64) {
             .unwrap(),
         branch
     );
-    mmu.zero_mapped_frame(src_root).unwrap();
-    mmu.zero_mapped_frame(dst_root).unwrap();
+    memory.zero_mapped_frame(src_root).unwrap();
+    memory.zero_mapped_frame(dst_root).unwrap();
 }
 
 fn run_device_entries(mmu: &dyn Mmu, tables: &Tables, data: u64) {
@@ -554,16 +560,17 @@ fn run_frame_access(mmu: &dyn Mmu, address: u64) {
     mmu.read_frame(address, 0, &mut words).unwrap();
     assert_eq!(words, [0; PAGE_SIZE / size_of::<u64>()]);
     let mapped = (address as usize).wrapping_add(KERNEL_OFFSET);
+    let memory = kernel::hardware::memory();
     {
         // SAFETY: This test exclusively owns the mapped data page during atomic access.
-        let atomic = mmu.mapped_atomic_words(mapped).unwrap();
+        let atomic = memory.mapped_atomic_words(mapped).unwrap();
         atomic[0].store(17, Ordering::Relaxed);
         atomic[atomic.len() - 1].store(29, Ordering::Relaxed);
         assert_eq!(atomic[0].load(Ordering::Relaxed), 17);
         assert_eq!(atomic[atomic.len() - 1].load(Ordering::Relaxed), 29);
     }
     assert!(matches!(
-        mmu.mapped_atomic_words(mapped + 1),
+        memory.mapped_atomic_words(mapped + 1),
         Err(MmuError::InvalidAlignment)
     ));
     mmu.read_frame(address, 0, &mut words).unwrap();
@@ -588,40 +595,47 @@ fn run_frame_access(mmu: &dyn Mmu, address: u64) {
     mmu.zero_frame(address).unwrap();
     mmu.read_frame(address, 0, &mut words).unwrap();
     assert_eq!(words, [0; PAGE_SIZE / size_of::<u64>()]);
-    run_mapped_copy(mmu, mapped);
+    run_mapped_copy(mapped);
 }
 
-fn run_mapped_copy(mmu: &dyn Mmu, first: usize) {
+fn run_mapped_copy(first: usize) {
     let second = first + PAGE_SIZE;
+    let memory = kernel::hardware::memory();
     // SAFETY: `DATA` provides two exclusively owned writable pages in the boot mapping.
-    mmu.zero_mapped_frame(first).unwrap();
-    mmu.zero_mapped_frame(second).unwrap();
-    mmu.write_mapped_bytes(first, 4, &[1, 2, 3, 4, 5, 6])
+    memory.zero_mapped_frame(first).unwrap();
+    memory.zero_mapped_frame(second).unwrap();
+    memory
+        .write_mapped_bytes(first, 4, &[1, 2, 3, 4, 5, 6])
         .unwrap();
-    mmu.copy_mapped_bytes(first, 4, second, PAGE_SIZE - 6, 6)
+    memory
+        .copy_mapped_bytes(first, 4, second, PAGE_SIZE - 6, 6)
         .unwrap();
     // Overlapping copy within the same page must preserve all source bytes.
-    mmu.copy_mapped_bytes(first, 4, first, 6, 4).unwrap();
+    memory.copy_mapped_bytes(first, 4, first, 6, 4).unwrap();
     let mut check_first = [0; 6];
     let mut check_second = [0; 6];
-    mmu.read_mapped_bytes(first, 4, &mut check_first).unwrap();
-    mmu.read_mapped_bytes(second, PAGE_SIZE - 6, &mut check_second)
+    memory
+        .read_mapped_bytes(first, 4, &mut check_first)
+        .unwrap();
+    memory
+        .read_mapped_bytes(second, PAGE_SIZE - 6, &mut check_second)
         .unwrap();
     assert_eq!(check_first, [1, 2, 1, 2, 3, 4]);
     assert_eq!(check_second, [1, 2, 3, 4, 5, 6]);
     assert_eq!(
-        mmu.copy_mapped_bytes(first + 1, 0, second, 0, 4),
+        memory.copy_mapped_bytes(first + 1, 0, second, 0, 4),
         Err(MmuError::InvalidAlignment)
     );
     assert_eq!(
-        mmu.copy_mapped_bytes(first, PAGE_SIZE - 2, second, PAGE_SIZE - 4, 4),
+        memory.copy_mapped_bytes(first, PAGE_SIZE - 2, second, PAGE_SIZE - 4, 4),
         Err(MmuError::InvalidRange)
     );
-    mmu.read_mapped_bytes(second, PAGE_SIZE - 6, &mut check_second)
+    memory
+        .read_mapped_bytes(second, PAGE_SIZE - 6, &mut check_second)
         .unwrap();
     assert_eq!(check_second, [1, 2, 3, 4, 5, 6]);
-    mmu.zero_mapped_frame(first).unwrap();
-    mmu.zero_mapped_frame(second).unwrap();
+    memory.zero_mapped_frame(first).unwrap();
+    memory.zero_mapped_frame(second).unwrap();
 }
 
 fn read_test() -> u8 {

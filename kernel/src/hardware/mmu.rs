@@ -5,8 +5,8 @@
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::memory::Frame;
 use super::{BindError, Slot};
-use crate::memory::Frame;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const MAX_PAGE_TABLE_LEVELS: usize = 4;
@@ -250,92 +250,7 @@ pub trait Mmu: Sync {
     fn write_frame_bytes(&self, physical: u64, offset: usize, bytes: &[u8])
     -> Result<(), MmuError>;
 
-    /// # Safety
-    ///
-    /// Retain the readable normal-memory mapping and exclude conflicting references during access.
-    fn read_mapped_bytes(
-        &self,
-        address: usize,
-        offset: usize,
-        bytes: &mut [u8],
-    ) -> Result<(), MmuError>;
-
-    /// # Safety
-    ///
-    /// Retain the writable normal-memory mapping and exclude conflicting references during access.
-    fn write_mapped_bytes(
-        &self,
-        address: usize,
-        offset: usize,
-        bytes: &[u8],
-    ) -> Result<(), MmuError>;
-
-    /// Copies bytes between retained normal-memory page mappings.
-    ///
-    /// # Safety
-    ///
-    /// Retain the readable source and writable destination normal-memory mappings, ensure distinct `source` and `destination` page addresses do not map overlapping physical memory, and exclude conflicting references during access.
-    fn copy_mapped_bytes(
-        &self,
-        source: usize,
-        source_offset: usize,
-        destination: usize,
-        destination_offset: usize,
-        length: usize,
-    ) -> Result<(), MmuError>;
-
     fn zero_frame(&self, physical_address: u64) -> Result<(), MmuError>;
-
-    /// # Safety
-    ///
-    /// The caller must exclusively own the complete, writable normal memory page.
-    fn zero_mapped_frame(&self, address: usize) -> Result<(), MmuError>;
-
-    /// Borrows the atomic words of a mapped normal memory page.
-    ///
-    /// # Safety
-    ///
-    /// The page must remain mapped and writable for the borrow. Its contents must not
-    /// overlap other Rust references or concurrent non-atomic memory accesses.
-    fn mapped_atomic_words(&self, address: usize) -> Result<&[AtomicU64; PAGE_WORDS], MmuError>;
-
-    /// # Safety
-    ///
-    /// The full normal memory page must remain readable during access.
-    fn read_mapped_frame(
-        &self,
-        address: usize,
-        offset: usize,
-        words: &mut [u64],
-    ) -> Result<(), MmuError>;
-
-    /// # Safety
-    ///
-    /// The full normal memory page must remain writable during access.
-    fn write_mapped_frame(
-        &self,
-        address: usize,
-        offset: usize,
-        words: &[u64],
-    ) -> Result<(), MmuError>;
-
-    /// Atomically compares and exchanges one aligned 32-bit word at a byte
-    /// offset within a mapped normal-memory page.
-    ///
-    /// Returns `Ok(None)` when the current word differs from `expected`; the
-    /// full normal memory page must remain writable during the access.
-    ///
-    /// # Safety
-    ///
-    /// Retain the normal-memory mapping and exclude conflicting non-atomic
-    /// accesses to the word for the duration of this operation.
-    fn compare_exchange_u32(
-        &self,
-        address: usize,
-        byte_offset: usize,
-        expected: u32,
-        new: u32,
-    ) -> Result<Option<u32>, MmuError>;
 
     /// Invalidates a tagged page even when its root is inactive; `None` includes global entries.
     fn invalidate_page(&self, address: usize, tag: Option<&TlbTag>) -> Result<(), MmuError>;

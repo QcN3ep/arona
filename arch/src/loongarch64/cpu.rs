@@ -78,8 +78,7 @@ impl Cpu for LoongArchCpu {
     }
 
     fn io_fence(&self) {
-        // SAFETY: dbar 0 only orders memory and I/O accesses without touching stack or registers.
-        unsafe { asm!("dbar 0", options(nostack, preserves_flags)) };
+        io_fence();
     }
 
     fn halt(&self) -> ! {
@@ -89,4 +88,9 @@ impl Cpu for LoongArchCpu {
             unsafe { asm!("idle 0", options(nomem, nostack)) };
         }
     }
+}
+
+pub(crate) fn io_fence() {
+    // SAFETY: dbar 0 only orders memory and I/O accesses without touching stack or registers.
+    unsafe { asm!("dbar 0", options(nostack, preserves_flags)) };
 }

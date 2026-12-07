@@ -98,13 +98,7 @@ pub(super) fn start(
     Ok(())
 }
 
-fn prepare(
-    task: &Task,
-    program: &dyn BootProgram,
-    archive: BootData,
-    devices: DeviceSet,
-    kernel_image: PhysRange,
-) -> Result<(), &'static str> {
+fn load_segments(task: &Task, program: &dyn BootProgram) -> Result<(), &'static str> {
     let mut index = 0;
     while let Some(segment) = program.segment(index)? {
         let start = segment.memory.start & !(PAGE_SIZE - 1);
@@ -129,6 +123,17 @@ fn prepare(
         .map_err(|_| "failed to map program segment")?;
         index += 1;
     }
+    Ok(())
+}
+
+fn prepare(
+    task: &Task,
+    program: &dyn BootProgram,
+    archive: BootData,
+    devices: DeviceSet,
+    kernel_image: PhysRange,
+) -> Result<(), &'static str> {
+    load_segments(task, program)?;
     let bootstrap = bootstrap(task, archive, devices, kernel_image)?;
     let task_handle = task
         .insert(

@@ -23,7 +23,7 @@ pub enum TimerError {
     InvalidFrequency,
     Unsupported,
     DeadlineOutOfRange,
-    Firmware(isize),
+    HardwareFailure,
 }
 
 /// # Safety

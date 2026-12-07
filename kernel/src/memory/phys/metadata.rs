@@ -67,7 +67,7 @@ pub(in crate::memory) fn read(
 ) -> Result<(), MemoryError> {
     if let Some(address) = mapped_address(address)? {
         // SAFETY: The caller retains the metadata page and serializes access to its words.
-        let mapped = hardware::mmu().mapped_atomic_words(address)?;
+        let mapped = hardware::memory().mapped_atomic_words(address)?;
         let source = &mapped[offset..offset + words.len()];
         for (word, source) in words.iter_mut().zip(source) {
             *word = source.load(Ordering::Relaxed);
@@ -88,7 +88,7 @@ pub(in crate::memory) fn write(
 ) -> Result<(), MemoryError> {
     if let Some(address) = mapped_address(address)? {
         // SAFETY: The caller retains writable metadata and serializes access to its words.
-        let mapped = hardware::mmu().mapped_atomic_words(address)?;
+        let mapped = hardware::memory().mapped_atomic_words(address)?;
         for (target, word) in mapped[offset..offset + words.len()].iter().zip(words) {
             target.store(*word, Ordering::Relaxed);
         }

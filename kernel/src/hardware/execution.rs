@@ -4,7 +4,8 @@
 
 use core::{alloc::Layout, convert::Infallible};
 
-use crate::memory::{self, HeapAllocation, MemoryError, VirtRange};
+use super::memory::{MemoryError, VirtRange};
+use crate::memory::{self, HeapAllocation};
 
 use super::{BindError, Slot, cpu::InterruptState};
 

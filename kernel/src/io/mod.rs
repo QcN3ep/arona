@@ -328,33 +328,7 @@ impl Registry {
 
     fn populate(&mut self, hardware: &HardwareInfo) -> Result<(), DeviceError> {
         let devices = &mut self.devices;
-        devices
-            .try_reserve_exact(hardware.devices.len())
-            .map_err(|_| MemoryError::NoMemory)?;
-        for device in &hardware.devices {
-            let mut device = device.clone();
-            if hardware
-                .device_property(device.instance_id, "devicetree", "interrupt-controller")
-                .is_some()
-                || hardware
-                    .device_property(device.instance_id, "devicetree", "msi-controller")
-                    .is_some()
-                || device.has_identity("devicetree", "riscv,clint0")
-                || device.has_identity("devicetree", "sifive,clint0")
-                || device.has_identity("devicetree", "syscon")
-                    && !hardware.device_properties.iter().any(|property| {
-                        property.device == device.instance_id
-                            && property.namespace.as_str() == "power"
-                    })
-            {
-                device.use_policy = DeviceUsePolicy::KernelReserved;
-            }
-            devices.push(Descriptor {
-                group: Some(device.instance_id.0),
-                hardware: device,
-                pci: None,
-            });
-        }
+        seed_hardware_devices(devices, hardware)?;
         let first_pci_id = devices
             .iter()
             .map(|device| device.hardware.instance_id.0)
@@ -369,92 +343,9 @@ impl Registry {
         properties.extend(hardware.device_properties.iter().cloned());
         let count = pci::enumerate(hardware, first_pci_id, properties, devices)?;
         log::info!("Enumerated {count} PCI devices");
-        if let Some(console) = &hardware.console {
-            properties
-                .try_reserve(1)
-                .map_err(|_| MemoryError::NoMemory)?;
-            properties.push(
-                DeviceProperty::new(console.device, "console", "selected", &[1])
-                    .map_err(|_| DeviceError::InvalidArgument)?,
-            );
-        }
-        for device in devices.iter() {
-            if let HardwareDeviceLocation::Pci { bars, .. } = &device.hardware.location {
-                properties
-                    .try_reserve(bars.len())
-                    .map_err(|_| MemoryError::NoMemory)?;
-                for bar in bars {
-                    let name = [b'b', b'a', b'r', b'0' + bar.index];
-                    properties.push(
-                        DeviceProperty::new(
-                            device.hardware.instance_id,
-                            "pci",
-                            core::str::from_utf8(&name).unwrap(),
-                            &bar.encode(),
-                        )
-                        .map_err(|_| DeviceError::InvalidArgument)?,
-                    );
-                }
-            }
-        }
-        for index in 0..devices.len() {
-            if !matches!(
-                devices[index].hardware.location,
-                HardwareDeviceLocation::Pci { .. }
-            ) {
-                continue;
-            }
-            let mut parent = devices[index].hardware.parent;
-            while let Some(id) = parent {
-                let ancestor = devices
-                    .iter()
-                    .find(|device| device.hardware.instance_id == id)
-                    .ok_or(DeviceError::InvalidArgument)?;
-                if matches!(
-                    ancestor.hardware.location,
-                    HardwareDeviceLocation::PciHostBridge { .. }
-                ) {
-                    devices[index].hardware.dma = ancestor.hardware.dma;
-                    break;
-                }
-                parent = ancestor.hardware.parent;
-            }
-        }
-        for device in devices.iter_mut() {
-            device.group = Some(device.hardware.instance_id.0);
-        }
-        // Devices sharing an MMIO page or IRQ belong to the same grant group.
-        for left in 0..devices.len() {
-            for right in 0..left {
-                if shares_resources(&devices[left], &devices[right])? {
-                    let from = devices[left].group;
-                    let to = devices[right].group;
-                    for device in devices.iter_mut() {
-                        if device.group == from {
-                            device.group = to;
-                        }
-                    }
-                }
-            }
-        }
-        for index in 0..devices.len() {
-            let device = &devices[index].hardware;
-            if device.use_policy != DeviceUsePolicy::UserAssignable
-                || (devices[index].pci.is_none()
-                    && (device.dma != DmaCapability::None
-                        || device.location != HardwareDeviceLocation::Platform)
-                    && dma::address_bits(device).is_none())
-            {
-                let group = devices[index].group;
-                if group.is_some() {
-                    for device in devices.iter_mut() {
-                        if device.group == group {
-                            device.group = None;
-                        }
-                    }
-                }
-            }
-        }
+        append_derived_properties(properties, devices, hardware)?;
+        inherit_pci_dma(devices)?;
+        assign_grant_groups(devices)?;
         Ok(())
     }
 
@@ -697,4 +588,139 @@ fn resource_ranges(device: &Descriptor) -> impl Iterator<Item = PhysRange> + '_ 
                 .iter()
                 .flat_map(|config| config.unmapped_bars.iter().copied()),
         )
+}
+
+fn seed_hardware_devices(
+    devices: &mut Vec<Descriptor>,
+    hardware: &HardwareInfo,
+) -> Result<(), DeviceError> {
+    devices
+        .try_reserve_exact(hardware.devices.len())
+        .map_err(|_| MemoryError::NoMemory)?;
+    for device in &hardware.devices {
+        let mut device = device.clone();
+        if hardware
+            .device_property(device.instance_id, "devicetree", "interrupt-controller")
+            .is_some()
+            || hardware
+                .device_property(device.instance_id, "devicetree", "msi-controller")
+                .is_some()
+            || device.has_identity("devicetree", "riscv,clint0")
+            || device.has_identity("devicetree", "sifive,clint0")
+            || device.has_identity("devicetree", "syscon")
+                && !hardware.device_properties.iter().any(|property| {
+                    property.device == device.instance_id && property.namespace.as_str() == "power"
+                })
+        {
+            device.use_policy = DeviceUsePolicy::KernelReserved;
+        }
+        devices.push(Descriptor {
+            group: Some(device.instance_id.0),
+            hardware: device,
+            pci: None,
+        });
+    }
+    Ok(())
+}
+
+fn append_derived_properties(
+    properties: &mut Vec<DeviceProperty>,
+    devices: &[Descriptor],
+    hardware: &HardwareInfo,
+) -> Result<(), DeviceError> {
+    if let Some(console) = &hardware.console {
+        properties
+            .try_reserve(1)
+            .map_err(|_| MemoryError::NoMemory)?;
+        properties.push(
+            DeviceProperty::new(console.device, "console", "selected", &[1])
+                .map_err(|_| DeviceError::InvalidArgument)?,
+        );
+    }
+    for device in devices {
+        if let HardwareDeviceLocation::Pci { bars, .. } = &device.hardware.location {
+            properties
+                .try_reserve(bars.len())
+                .map_err(|_| MemoryError::NoMemory)?;
+            for bar in bars {
+                let name = [b'b', b'a', b'r', b'0' + bar.index];
+                properties.push(
+                    DeviceProperty::new(
+                        device.hardware.instance_id,
+                        "pci",
+                        core::str::from_utf8(&name).unwrap(),
+                        &bar.encode(),
+                    )
+                    .map_err(|_| DeviceError::InvalidArgument)?,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inherit_pci_dma(devices: &mut [Descriptor]) -> Result<(), DeviceError> {
+    for index in 0..devices.len() {
+        if !matches!(
+            devices[index].hardware.location,
+            HardwareDeviceLocation::Pci { .. }
+        ) {
+            continue;
+        }
+        let mut parent = devices[index].hardware.parent;
+        while let Some(id) = parent {
+            let ancestor = devices
+                .iter()
+                .find(|device| device.hardware.instance_id == id)
+                .ok_or(DeviceError::InvalidArgument)?;
+            if matches!(
+                ancestor.hardware.location,
+                HardwareDeviceLocation::PciHostBridge { .. }
+            ) {
+                devices[index].hardware.dma = ancestor.hardware.dma;
+                break;
+            }
+            parent = ancestor.hardware.parent;
+        }
+    }
+    Ok(())
+}
+
+fn assign_grant_groups(devices: &mut [Descriptor]) -> Result<(), DeviceError> {
+    for device in devices.iter_mut() {
+        device.group = Some(device.hardware.instance_id.0);
+    }
+    // Devices sharing an MMIO page or IRQ belong to the same grant group.
+    for left in 0..devices.len() {
+        for right in 0..left {
+            if shares_resources(&devices[left], &devices[right])? {
+                let from = devices[left].group;
+                let to = devices[right].group;
+                for device in devices.iter_mut() {
+                    if device.group == from {
+                        device.group = to;
+                    }
+                }
+            }
+        }
+    }
+    for index in 0..devices.len() {
+        let device = &devices[index].hardware;
+        if device.use_policy != DeviceUsePolicy::UserAssignable
+            || (devices[index].pci.is_none()
+                && (device.dma != DmaCapability::None
+                    || device.location != HardwareDeviceLocation::Platform)
+                && dma::address_bits(device).is_none())
+        {
+            let group = devices[index].group;
+            if group.is_some() {
+                for device in devices.iter_mut() {
+                    if device.group == group {
+                        device.group = None;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -570,7 +570,7 @@ impl PageTableState {
             for base in (0..limit).step_by(words.len()) {
                 let count = words.len().min(limit - base);
                 // SAFETY: Allocated page table frames remain mapped in the direct map until `PageTableState` drops `backing`.
-                mmu.read_mapped_frame(mapped, base, &mut words[..count])?;
+                hardware::memory().read_mapped_frame(mapped, base, &mut words[..count])?;
                 if level == 0 {
                     let mut batch = ArrayVec::<(Frame, super::FrameAccess), 64>::new();
                     for (offset, &raw) in words[..count].iter().enumerate() {

@@ -14,20 +14,19 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
-use crate::hardware::mmu::MmuError;
 use direct_map::DirectMap;
 use heap::HeapAllocator;
 use phys::FrameAllocator;
 
 pub(crate) use buffer::{MemoryBuffer, UserMemoryError};
 
+pub use crate::hardware::memory::{Frame, MemoryError, PhysRange, VirtRange};
 pub use heap::{HeapAllocation, HeapArc, HeapBox, HeapStats};
 pub(crate) use phys::OwnedFrames;
 pub use phys::{
-    Frame, FrameAccess, FrameAccessReference, FrameAllocationInfo, FrameAllocationReference,
-    FrameOwner, FramePool, FramePurpose, Frames, MAX_MEMORY_REGIONS, MemoryRegion,
-    MemoryRegionState, MemoryStats, PhysRange, PoolStats, ReferenceKind, ReservedRangeReference,
-    VirtRange,
+    FrameAccess, FrameAccessReference, FrameAllocationInfo, FrameAllocationReference, FrameOwner,
+    FramePool, FramePurpose, Frames, MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionState,
+    MemoryStats, PoolStats, ReferenceKind, ReservedRangeReference,
 };
 pub use stack::KernelStack;
 pub(crate) use virt::UserDeviceMapping;
@@ -51,28 +50,6 @@ static MEMORY_MANAGER: MemoryManager = MemoryManager {
     direct_map: DirectMap::new(),
     heap_allocator: HeapAllocator::new(),
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MemoryError {
-    AccessConflict,
-    AlreadyInitialized,
-    AlreadyMapped,
-    NotMapped,
-    NotInitialized,
-    InvalidFrame,
-    InvalidRequest,
-    InUse,
-    NoMemory,
-    ReferenceOverflow,
-    Unsupported,
-    Mmu(MmuError),
-}
-
-impl From<MmuError> for MemoryError {
-    fn from(error: MmuError) -> Self {
-        Self::Mmu(error)
-    }
-}
 
 /// # Safety
 ///
@@ -274,7 +251,13 @@ impl MemoryManager {
                     .direct_map
                     .active_address(src_frame)
                     .ok_or(MemoryError::InvalidFrame)?;
-                mmu.copy_mapped_bytes(src_kva, 0, dst_kva, 0, crate::hardware::mmu::PAGE_SIZE)?;
+                crate::hardware::memory().copy_mapped_bytes(
+                    src_kva,
+                    0,
+                    dst_kva,
+                    0,
+                    crate::hardware::mmu::PAGE_SIZE,
+                )?;
             } else {
                 let mut bytes = [0; crate::hardware::mmu::PAGE_SIZE];
                 mmu.read_frame_bytes(src_frame.address(), 0, &mut bytes)?;
@@ -301,7 +284,7 @@ impl MemoryManager {
                         .direct_map
                         .active_address(frame)
                         .expect("direct map must cover allocated frame");
-                    mmu.zero_mapped_frame(address)?;
+                    crate::hardware::memory().zero_mapped_frame(address)?;
                 }
                 remaining -= count;
                 next = after;

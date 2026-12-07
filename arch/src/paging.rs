@@ -2,18 +2,15 @@
 
 use core::{
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{
     hardware::mmu::{
-        MAX_PAGE_TABLE_LEVELS, MemoryType, Mmu, MmuError, PAGE_SIZE, PAGE_WORDS, PageAttributes,
-        PageMapping, PagePermissions, PageTableEntry, PageTableLayout, PageWalk, TableWindow,
-        TlbTag,
+        MAX_PAGE_TABLE_LEVELS, MemoryType, Mmu, MmuError, PAGE_SIZE, PageAttributes, PageMapping,
+        PagePermissions, PageTableEntry, PageTableLayout, PageWalk, TableWindow, TlbTag,
     },
     memory::Frame,
 };
-
-mod bytes;
 
 const ENTRIES: usize = PAGE_SIZE / size_of::<u64>();
 pub(crate) const WINDOW_INDEX: usize = ENTRIES - 1;
@@ -216,13 +213,6 @@ fn validate_mapped_frame(
     Ok(())
 }
 
-pub(crate) fn zero_page(address: usize) {
-    for offset in (0..PAGE_SIZE).step_by(size_of::<[u64; 8]>()) {
-        // SAFETY: The caller owns the writable page exclusively; each store covers eight aligned words within it.
-        unsafe { ((address + offset) as *mut [u64; 8]).write([0; 8]) };
-    }
-}
-
 pub(crate) fn validate_physical<F: Format>(address: u64) -> Result<(), MmuError> {
     if address >= 1 << F::PHYSICAL_BITS {
         return Err(MmuError::InvalidAddress);
@@ -346,6 +336,14 @@ fn encode_entry<F: Format>(
             format.encode_mapping(mapping, level)
         }
         _ => Err(MmuError::InvalidTable),
+    }
+}
+
+fn check_frame_bytes(offset: usize, length: usize) -> Result<(), MmuError> {
+    if offset > PAGE_SIZE || length > PAGE_SIZE - offset {
+        Err(MmuError::InvalidRange)
+    } else {
+        Ok(())
     }
 }
 
@@ -559,7 +557,21 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         bytes: &mut [u8],
     ) -> Result<(), MmuError> {
-        bytes::read_frame(&self.0, physical, offset, bytes)
+        check_frame_bytes(offset, bytes.len())?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.0
+            .with_frame(physical, PagePermissions::ReadOnly, |address| {
+                // SAFETY: The access window retains readable normal memory under the memory lock. The destination is exclusively borrowed and does not alias this window.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (address + offset) as *const u8,
+                        bytes.as_mut_ptr(),
+                        bytes.len(),
+                    );
+                };
+            })
     }
 
     fn write_frame_bytes(
@@ -568,117 +580,29 @@ impl<F: Format> Mmu for MmuBackend<F> {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), MmuError> {
-        bytes::write_frame(&self.0, physical, offset, bytes)
-    }
-
-    fn read_mapped_bytes(
-        &self,
-        address: usize,
-        offset: usize,
-        bytes: &mut [u8],
-    ) -> Result<(), MmuError> {
-        bytes::read_mapped(self, address, offset, bytes)
-    }
-
-    fn write_mapped_bytes(
-        &self,
-        address: usize,
-        offset: usize,
-        bytes: &[u8],
-    ) -> Result<(), MmuError> {
-        bytes::write_mapped(self, address, offset, bytes)
-    }
-
-    fn copy_mapped_bytes(
-        &self,
-        source: usize,
-        source_offset: usize,
-        destination: usize,
-        destination_offset: usize,
-        length: usize,
-    ) -> Result<(), MmuError> {
-        bytes::copy_mapped(
-            self,
-            source,
-            source_offset,
-            destination,
-            destination_offset,
-            length,
-        )
+        check_frame_bytes(offset, bytes.len())?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.0
+            .with_frame(physical, PagePermissions::ReadWrite, |address| {
+                // SAFETY: The access window retains writable normal memory under the memory lock. The source remains borrowed and does not alias this window.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        (address + offset) as *mut u8,
+                        bytes.len(),
+                    );
+                };
+            })
     }
 
     fn zero_frame(&self, physical_address: u64) -> Result<(), MmuError> {
-        self.0
-            .with_frame(physical_address, PagePermissions::ReadWrite, zero_page)
-    }
-
-    fn zero_mapped_frame(&self, address: usize) -> Result<(), MmuError> {
-        validate_mapped_frame(self, address, 0, ENTRIES)?;
-        zero_page(address);
-        Ok(())
-    }
-
-    fn mapped_atomic_words(&self, address: usize) -> Result<&[AtomicU64; PAGE_WORDS], MmuError> {
-        validate_mapped_frame(self, address, 0, PAGE_WORDS)?;
-        // SAFETY: The caller retains the writable normal memory mapping and excludes conflicting references and non-atomic accesses for the borrow.
-        Ok(unsafe { &*(address as *const [AtomicU64; PAGE_WORDS]) })
-    }
-
-    fn read_mapped_frame(
-        &self,
-        address: usize,
-        offset: usize,
-        words: &mut [u64],
-    ) -> Result<(), MmuError> {
-        validate_mapped_frame(self, address, offset, words.len())?;
-        let mut index = 0;
-        while index < words.len() {
-            let pointer = (address + (offset + index) * size_of::<u64>()) as *const u64;
-            // SAFETY: The mapping must remain readable, and the access must not conflict with an active write reference.
-            words[index] = unsafe { pointer.read_volatile() };
-            index += 1;
-        }
-        Ok(())
-    }
-
-    fn write_mapped_frame(
-        &self,
-        address: usize,
-        offset: usize,
-        words: &[u64],
-    ) -> Result<(), MmuError> {
-        validate_mapped_frame(self, address, offset, words.len())?;
-        let mut index = 0;
-        while index < words.len() {
-            let pointer = (address + (offset + index) * size_of::<u64>()) as *mut u64;
-            // SAFETY: The mapping must remain writable, and the access must not conflict with an active Rust reference.
-            unsafe { pointer.write_volatile(words[index]) };
-            index += 1;
-        }
-        Ok(())
-    }
-
-    fn compare_exchange_u32(
-        &self,
-        address: usize,
-        byte_offset: usize,
-        expected: u32,
-        new: u32,
-    ) -> Result<Option<u32>, MmuError> {
-        if !byte_offset.is_multiple_of(4) || byte_offset > PAGE_SIZE - 4 {
-            return Err(MmuError::InvalidAlignment);
-        }
-        validate_mapped_frame(self, address, byte_offset / size_of::<u64>(), 1)?;
-        let pointer = (address + byte_offset) as *const core::sync::atomic::AtomicU32;
-        // SAFETY: The direct-mapped normal page stays valid while the frame access
-        // reference is held, and the offset is checked to be one aligned word.
-        let result = unsafe { &*pointer }.compare_exchange(
-            expected,
-            new,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        Ok(result.ok())
+        self.0.with_frame(
+            physical_address,
+            PagePermissions::ReadWrite,
+            crate::memory::zero_page,
+        )
     }
 
     fn device_memory_type(&self) -> MemoryType {

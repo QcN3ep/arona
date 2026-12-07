@@ -387,14 +387,53 @@ impl AddressSpace {
             user_accessible: user,
             global: !user && options.permissions != PagePermissions::NoAccess,
         };
+        let mut branched = false;
+        let result = self.map_leaves_in_table(
+            state,
+            range,
+            reference,
+            frames,
+            options,
+            leaf,
+            generation,
+            attributes,
+            &mut branched,
+        );
+        if result.is_err() {
+            self.table
+                .edit(|table| state.rollback_map(table, &self.table, range, leaf.level))?;
+            return result;
+        }
+        self.table.invalidate_range(range, leaf.level, branched);
+        state.mappings.update_range(range, |record| {
+            record.kind = leaf.kind;
+            record.journal = MappingJournal::default();
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_leaves_in_table(
+        &self,
+        state: &mut AddressSpaceState,
+        range: VirtRange,
+        reference: &FrameAllocationReference,
+        frames: Range<u64>,
+        options: MappingOptions,
+        leaf: LeafLayout,
+        generation: u64,
+        attributes: PageAttributes,
+        branched: &mut bool,
+    ) -> Result<(), MemoryError> {
+        let size = leaf_size(leaf.level);
+        let length = range.end - range.start;
         let start = usize::try_from(frames.start).map_err(|_| MemoryError::InvalidRequest)?;
         let mut source = reference
             .frames()
             .skip(start)
             .take(length / PAGE_SIZE)
             .peekable();
-        let mut branched = false;
-        let result = self.table.edit(|table| {
+        self.table.edit(|table| {
             let table_size = PAGE_SIZE << hardware::mmu().layout().index_bits;
             let mut cached: Option<(usize, [Option<Frame>; 4])> = None;
             let mut address = range.start;
@@ -434,72 +473,14 @@ impl AddressSpace {
                     },
                 };
                 state.mappings.insert_with(record, |record| {
-                    let block = address / (size << hardware::mmu().layout().index_bits);
-                    record.journal.tables =
-                        if let Some((_, tables)) = cached.filter(|(old, _)| *old == block) {
-                            table.verify_empty_leaf(
-                                address,
-                                leaf.level,
-                                tables[leaf.level].unwrap(),
-                            )?;
-                            tables
-                        } else {
-                            let (walk, created) = table.prepare_leaf(address, leaf.level)?;
-                            branched |= created;
-                            cached = Some((block, walk.tables));
-                            walk.tables
-                        };
-                    for page in (address + size..end).step_by(size) {
-                        table.verify_empty_leaf(
-                            page,
-                            leaf.level,
-                            record.journal.tables[leaf.level].unwrap(),
-                        )?;
-                    }
-                    let mut allocator = manager().allocator().lock();
-                    for page in pages(record.range) {
-                        let frame = record.frame_at(page);
-                        allocator.reference(reference.head, ReferenceKind::Mapping)?;
-                        let previous = match manager().reserve_access(
-                            &mut allocator,
-                            reference.head,
-                            frame,
-                            ReferenceKind::Mapping,
-                            options.permissions.into(),
-                        ) {
-                            Ok(previous) => previous,
-                            Err(error) => {
-                                allocator.release_reference(reference.head, ReferenceKind::Mapping);
-                                return Err(error);
-                            }
-                        };
-                        // The journal now owns this frame's reference and access until commit or rollback.
-                        record
-                            .journal
-                            .set_previous_writable(record.journal.reserved as usize, previous);
-                        record.journal.reserved += 1;
-                        if options.permissions.executable() {
-                            hardware::mmu().synchronize_frame(frame)?;
-                        }
-                    }
-                    drop(allocator);
+                    prepare_record_tables(table, record, leaf, &mut cached, branched)?;
+                    reserve_record_frames(record, reference, options.permissions)?;
                     record.journal.written = true;
                     write_record_leaves(record, record.journal.mapping)
                 })?;
                 address = end;
             }
             Ok::<_, MemoryError>(())
-        });
-        if result.is_err() {
-            self.table
-                .edit(|table| state.rollback_map(table, &self.table, range, leaf.level))?;
-            return result;
-        }
-        self.table.invalidate_range(range, leaf.level, branched);
-        state.mappings.update_range(range, |record| {
-            record.kind = leaf.kind;
-            record.journal = MappingJournal::default();
-            Ok(())
         })
     }
 
@@ -597,9 +578,29 @@ impl AddressSpace {
             state.mappings.undo_splits(split);
             return Err(error);
         }
+        let (huge, detached) = match self.clear_and_detach_tables(&mut state, range) {
+            Ok(flags) => flags,
+            Err(error) => {
+                state.restore_entries(&self.table, range);
+                state.clear_journals(range);
+                state.mappings.undo_splits(split);
+                return Err(error);
+            }
+        };
+        self.table
+            .invalidate_range(range, usize::from(huge), detached);
+        self.release_unmapped_resources(&mut state, range);
+        Ok(())
+    }
+
+    fn clear_and_detach_tables(
+        &self,
+        state: &mut AddressSpaceState,
+        range: VirtRange,
+    ) -> Result<(bool, bool), MemoryError> {
         let mut detached = false;
         let mut huge = false;
-        let result = self.table.edit(|table| {
+        self.table.edit(|table| {
             let mut cursor = range.start;
             while cursor < range.end {
                 let record = state.record(cursor);
@@ -632,16 +633,11 @@ impl AddressSpace {
                 }
                 cursor = end;
             }
-            Ok(())
-        });
-        if let Err(error) = result {
-            state.restore_entries(&self.table, range);
-            state.clear_journals(range);
-            state.mappings.undo_splits(split);
-            return Err(error);
-        }
-        self.table
-            .invalidate_range(range, usize::from(huge), detached);
+            Ok((huge, detached))
+        })
+    }
+
+    fn release_unmapped_resources(&self, state: &mut AddressSpaceState, range: VirtRange) {
         self.table.edit(|table| {
             let mut cursor = range.start;
             while cursor < range.end {
@@ -670,7 +666,6 @@ impl AddressSpace {
             state.mappings.remove(record.range.start);
             cursor = end;
         }
-        Ok(())
     }
 
     pub fn protect(
@@ -728,39 +723,7 @@ impl AddressSpace {
             }
             cursor = record.range.end;
         }
-        let result = (|| {
-            state.mappings.update_range(range, |record| {
-                for address in pages(record.range) {
-                    let frame = record.frame_at(address);
-                    let head = allocator.allocation_of(frame)?;
-                    manager().reserve_access(
-                        &mut allocator,
-                        head,
-                        frame,
-                        ReferenceKind::Mapping,
-                        permissions.into(),
-                    )?;
-                    record.journal.reserved += 1;
-                }
-                Ok(())
-            })?;
-            let mut cursor = range.start;
-            while cursor < range.end {
-                let record = state.record(cursor);
-                let mut mapping = record.journal.mapping.unwrap();
-                if permissions.executable() && !mapping.attributes.permissions.executable() {
-                    for address in pages(record.range) {
-                        hardware::mmu().synchronize_frame(record.frame_at(address))?;
-                    }
-                }
-                mapping.attributes.permissions = permissions;
-                mapping.attributes.global =
-                    !self.table.is_user() && permissions != PagePermissions::NoAccess;
-                write_record_leaves(&record, Some(mapping))?;
-                cursor = record.range.end;
-            }
-            Ok(())
-        })();
+        let result = self.apply_protect_access(&mut state, &mut allocator, range, permissions);
         if result.is_err() {
             state
                 .withdraw_entries(&self.table, range, huge)
@@ -779,6 +742,46 @@ impl AddressSpace {
             state.mappings.undo_splits(split);
         }
         result
+    }
+
+    fn apply_protect_access(
+        &self,
+        state: &mut AddressSpaceState,
+        allocator: &mut FrameAllocator,
+        range: VirtRange,
+        permissions: PagePermissions,
+    ) -> Result<(), MemoryError> {
+        state.mappings.update_range(range, |record| {
+            for address in pages(record.range) {
+                let frame = record.frame_at(address);
+                let head = allocator.allocation_of(frame)?;
+                manager().reserve_access(
+                    allocator,
+                    head,
+                    frame,
+                    ReferenceKind::Mapping,
+                    permissions.into(),
+                )?;
+                record.journal.reserved += 1;
+            }
+            Ok(())
+        })?;
+        let mut cursor = range.start;
+        while cursor < range.end {
+            let record = state.record(cursor);
+            let mut mapping = record.journal.mapping.unwrap();
+            if permissions.executable() && !mapping.attributes.permissions.executable() {
+                for address in pages(record.range) {
+                    hardware::mmu().synchronize_frame(record.frame_at(address))?;
+                }
+            }
+            mapping.attributes.permissions = permissions;
+            mapping.attributes.global =
+                !self.table.is_user() && permissions != PagePermissions::NoAccess;
+            write_record_leaves(&record, Some(mapping))?;
+            cursor = record.range.end;
+        }
+        Ok(())
     }
 }
 
@@ -1025,4 +1028,64 @@ impl AddressSpaceState {
             cursor = record.range.end;
         }
     }
+}
+
+fn prepare_record_tables(
+    table: &mut PageTableState,
+    record: &mut MappingRecord,
+    leaf: LeafLayout,
+    cached: &mut Option<(usize, [Option<Frame>; 4])>,
+    branched: &mut bool,
+) -> Result<(), MemoryError> {
+    let size = leaf_size(leaf.level);
+    let address = record.range.start;
+    let end = record.range.end;
+    let block = address / (size << hardware::mmu().layout().index_bits);
+    record.journal.tables = if let Some((_, tables)) = cached.filter(|(old, _)| *old == block) {
+        table.verify_empty_leaf(address, leaf.level, tables[leaf.level].unwrap())?;
+        tables
+    } else {
+        let (walk, created) = table.prepare_leaf(address, leaf.level)?;
+        *branched |= created;
+        *cached = Some((block, walk.tables));
+        walk.tables
+    };
+    for page in (address + size..end).step_by(size) {
+        table.verify_empty_leaf(page, leaf.level, record.journal.tables[leaf.level].unwrap())?;
+    }
+    Ok(())
+}
+
+fn reserve_record_frames(
+    record: &mut MappingRecord,
+    reference: &FrameAllocationReference,
+    permissions: PagePermissions,
+) -> Result<(), MemoryError> {
+    let mut allocator = manager().allocator().lock();
+    for page in pages(record.range) {
+        let frame = record.frame_at(page);
+        allocator.reference(reference.head, ReferenceKind::Mapping)?;
+        let previous = match manager().reserve_access(
+            &mut allocator,
+            reference.head,
+            frame,
+            ReferenceKind::Mapping,
+            permissions.into(),
+        ) {
+            Ok(previous) => previous,
+            Err(error) => {
+                allocator.release_reference(reference.head, ReferenceKind::Mapping);
+                return Err(error);
+            }
+        };
+        // The journal now owns this frame's reference and access until commit or rollback.
+        record
+            .journal
+            .set_previous_writable(record.journal.reserved as usize, previous);
+        record.journal.reserved += 1;
+        if permissions.executable() {
+            hardware::mmu().synchronize_frame(frame)?;
+        }
+    }
+    Ok(())
 }

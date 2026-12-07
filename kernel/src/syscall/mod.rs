@@ -101,46 +101,57 @@ fn invoke(
         }
         _ => {
             let args = arguments[1..].try_into().unwrap();
-            match object {
-                ObjectReference::Entropy(_) => entropy::generate(caller, args)?,
-                ObjectReference::DeviceSet(target) => {
-                    device::catalog(caller, &target, arguments[0], args)?
-                }
-                ObjectReference::Device(target) => {
-                    device::invoke(caller, &target, arguments[0], args)?
-                }
-                ObjectReference::DmaDomain(target) => {
-                    dma::invoke(caller, &target, arguments[0], args)?
-                }
-                ObjectReference::Task(target) => {
-                    task::invoke(caller, current, &target, rights, arguments[0], args)?
-                }
-                ObjectReference::Thread(target) => thread::invoke(
-                    caller,
-                    &target,
-                    current.same(&target),
-                    rights,
-                    arguments[0],
-                    args,
-                )?,
-                ObjectReference::Restricted(target) => {
-                    return restricted::invoke(
-                        caller,
-                        current,
-                        &target,
-                        arguments[0],
-                        args,
-                        successor,
-                    );
-                }
-                ObjectReference::FrameAllocation(allocation) => {
-                    memory::frames(caller, &allocation, arguments[0], args)?
-                }
-                ObjectReference::KernelLog(target) => logger::read(caller, &target, args)?,
-                object => {
-                    return ipc::invoke(caller, handle, object, arguments[0], args).map(Some);
-                }
-            }
+            return dispatch_object(
+                caller,
+                current,
+                handle,
+                object,
+                rights,
+                arguments[0],
+                args,
+                successor,
+            );
+        }
+    };
+    Ok(Some(Return::success(values)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_object(
+    caller: &crate::task::Task,
+    current: &Thread,
+    handle: Handle,
+    object: ObjectReference,
+    rights: Rights,
+    method_id: u64,
+    args: [u64; 5],
+    successor: usize,
+) -> Result<Option<Return>, CallError> {
+    let values = match object {
+        ObjectReference::Entropy(_) => entropy::generate(caller, args)?,
+        ObjectReference::DeviceSet(target) => device::catalog(caller, &target, method_id, args)?,
+        ObjectReference::Device(target) => device::invoke(caller, &target, method_id, args)?,
+        ObjectReference::DmaDomain(target) => dma::invoke(caller, &target, method_id, args)?,
+        ObjectReference::Task(target) => {
+            task::invoke(caller, current, &target, rights, method_id, args)?
+        }
+        ObjectReference::Thread(target) => thread::invoke(
+            caller,
+            &target,
+            current.same(&target),
+            rights,
+            method_id,
+            args,
+        )?,
+        ObjectReference::Restricted(target) => {
+            return restricted::invoke(caller, current, &target, method_id, args, successor);
+        }
+        ObjectReference::FrameAllocation(allocation) => {
+            memory::frames(caller, &allocation, method_id, args)?
+        }
+        ObjectReference::KernelLog(target) => logger::read(caller, &target, args)?,
+        object => {
+            return ipc::invoke(caller, handle, object, method_id, args).map(Some);
         }
     };
     Ok(Some(Return::success(values)))

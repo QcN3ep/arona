@@ -123,7 +123,7 @@ fn sbi_call(extension: usize, function: usize, argument: usize) -> Result<usize,
         );
     }
     if error != 0 {
-        return Err(TimerError::Firmware(error));
+        return Err(TimerError::HardwareFailure);
     }
     Ok(value)
 }

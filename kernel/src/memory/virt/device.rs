@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use super::{
-    AddressSpace, MappingJournal, MappingKind, MappingRecord, MappingRights, MemoryError, MmuError,
-    PAGE_SIZE, PageAttributes, PageMapping, PagePermissions, PageTable, PageTableEntry,
-    PageTableState, PhysRange, VirtRange, hardware, manager, pages,
+    AddressSpace, AddressSpaceState, MappingJournal, MappingKind, MappingRecord, MappingRights,
+    MemoryError, MmuError, PAGE_SIZE, PageAttributes, PageMapping, PagePermissions, PageTable,
+    PageTableEntry, PageTableState, PhysRange, VirtRange, hardware, manager, pages,
 };
 use crate::memory::HeapArc;
 
@@ -219,6 +219,17 @@ impl AddressSpace {
             },
             journal: MappingJournal::default(),
         })?;
+        self.map_device_pages(&mut state, range, physical.start, attributes)?;
+        Ok((range, generation))
+    }
+
+    fn map_device_pages(
+        &self,
+        state: &mut AddressSpaceState,
+        range: VirtRange,
+        physical_start: u64,
+        attributes: PageAttributes,
+    ) -> Result<(), MemoryError> {
         self.table.edit(|table| {
             let mut attempted_end = range.start;
             let mut branched = false;
@@ -231,7 +242,7 @@ impl AddressSpace {
                         address,
                         walk.tables[0].unwrap(),
                         Some(PageMapping {
-                            physical_address: physical.start + (address - range.start) as u64,
+                            physical_address: physical_start + (address - range.start) as u64,
                             attributes,
                         }),
                     )?;
@@ -255,8 +266,7 @@ impl AddressSpace {
                 state.mappings.remove(range.start);
             }
             result
-        })?;
-        Ok((range, generation))
+        })
     }
 
     pub(in crate::memory) fn unmap_device(

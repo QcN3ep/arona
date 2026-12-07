@@ -4,7 +4,8 @@
 
 use arrayvec::ArrayVec;
 
-use crate::memory::{MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionState, PhysRange};
+use crate::hardware::memory::PhysRange;
+use crate::memory::{MAX_MEMORY_REGIONS, MemoryRegion, MemoryRegionState};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MemoryInfo {

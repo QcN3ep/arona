@@ -27,11 +27,11 @@ pub enum InterruptError {
     InvalidTopology,
     InvalidClaim,
     Unsupported,
-    Memory(crate::memory::MemoryError),
+    Memory(super::memory::MemoryError),
 }
 
-impl From<crate::memory::MemoryError> for InterruptError {
-    fn from(error: crate::memory::MemoryError) -> Self {
+impl From<super::memory::MemoryError> for InterruptError {
+    fn from(error: super::memory::MemoryError) -> Self {
         Self::Memory(error)
     }
 }

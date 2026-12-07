@@ -661,20 +661,6 @@ unsafe fn activate<F, C>(
     Ok(())
 }
 
-/// # Safety
-///
-/// frame must be the valid frame of the current entry, and state.context must be null or point to exclusive context storage beginning with F.
-#[cfg(target_arch = "loongarch64")]
-pub(crate) unsafe fn capture_frame<F>(frame: *mut F, state: &EntryState) -> *mut F {
-    if state.active != 1 || state.context.is_null() {
-        return frame;
-    }
-    let destination = state.context.cast::<F>();
-    // SAFETY: Both frames must be valid and non-overlapping, and the entry state must be exclusively held by the current processor.
-    unsafe { frame.copy_to_nonoverlapping(destination, 1) };
-    destination
-}
-
 fn valid_address(address: usize, user: bool) -> bool {
     (address <= isize::MAX as usize) == user && hardware::mmu().is_valid_virtual_address(address)
 }

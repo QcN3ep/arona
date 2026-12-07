@@ -3,7 +3,7 @@
 //! Device identity, topology, resources, and configuration properties.
 
 use super::{MAX_PCI_BARS, PciBar, PciWindow};
-use crate::memory::PhysRange;
+use crate::hardware::memory::PhysRange;
 use arrayvec::{ArrayString, ArrayVec};
 use core::ops::Range;
 

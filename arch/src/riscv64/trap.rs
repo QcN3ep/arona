@@ -8,6 +8,7 @@ use core::{
 use kernel::{
     hardware::{
         cpu::{Cpu, InterruptState},
+        execution::ExecutionError,
         trap::{Handler, TrapControl, TrapError},
     },
     memory::VirtRange,
@@ -19,8 +20,35 @@ use crate::trap::{EMERGENCY_STACK_SIZE, EmergencyStack, EntryReason, EntryState,
 
 crate::declare_hardware!(static TRAP: RiscvTrap = RiscvTrap => kernel::hardware::trap::bind);
 
-pub(super) static mut STATE: EntryState = EntryState::new();
+static mut STATE: EntryState = EntryState::new();
 static mut EMERGENCY_STACK: EmergencyStack = EmergencyStack([0; EMERGENCY_STACK_SIZE]);
+
+pub(super) fn state_ptr() -> *mut EntryState {
+    core::ptr::addr_of_mut!(STATE)
+}
+
+/// # Safety
+///
+/// The entry state must be exclusively held by the current processor with interrupts disabled.
+pub(super) unsafe fn active_context<T>() -> *mut T {
+    // SAFETY: The caller guarantees exclusive processor access with interrupts disabled.
+    unsafe { (*core::ptr::addr_of!(STATE)).context.cast() }
+}
+
+/// # Safety
+///
+/// The entry state must be exclusively held by the current processor with interrupts disabled.
+pub(super) unsafe fn check_entry_state() -> Result<(), ExecutionError> {
+    // SAFETY: The caller guarantees exclusive processor access with interrupts disabled.
+    let state = unsafe { &*core::ptr::addr_of!(STATE) };
+    if state.handler.is_none() {
+        return Err(ExecutionError::NotInstalled);
+    }
+    if state.active > 1 {
+        return Err(ExecutionError::InvalidState);
+    }
+    Ok(())
+}
 
 #[repr(C, align(16))]
 pub(super) struct TrapFrame {
