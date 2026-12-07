@@ -3,8 +3,7 @@
 use crate::{
     hardware::{self, cpu::InterruptGuard},
     ipc::EventReference,
-    memory::{self, MemoryError, UserDeviceMapping, VirtRange},
-    task::Task,
+    memory::{self, AddressSpace, HeapArc, MemoryError, UserDeviceMapping, VirtRange},
 };
 use core::sync::atomic::Ordering;
 
@@ -40,9 +39,13 @@ impl DeviceReference {
         Ok(())
     }
 
-    pub fn map(&self, task: &Task, id: u32, region: usize) -> Result<VirtRange, DeviceError> {
+    pub fn map(
+        &self,
+        space: &HeapArc<AddressSpace>,
+        id: u32,
+        region: usize,
+    ) -> Result<VirtRange, DeviceError> {
         let _interrupts = InterruptGuard::new();
-        let space = task.address_space().map_err(|_| DeviceError::Closed)?;
         let registry = registry()?;
         let mut state = registry.state.lock();
         let grant = state.grant_mut(self)?;
@@ -59,20 +62,19 @@ impl DeviceReference {
         let shared = grant
             .mappings
             .iter()
-            .find(|mapped| mapped.mapping.belongs_to(&space) && mapped.mapping.contains(envelope));
+            .find(|mapped| mapped.mapping.belongs_to(space) && mapped.mapping.contains(envelope));
         let mapping = if let Some(shared) = shared {
             shared.mapping.clone()
         } else {
-            memory::manager().allocate_arc(UserDeviceMapping::new(space, envelope)?)?
+            memory::manager().allocate_arc(UserDeviceMapping::new(space.clone(), envelope)?)?
         };
         let range = mapping.range(physical);
         grant.mappings.push(MappedRegion { mapping, range });
         Ok(range)
     }
 
-    pub fn unmap(&self, task: &Task, start: usize) -> Result<(), DeviceError> {
+    pub fn unmap(&self, space: &HeapArc<AddressSpace>, start: usize) -> Result<(), DeviceError> {
         let _interrupts = InterruptGuard::new();
-        let space = task.address_space().map_err(|_| DeviceError::Closed)?;
         let mut state = registry()?.state.lock();
         let grant = state
             .grants
@@ -82,7 +84,7 @@ impl DeviceReference {
         let index = grant
             .mappings
             .iter()
-            .position(|mapped| mapped.mapping.belongs_to(&space) && mapped.range.start == start)
+            .position(|mapped| mapped.mapping.belongs_to(space) && mapped.range.start == start)
             .ok_or(DeviceError::InvalidArgument)?;
         grant.mappings.swap_remove(index);
         state.remove_released();
@@ -123,6 +125,7 @@ impl DeviceReference {
             registry.pci_interrupts(group, interrupt, false)?;
             return Err(error.into());
         }
+        event.set_close_hook(super::close_event);
         state.routes.push(IrqRoute {
             owner: self.0.id,
             group,

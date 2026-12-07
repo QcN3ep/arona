@@ -41,7 +41,7 @@ ordinary_errors!(
     crate::ipc::EventError,
     crate::ipc::PortError,
     crate::ipc::TimerError,
-    crate::device::DeviceError,
+    crate::io::DeviceError,
 );
 
 impl From<crate::ipc::ChannelError> for CallError {
@@ -227,9 +227,9 @@ impl From<crate::ipc::WaitManyError> for Error {
     }
 }
 
-impl From<crate::device::DeviceError> for Error {
-    fn from(error: crate::device::DeviceError) -> Self {
-        use crate::device::DeviceError;
+impl From<crate::io::DeviceError> for Error {
+    fn from(error: crate::io::DeviceError) -> Self {
+        use crate::io::DeviceError;
         match error {
             DeviceError::InvalidArgument => Self::InvalidArgument,
             DeviceError::Denied => Self::Denied,

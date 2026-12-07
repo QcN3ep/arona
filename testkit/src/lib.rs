@@ -90,7 +90,7 @@ pub(crate) fn resource_snapshot() -> [usize; 12] {
         kernel::ipc::active_timers(),
         kernel::ipc::active_replies(),
         kernel::ipc::active_selections(),
-        kernel::device::active_grant_tokens(),
+        kernel::io::active_grant_tokens(),
         kernel::task::registered_tasks(),
         kernel::task::allocated_task_records() as usize,
         kernel::task::allocated_task_resources() as usize,

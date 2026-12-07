@@ -2,18 +2,47 @@
 
 //! Boot data definitions and kernel entry.
 
-mod console;
 pub mod dtb;
-mod image;
 pub mod initramfs;
 mod memory;
 mod program;
 
-pub use console::{BootConsoleMapping, register_early_console};
-pub use image::*;
 pub use program::{BootData, BootProgram, ProgramSegment};
 
-use crate::{hardware::info::HardwareInfo, thread::scheduler};
+use crate::{
+    hardware::info::HardwareInfo,
+    logger::{LOGGER, Sink, SinkError},
+    memory::PhysRange,
+    thread::scheduler,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootConsoleMapping {
+    pub virtual_address: usize,
+    pub physical_address: u64,
+    pub memory_type: crate::hardware::mmu::MemoryType,
+}
+
+pub fn register_early_console(sink: &'static dyn Sink) -> Result<(), SinkError> {
+    LOGGER.set_sink(sink)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelImage {
+    pub physical: PhysRange,
+    pub text: ImageSegment,
+    pub rodata: ImageSegment,
+    /// Writable segment containing the BSS, boot page tables, and boot stack.
+    pub data: ImageSegment,
+    pub boot_tables: PhysRange,
+    pub boot_stack: PhysRange,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImageSegment {
+    pub physical: PhysRange,
+    pub virtual_start: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BootInfo<'boot> {
@@ -78,7 +107,7 @@ pub fn boot_kernel(info: BootInfo<'_>) -> ! {
     crate::hardware::timer()
         .initialize(info.hardware.timebase_frequency_hz)
         .unwrap_or_else(|error| panic!("failed to initialize timer: {error:?}"));
-    crate::logger::LOGGER.enable_timestamps(|| {
+    LOGGER.enable_timestamps(|| {
         let _interrupts = crate::hardware::cpu::InterruptGuard::new();
         crate::hardware::timer().now_ns().ok()
     });
@@ -90,11 +119,13 @@ pub fn boot_kernel(info: BootInfo<'_>) -> ! {
     let initramfs = info
         .initramfs
         .expect("boot information is missing initramfs");
-    let devices = crate::device::DeviceSet::initialize(info.hardware)
+    let devices = crate::io::DeviceSet::initialize(info.hardware)
         .unwrap_or_else(|error| panic!("failed to initialize device resources: {error:?}"));
     program::start(init, initramfs, devices, info.kernel_image.physical)
         .unwrap_or_else(|error| panic!("failed to start init: {error}"));
-    console::detach().unwrap_or_else(|error| panic!("failed to detach early console: {error}"));
+    LOGGER
+        .remove_sink()
+        .unwrap_or_else(|error| panic!("failed to detach early console: {error}"));
     log::debug!("Early console detached");
     scheduler::run()
 }

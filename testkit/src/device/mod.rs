@@ -2,8 +2,8 @@
 
 use kernel::{
     DeviceUsePolicy, DmaCapability, HardwareDeviceLocation, HardwareInfo,
-    device::{DeviceError, DeviceSet},
     hardware::{self, mmu::PagePermissions},
+    io::{DeviceError, DeviceSet},
     ipc::Event,
     memory::MemoryError,
     task::{Task, TaskError},
@@ -267,19 +267,21 @@ fn scenario(_: usize) -> usize {
     let reference = grant.reference();
     let task = Task::new().unwrap();
     let other = Task::new().unwrap();
-    let range = reference.map(&task, console.id, 0).unwrap();
+    let space = task.address_space().unwrap();
+    let other_space = other.address_space().unwrap();
+    let range = reference.map(&space, console.id, 0).unwrap();
     let info = verify_device_mapping_permissions(&task, range.start);
-    assert_eq!(reference.map(&task, reserved, 0), Err(DeviceError::Denied));
+    assert_eq!(reference.map(&space, reserved, 0), Err(DeviceError::Denied));
     assert_eq!(
-        reference.map(&task, console.id, console.mmio_regions),
+        reference.map(&space, console.id, console.mmio_regions),
         Err(DeviceError::InvalidArgument)
     );
-    let alias = reference.map(&task, console.id, 0).unwrap();
+    let alias = reference.map(&space, console.id, 0).unwrap();
     assert_eq!(alias, range);
-    reference.unmap(&task, alias.start).unwrap();
+    reference.unmap(&space, alias.start).unwrap();
     assert!(task.query(range.start).unwrap().is_some());
     shared_pages(devices, console, &reference, &task, info.range);
-    let peer_range = reference.map(&other, console.id, 0).unwrap();
+    let peer_range = reference.map(&other_space, console.id, 0).unwrap();
     let clone = grant.try_clone().unwrap();
     drop(grant);
     let event = Event::new().unwrap();
@@ -299,11 +301,14 @@ fn scenario(_: usize) -> usize {
         Err(TaskError::Memory(MemoryError::InUse))
     );
     assert_eq!(
-        reference.map(&other, console.id, 0),
+        reference.map(&other_space, console.id, 0),
         Err(DeviceError::Closed)
     );
     let replacement = devices.claim_group(console.group.unwrap()).unwrap();
-    let range = replacement.reference().map(&other, console.id, 0).unwrap();
+    let range = replacement
+        .reference()
+        .map(&other_space, console.id, 0)
+        .unwrap();
     assert_ne!(range, peer_range);
     drop(clone);
     assert!(other.query(peer_range.start).unwrap().is_none());
@@ -338,7 +343,7 @@ fn scenario_devices(devices: &DeviceSet) -> (abi::device::DeviceInfo, u32) {
 fn shared_pages(
     devices: &DeviceSet,
     console: abi::device::DeviceInfo,
-    reference: &kernel::device::DeviceReference,
+    reference: &kernel::io::DeviceReference,
     task: &Task,
     pages: kernel::memory::VirtRange,
 ) {
@@ -349,9 +354,13 @@ fn shared_pages(
                 devices.claim_group(devices.describe(id).unwrap().group.unwrap()),
                 Err(DeviceError::Busy)
             ));
-            let shared = reference.map(task, id, 0).unwrap();
+            let shared = reference
+                .map(&task.address_space().unwrap(), id, 0)
+                .unwrap();
             assert_eq!(task.query(shared.start).unwrap().unwrap().range, pages);
-            reference.unmap(task, shared.start).unwrap();
+            reference
+                .unmap(&task.address_space().unwrap(), shared.start)
+                .unwrap();
         }
         cursor = id;
     }

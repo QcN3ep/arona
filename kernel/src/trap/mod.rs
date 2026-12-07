@@ -61,7 +61,7 @@ pub fn dispatch(trap: &Trap) -> TrapOutcome {
 }
 
 pub(crate) fn external_interrupt() -> TrapOutcome {
-    match crate::device::dispatch_interrupt() {
+    match crate::io::dispatch_interrupt() {
         Ok(()) => TrapOutcome::Resume,
         Err(error) => {
             log::error!("Failed to dispatch device interrupt: {error:?}");

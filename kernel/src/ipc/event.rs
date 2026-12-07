@@ -32,6 +32,7 @@ struct EventState {
     credits: usize,
     pending: u64,
     closed: bool,
+    close_hook: Option<fn(&EventReference)>,
     observers: Observers,
 }
 
@@ -56,6 +57,7 @@ impl Event {
             credits: 1,
             pending: 0,
             closed: false,
+            close_hook: None,
             observers: Observers::new(),
         }))?;
         Ok(Self {
@@ -146,6 +148,10 @@ impl EventReference {
         notify_observers(|index| self.event.lock().observers.get(index));
     }
 
+    pub(crate) fn set_close_hook(&self, hook: fn(&Self)) {
+        self.event.lock().close_hook = Some(hook);
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.event.lock().closed
     }
@@ -167,9 +173,12 @@ impl Drop for Event {
         if state.credits == 0 {
             state.closed = true;
             state.pending = 0;
+            let close_hook = state.close_hook.take();
             drop(state);
             super::timer::cancel_event(&self.reference);
-            crate::device::close_event(&self.reference);
+            if let Some(hook) = close_hook {
+                hook(&self.reference);
+            }
             self.reference.notify_observers();
         }
     }

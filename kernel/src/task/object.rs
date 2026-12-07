@@ -2,8 +2,8 @@
 
 use super::{HandleError, Rights, Task};
 use crate::{
-    device::dma::DmaDomain,
-    device::{Device, DeviceReference, DeviceSet},
+    io::dma::DmaDomain,
+    io::{Device, DeviceReference, DeviceSet},
     ipc::{
         Call, CallReference, Channel, ChannelReference, Event, EventReference, Port, PortReference,
         Reply, ReplyReference, Timer, TimerReference,
@@ -155,7 +155,7 @@ impl ObjectPayload for Device {
     }
     fn try_clone(&self) -> Result<Self, HandleError> {
         self.try_clone().map_err(|error| match error {
-            crate::device::DeviceError::Memory(_) => HandleError::NoMemory,
+            crate::io::DeviceError::Memory(_) => HandleError::NoMemory,
             _ => HandleError::Denied,
         })
     }

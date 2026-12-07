@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use kernel::{
-    device::{
+    hardware::mmu::PagePermissions,
+    io::{
         DeviceError, DeviceSet,
         dma::{DmaDirection, DmaState},
     },
-    hardware::mmu::PagePermissions,
     memory::{self, AddressSpace, FrameOwner, FramePurpose, MappingOptions, MemoryError},
 };
 
@@ -69,7 +69,7 @@ pub(super) fn run(devices: &DeviceSet) {
     }
 }
 
-fn wx(domain: &kernel::device::dma::DmaDomain, allocation: &memory::FrameAllocation) {
+fn wx(domain: &kernel::io::dma::DmaDomain, allocation: &memory::FrameAllocation) {
     let space = AddressSpace::new().unwrap();
     assert!(matches!(
         space.map(

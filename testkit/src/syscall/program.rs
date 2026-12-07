@@ -3,12 +3,12 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
-    device::{DeviceError, DeviceSet},
     hardware::{
         self,
         execution::UserEntry,
         mmu::{PAGE_SIZE, PagePermissions},
     },
+    io::{DeviceError, DeviceSet},
     ipc::{Channel, Message},
     memory::{self, FrameAccess, FrameAllocation, MappingOptions, ReferenceKind},
     task::{Object, ObjectReference, ObjectType, Rights, Task, TaskState, TransferRequest},

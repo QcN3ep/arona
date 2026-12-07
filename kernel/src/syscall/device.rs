@@ -2,7 +2,7 @@
 
 use super::error::CallError;
 use crate::{
-    device::{DeviceReference, DeviceSet},
+    io::{DeviceReference, DeviceSet},
     task::{Object, ObjectReference, Task},
 };
 use abi::{
@@ -43,7 +43,10 @@ pub(super) fn invoke(
         return Ok([0; 2]);
     }
     if method == device::UNMAP {
-        target.unmap(caller, args[0] as usize)?;
+        let space = caller
+            .address_space()
+            .map_err(|_| crate::io::DeviceError::Closed)?;
+        target.unmap(&space, args[0] as usize)?;
         return Ok([0; 2]);
     }
     let id = u32::try_from(args[0]).map_err(|_| Error::InvalidArgument)?;
@@ -60,7 +63,10 @@ pub(super) fn invoke(
             Ok([handle.raw(), 0])
         }
         device::MAP => {
-            let range = target.map(caller, id, index)?;
+            let space = caller
+                .address_space()
+                .map_err(|_| crate::io::DeviceError::Closed)?;
+            let range = target.map(&space, id, index)?;
             Ok([range.start as u64, (range.end - range.start) as u64])
         }
         device::BIND => {

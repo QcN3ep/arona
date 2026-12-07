@@ -683,7 +683,7 @@ impl Task {
         Ok(self.active_space()?.map(allocation, frames, options)?)
     }
 
-    pub(crate) fn address_space(&self) -> Result<HeapArc<AddressSpace>, TaskError> {
+    pub fn address_space(&self) -> Result<HeapArc<AddressSpace>, TaskError> {
         let _interrupts = InterruptGuard::new();
         self.active_space()
     }
@@ -1298,7 +1298,7 @@ fn reclaim(mut cleanup: Option<HeapBox<TaskResources>>) {
         let TaskState::Dying(status) = task.state() else {
             unreachable!("invalid task cleanup state");
         };
-        crate::device::release_space(&resources.space);
+        crate::io::release_space(&resources.space);
         if memory::try_manager().is_some_and(|manager| {
             manager
                 .active_root()

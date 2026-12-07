@@ -47,12 +47,12 @@ pub(super) fn write32(
         .map_err(DeviceError::Pci)
 }
 
-pub(in crate::device) struct Configuration {
+pub(in crate::io) struct Configuration {
     mapping: HeapArc<DeviceMapping>,
     offset: usize,
     snapshot: HeapBox<[u8; 4096]>,
     original: [u32; 13],
-    pub(in crate::device) unmapped_bars: arrayvec::ArrayVec<PhysRange, 6>,
+    pub(in crate::io) unmapped_bars: arrayvec::ArrayVec<PhysRange, 6>,
 }
 
 impl Configuration {
@@ -75,7 +75,7 @@ impl Configuration {
         Ok(config)
     }
 
-    pub(in crate::device) fn snapshot(&self) -> &[u8] {
+    pub(in crate::io) fn snapshot(&self) -> &[u8] {
         self.snapshot.as_slice()
     }
 
@@ -99,11 +99,7 @@ impl Configuration {
         write16(&self.mapping, self.offset + offset, value)
     }
 
-    pub(in crate::device) fn command(
-        &self,
-        memory: bool,
-        interrupts: bool,
-    ) -> Result<(), DeviceError> {
+    pub(in crate::io) fn command(&self, memory: bool, interrupts: bool) -> Result<(), DeviceError> {
         self.set_command(memory, interrupts, false)
     }
 
@@ -127,12 +123,12 @@ impl Configuration {
         Ok(())
     }
 
-    pub(in crate::device) fn interrupts(&self, enabled: bool) -> Result<(), DeviceError> {
+    pub(in crate::io) fn interrupts(&self, enabled: bool) -> Result<(), DeviceError> {
         let command = self.read16(COMMAND)?;
         self.set_command(command & MEMORY != 0, enabled, command & MASTER != 0)
     }
 
-    pub(in crate::device) fn master(&self, enabled: bool) -> Result<(), DeviceError> {
+    pub(in crate::io) fn master(&self, enabled: bool) -> Result<(), DeviceError> {
         let command = self.read16(COMMAND)?;
         self.set_command(command & MEMORY != 0, command & INTX_DISABLE == 0, enabled)
     }

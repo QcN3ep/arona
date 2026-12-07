@@ -2,7 +2,7 @@
 
 use super::error::CallError;
 use crate::{
-    device::dma::DmaDomain,
+    io::dma::DmaDomain,
     task::{ObjectReference, Task},
 };
 use abi::{Error, Handle, ObjectType, dma::DmaDirection, method::dma};

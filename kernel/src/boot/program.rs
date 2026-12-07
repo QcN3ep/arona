@@ -6,13 +6,13 @@ use abi::process::ProcessStart;
 use arrayvec::ArrayVec;
 
 use crate::{
-    device::DeviceSet,
     hardware::{
         self,
         cpu::InterruptGuard,
         execution::UserEntry,
         mmu::{PAGE_SIZE, PagePermissions},
     },
+    io::DeviceSet,
     ipc::{Channel, Message, wait::WaitMode},
     memory::{self, FrameAllocation, MappingOptions, MemoryBuffer, PhysRange, VirtRange},
     task::{HandleEntry, Object, ObjectType, Rights, Task},

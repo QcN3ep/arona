@@ -3,7 +3,7 @@
 use alloc::{format, string::String, vec::Vec};
 use kernel::{
     HardwareDeviceLocation, HardwareInfo, PciAddressSpace,
-    device::{DeviceError, DeviceSet},
+    io::{DeviceError, DeviceSet},
     hardware::{
         self,
         mmio::{DeviceMapper, MmioMapper},

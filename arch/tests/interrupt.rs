@@ -143,7 +143,7 @@ fn run_environment(_suite: &str) {
     kernel::thread::scheduler::initialize().unwrap();
     #[cfg(feature = "runtime-tests")]
     let firmware = pci::prepare(suite, hardware);
-    let devices = kernel::device::DeviceSet::initialize(hardware).unwrap();
+    let devices = kernel::io::DeviceSet::initialize(hardware).unwrap();
     #[cfg(feature = "runtime-tests")]
     pci::verify(&devices, &firmware);
     let (pci_devices, behind_bridges) = testkit::run_devices(devices.clone(), hardware);
@@ -301,11 +301,7 @@ fn logger() {
 }
 
 #[cfg(feature = "runtime-tests")]
-fn run_program(
-    suite: &str,
-    program: Option<memory::PhysRange>,
-    devices: kernel::device::DeviceSet,
-) {
+fn run_program(suite: &str, program: Option<memory::PhysRange>, devices: kernel::io::DeviceSet) {
     if matches!(
         suite,
         "dma"

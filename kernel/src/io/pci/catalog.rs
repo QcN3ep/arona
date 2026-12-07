@@ -6,7 +6,7 @@ use arrayvec::ArrayVec;
 use crate::{
     DeviceIdentity, DeviceProperty, DeviceUsePolicy, HardwareDeviceInfo, HardwareDeviceInstanceId,
     HardwareDeviceLocation,
-    device::{Descriptor, DeviceError},
+    io::{Descriptor, DeviceError},
     memory::MemoryError,
 };
 
