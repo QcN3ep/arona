@@ -3,13 +3,13 @@
 //! DMA domains, bus address mapping, and buffer access.
 
 use crate::memory::{MappedPages, Permissions};
-use crate::{BorrowedHandle, Device, DmaDomain, Error, FrameAllocation, Handle, Rights, Task};
+use crate::{BorrowedHandle, Device, DmaDomain, Error, Handle, Memory, Rights, Task};
 pub use abi::dma::{DmaDirection, DmaState};
 use abi::method::{device, dma, memory};
 
 pub struct DmaMapping<'a> {
     range: DmaRange<'a>,
-    frames: BorrowedHandle<'a, FrameAllocation>,
+    frames: BorrowedHandle<'a, Memory>,
 }
 
 pub struct DmaBuffer<'a> {
@@ -44,7 +44,7 @@ impl Handle<DmaDomain> {
 
     pub fn map<'a>(
         &'a self,
-        frames: &'a Handle<FrameAllocation>,
+        frames: &'a Handle<Memory>,
         first: u64,
         count: u64,
         direction: DmaDirection,
@@ -83,7 +83,7 @@ impl Handle<DmaDomain> {
 
     fn buffer(
         &self,
-        frames: Handle<FrameAllocation>,
+        frames: Handle<Memory>,
         count: u64,
         direction: DmaDirection,
     ) -> Result<DmaBuffer<'_>, Error> {
@@ -96,7 +96,7 @@ impl Handle<DmaDomain> {
 
     fn map_range(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         first: u64,
         count: u64,
         direction: DmaDirection,
@@ -157,7 +157,7 @@ impl DmaRange<'_> {
 
     fn read(
         &self,
-        frames: BorrowedHandle<'_, FrameAllocation>,
+        frames: BorrowedHandle<'_, Memory>,
         offset: u64,
         output: &mut [u8],
     ) -> Result<(), Error> {
@@ -182,7 +182,7 @@ impl DmaRange<'_> {
 
     fn write(
         &mut self,
-        frames: BorrowedHandle<'_, FrameAllocation>,
+        frames: BorrowedHandle<'_, Memory>,
         offset: u64,
         input: &[u8],
     ) -> Result<(), Error> {

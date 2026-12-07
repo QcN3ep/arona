@@ -6,7 +6,7 @@ use crate::protocol::SUCCESS;
 use crate::session::deliver;
 use alloc::vec::Vec;
 use runtime::{
-    Channel, Event, FrameAllocation, Handle, KernelError, Reply,
+    Channel, Event, Handle, KernelError, Memory, Reply,
     ipc::{self, Message, ReceivedMessage, WaitItem, WaitMode},
 };
 
@@ -224,7 +224,7 @@ fn dispatch_sync(
             let frames = request
                 .take_handle(0)
                 .unwrap()
-                .downcast::<FrameAllocation>()
+                .downcast::<Memory>()
                 .map_err(|_| Error::InvalidRequest)?;
             let frames_count = frames.frames()?;
             let mapping = runtime::memory::MappedPages::map(
@@ -380,7 +380,7 @@ fn dispatch(
         let frames = request
             .take_handle(0)
             .unwrap()
-            .downcast::<FrameAllocation>()
+            .downcast::<Memory>()
             .map_err(|_| Error::InvalidRequest)?;
         let buffer_offset = usize::try_from(buffer_offset).map_err(|_| Error::InvalidRequest)?;
         let id = internal(connection.slot, id as u32)?;

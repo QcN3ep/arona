@@ -5,7 +5,7 @@
 use alloc::rc::Rc;
 use core::ops::Range;
 use runtime::{
-    FrameAllocation, Handle, KernelError, Rights,
+    Handle, KernelError, Memory, Rights,
     memory::{HUGE_PAGE_SIZE, Permissions, PermissionsExt},
 };
 
@@ -39,14 +39,14 @@ enum FaultPlan {
     },
     CopyPage {
         page: usize,
-        frames: Rc<Handle<FrameAllocation>>,
+        frames: Rc<Handle<Memory>>,
         frame_index: u64,
         mapped_permissions: Permissions,
         permissions: Permissions,
     },
     CopyHuge {
         block: usize,
-        frames: Rc<Handle<FrameAllocation>>,
+        frames: Rc<Handle<Memory>>,
         source_offset: u64,
         mapped_permissions: Permissions,
         permissions: Permissions,
@@ -350,7 +350,7 @@ impl AddressSpace {
     fn copy_cow_page(
         &self,
         page: usize,
-        source: &Handle<FrameAllocation>,
+        source: &Handle<Memory>,
         frame_index: u64,
         mapped_permissions: Permissions,
         permissions: Permissions,
@@ -384,7 +384,7 @@ impl AddressSpace {
     fn copy_cow_huge(
         &self,
         block: usize,
-        source: &Handle<FrameAllocation>,
+        source: &Handle<Memory>,
         source_offset: u64,
         mapped_permissions: Permissions,
         permissions: Permissions,
@@ -504,9 +504,9 @@ fn unique_run(span: &Span, vma: Range<usize>, page: usize) -> Range<usize> {
 
 pub(super) fn copy_huge_frames(
     task: &Handle<runtime::Task>,
-    source: &Handle<FrameAllocation>,
+    source: &Handle<Memory>,
     source_offset: u64,
-) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
+) -> Result<Rc<Handle<Memory>>, runtime::Error> {
     let frames = task.clone_frames(
         source,
         source_offset,

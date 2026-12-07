@@ -13,7 +13,7 @@ use devmgr::{
     device::DeviceDescription,
 };
 use runtime::{
-    DeviceSet, Event, FrameAllocation, Handle, ObjectType, Rights,
+    DeviceSet, Event, Handle, Memory, ObjectType, Rights,
     ipc::{self, Message, WaitItem, WaitMode},
     process, thread,
 };
@@ -208,11 +208,11 @@ fn wait_complete(block: &mut Block<'_>, event: &Handle<Event>, id: u64) {
     }
 }
 
-fn frames() -> Handle<FrameAllocation> {
+fn frames() -> Handle<Memory> {
     process::task().allocate(1, FRAME_RIGHTS).unwrap()
 }
 
-fn copy(frames: &Handle<FrameAllocation>) -> Handle<FrameAllocation> {
+fn copy(frames: &Handle<Memory>) -> Handle<Memory> {
     frames.try_clone(FRAME_RIGHTS).unwrap()
 }
 
@@ -223,7 +223,7 @@ fn success(bytes: usize) -> Completion {
     }
 }
 
-fn assert_invalid_read_requests(block: &mut Block<'_>, output: &Handle<FrameAllocation>) {
+fn assert_invalid_read_requests(block: &mut Block<'_>, output: &Handle<Memory>) {
     assert_eq!(
         block.read(1, 1, copy(output), 0, 512),
         Err(Error::InvalidRequest)

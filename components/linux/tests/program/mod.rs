@@ -75,6 +75,7 @@ fn main() {
         machine,
         process::REQUIRED_RIGHTS
             | runtime::Rights::CREATE_EVENT
+            | runtime::Rights::CREATE_PORT
             | runtime::Rights::CREATE_CHANNEL
             | runtime::Rights::CREATE_THREAD,
     );

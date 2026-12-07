@@ -9,7 +9,7 @@
 use crate::{Attributes, DirEntry, Error, Metadata, Statistics};
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::cell::RefCell;
-use runtime::{FrameAllocation, Handle};
+use runtime::{Handle, Memory};
 
 pub(crate) trait Backend {
     fn sync(&self) -> Result<(), Error> {
@@ -154,7 +154,7 @@ pub trait File: crate::ReadAt {
     }
 
     /// Returns the huge page block that contains `offset`.
-    fn map_huge(&self, _offset: usize) -> Result<Handle<FrameAllocation>, Error> {
+    fn map_huge(&self, _offset: usize) -> Result<Handle<Memory>, Error> {
         Err(Error::Unsupported)
     }
 }

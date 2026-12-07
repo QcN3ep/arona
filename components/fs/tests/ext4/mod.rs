@@ -1592,7 +1592,7 @@ fn sparse_capacity(
         let mut frames = response
             .take_handle(0)
             .unwrap()
-            .downcast::<runtime::FrameAllocation>()
+            .downcast::<runtime::Memory>()
             .unwrap();
         frames
             .write(response.words()[5] as usize * 4096, b"granted")
@@ -2083,7 +2083,7 @@ fn window_grants(file: &fs::File<'_>) {
         let frames = response
             .take_handle(0)
             .unwrap()
-            .downcast::<runtime::FrameAllocation>()
+            .downcast::<runtime::Memory>()
             .unwrap();
         let mut bytes = [0; 4096];
         frames.read((offset - base) as usize, &mut bytes).unwrap();

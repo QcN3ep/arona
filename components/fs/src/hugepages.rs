@@ -11,7 +11,7 @@ use crate::{
     memory::{self, Context, FileData},
 };
 use alloc::vec::Vec;
-use runtime::{FrameAllocation, Handle, Rights, Task};
+use runtime::{Handle, Memory, Rights, Task};
 
 pub(crate) type Hugepages = memory::MemoryVolume<HugeFile>;
 
@@ -33,7 +33,7 @@ const MAP_RIGHTS: Rights = Rights::READ_WRITE
 
 /// A materialized 2 MiB block and whether a client ever received its frames for mapping.
 struct Page {
-    frames: Handle<FrameAllocation>,
+    frames: Handle<Memory>,
     mapped: bool,
 }
 
@@ -185,11 +185,7 @@ impl FileData for HugeFile {
         Ok(done)
     }
 
-    fn map(
-        &mut self,
-        context: &mut Context<'_>,
-        offset: u64,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    fn map(&mut self, context: &mut Context<'_>, offset: u64) -> Result<Handle<Memory>, Error> {
         if !offset.is_multiple_of(HUGE_PAGE_SIZE) || offset >= self.size {
             return Err(Error::InvalidRequest);
         }

@@ -8,7 +8,7 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::{Cell, RefCell};
-use runtime::{FrameAllocation, Handle, Rights, memory::AtomicPageWriter};
+use runtime::{Handle, Memory, Rights, memory::AtomicPageWriter};
 
 pub(crate) const STATUS_WORDS: usize = 32;
 pub(crate) const COMPLETION_WORDS: usize = 8;
@@ -17,13 +17,13 @@ pub(crate) const COMPLETION_WORDS: usize = 8;
 pub struct RecordPool(Rc<RefCell<[Vec<Rc<Page>>; 3]>>);
 
 pub struct RecordGrant {
-    pub frames: Handle<FrameAllocation>,
+    pub frames: Handle<Memory>,
     pub offset: usize,
 }
 
 struct Page {
     writer: AtomicPageWriter,
-    frames: Handle<FrameAllocation>,
+    frames: Handle<Memory>,
     allocated: Cell<u64>,
     live: Cell<u64>,
 }

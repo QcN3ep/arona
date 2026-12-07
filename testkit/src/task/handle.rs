@@ -42,7 +42,7 @@ fn thread_lifecycle() {
         )
         .unwrap();
     assert_eq!(handle.raw(), (1u64 << 32) | 1);
-    assert!(Rights::from_bits(1 << 15).is_none());
+    assert!(Rights::from_bits(1 << 28).is_none());
     assert!(Rights::from_bits(1 << 63).is_none());
     assert_eq!(Rights::from_bits(rights.bits()), Some(rights));
     for invalid in [0, 1, 1u64 << 32, u64::MAX] {
@@ -56,7 +56,7 @@ fn thread_lifecycle() {
         Err(HandleError::BadHandle)
     ));
     assert!(matches!(
-        table.get(handle, ObjectType::FrameAllocation, Rights::WRITE),
+        table.get(handle, ObjectType::Memory, Rights::WRITE),
         Err(HandleError::WrongType)
     ));
     assert_eq!(
@@ -363,19 +363,19 @@ fn allocation_failure() {
     for request in requests {
         assert!(
             source
-                .get(request.handle, ObjectType::FrameAllocation, Rights::READ)
+                .get(request.handle, ObjectType::Memory, Rights::READ)
                 .is_ok()
         );
     }
     pending.commit().unwrap();
     assert_eq!(source.close(handle), Err(HandleError::BadHandle));
-    let ObjectReference::FrameAllocation(reference) = target
-        .get(destination, ObjectType::FrameAllocation, Rights::READ)
+    let ObjectReference::Memory(reference) = target
+        .get(destination, ObjectType::Memory, Rights::READ)
         .unwrap()
     else {
         panic!("expected frame");
     };
-    let Object::FrameAllocation(original) = object else {
+    let Object::Memory(original) = object else {
         panic!("expected frame");
     };
     assert!(HeapArc::ptr_eq(&reference, &original));
@@ -407,10 +407,6 @@ fn exhaust_memory(pressure: &HandleTable, object: Object) -> FrameAllocation {
             }
         }
     }
-    assert!(
-        pressure
-            .get(last, ObjectType::FrameAllocation, Rights::READ)
-            .is_ok()
-    );
+    assert!(pressure.get(last, ObjectType::Memory, Rights::READ).is_ok());
     exhausted
 }

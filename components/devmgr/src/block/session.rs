@@ -4,7 +4,7 @@
 
 use crate::protocol::call as response;
 use runtime::{
-    Channel, FrameAllocation, Handle, Rights, Task,
+    Channel, Handle, Memory, Rights, Task,
     ipc::{Message, ReceivedMessage, Transfer},
 };
 
@@ -97,7 +97,7 @@ impl Session {
         &self,
         id: u64,
         offset: u64,
-        output: &Handle<FrameAllocation>,
+        output: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<Pending<()>, Error> {
@@ -108,7 +108,7 @@ impl Session {
         &self,
         id: u64,
         offset: u64,
-        input: &Handle<FrameAllocation>,
+        input: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<Pending<()>, Error> {
@@ -148,7 +148,7 @@ impl Session {
         method: u64,
         id: u64,
         offset: u64,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<Pending<()>, Error> {
@@ -171,7 +171,7 @@ impl Session {
         &self,
         id: u64,
         offset: u64,
-        output: &Handle<FrameAllocation>,
+        output: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<(), Error> {
@@ -182,7 +182,7 @@ impl Session {
         &self,
         id: u64,
         offset: u64,
-        input: &Handle<FrameAllocation>,
+        input: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<(), Error> {
@@ -202,11 +202,7 @@ impl Session {
         cancellation(response)
     }
 
-    pub fn register_buffer(
-        &self,
-        buffer: &Handle<FrameAllocation>,
-        stride: usize,
-    ) -> Result<(), Error> {
+    pub fn register_buffer(&self, buffer: &Handle<Memory>, stride: usize) -> Result<(), Error> {
         let mut request = Message::new(REGISTER_BUFFER, &[stride as u64])?;
         request
             .push(Transfer {
@@ -365,7 +361,7 @@ impl Session {
         method: u64,
         id: u64,
         offset: u64,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<(), Error> {
@@ -448,7 +444,7 @@ fn transfer_request(
     method: u64,
     id: u64,
     offset: u64,
-    frames: &Handle<FrameAllocation>,
+    frames: &Handle<Memory>,
     buffer_offset: usize,
     length: usize,
 ) -> Result<Message, Error> {

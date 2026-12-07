@@ -42,9 +42,9 @@ topics!(thread {
     /// Returns `[thread_id, 0]`, unique for the lifetime of the kernel.
     IDENTITY = 17 => READ;
     /// Returns `[weight, priority | (policy << 8)]` for thread::Scheduling.
-    SCHEDULING = 19 => READ;
+    SCHEDULING = 18 => READ;
     /// Queries a u64 group ID and writes the ISA register record before START.
-    REGISTERS = 20 => READ;
+    REGISTERS = 19 => READ;
 });
 topics!(memory {
     /// Returns `[frame_count, 0]` for this allocation.
@@ -109,7 +109,7 @@ pub const fn required_rights(kind: ObjectType, topic: u64) -> Option<Rights> {
     match kind {
         ObjectType::Task => task::required(topic),
         ObjectType::Thread => thread::required(topic),
-        ObjectType::FrameAllocation => memory::required(topic),
+        ObjectType::Memory => memory::required(topic),
         ObjectType::KernelLog => kernel_log::required(topic),
         ObjectType::DmaDomain => dma::required(topic),
         ObjectType::DeviceSet | ObjectType::Device => device::required(topic),

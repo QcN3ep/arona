@@ -56,18 +56,19 @@ rights! {
     DEVICE_CONTROL = 12;
     IRQ_ACK = 13;
     DMA_MAP = 14;
-    REVOKE = 16;
-    START = 17;
-    FRAME_ALLOCATE = 18;
-    INSTALL_HANDLE = 19;
-    SET_TRAP = 20;
-    READ_MEMORY = 23;
-    WRITE_MEMORY = 24;
-    SET_STATE = 25;
-    CREATE_TASK = 26;
-    CREATE_CHANNEL = 27;
-    CREATE_EVENT = 28;
-    CREATE_TIMER = 29;
+    REVOKE = 15;
+    START = 16;
+    FRAME_ALLOCATE = 17;
+    INSTALL_HANDLE = 18;
+    MANAGE_RESTRICTED = 19;
+    READ_MEMORY = 20;
+    WRITE_MEMORY = 21;
+    SET_STATE = 22;
+    CREATE_TASK = 23;
+    CREATE_CHANNEL = 24;
+    CREATE_EVENT = 25;
+    CREATE_PORT = 26;
+    CREATE_TIMER = 27;
 }
 
 impl Rights {

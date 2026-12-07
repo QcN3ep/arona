@@ -258,11 +258,7 @@ fn allocation_failure() {
                 parent.create_child(),
                 Err(TaskError::Memory(MemoryError::NoMemory))
             ));
-            assert!(
-                parent
-                    .get(handle, ObjectType::FrameAllocation, Rights::READ)
-                    .is_ok()
-            );
+            assert!(parent.get(handle, ObjectType::Memory, Rights::READ).is_ok());
             assert_eq!(manager.heap_stats(), heap);
             child.terminate(17);
             assert_eq!(child.state(), TaskState::Dead(17));
@@ -279,7 +275,7 @@ fn allocation_failure() {
                 .unwrap();
             assert!(
                 destination
-                    .get(installed, ObjectType::FrameAllocation, Rights::READ)
+                    .get(installed, ObjectType::Memory, Rights::READ)
                     .is_ok()
             );
             parent.terminate(29);

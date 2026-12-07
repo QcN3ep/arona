@@ -10,7 +10,7 @@ pub use session::Session;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use runtime::{
-    Device, DmaDomain, Event, FrameAllocation, Handle, Rights, Task,
+    Device, DmaDomain, Event, Handle, Memory, Rights, Task,
     device::InterruptBinding,
     dma::{DmaBuffer, DmaDirection},
     ipc::{self, WaitItem, WaitMode},
@@ -115,7 +115,7 @@ struct Pending {
 
 enum Kind {
     Read {
-        output: Handle<FrameAllocation>,
+        output: Handle<Memory>,
         offset: usize,
     },
     ReadMapped {
@@ -240,7 +240,7 @@ impl<'a> Block<'a> {
         &mut self,
         id: u64,
         offset: u64,
-        output: Handle<FrameAllocation>,
+        output: Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<(), Error> {
@@ -260,7 +260,7 @@ impl<'a> Block<'a> {
         &mut self,
         id: u64,
         offset: u64,
-        input: &Handle<FrameAllocation>,
+        input: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
     ) -> Result<(), Error> {
@@ -566,7 +566,7 @@ impl<'a> Block<'a> {
     fn validate(
         &self,
         offset: u64,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         buffer_offset: usize,
         length: usize,
         write: bool,

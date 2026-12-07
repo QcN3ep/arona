@@ -12,7 +12,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use runtime::{
-    FrameAllocation,
+    Memory,
     ipc::ReceivedMessage,
     memory::{AtomicPageReader, AtomicPageWriter, MappedPages, Permissions},
 };
@@ -93,9 +93,9 @@ impl DataCache {
 
     pub fn install_status(
         &self,
-        status: &runtime::Handle<FrameAllocation>,
+        status: &runtime::Handle<Memory>,
         status_offset: usize,
-        completion: &runtime::Handle<FrameAllocation>,
+        completion: &runtime::Handle<Memory>,
         completion_offset: usize,
     ) -> Result<(), Error> {
         record_code(1 | ((status_offset as u64) << 8), 1, STATUS_WORDS)?;
@@ -290,7 +290,7 @@ impl DataCache {
         &self,
         offset: usize,
         writable: bool,
-        f: impl FnOnce(&runtime::Handle<FrameAllocation>, u64, usize, usize, bool, usize, u64) -> R,
+        f: impl FnOnce(&runtime::Handle<Memory>, u64, usize, usize, bool, usize, u64) -> R,
     ) -> Option<R> {
         let state = self.state().ok()??;
         let window = self.find(offset, state.epoch, writable, false)?;
@@ -595,7 +595,7 @@ impl DataCache {
             let frames = response
                 .take_handle(0)
                 .ok_or(Error::InvalidData)?
-                .downcast::<FrameAllocation>()
+                .downcast::<Memory>()
                 .map_err(|_| Error::InvalidData)?;
             if !persistent {
                 mappings.get_mut().push(MappedPages::map(
@@ -613,7 +613,7 @@ impl DataCache {
             let frames = response
                 .take_handle(0)
                 .ok_or(Error::InvalidData)?
-                .downcast::<FrameAllocation>()
+                .downcast::<Memory>()
                 .map_err(|_| Error::InvalidData)?;
             *self.status.borrow_mut() = Some((AtomicPageReader::new(&frames)?, status_offset));
         }
@@ -621,7 +621,7 @@ impl DataCache {
             let frames = response
                 .take_handle(0)
                 .ok_or(Error::InvalidData)?
-                .downcast::<FrameAllocation>()
+                .downcast::<Memory>()
                 .map_err(|_| Error::InvalidData)?;
             if completion == 2 {
                 *self.publisher.borrow_mut() =

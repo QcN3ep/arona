@@ -4,22 +4,18 @@
 
 use crate::Error;
 use alloc::rc::Rc;
-use runtime::{FrameAllocation, Handle};
+use runtime::{Handle, Memory};
 
 #[derive(Clone)]
 pub struct FrameSlice {
     pub base: usize,
-    pub frames: Rc<Handle<FrameAllocation>>,
+    pub frames: Rc<Handle<Memory>>,
     pub first: u64,
     pub pages: u64,
 }
 
 impl FrameSlice {
-    pub(crate) fn new(
-        frames: Handle<FrameAllocation>,
-        first: u64,
-        pages: u64,
-    ) -> Result<Self, Error> {
+    pub(crate) fn new(frames: Handle<Memory>, first: u64, pages: u64) -> Result<Self, Error> {
         let count = frames.frames()?;
         if pages == 0 || first.checked_add(pages).is_none_or(|end| end > count) {
             return Err(Error::InvalidData);

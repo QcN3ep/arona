@@ -5,7 +5,7 @@ use crate::{
     AddressFamily, CancelOutcome, Error, OptionName, Request, Shutdown, SocketKind, protocol as p,
 };
 use runtime::{
-    Call, FrameAllocation, Handle, Rights,
+    Call, Handle, Memory, Rights,
     ipc::{self, Message, ReceivedMessage, WaitItem, WaitMode},
 };
 
@@ -27,7 +27,7 @@ impl<'a> Socket<'a> {
         &mut self,
         opcode: u64,
         arguments: &[u64],
-        frames: Option<Handle<FrameAllocation>>,
+        frames: Option<Handle<Memory>>,
     ) -> Result<(), Error> {
         if self.pending.is_some() {
             return Err(Error::Busy);
@@ -185,7 +185,7 @@ fn decode(
             Completion::Endpoint(p::decode_endpoint(endpoint)?)
         }
         [p::DATA, length, peer @ ..] if peer.len() == 3 && *length <= p::MAX_STREAM as u64 => {
-            let frames = p::take::<FrameAllocation>(&mut response, Rights::READ)?;
+            let frames = p::take::<Memory>(&mut response, Rights::READ)?;
             if frames.frames()? * 4096 < *length {
                 return Err(Error::InvalidRequest);
             }

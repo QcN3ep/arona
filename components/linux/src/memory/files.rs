@@ -8,7 +8,7 @@ use alloc::{
 };
 use core::cell::{Cell, RefCell};
 use runtime::{
-    FrameAllocation, Handle, Rights,
+    Handle, Memory, Rights,
     memory::{HUGE_PAGE_SIZE, Permissions},
     process::SupervisedTask,
 };
@@ -269,18 +269,18 @@ fn refresh_unit(
 
 pub(crate) fn copy(
     native: &SupervisedTask,
-    source: &Handle<FrameAllocation>,
+    source: &Handle<Memory>,
     length: usize,
-) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
+) -> Result<Rc<Handle<Memory>>, runtime::Error> {
     copy_at(native, source, 0, length)
 }
 
 fn copy_at(
     native: &SupervisedTask,
-    source: &Handle<FrameAllocation>,
+    source: &Handle<Memory>,
     first: usize,
     length: usize,
-) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
+) -> Result<Rc<Handle<Memory>>, runtime::Error> {
     let frames = if length == HUGE_PAGE_SIZE {
         let rights = FRAME_RIGHTS
             .union(Rights::DUPLICATE)

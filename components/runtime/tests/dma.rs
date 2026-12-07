@@ -118,7 +118,7 @@ fn permissions(grant: &Handle<Device>, domain: &Handle<DmaDomain>, id: u32) {
     assert_eq!(denied.quiesce(), Err(Error::Kernel(abi::Error::Denied)));
     assert_eq!(denied.revoke(), Err(Error::Kernel(abi::Error::Denied)));
     let frames = process::task()
-        .allocate(1, ObjectType::FrameAllocation.supported_rights())
+        .allocate(1, ObjectType::Memory.supported_rights())
         .unwrap();
     for rights in [
         Rights::READ_WRITE,
@@ -151,7 +151,7 @@ fn transfer(
 ) {
     let task = process::task();
     let peer_frames = task
-        .allocate(1, ObjectType::FrameAllocation.supported_rights())
+        .allocate(1, ObjectType::Memory.supported_rights())
         .unwrap();
     let _peer_mapping = peer.map(|peer| {
         let mapping = peer
@@ -162,10 +162,10 @@ fn transfer(
         mapping
     });
     let ring = task
-        .allocate(1, ObjectType::FrameAllocation.supported_rights())
+        .allocate(1, ObjectType::Memory.supported_rights())
         .unwrap();
     let data = task
-        .allocate(1, ObjectType::FrameAllocation.supported_rights())
+        .allocate(1, ObjectType::Memory.supported_rights())
         .unwrap();
     let mut ring = domain
         .map(&ring, 0, 1, DmaDirection::Bidirectional)

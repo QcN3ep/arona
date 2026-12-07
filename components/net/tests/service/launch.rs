@@ -77,5 +77,6 @@ pub fn deadline() -> u64 {
 
 pub const RIGHTS: Rights = process::REQUIRED_RIGHTS
     .union(Rights::CREATE_EVENT)
+    .union(Rights::CREATE_PORT)
     .union(Rights::CREATE_CHANNEL)
     .union(Rights::CREATE_THREAD);

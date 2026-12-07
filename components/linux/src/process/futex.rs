@@ -8,7 +8,7 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::{Cell, RefCell};
-use runtime::{FrameAllocation, Handle};
+use runtime::{Handle, Memory};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Key {
@@ -51,7 +51,7 @@ pub(crate) struct Registration {
 pub(crate) struct ClearTid {
     pub shared: Key,
     pub private: Key,
-    pub frames: Rc<Handle<FrameAllocation>>,
+    pub frames: Rc<Handle<Memory>>,
     pub offset: usize,
 }
 

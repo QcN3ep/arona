@@ -41,8 +41,9 @@ pub const REQUIRED_RIGHTS: Rights = runtime::process::REQUIRED_RIGHTS
     .union(Rights::CREATE_THREAD)
     .union(Rights::CREATE_CHANNEL)
     .union(Rights::CREATE_EVENT)
+    .union(Rights::CREATE_PORT)
     .union(Rights::CREATE_TIMER)
-    .union(Rights::SET_TRAP);
+    .union(Rights::MANAGE_RESTRICTED);
 
 struct Running<'a> {
     process: Process<'a>,

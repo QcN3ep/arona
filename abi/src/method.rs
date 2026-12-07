@@ -56,77 +56,77 @@ methods!(task {
     UNRESERVE = 21 => MAP_MEMORY (start, length);
     /// Returns a new child Task handle. Requested creation rights cannot exceed
     /// the authority of the target handle. Failure publishes no child.
-    CREATE = 24 => CREATE_TASK (handle_rights);
+    CREATE = 22 => CREATE_TASK (handle_rights);
     /// Reads a 32-byte UserEntry and returns an unstarted Thread handle.
     /// The entry requires executable code and a writable aligned stack. Failure
     /// publishes no handle or registered thread. New threads have weight 1024.
-    CREATE_THREAD = 25 => CREATE_THREAD (entry_address, handle_rights);
+    CREATE_THREAD = 23 => CREATE_THREAD (entry_address, handle_rights);
     /// Moves the source capability into the target Task with attenuated rights.
     /// Success returns the target handle. Failure leaves the source owned by the caller.
-    INSTALL = 26 => INSTALL_HANDLE (source_handle, rights);
+    INSTALL = 24 => INSTALL_HANDLE (source_handle, rights);
     /// Requests termination with exit_status. Resources are reclaimed after threads
     /// stop. WAIT_MANY and LIFECYCLE expose the completed exit.
-    TERMINATE = 27 => TERMINATE (exit_status);
+    TERMINATE = 25 => TERMINATE (exit_status);
     /// Returns both ends of a new Channel. Failure publishes neither handle.
-    CHANNEL = 29 => CREATE_CHANNEL (first_rights, second_rights);
+    CHANNEL = 26 => CREATE_CHANNEL (first_rights, second_rights);
     /// Returns an initially unsignaled Event handle. Failure publishes no handle.
-    EVENT = 30 => CREATE_EVENT (handle_rights);
+    EVENT = 27 => CREATE_EVENT (handle_rights);
     /// Returns a disarmed Timer bound to the Event, which additionally requires
     /// SIGNAL. The mask must be nonzero. The Timer retains the Event reference.
-    TIMER = 31 => CREATE_TIMER (event_handle, signal_mask, handle_rights);
+    TIMER = 28 => CREATE_TIMER (event_handle, signal_mask, handle_rights);
     /// Returns an empty event Port handle. Failure publishes no handle.
-    PORT = 36 => CREATE_EVENT (handle_rights);
+    PORT = 29 => CREATE_PORT (handle_rights);
     /// Copies bytes from the target Task to the caller and returns the copied length.
     /// Address and access failures return BadAddress. No capability is transferred.
-    READ_MEMORY = 32 => READ_MEMORY (remote_address, local_address, length);
+    READ_MEMORY = 30 => READ_MEMORY (remote_address, local_address, length);
     /// Copies bytes from the caller to another Task and returns the copied length.
     /// Writing the calling Task is Denied. Address and access failures return BadAddress.
-    WRITE_MEMORY = 33 => WRITE_MEMORY (remote_address, local_address, length);
+    WRITE_MEMORY = 31 => WRITE_MEMORY (remote_address, local_address, length);
     /// Compares and exchanges one aligned writable u32, returning [previous, exchanged].
     /// The calling Task is Denied. Expected and desired must fit in u32. A mismatch is successful with exchanged=0.
-    ATOMIC_COMPARE_EXCHANGE = 40 => WRITE_MEMORY (address, expected, desired);
+    ATOMIC_COMPARE_EXCHANGE = 32 => WRITE_MEMORY (address, expected, desired);
     /// Applies up to memory::MAX_BATCH fixed-address MapRequest records in order.
     /// Returns [completed, 0], including on error; earlier entries remain committed.
     /// The entire input is copied before any mapping changes.
-    MAP_BATCH = 41 => MAP_MEMORY (requests_address, request_count);
+    MAP_BATCH = 33 => MAP_MEMORY (requests_address, request_count);
     /// Applies up to memory::MAX_BATCH ProtectRequest records in order.
     /// Returns [completed, 0], including on error; earlier entries remain committed.
     /// The entire input is copied before any permission changes.
-    PROTECT_BATCH = 42 => MAP_MEMORY (requests_address, request_count);
+    PROTECT_BATCH = 34 => MAP_MEMORY (requests_address, request_count);
     /// Returns a new cloned allocation handle from a source allocation.
     /// The source requires READ rights. Zero alignment allows scattered frames.
     /// Nonzero alignment requests contiguous frames. Failure retains no frames or handle.
-    CLONE_FRAMES = 44 => FRAME_ALLOCATE (source_allocation, source_offset, frame_count, handle_rights, alignment);
+    CLONE_FRAMES = 35 => FRAME_ALLOCATE (source_allocation, source_offset, frame_count, handle_rights, alignment);
     /// Narrows the Task's address-space bounds before any mappings exist.
-    RESTRICT_BOUNDS = 45 => MAP_MEMORY (start, end);
+    RESTRICT_BOUNDS = 36 => MAP_MEMORY (start, end);
     /// Creates a Restricted execution context bound to the target Task.
-    CREATE_RESTRICTED = 46 => CREATE_THREAD (handle_rights);
+    CREATE_RESTRICTED = 37 => CREATE_THREAD (handle_rights);
     /// Binds or unbinds (handle 0) a single-frame fast-filter page on the target Task.
-    BIND_FAST_PAGE = 47 => SET_TRAP (allocation_handle);
+    BIND_FAST_PAGE = 38 => MANAGE_RESTRICTED (allocation_handle);
     /// Detaches any borrowed guest address space from the calling thread and restores the caller's Task space.
-    DETACH_RESTRICTED = 48 => SET_TRAP ();
+    DETACH_RESTRICTED = 39 => MANAGE_RESTRICTED ();
     /// Binds or unbinds (allocation_handle == 0) a fast-filter data window slot on the target Task.
     /// slot_and_flags: bits 0..8 = slot (0..16, or 255 to unbind all when handle == 0), bit 8 = writable.
-    BIND_FAST_WINDOW = 49 => SET_TRAP (slot_and_flags, allocation_handle, first_page, byte_len, base_offset);
+    BIND_FAST_WINDOW = 40 => MANAGE_RESTRICTED (slot_and_flags, allocation_handle, first_page, byte_len, base_offset);
 });
 methods!(memory {
     /// Copies bytes from the allocation to caller memory without changing ownership.
-    READ = 17 => READ (offset, buffer_address, length);
+    READ = 16 => READ (offset, buffer_address, length);
     /// Copies caller bytes into the allocation without changing ownership.
-    WRITE = 18 => WRITE (offset, buffer_address, length);
+    WRITE = 17 => WRITE (offset, buffer_address, length);
 });
 
 methods!(thread {
     /// Makes an unstarted thread runnable. Repeated starts return InvalidState.
-    START = 17 => START ();
+    START = 16 => START ();
     /// Requests termination. A nonzero snapshot_address additionally requires
     /// thread::TERMINATE_SNAPSHOT_RIGHTS and waits for completed resource cleanup,
     /// then writes thread::Snapshot and returns its size. That form rejects the
     /// calling thread and validates output before requesting termination.
     /// Zero output preserves request-only behavior. Final status remains queryable.
-    TERMINATE = 18 => TERMINATE (exit_status, snapshot_address);
+    TERMINATE = 17 => TERMINATE (exit_status, snapshot_address);
     /// Yields the calling thread to other runnable threads. Other targets return Denied.
-    YIELD = 21 => NONE ();
+    YIELD = 18 => NONE ();
     /// Waits on distinct sources until one is ready or the deadline expires.
     /// Each target requires WAIT. Events consume selected signal bits; other
     /// sources remain ready until their contents or lifecycle change.
@@ -134,15 +134,15 @@ methods!(thread {
     /// require a zero items address: polling returns WouldBlock, finite deadlines
     /// return TimedOut, and an infinite wait lasts until termination.
     /// Count must not exceed the caller's handle count plus CURRENT_THREAD.
-    WAIT_MANY = 24 => NONE (items_address, item_count, deadline);
+    WAIT_MANY = 19 => NONE (items_address, item_count, deadline);
     /// Writes register groups before START.
     /// Entries are register::WriteRequest records. The batch is applied atomically.
-    SET_REGISTERS = 25 => SET_STATE (groups_address, groups_count);
+    SET_REGISTERS = 20 => SET_STATE (groups_address, groups_count);
     /// Sets the relative CPU weight, accepting 1..=u32::MAX.
     /// The default weight is 1024. Failure preserves the previous weight.
-    SET_SCHEDULING = 32 => SET_STATE (weight);
+    SET_SCHEDULING = 21 => SET_STATE (weight);
     /// Applies one encoded thread::Scheduling value atomically.
-    SET_POLICY = 33 => SET_STATE (scheduling);
+    SET_POLICY = 22 => SET_STATE (scheduling);
 });
 
 methods!(restricted {
@@ -216,7 +216,7 @@ methods!(entropy {
 methods!(device_set {
     /// Claims one resource group and returns its Device capability. Failure
     /// leaves ownership unchanged. Device queries are limited to this group.
-    CLAIM_GROUP = 19 => RESOURCE_SPLIT (group_id, handle_rights);
+    CLAIM_GROUP = 16 => RESOURCE_SPLIT (group_id, handle_rights);
 });
 methods!(device {
     /// Maps an authorized MMIO resource into the calling Task and returns [start, length].
@@ -239,17 +239,17 @@ methods!(device {
 methods!(dma {
     /// Pins a contiguous allocation range for the given direction and returns [bus, length].
     /// The allocation additionally requires DMA_MAP and direction-dependent access rights.
-    MAP = 17 => DMA_MAP (allocation, frame_offset, frame_count, direction);
+    MAP = 16 => DMA_MAP (allocation, frame_offset, frame_count, direction);
     /// Releases the mapping identified by its bus address. The domain must be Quiesced.
-    UNMAP = 18 => DMA_MAP (bus_address);
+    UNMAP = 17 => DMA_MAP (bus_address);
     /// Moves a Quiesced domain to Active after its mappings are installed.
-    RESUME = 19 => DEVICE_CONTROL ();
+    RESUME = 18 => DEVICE_CONTROL ();
     /// Records the trusted driver declaration that DMA has stopped and in-flight
     /// requests are complete. The driver must satisfy this condition before calling.
-    QUIESCE = 20 => DEVICE_CONTROL ();
+    QUIESCE = 19 => DEVICE_CONTROL ();
     /// Revokes a Quiesced domain and releases its mappings. Active domains cannot
     /// be revoked without stopping DMA. Dropping an active domain stops the system.
-    REVOKE = 21 => REVOKE ();
+    REVOKE = 20 => REVOKE ();
 });
 
 /// Queries `[topic, query_address, query_length, output_address, output_capacity]`.
@@ -270,29 +270,35 @@ pub const CLOSE: u64 = 1;
 /// Success returns `[new_handle, 0]` and preserves the source handle.
 pub const DUPLICATE: u64 = 2;
 
+macro_rules! dispatch_method {
+    ($kind:expr, $method:expr, $fn:ident) => {
+        match $kind {
+            ObjectType::Task => task::$fn($method),
+            ObjectType::Thread => thread::$fn($method),
+            ObjectType::Memory => memory::$fn($method),
+            ObjectType::Channel => channel::$fn($method),
+            ObjectType::Call => call::$fn($method),
+            ObjectType::Reply => reply::$fn($method),
+            ObjectType::Event => event::$fn($method),
+            ObjectType::Timer => timer::$fn($method),
+            ObjectType::KernelLog => kernel_log::$fn($method),
+            ObjectType::Restricted => restricted::$fn($method),
+            ObjectType::Port => port::$fn($method),
+            ObjectType::DeviceSet => device_set::$fn($method),
+            ObjectType::Device => device::$fn($method),
+            ObjectType::DmaDomain => dma::$fn($method),
+            ObjectType::Entropy => entropy::$fn($method),
+            ObjectType::Clock | ObjectType::SystemInfo => None,
+        }
+    };
+}
+
 pub const fn required_rights(kind: ObjectType, method: u64, topic: u64) -> Option<Rights> {
     match method {
         INFO => crate::info::required_rights(kind, topic),
         CLOSE => Some(Rights::NONE),
         DUPLICATE => Some(Rights::DUPLICATE),
-        _ => match kind {
-            ObjectType::Task => task::required(method),
-            ObjectType::Thread => thread::required(method),
-            ObjectType::FrameAllocation => memory::required(method),
-            ObjectType::Channel => channel::required(method),
-            ObjectType::Reply => reply::required(method),
-            ObjectType::Call => call::required(method),
-            ObjectType::Event => event::required(method),
-            ObjectType::Timer => timer::required(method),
-            ObjectType::DeviceSet => device_set::required(method),
-            ObjectType::Device => device::required(method),
-            ObjectType::KernelLog => kernel_log::required(method),
-            ObjectType::DmaDomain => dma::required(method),
-            ObjectType::Restricted => restricted::required(method),
-            ObjectType::Port => port::required(method),
-            ObjectType::Entropy => entropy::required(method),
-            ObjectType::Clock | ObjectType::SystemInfo => None,
-        },
+        _ => dispatch_method!(kind, method, required),
     }
 }
 
@@ -302,23 +308,6 @@ pub const fn argument_count(kind: ObjectType, method: u64) -> Option<usize> {
         INFO => Some(5),
         CLOSE => Some(0),
         DUPLICATE => Some(1),
-        _ => match kind {
-            ObjectType::Task => task::argument_count(method),
-            ObjectType::Thread => thread::argument_count(method),
-            ObjectType::FrameAllocation => memory::argument_count(method),
-            ObjectType::Channel => channel::argument_count(method),
-            ObjectType::Call => call::argument_count(method),
-            ObjectType::Reply => reply::argument_count(method),
-            ObjectType::Event => event::argument_count(method),
-            ObjectType::Timer => timer::argument_count(method),
-            ObjectType::KernelLog => kernel_log::argument_count(method),
-            ObjectType::Restricted => restricted::argument_count(method),
-            ObjectType::Port => port::argument_count(method),
-            ObjectType::DeviceSet => device_set::argument_count(method),
-            ObjectType::Device => device::argument_count(method),
-            ObjectType::DmaDomain => dma::argument_count(method),
-            ObjectType::Entropy => entropy::argument_count(method),
-            ObjectType::Clock | ObjectType::SystemInfo => None,
-        },
+        _ => dispatch_method!(kind, method, argument_count),
     }
 }

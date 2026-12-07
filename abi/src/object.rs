@@ -6,9 +6,9 @@ macro_rules! objects {
         $consumer! {
             Task = 1 => [DUPLICATE, TRANSFER, WAIT, CREATE_THREAD, TERMINATE,
                 MAP_MEMORY, INSTALL_HANDLE, READ_MEMORY, WRITE_MEMORY,
-                SET_TRAP, FRAME_ALLOCATE, CREATE_TASK, CREATE_CHANNEL, CREATE_EVENT, CREATE_TIMER];
+                MANAGE_RESTRICTED, FRAME_ALLOCATE, CREATE_TASK, CREATE_CHANNEL, CREATE_EVENT, CREATE_PORT, CREATE_TIMER];
             Thread = 2 => [DUPLICATE, TRANSFER, WAIT, READ, TERMINATE, START, SET_STATE];
-            FrameAllocation = 3 => [DUPLICATE, TRANSFER, READ, WRITE, MAP, EXECUTE, DMA_MAP];
+            Memory = 3 => [DUPLICATE, TRANSFER, READ, WRITE, MAP, EXECUTE, DMA_MAP];
             Channel = 4 => [DUPLICATE, TRANSFER, WAIT, READ, WRITE];
             Event = 5 => [DUPLICATE, TRANSFER, WAIT, SIGNAL];
             Timer = 6 => [DUPLICATE, TRANSFER, WRITE];
@@ -17,12 +17,12 @@ macro_rules! objects {
             Device = 9 => [DUPLICATE, TRANSFER, READ, MAP, DEVICE_CONTROL, IRQ_ACK, REVOKE];
             KernelLog = 10 => [DUPLICATE, TRANSFER, READ];
             DmaDomain = 11 => [DUPLICATE, TRANSFER, READ, DMA_MAP, DEVICE_CONTROL, REVOKE];
-            Port = 13 => [DUPLICATE, TRANSFER, WAIT, READ, WRITE];
-            Call = 14 => [WAIT, READ, WRITE];
-            Clock = 15 => [DUPLICATE, TRANSFER, READ];
-            SystemInfo = 16 => [DUPLICATE, TRANSFER, READ];
-            Entropy = 17 => [DUPLICATE, TRANSFER, READ];
-            Restricted = 18 => [DUPLICATE, TRANSFER, READ, SET_STATE];
+            Port = 12 => [DUPLICATE, TRANSFER, WAIT, READ, WRITE];
+            Call = 13 => [WAIT, READ, WRITE];
+            Clock = 14 => [DUPLICATE, TRANSFER, READ];
+            SystemInfo = 15 => [DUPLICATE, TRANSFER, READ];
+            Entropy = 16 => [DUPLICATE, TRANSFER, READ];
+            Restricted = 17 => [DUPLICATE, TRANSFER, READ, SET_STATE];
         }
     };
 }

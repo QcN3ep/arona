@@ -4,8 +4,7 @@
 
 pub use crate::clock::clock;
 use crate::{
-    Channel, Error, FrameAllocation, Handle, Object, Rights, Task, memory::Permissions,
-    thread::UserEntry,
+    Channel, Error, Handle, Memory, Object, Rights, Task, memory::Permissions, thread::UserEntry,
 };
 pub use abi::process::ProcessStart;
 
@@ -43,7 +42,7 @@ impl SupervisedTask {
             .union(Rights::CREATE_THREAD)
             .union(Rights::FRAME_ALLOCATE)
             .union(Rights::MAP_MEMORY)
-            .union(Rights::SET_TRAP)
+            .union(Rights::MANAGE_RESTRICTED)
             .union(Rights::READ_MEMORY)
             .union(Rights::WRITE_MEMORY);
         let child = Self {
@@ -59,10 +58,7 @@ impl SupervisedTask {
         self.task.create_restricted(rights)
     }
 
-    pub fn bind_fast_page(
-        &self,
-        allocation: Option<&Handle<FrameAllocation>>,
-    ) -> Result<(), Error> {
+    pub fn bind_fast_page(&self, allocation: Option<&Handle<Memory>>) -> Result<(), Error> {
         self.task.bind_fast_page(allocation)
     }
 
@@ -70,7 +66,7 @@ impl SupervisedTask {
         &self.task
     }
 
-    pub fn allocate(&self, frames: u64, rights: Rights) -> Result<Handle<FrameAllocation>, Error> {
+    pub fn allocate(&self, frames: u64, rights: Rights) -> Result<Handle<Memory>, Error> {
         self.task.allocate(frames, rights)
     }
 
@@ -79,25 +75,25 @@ impl SupervisedTask {
         frames: u64,
         alignment: usize,
         rights: Rights,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    ) -> Result<Handle<Memory>, Error> {
         self.task.allocate_contiguous(frames, alignment, rights)
     }
 
     pub fn clone_frames(
         &self,
-        source: &Handle<FrameAllocation>,
+        source: &Handle<Memory>,
         source_offset: u64,
         frames: u64,
         rights: Rights,
         alignment: usize,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    ) -> Result<Handle<Memory>, Error> {
         self.task
             .clone_frames(source, source_offset, frames, rights, alignment)
     }
 
     pub fn map(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: Option<usize>,
@@ -110,7 +106,7 @@ impl SupervisedTask {
 
     pub fn map_huge(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: Option<usize>,
@@ -171,13 +167,13 @@ impl ChildTask {
         })
     }
 
-    pub fn allocate(&self, frames: u64, rights: Rights) -> Result<Handle<FrameAllocation>, Error> {
+    pub fn allocate(&self, frames: u64, rights: Rights) -> Result<Handle<Memory>, Error> {
         self.task().allocate(frames, rights)
     }
 
     pub fn map(
         &mut self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: Option<usize>,

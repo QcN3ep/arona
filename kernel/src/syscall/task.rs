@@ -14,6 +14,7 @@ const CREATION_RIGHTS: Rights = Rights::CREATE_TASK
     .union(Rights::INSTALL_HANDLE)
     .union(Rights::CREATE_CHANNEL)
     .union(Rights::CREATE_EVENT)
+    .union(Rights::CREATE_PORT)
     .union(Rights::CREATE_TIMER);
 
 pub(super) fn invoke(

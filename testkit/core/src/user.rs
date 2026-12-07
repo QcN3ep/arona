@@ -4,19 +4,17 @@
 
 use crate::{Case, CaseKind, perf::Perf};
 use core::fmt::{self, Write};
-use runtime::{
-    Channel, Device, DeviceSet, FrameAllocation, Handle, Rights, device::Mmio, ipc::WaitMode,
-};
+use runtime::{Channel, Device, DeviceSet, Handle, Memory, Rights, device::Mmio, ipc::WaitMode};
 
 static DEVICES: spin::Once<Handle<DeviceSet>> = spin::Once::new();
-static ARCHIVE: spin::Mutex<Option<(Handle<FrameAllocation>, usize)>> = spin::Mutex::new(None);
+static ARCHIVE: spin::Mutex<Option<(Handle<Memory>, usize)>> = spin::Mutex::new(None);
 
 pub fn devices() -> &'static Handle<DeviceSet> {
     DEVICES.get().expect("test runner has not started")
 }
 
 /// Initial archive capability and its unpadded byte length.
-pub fn take_archive() -> (Handle<FrameAllocation>, usize) {
+pub fn take_archive() -> (Handle<Memory>, usize) {
     ARCHIVE
         .lock()
         .take()

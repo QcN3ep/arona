@@ -3,11 +3,11 @@
 use alloc::{format, string::String, vec::Vec};
 use kernel::{
     HardwareDeviceLocation, HardwareInfo, PciAddressSpace,
-    io::{DeviceError, DeviceSet},
     hardware::{
         self,
         mmio::{DeviceMapper, MmioMapper},
     },
+    io::{DeviceError, DeviceSet},
     memory::{DeviceMapping, PhysRange},
 };
 

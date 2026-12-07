@@ -95,6 +95,7 @@ pub fn devices(
 ) -> (Service, Handle<Channel>) {
     let rights = process::REQUIRED_RIGHTS
         | Rights::CREATE_EVENT
+        | Rights::CREATE_PORT
         | Rights::CREATE_THREAD
         | Rights::CREATE_CHANNEL;
     let (service, channel) = launch(image, machine, rights);

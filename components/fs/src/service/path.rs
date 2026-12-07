@@ -13,7 +13,7 @@ use crate::{
 };
 use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 use runtime::{
-    FrameAllocation, Handle, Rights,
+    Handle, Memory, Rights,
     ipc::{Message, ReceivedMessage},
 };
 
@@ -251,7 +251,7 @@ fn resolve_payload_len(outcome: &ResolveOutcome) -> usize {
 
 fn write_resolve_payload(
     outcome: &ResolveOutcome,
-    output: &mut Handle<FrameAllocation>,
+    output: &mut Handle<Memory>,
 ) -> Result<[u64; 4], Error> {
     match outcome {
         ResolveOutcome::Complete { path, info: None } => {

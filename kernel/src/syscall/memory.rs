@@ -127,10 +127,7 @@ fn atomic_compare_exchange(
 
 fn allocate(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {
     let rights = Rights::from_bits(args[1]).ok_or(Error::InvalidArgument)?;
-    if !ObjectType::FrameAllocation
-        .supported_rights()
-        .contains(rights)
-    {
+    if !ObjectType::Memory.supported_rights().contains(rights) {
         return Err(Error::InvalidArgument.into());
     }
     let [handle] = super::object::create(caller, [rights], || {
@@ -148,7 +145,7 @@ fn allocate(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], Ca
 
 fn clone_frames(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], CallError> {
     let handle_rights = Rights::from_bits(args[3]).ok_or(Error::InvalidArgument)?;
-    if !ObjectType::FrameAllocation
+    if !ObjectType::Memory
         .supported_rights()
         .contains(handle_rights)
     {
@@ -159,7 +156,7 @@ fn clone_frames(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2]
     if !rights.contains(Rights::READ) {
         return Err(Error::Denied.into());
     }
-    let ObjectReference::FrameAllocation(source) = object else {
+    let ObjectReference::Memory(source) = object else {
         return Err(Error::WrongType.into());
     };
     let [handle] = super::object::create(caller, [handle_rights], || {
@@ -177,7 +174,7 @@ fn map(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64; 2], CallErr
     if level > 1 {
         return Err(Error::InvalidArgument.into());
     }
-    let (ObjectReference::FrameAllocation(allocation), options) =
+    let (ObjectReference::Memory(allocation), options) =
         mapping_reference(caller, args[0], mode.permissions)?
     else {
         unreachable!()
@@ -201,7 +198,7 @@ fn mapping_reference(
     let permissions = permissions(native as u64)?;
     let handle = Handle::from_raw(raw);
     let (object, rights) = caller.with_handles(|table| table.lookup(handle))??;
-    let ObjectReference::FrameAllocation(allocation) = object else {
+    let ObjectReference::Memory(allocation) = object else {
         return Err(Error::WrongType.into());
     };
     let mut maximum = MappingRights::from(permissions);
@@ -221,7 +218,7 @@ fn mapping_reference(
         maximum,
         ..MappingOptions::new(permissions)
     };
-    Ok((ObjectReference::FrameAllocation(allocation), options))
+    Ok((ObjectReference::Memory(allocation), options))
 }
 
 pub(super) fn frames(

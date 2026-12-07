@@ -37,17 +37,15 @@ impl TrapInfo {
         bytes
     }
 
-    pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
-        let word =
-            |index: usize| u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+    fn from_words(words: [u64; Self::WORDS]) -> Option<Self> {
         let info = Self {
-            thread: word(0),
-            kind: word(1),
-            pc: word(2),
-            successor: word(3),
-            detail: word(4),
-            address: word(5),
-            active_groups: word(6),
+            thread: words[0],
+            kind: words[1],
+            pc: words[2],
+            successor: words[3],
+            detail: words[4],
+            address: words[5],
+            active_groups: words[6],
         };
         (info.kind <= Self::INTERRUPTED
             && info.active_groups & crate::register::GENERAL_ACTIVE != 0
@@ -57,23 +55,16 @@ impl TrapInfo {
             .then_some(info)
     }
 
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<Self> {
+        let mut words = [0u64; Self::WORDS];
+        for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        Self::from_words(words)
+    }
+
     pub fn decode_words(words: &[u64; Self::WORDS]) -> Option<Self> {
-        let word = |index: usize| u64::from_le(words[index]);
-        let info = Self {
-            thread: word(0),
-            kind: word(1),
-            pc: word(2),
-            successor: word(3),
-            detail: word(4),
-            address: word(5),
-            active_groups: word(6),
-        };
-        (info.kind <= Self::INTERRUPTED
-            && info.active_groups & crate::register::GENERAL_ACTIVE != 0
-            && info.active_groups
-                & !(crate::register::GENERAL_ACTIVE | crate::register::FLOAT_ACTIVE)
-                == 0)
-            .then_some(info)
+        Self::from_words(words.map(u64::from_le))
     }
 }
 

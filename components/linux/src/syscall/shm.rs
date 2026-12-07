@@ -12,7 +12,7 @@ use crate::{
     shm::{Attach, MAX_SEGMENTS, MAX_SIZE, Segment},
 };
 use alloc::rc::Rc;
-use runtime::{FrameAllocation, Handle, Rights, memory::Permissions};
+use runtime::{Handle, Memory, Rights, memory::Permissions};
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/shmget.2.html
 const IPC_CREAT: u32 = 0x200;
@@ -193,7 +193,7 @@ pub(super) fn shmat(process: &mut Process<'_>, arguments: [usize; 6]) -> Syscall
 fn attach_frames(
     process: &Process<'_>,
     segment: &mut Segment,
-) -> Result<Rc<Handle<FrameAllocation>>, Errno> {
+) -> Result<Rc<Handle<Memory>>, Errno> {
     if let Some(frames) = &segment.frames {
         return Ok(Rc::clone(frames));
     }

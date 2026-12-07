@@ -6,7 +6,7 @@ use crate::Error;
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
 use runtime::{
-    FrameAllocation, Handle, Rights, Task,
+    Handle, Memory, Rights, Task,
     memory::{MappedPages, Permissions},
 };
 
@@ -46,7 +46,7 @@ enum Storage {
 
 struct Backing {
     mapped: Cell<bool>,
-    frames: Handle<FrameAllocation>,
+    frames: Handle<Memory>,
     mapping: RefCell<MappedPages>,
     writers: Cell<usize>,
 }

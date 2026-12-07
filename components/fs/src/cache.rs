@@ -15,7 +15,7 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::{Cell, RefCell};
-use runtime::{FrameAllocation, Handle, Task};
+use runtime::{Handle, Memory, Task};
 
 /// Budget for reconstructible blocks; active client grants may pin additional blocks.
 const MAX_BLOCKS: usize = 1024;
@@ -693,7 +693,7 @@ impl backend::File for Rc<Cached> {
     fn hugepage_size(&self) -> u64 {
         self.file.hugepage_size()
     }
-    fn map_huge(&self, offset: usize) -> Result<Handle<FrameAllocation>, Error> {
+    fn map_huge(&self, offset: usize) -> Result<Handle<Memory>, Error> {
         self.file.map_huge(offset)
     }
     fn window_epoch(&self) -> u64 {

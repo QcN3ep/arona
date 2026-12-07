@@ -7,7 +7,7 @@ use core::fmt::Write;
 use devmgr::uart::Session;
 use fs::{File, ReadAt};
 use runtime::{
-    Channel, FrameAllocation, Handle, KernelError, KernelLog, Task,
+    Channel, Handle, KernelError, KernelLog, Memory, Task,
     ipc::{self, Message, ReceivedMessage, WaitItem, WaitMode},
     logger::MAX_RECORD_SIZE,
     thread,
@@ -245,7 +245,7 @@ impl Service<'_> {
                 let mut output = message
                     .take_handle(0)
                     .unwrap()
-                    .downcast::<FrameAllocation>()
+                    .downcast::<Memory>()
                     .map_err(|_| Error::InvalidRequest)?;
                 if length != 0 {
                     output.write(0, &bytes[..length])?;

@@ -7,7 +7,7 @@ use crate::Error;
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::cell::RefCell;
 use runtime::{
-    FrameAllocation, Handle, Rights, Task,
+    Handle, Memory, Rights, Task,
     memory::{MappedPages, Permissions},
 };
 
@@ -23,7 +23,7 @@ pub struct ScratchPool {
 }
 
 struct ScratchPage {
-    frames: Handle<FrameAllocation>,
+    frames: Handle<Memory>,
     mapping: Option<MappedPages>,
 }
 
@@ -73,7 +73,7 @@ impl ScratchPool {
         self: &Rc<Self>,
         task: &Handle<Task>,
         bytes: &[u8],
-    ) -> Result<(ScratchBuffer, Handle<FrameAllocation>), Error> {
+    ) -> Result<(ScratchBuffer, Handle<Memory>), Error> {
         let mut buffer = self.lease(task, bytes.len())?;
         buffer.write(0, bytes)?;
         let handle = buffer.clone_handle(Rights::READ | Rights::TRANSFER)?;
@@ -84,7 +84,7 @@ impl ScratchPool {
         self: &Rc<Self>,
         task: &Handle<Task>,
         length: usize,
-    ) -> Result<(ScratchBuffer, Handle<FrameAllocation>), Error> {
+    ) -> Result<(ScratchBuffer, Handle<Memory>), Error> {
         let buffer = self.lease(task, length)?;
         let handle = buffer.clone_handle(Rights::WRITE | Rights::TRANSFER)?;
         Ok((buffer, handle))
@@ -110,7 +110,7 @@ impl ScratchBuffer {
         Ok(())
     }
 
-    pub(super) fn clone_handle(&self, rights: Rights) -> Result<Handle<FrameAllocation>, Error> {
+    pub(super) fn clone_handle(&self, rights: Rights) -> Result<Handle<Memory>, Error> {
         Ok(self.page.frames.try_clone(rights)?)
     }
 

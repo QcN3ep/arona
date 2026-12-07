@@ -4,7 +4,7 @@
 
 use alloc::{rc::Rc, vec::Vec};
 use core::{cell::RefCell, ops::Range};
-use runtime::{FrameAllocation, Handle, Rights, memory::Permissions};
+use runtime::{Handle, Memory, Rights, memory::Permissions};
 
 use crate::elf::PAGE_SIZE;
 
@@ -12,13 +12,13 @@ pub(crate) const FRAME_RIGHTS: Rights =
     Rights::READ_WRITE.union(Rights::MAP).union(Rights::EXECUTE);
 
 struct Backing {
-    handle: Rc<Handle<FrameAllocation>>,
+    handle: Rc<Handle<Memory>>,
     base: u64,
     refs: RefCell<Vec<u32>>,
     external: bool,
 }
 
-/// Reference-counted subrange of a [`FrameAllocation`] tracking per-page CoW sharing.
+/// Reference-counted subrange of a [`Memory`] tracking per-page CoW sharing.
 pub(crate) struct SpanFrames {
     backing: Rc<Backing>,
     offset: u64,
@@ -26,21 +26,16 @@ pub(crate) struct SpanFrames {
 }
 
 impl SpanFrames {
-    pub fn new(handle: Rc<Handle<FrameAllocation>>, offset: u64, count: u64) -> Self {
+    pub fn new(handle: Rc<Handle<Memory>>, offset: u64, count: u64) -> Self {
         Self::with_backing(handle, offset, count, false)
     }
 
     /// Retains file cache frames whose owners are outside this address space.
-    pub fn external(handle: Rc<Handle<FrameAllocation>>, offset: u64, count: u64) -> Self {
+    pub fn external(handle: Rc<Handle<Memory>>, offset: u64, count: u64) -> Self {
         Self::with_backing(handle, offset, count, true)
     }
 
-    fn with_backing(
-        handle: Rc<Handle<FrameAllocation>>,
-        offset: u64,
-        count: u64,
-        external: bool,
-    ) -> Self {
+    fn with_backing(handle: Rc<Handle<Memory>>, offset: u64, count: u64, external: bool) -> Self {
         Self {
             backing: Rc::new(Backing {
                 handle,
@@ -53,7 +48,7 @@ impl SpanFrames {
         }
     }
 
-    pub fn handle(&self) -> &Rc<Handle<FrameAllocation>> {
+    pub fn handle(&self) -> &Rc<Handle<Memory>> {
         &self.backing.handle
     }
 

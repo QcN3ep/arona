@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use crate::{BorrowedHandle, Error, FrameAllocation, Handle, Rights, Task};
+use crate::{BorrowedHandle, Error, Handle, Memory, Rights, Task};
 pub use abi::memory::{
     HUGE_PAGE_SIZE, MAX_BATCH, MapMode, MapRequest, Permissions, ProtectRequest,
 };
@@ -108,7 +108,7 @@ impl Handle<Task> {
         Ok((swapped != 0).then_some(old as u32))
     }
 
-    pub fn allocate(&self, frames: u64, rights: Rights) -> Result<Handle<FrameAllocation>, Error> {
+    pub fn allocate(&self, frames: u64, rights: Rights) -> Result<Handle<Memory>, Error> {
         // SAFETY: ALLOCATE takes only handles and scalar values, with no local buffers.
         let [raw, _] = unsafe {
             self.borrow()
@@ -124,7 +124,7 @@ impl Handle<Task> {
         frames: u64,
         alignment: usize,
         rights: Rights,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    ) -> Result<Handle<Memory>, Error> {
         // SAFETY: ALLOCATE takes only handles and scalar values, with no local buffers.
         let [raw, _] = unsafe {
             self.borrow().invoke(
@@ -138,12 +138,12 @@ impl Handle<Task> {
 
     pub fn clone_frames(
         &self,
-        source: &Handle<FrameAllocation>,
+        source: &Handle<Memory>,
         source_offset: u64,
         frames: u64,
         rights: Rights,
         alignment: usize,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    ) -> Result<Handle<Memory>, Error> {
         // SAFETY: CLONE_FRAMES takes only handles and scalar values, with no local buffers.
         let [raw, _] = unsafe {
             self.borrow().invoke(
@@ -163,7 +163,7 @@ impl Handle<Task> {
 
     pub fn map(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: Option<usize>,
@@ -175,7 +175,7 @@ impl Handle<Task> {
     /// Maps frames using leaf level one, with the layout's alignment and contiguity requirements.
     pub fn map_huge(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: Option<usize>,
@@ -186,7 +186,7 @@ impl Handle<Task> {
 
     fn map_at_level(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: Option<usize>,
@@ -345,7 +345,7 @@ pub struct AllocationState {
     pub handle_owners: u64,
 }
 
-impl Handle<FrameAllocation> {
+impl Handle<Memory> {
     pub fn frames(&self) -> Result<u64, Error> {
         Ok(self.borrow().query(abi::info::memory::SIZE)?[0])
     }
@@ -378,7 +378,7 @@ impl Handle<FrameAllocation> {
     }
 }
 
-impl BorrowedHandle<'_, FrameAllocation> {
+impl BorrowedHandle<'_, Memory> {
     /// Copies bytes into the allocation without taking ownership of its handle.
     pub fn write(&mut self, offset: usize, input: &[u8]) -> Result<(), Error> {
         // SAFETY: The input buffer remains borrowed until the call returns.
@@ -544,7 +544,7 @@ impl MappedPages {
 
     /// Maps `count` pages starting at `offset` of `frames` into the current Task.
     pub fn map(
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         permissions: Permissions,
@@ -1026,7 +1026,7 @@ enum AtomicReaderInner {}
 
 impl AtomicPageWriter {
     /// Allocates one page and returns a writable mapping and transferable handle.
-    pub fn new() -> Result<(Self, Handle<FrameAllocation>), Error> {
+    pub fn new() -> Result<(Self, Handle<Memory>), Error> {
         #[cfg(all(feature = "program", target_os = "none"))]
         {
             let task = crate::process::task();
@@ -1060,7 +1060,7 @@ impl AtomicPageWriter {
     }
 
     /// Maps the first page of `frames` writable for atomic access.
-    pub fn map(frames: &Handle<FrameAllocation>) -> Result<Self, Error> {
+    pub fn map(frames: &Handle<Memory>) -> Result<Self, Error> {
         #[cfg(all(feature = "program", target_os = "none"))]
         {
             let mapping = crate::process::task().map(frames, 0, 1, None, Permissions::ReadWrite)?;
@@ -1147,7 +1147,7 @@ impl AtomicPageWriter {
 
 impl AtomicPageReader {
     /// Maps the first page of `frames` read-only in the current Task.
-    pub fn new(frames: &Handle<FrameAllocation>) -> Result<Self, Error> {
+    pub fn new(frames: &Handle<Memory>) -> Result<Self, Error> {
         #[cfg(all(feature = "program", target_os = "none"))]
         {
             if frames.frames()? == 0 {

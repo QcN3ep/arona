@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::ops::Range;
 use runtime::{
-    FrameAllocation, Handle, Rights,
+    Handle, Memory, Rights,
     memory::{Permissions, PermissionsExt},
 };
 
@@ -375,7 +375,7 @@ pub(super) fn huge_block_address(start: usize, index: usize) -> Result<usize, Er
 pub(super) fn allocate_huge(
     process: &Process<'_>,
     rights: Rights,
-) -> Result<Handle<FrameAllocation>, Errno> {
+) -> Result<Handle<Memory>, Errno> {
     process
         .address_space
         .allocate_contiguous(HUGE_FRAMES, HUGE_PAGE_SIZE, rights)

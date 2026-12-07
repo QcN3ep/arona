@@ -7,7 +7,7 @@ use crate::{
     device::{self, Pending},
 };
 use runtime::{
-    Channel, FrameAllocation, Handle, Rights, Task,
+    Channel, Handle, Memory, Rights, Task,
     ipc::{Message, ReceivedMessage, Transfer, WaitMode},
 };
 
@@ -17,7 +17,7 @@ pub(super) const TRANSMIT: u64 = 4;
 pub(super) const WATCH: u64 = 5;
 
 pub type PendingOpen<'a> = Pending<Session<'a>, (&'a Handle<Task>, Handle<Channel>)>;
-pub type PendingReceive = Pending<alloc::vec::Vec<u8>, Handle<FrameAllocation>>;
+pub type PendingReceive = Pending<alloc::vec::Vec<u8>, Handle<Memory>>;
 
 /// Exclusive frame access without register or DMA capabilities.
 /// At most one receive and one link watch may wait at a time.

@@ -83,13 +83,13 @@ fn invoke(_: usize) -> usize {
         assert!(
             fixture
                 .client
-                .get(*handle, ObjectType::FrameAllocation, Rights::READ)
+                .get(*handle, ObjectType::Memory, Rights::READ)
                 .is_ok()
         );
         assert!(matches!(
             fixture
                 .client
-                .get(*handle, ObjectType::FrameAllocation, Rights::WRITE),
+                .get(*handle, ObjectType::Memory, Rights::WRITE),
             Err(TaskError::Handle(HandleError::Denied))
         ));
         fixture.client.close(*handle).unwrap();

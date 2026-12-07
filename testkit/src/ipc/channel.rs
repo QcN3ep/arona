@@ -444,7 +444,7 @@ fn transfer_messages(source: Task, target: Task, sender: Handle, receiver: Handl
     source.try_send(sender, message(73), &requests).unwrap();
     for request in requests {
         assert!(matches!(
-            source.get(request.handle, ObjectType::FrameAllocation, Rights::READ),
+            source.get(request.handle, ObjectType::Memory, Rights::READ),
             Err(TaskError::Handle(HandleError::BadHandle))
         ));
     }
@@ -466,15 +466,15 @@ fn transfer_messages(source: Task, target: Task, sender: Handle, receiver: Handl
     assert_eq!(received.message, message(73));
     assert_eq!(received.handles().len(), 8);
     for handle in received.handles() {
-        let ObjectReference::FrameAllocation(frame) = target
-            .get(*handle, ObjectType::FrameAllocation, Rights::READ)
+        let ObjectReference::Memory(frame) = target
+            .get(*handle, ObjectType::Memory, Rights::READ)
             .unwrap()
         else {
             panic!("expected frame");
         };
         assert!(memory::HeapArc::ptr_eq(&frame, &allocation));
         assert!(matches!(
-            target.get(*handle, ObjectType::FrameAllocation, Rights::WRITE),
+            target.get(*handle, ObjectType::Memory, Rights::WRITE),
             Err(TaskError::Handle(HandleError::Denied))
         ));
         target.close(*handle).unwrap();
@@ -596,7 +596,7 @@ fn transfer_waits(source: Task, target: Task, sender: Handle, receiver: Handle) 
     );
     assert!(
         source
-            .get(replacement, ObjectType::FrameAllocation, Rights::READ)
+            .get(replacement, ObjectType::Memory, Rights::READ)
             .is_ok()
     );
     let worker = blocked_transfer(

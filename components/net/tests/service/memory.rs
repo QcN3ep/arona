@@ -2,7 +2,7 @@
 
 use super::until;
 use net::{Client, Completion, Endpoint, Error, Request, SocketKind};
-use runtime::{FrameAllocation, Handle, Rights, process};
+use runtime::{Handle, Memory, Rights, process};
 
 pub fn run(client: &Client<'_>) {
     let mut receiver = client.socket(SocketKind::Udp, until()).unwrap();
@@ -20,7 +20,7 @@ pub fn run(client: &Client<'_>) {
         .unwrap();
     // Reserve bookkeeping and a little protocol progress space before exhausting
     // real frames. The receive result needs more space than this remaining reserve.
-    let mut frames: alloc::vec::Vec<Handle<FrameAllocation>> = alloc::vec::Vec::new();
+    let mut frames: alloc::vec::Vec<Handle<Memory>> = alloc::vec::Vec::new();
     frames.try_reserve_exact(4096).unwrap();
     let spare = process::task().allocate(8, Rights::READ).unwrap();
     for count in [1024, 64, 16, 1] {

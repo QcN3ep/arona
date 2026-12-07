@@ -5,7 +5,7 @@
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
 use runtime::{
-    FrameAllocation, Handle, Rights, Task,
+    Handle, Memory, Rights, Task,
     memory::{MappedPages, Permissions},
     restricted::{
         FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0, FAST_FLAG_MATCH_ARG3, FAST_HEADER_CURSOR,
@@ -39,7 +39,7 @@ struct FastFile {
 }
 
 struct CachedWindow<'a> {
-    frames: &'a Handle<FrameAllocation>,
+    frames: &'a Handle<Memory>,
     first_page: u64,
     base: usize,
     byte_len: usize,
@@ -49,7 +49,7 @@ struct CachedWindow<'a> {
 }
 
 pub(crate) struct FastFilter {
-    allocation: Handle<FrameAllocation>,
+    allocation: Handle<Memory>,
     mapping: MappedPages,
     dirty: Cell<bool>,
     windows_dirty: Cell<bool>,

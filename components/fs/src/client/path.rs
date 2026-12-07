@@ -15,7 +15,7 @@ use crate::{
 };
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use runtime::{
-    FrameAllocation, Handle, Rights, Task,
+    Handle, Memory, Rights, Task,
     ipc::{Message, ReceivedMessage},
 };
 
@@ -377,7 +377,7 @@ pub(super) fn complete_resolve(
         let frames = response
             .take_handle(0)
             .ok_or(Error::InvalidData)?
-            .downcast::<FrameAllocation>()
+            .downcast::<Memory>()
             .map_err(|_| Error::InvalidData)?;
         return decode_resolve_payload(&words, |len| {
             let mut bytes = alloc::vec![0u8; len];

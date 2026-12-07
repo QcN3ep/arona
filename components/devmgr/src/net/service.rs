@@ -11,13 +11,13 @@ use crate::session::respond;
 use crate::{Error, device::OpenRequest};
 use alloc::{collections::VecDeque, vec::Vec};
 use runtime::{
-    Channel, Event, FrameAllocation, Handle, KernelError, Reply, Rights,
+    Channel, Event, Handle, KernelError, Memory, Reply, Rights,
     ipc::{self, ReceivedMessage, WaitItem, WaitMode},
 };
 
 struct Connection {
     channel: Handle<Channel>,
-    receive: Option<(Handle<FrameAllocation>, Handle<Reply>)>,
+    receive: Option<(Handle<Memory>, Handle<Reply>)>,
     watch: Option<(u64, Handle<Reply>)>,
 }
 
@@ -232,11 +232,11 @@ impl State {
     }
 }
 
-fn buffer(message: &mut ReceivedMessage, rights: Rights) -> Result<Handle<FrameAllocation>, Error> {
+fn buffer(message: &mut ReceivedMessage, rights: Rights) -> Result<Handle<Memory>, Error> {
     let buffer = message
         .take_handle(0)
         .unwrap()
-        .downcast::<FrameAllocation>()
+        .downcast::<Memory>()
         .map_err(|_| Error::InvalidRequest)?;
     if !buffer.info()?.rights.contains(rights) || buffer.frames()? == 0 {
         return Err(Error::InvalidRequest);

@@ -39,6 +39,7 @@ pub fn start_devmgr(
 ) -> Result<(Service, Handle<Channel>), InitError> {
     let rights = process::REQUIRED_RIGHTS
         .union(Rights::CREATE_EVENT)
+        .union(Rights::CREATE_PORT)
         .union(Rights::CREATE_CHANNEL)
         .union(Rights::CREATE_THREAD);
     let (service, control) = launch(loader, files.open("/bin/devmgr", deadline()?)?, rights)?;
@@ -102,6 +103,7 @@ pub fn start_net(
         files.open("/bin/net", deadline()?)?,
         process::REQUIRED_RIGHTS
             | Rights::CREATE_EVENT
+            | Rights::CREATE_PORT
             | Rights::CREATE_CHANNEL
             | Rights::CREATE_THREAD,
     )?;

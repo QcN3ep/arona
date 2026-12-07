@@ -8,7 +8,7 @@ use crate::session::respond;
 use crate::{Error, device::OpenRequest};
 use alloc::{collections::VecDeque, vec::Vec};
 use runtime::{
-    Channel, Event, FrameAllocation, Handle, KernelError, Reply, Rights,
+    Channel, Event, Handle, KernelError, Memory, Reply, Rights,
     ipc::{self, ReceivedMessage, WaitItem, WaitMode},
 };
 
@@ -18,7 +18,7 @@ struct Connection {
 }
 
 struct Request {
-    output: Handle<FrameAllocation>,
+    output: Handle<Memory>,
     reply: Handle<Reply>,
     length: usize,
 }
@@ -160,7 +160,7 @@ fn receive(connection: &mut Connection, mut message: ReceivedMessage) -> Result<
     Ok(())
 }
 
-fn decode(message: &mut ReceivedMessage) -> Result<(Handle<FrameAllocation>, usize), Error> {
+fn decode(message: &mut ReceivedMessage) -> Result<(Handle<Memory>, usize), Error> {
     if message.tag != READ || message.handles().len() != 1 {
         return Err(Error::InvalidRequest);
     }
@@ -173,7 +173,7 @@ fn decode(message: &mut ReceivedMessage) -> Result<(Handle<FrameAllocation>, usi
     let output = message
         .take_handle(0)
         .unwrap()
-        .downcast::<FrameAllocation>()
+        .downcast::<Memory>()
         .map_err(|_| Error::InvalidRequest)?;
     if !output.info()?.rights.contains(Rights::WRITE) || output.frames()? == 0 {
         return Err(Error::InvalidRequest);

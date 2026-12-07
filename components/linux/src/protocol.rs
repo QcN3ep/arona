@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 use runtime::{
-    FrameAllocation, Handle, Object, Rights,
+    Handle, Memory, Object, Rights,
     ipc::{Message, ReceivedMessage, Transfer},
 };
 
@@ -23,7 +23,7 @@ pub(crate) struct Arguments {
 
 impl Arguments {
     pub fn decode(
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         length: usize,
         argc: usize,
         envc: usize,

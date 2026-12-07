@@ -22,22 +22,22 @@ pub struct SystemInfo;
 #[derive(Clone)]
 pub struct Entropy;
 
-pub struct FrameAllocation(HeapArc<memory::FrameAllocation>);
+pub struct Memory(HeapArc<memory::FrameAllocation>);
 
-impl core::ops::Deref for FrameAllocation {
+impl core::ops::Deref for Memory {
     type Target = HeapArc<memory::FrameAllocation>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl Drop for FrameAllocation {
+impl Drop for Memory {
     fn drop(&mut self) {
         self.0.release_handle();
     }
 }
 
-impl ObjectPayload for FrameAllocation {
+impl ObjectPayload for Memory {
     type Reference = HeapArc<memory::FrameAllocation>;
     fn reference(&self) -> Self::Reference {
         self.0.clone()
@@ -95,7 +95,7 @@ impl Object {
         allocation: HeapArc<memory::FrameAllocation>,
     ) -> Result<Self, memory::MemoryError> {
         allocation.retain_handle()?;
-        Ok(Self::FrameAllocation(FrameAllocation(allocation)))
+        Ok(Self::Memory(Memory(allocation)))
     }
 }
 

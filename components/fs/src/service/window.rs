@@ -4,7 +4,7 @@
 
 use crate::{Error, ReadAt, content::BLOCK_SIZE, namespace::File, protocol};
 use runtime::{
-    FrameAllocation, Handle, Rights, Task,
+    Handle, Memory, Rights, Task,
     ipc::{Message, ReceivedMessage},
 };
 
@@ -141,7 +141,7 @@ fn immutable(
     file: &File,
     base: usize,
     pages: usize,
-) -> Result<Handle<FrameAllocation>, Error> {
+) -> Result<Handle<Memory>, Error> {
     let mut buffer = alloc::vec![0; pages * PAGE_SIZE];
     file.read_exact_at(
         base,

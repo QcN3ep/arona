@@ -840,10 +840,7 @@ impl File {
             Self::Mounted(file) => file.hugepage_size(),
         }
     }
-    pub(crate) fn map_huge(
-        &self,
-        offset: usize,
-    ) -> Result<Handle<runtime::FrameAllocation>, Error> {
+    pub(crate) fn map_huge(&self, offset: usize) -> Result<Handle<runtime::Memory>, Error> {
         match self {
             Self::Archive(_) => Err(Error::Unsupported),
             Self::Mounted(file) => file.map_huge(offset),

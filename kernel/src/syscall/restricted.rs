@@ -123,9 +123,9 @@ pub(super) fn task(
             if args[0] == 0 {
                 target.bind_fast_page(None)?;
             } else {
-                let ObjectReference::FrameAllocation(allocation) = caller.get(
+                let ObjectReference::Memory(allocation) = caller.get(
                     Handle::from_raw(args[0]),
-                    ObjectType::FrameAllocation,
+                    ObjectType::Memory,
                     Rights::READ | Rights::WRITE,
                 )?
                 else {
@@ -163,9 +163,9 @@ fn bind_fast_window(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64
     } else {
         Rights::READ
     };
-    let ObjectReference::FrameAllocation(alloc) = caller.get(
+    let ObjectReference::Memory(alloc) = caller.get(
         Handle::from_raw(args[1]),
-        ObjectType::FrameAllocation,
+        ObjectType::Memory,
         required_rights,
     )?
     else {

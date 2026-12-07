@@ -19,7 +19,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use runtime::{
-    FrameAllocation, Handle, KernelError, Rights, Task,
+    Handle, KernelError, Memory, Rights, Task,
     memory::{HUGE_PAGE_SIZE, Permissions, PermissionsExt},
     process::SupervisedTask,
     thread::UserEntry,
@@ -83,7 +83,7 @@ impl SharedTasks {
 
     pub(super) fn map(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: usize,
@@ -104,7 +104,7 @@ impl SharedTasks {
 
     pub(super) fn map_huge(
         &self,
-        frames: &Handle<FrameAllocation>,
+        frames: &Handle<Memory>,
         offset: u64,
         count: u64,
         address: usize,
@@ -222,7 +222,7 @@ fn protect_changes(
 }
 
 struct SavedSpan {
-    frames: Rc<Handle<FrameAllocation>>,
+    frames: Rc<Handle<Memory>>,
     offset: u64,
     count: u64,
     start: usize,
@@ -364,7 +364,7 @@ pub(crate) struct Region {
 /// One fully materialized 2 MiB block of a huge mapping.
 pub(crate) struct HugeBlock {
     pub address: usize,
-    pub frames: Rc<Handle<FrameAllocation>>,
+    pub frames: Rc<Handle<Memory>>,
     pub permissions: Permissions,
     pub kind: VmaKind,
 }
@@ -604,11 +604,7 @@ impl AddressSpace {
         self.bounds.clone()
     }
 
-    pub fn allocate(
-        &self,
-        count: u64,
-        rights: Rights,
-    ) -> Result<Handle<FrameAllocation>, runtime::Error> {
+    pub fn allocate(&self, count: u64, rights: Rights) -> Result<Handle<Memory>, runtime::Error> {
         self.native.task().allocate(count, rights)
     }
 
@@ -617,7 +613,7 @@ impl AddressSpace {
         count: u64,
         alignment: usize,
         rights: Rights,
-    ) -> Result<Handle<FrameAllocation>, runtime::Error> {
+    ) -> Result<Handle<Memory>, runtime::Error> {
         self.native
             .task()
             .allocate_contiguous(count, alignment, rights)
@@ -625,9 +621,9 @@ impl AddressSpace {
 
     pub fn copy_frames(
         &self,
-        source: &Handle<FrameAllocation>,
+        source: &Handle<Memory>,
         length: usize,
-    ) -> Result<Rc<Handle<FrameAllocation>>, runtime::Error> {
+    ) -> Result<Rc<Handle<Memory>>, runtime::Error> {
         files::copy(&self.native, source, length)
     }
 
@@ -726,7 +722,7 @@ impl AddressSpace {
         &self,
         full: Range<usize>,
         materialized_start: usize,
-        frames: Handle<FrameAllocation>,
+        frames: Handle<Memory>,
     ) -> Result<(), runtime::Error> {
         if full.start < self.bounds.start
             || full.end > self.bounds.end
@@ -785,7 +781,7 @@ impl AddressSpace {
 
     pub fn bind_fast_page(
         &self,
-        allocation: Option<&Handle<FrameAllocation>>,
+        allocation: Option<&Handle<Memory>>,
     ) -> Result<(), runtime::Error> {
         self.native.bind_fast_page(allocation)
     }
@@ -796,7 +792,7 @@ impl AddressSpace {
         slot: u8,
         writable: bool,
         tag: u64,
-        allocation: Option<&Handle<FrameAllocation>>,
+        allocation: Option<&Handle<Memory>>,
         first_page: u64,
         byte_len: u64,
         base_offset: u64,
@@ -1144,7 +1140,7 @@ impl AddressSpace {
     #[allow(clippy::too_many_arguments)]
     pub fn map_frames(
         &self,
-        frames: Rc<Handle<FrameAllocation>>,
+        frames: Rc<Handle<Memory>>,
         offset: u64,
         count: u64,
         address: usize,

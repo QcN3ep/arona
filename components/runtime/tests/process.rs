@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use runtime::{
-    Error, FrameAllocation, Handle, ObjectType, Rights,
+    Error, Handle, Memory, ObjectType, Rights,
     ipc::{Message, ReceivedMessage, WaitMode},
     memory::{HUGE_PAGE_SIZE, Permissions},
     process::{self, ChildTask},
@@ -18,7 +18,7 @@ pub fn run(mut startup: ReceivedMessage) {
     let image = startup
         .take_handle(0)
         .unwrap()
-        .downcast::<FrameAllocation>()
+        .downcast::<Memory>()
         .unwrap();
     let system = startup
         .take_handle(0)
@@ -420,7 +420,7 @@ fn rollback() {
     ));
 }
 
-fn load(child: &mut ChildTask, image: &Handle<FrameAllocation>, offset: usize) {
+fn load(child: &mut ChildTask, image: &Handle<Memory>, offset: usize) {
     let mut header = [0; 56];
     image.read(offset, &mut header).unwrap();
     if u32::from_le_bytes(header[..4].try_into().unwrap()) != 1 || word(&header, 40) == 0 {

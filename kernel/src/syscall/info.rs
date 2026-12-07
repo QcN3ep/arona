@@ -78,8 +78,8 @@ pub(super) fn invoke(
             thread.scheduling().encode() >> 32,
         ],
         (ObjectReference::Thread(thread), info::thread::IDENTITY) => [thread.id(), 0],
-        (ObjectReference::FrameAllocation(frames), info::memory::SIZE) => [frames.info().frames, 0],
-        (ObjectReference::FrameAllocation(frames), info::memory::USAGE) => {
+        (ObjectReference::Memory(frames), info::memory::SIZE) => [frames.info().frames, 0],
+        (ObjectReference::Memory(frames), info::memory::USAGE) => {
             [frames.info().mappings, frames.handle_owners()]
         }
         (ObjectReference::KernelLog(_), info::kernel_log::CAPACITY) => {

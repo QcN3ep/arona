@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use devmgr::block::{Session, Status};
 use runtime::{
-    FrameAllocation, Handle, Rights, Task,
+    Handle, Memory, Rights, Task,
     memory::{MappedPages, Permissions},
 };
 
@@ -27,7 +27,7 @@ pub struct Disk {
 struct State {
     session: Session,
     #[allow(dead_code)]
-    buffer: Handle<FrameAllocation>,
+    buffer: Handle<Memory>,
     mapping: MappedPages,
     transfer: usize,
     batch: usize,

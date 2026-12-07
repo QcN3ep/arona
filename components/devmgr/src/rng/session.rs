@@ -12,7 +12,7 @@ use runtime::{
 pub(super) const READ: u64 = 2;
 
 pub type PendingOpen<'a> = Pending<Session<'a>, (&'a Handle<Task>, Handle<Channel>)>;
-pub type PendingRead = Pending<alloc::vec::Vec<u8>, (Handle<runtime::FrameAllocation>, usize)>;
+pub type PendingRead = Pending<alloc::vec::Vec<u8>, (Handle<runtime::Memory>, usize)>;
 
 pub struct Session<'a> {
     task: &'a Handle<Task>,
@@ -104,10 +104,7 @@ impl<'a> Session<'a> {
     }
 }
 
-fn read_request(
-    buffer: &Handle<runtime::FrameAllocation>,
-    length: usize,
-) -> Result<Message, Error> {
+fn read_request(buffer: &Handle<runtime::Memory>, length: usize) -> Result<Message, Error> {
     let mut request = Message::new(READ, &[length as u64])?;
     request
         .push(Transfer {

@@ -36,7 +36,7 @@ fn rights_validation_and_operations() {
     assert!(combined.contains(Rights::MAP));
     assert!(!combined.contains(Rights::EXECUTE));
 
-    for unused_bit in [15, 21, 22, 30, 63] {
+    for unused_bit in 28..64 {
         assert_eq!(Rights::from_bits(1 << unused_bit), None);
         assert_eq!(Rights::from_bits(combined.bits() | (1 << unused_bit)), None);
     }
@@ -46,15 +46,11 @@ fn rights_validation_and_operations() {
 #[test]
 fn object_type_and_supported_rights() {
     assert_eq!(ObjectType::from_raw(0), None);
-    for raw in 1..=18 {
-        if raw == 12 {
-            assert_eq!(ObjectType::from_raw(raw), None);
-            continue;
-        }
+    for raw in 1..=17 {
         let kind = ObjectType::from_raw(raw).expect("valid object type");
         assert_eq!(kind as u64, raw);
     }
-    assert_eq!(ObjectType::from_raw(19), None);
+    assert_eq!(ObjectType::from_raw(18), None);
 
     let restricted_rights = ObjectType::Restricted.supported_rights();
     assert!(

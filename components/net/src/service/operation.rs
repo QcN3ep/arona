@@ -4,7 +4,7 @@ use super::{error, respond, session::Session};
 use crate::{Error, protocol as p};
 use alloc::vec::Vec;
 use runtime::{
-    Channel, FrameAllocation, Handle, Reply, Rights,
+    Channel, Handle, Memory, Reply, Rights,
     ipc::{Message, ReceivedMessage},
     process,
 };
@@ -31,7 +31,7 @@ pub(super) struct Output {
     words: [u64; 5],
     length: usize,
     channel: Option<Handle<Channel>>,
-    data: Option<(Handle<FrameAllocation>, Vec<u8>)>,
+    data: Option<(Handle<Memory>, Vec<u8>)>,
 }
 impl Output {
     fn new(words: &[u64]) -> Self {
@@ -176,7 +176,7 @@ impl Command {
         {
             return Err(Error::InvalidRequest);
         }
-        let frames = p::take::<FrameAllocation>(request, Rights::READ)?;
+        let frames = p::take::<Memory>(request, Rights::READ)?;
         if offset.checked_add(length).is_none_or(|end| {
             frames
                 .frames()

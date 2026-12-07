@@ -12,7 +12,7 @@ use crate::{
 };
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use runtime::{FrameAllocation, Handle, Task, ipc::ReceivedMessage};
+use runtime::{Handle, Memory, Task, ipc::ReceivedMessage};
 
 pub(super) fn complete_open<'a>(
     (task, channel, scratch, hold): (
@@ -67,13 +67,11 @@ pub(super) fn complete_open<'a>(
     })
 }
 
-pub(super) fn complete_frame(
-    response: &mut ReceivedMessage,
-) -> Result<Handle<FrameAllocation>, Error> {
+pub(super) fn complete_frame(response: &mut ReceivedMessage) -> Result<Handle<Memory>, Error> {
     response
         .take_handle(0)
         .ok_or(Error::InvalidData)?
-        .downcast::<FrameAllocation>()
+        .downcast::<Memory>()
         .map_err(|_| Error::InvalidData)
 }
 
@@ -123,7 +121,7 @@ pub(super) fn complete_page_map(response: ReceivedMessage) -> Result<crate::Fram
     let frames = response
         .take_handle(0)
         .unwrap()
-        .downcast::<FrameAllocation>()
+        .downcast::<Memory>()
         .map_err(|_| Error::InvalidData)?;
     crate::FrameSlice::new(frames, first, pages)
 }
@@ -143,7 +141,7 @@ pub(super) fn complete_metadata(response: ReceivedMessage) -> Result<Metadata, E
     let output = response
         .take_handle(0)
         .ok_or(Error::InvalidData)?
-        .downcast::<FrameAllocation>()
+        .downcast::<Memory>()
         .map_err(|_| Error::InvalidData)?;
     let mut bytes = [0; Metadata::SIZE];
     output.read(0, &mut bytes)?;

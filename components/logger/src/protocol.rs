@@ -3,7 +3,7 @@
 use arrayvec::ArrayString;
 use core::fmt::{self, Write};
 use runtime::{
-    Channel, FrameAllocation, Handle, KernelError, Reply, Rights, Task,
+    Channel, Handle, KernelError, Memory, Reply, Rights, Task,
     ipc::{Message, ReceivedMessage, Transfer},
 };
 
@@ -190,7 +190,7 @@ impl Submission {
             message
                 .take_handle(0)
                 .unwrap()
-                .downcast::<FrameAllocation>()
+                .downcast::<Memory>()
                 .map_err(|_| Error::InvalidRequest)?
                 .read(0, &mut bytes[..length])?;
         } else {

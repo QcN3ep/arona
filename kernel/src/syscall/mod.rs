@@ -146,7 +146,7 @@ fn dispatch_object(
         ObjectReference::Restricted(target) => {
             return restricted::invoke(caller, current, &target, method_id, args, successor);
         }
-        ObjectReference::FrameAllocation(allocation) => {
+        ObjectReference::Memory(allocation) => {
             memory::frames(caller, &allocation, method_id, args)?
         }
         ObjectReference::KernelLog(target) => logger::read(caller, &target, args)?,

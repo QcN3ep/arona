@@ -9,7 +9,7 @@ use alloc::{
     vec::Vec,
 };
 use core::ops::Range;
-use runtime::{FrameAllocation, Handle};
+use runtime::{Handle, Memory};
 
 use crate::{Error, FileSystem, ReadAt, path::normalize};
 
@@ -19,7 +19,7 @@ const HEADER_SIZE: usize = 110;
 pub struct Archive {
     device: u64,
     mount: u64,
-    frames: Rc<Handle<FrameAllocation>>,
+    frames: Rc<Handle<Memory>>,
     length: usize,
     entries: BTreeMap<Vec<u8>, Entry>,
     /// Number of distinct inodes the archive contains; hard links share one.
@@ -33,7 +33,7 @@ struct Entry {
 }
 
 pub struct File {
-    frames: Rc<Handle<FrameAllocation>>,
+    frames: Rc<Handle<Memory>>,
     range: Range<usize>,
     metadata: crate::Metadata,
     files: u64,
@@ -41,7 +41,7 @@ pub struct File {
 }
 
 pub struct Directory {
-    _frames: Rc<Handle<FrameAllocation>>,
+    _frames: Rc<Handle<Memory>>,
     entries: Vec<crate::DirEntry>,
     metadata: crate::Metadata,
     files: u64,
@@ -69,7 +69,7 @@ impl Archive {
         statistics(&self.frames, self.device, self.files)
     }
 
-    pub fn new(frames: Handle<FrameAllocation>, length: usize) -> Result<Self, Error> {
+    pub fn new(frames: Handle<Memory>, length: usize) -> Result<Self, Error> {
         let capacity = frames
             .frames()?
             .checked_mul(PAGE_SIZE as u64)
@@ -125,7 +125,7 @@ impl Archive {
             .collect())
     }
 
-    pub fn into_parts(self) -> Result<(Handle<FrameAllocation>, usize), Error> {
+    pub fn into_parts(self) -> Result<(Handle<Memory>, usize), Error> {
         Ok((
             Rc::try_unwrap(self.frames).map_err(|_| Error::Busy)?,
             self.length,
@@ -456,7 +456,7 @@ impl File {
 }
 
 fn statistics(
-    frames: &Handle<FrameAllocation>,
+    frames: &Handle<Memory>,
     device: u64,
     files: u64,
 ) -> Result<crate::Statistics, Error> {

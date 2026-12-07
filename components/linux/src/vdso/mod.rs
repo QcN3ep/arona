@@ -7,7 +7,7 @@ mod riscv64;
 
 use alloc::rc::Rc;
 use runtime::{
-    FrameAllocation, Handle, Rights, Task,
+    Handle, Memory, Rights, Task,
     memory::{MappedPages, Permissions},
 };
 
@@ -31,8 +31,8 @@ const VERSYM_OFFSET: usize = 0x0400;
 const VERDEF_OFFSET: usize = 0x0420;
 
 pub(crate) struct Vdso {
-    code: Rc<Handle<FrameAllocation>>,
-    data: Rc<Handle<FrameAllocation>>,
+    code: Rc<Handle<Memory>>,
+    data: Rc<Handle<Memory>>,
     data_view: MappedPages,
     freq: u64,
     base_ticks: u64,
@@ -69,11 +69,11 @@ impl Vdso {
         Ok(vdso)
     }
 
-    pub(crate) fn code(&self) -> Rc<Handle<FrameAllocation>> {
+    pub(crate) fn code(&self) -> Rc<Handle<Memory>> {
         Rc::clone(&self.code)
     }
 
-    pub(crate) fn data(&self) -> Rc<Handle<FrameAllocation>> {
+    pub(crate) fn data(&self) -> Rc<Handle<Memory>> {
         Rc::clone(&self.data)
     }
 

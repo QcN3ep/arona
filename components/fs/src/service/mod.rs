@@ -15,7 +15,7 @@ use crate::{
 };
 use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
 use runtime::{
-    Channel, FrameAllocation, Handle, KernelError, Port, Rights,
+    Channel, Handle, KernelError, Memory, Port, Rights,
     ipc::{self, Message, PEER_CLOSED, PortPacket, READABLE, ReceivedMessage, WaitItem, WaitMode},
 };
 
@@ -27,7 +27,9 @@ const TAG_FILE: u64 = 3 << 62;
 const KEY_MASK: u64 = (1 << 62) - 1;
 
 /// Task capabilities required to run the file service.
-pub const REQUIRED_RIGHTS: Rights = runtime::process::REQUIRED_RIGHTS.union(Rights::CREATE_EVENT);
+pub const REQUIRED_RIGHTS: Rights = runtime::process::REQUIRED_RIGHTS
+    .union(Rights::CREATE_EVENT)
+    .union(Rights::CREATE_PORT);
 
 struct ClientSession {
     pool: RecordPool,
@@ -693,7 +695,7 @@ pub(super) fn metadata_response(
 fn list(
     entries: Vec<crate::DirEntry>,
     start: u64,
-    output: &mut Handle<FrameAllocation>,
+    output: &mut Handle<Memory>,
 ) -> Result<Message, Error> {
     if output.frames()? == 0 {
         return Err(Error::InvalidRequest);
@@ -1035,14 +1037,11 @@ pub(super) fn decode_path(
     Ok(path)
 }
 
-fn take_frames(
-    request: &mut ReceivedMessage,
-    rights: Rights,
-) -> Result<Handle<FrameAllocation>, Error> {
+fn take_frames(request: &mut ReceivedMessage, rights: Rights) -> Result<Handle<Memory>, Error> {
     let frames = request
         .take_handle(0)
         .ok_or(Error::InvalidRequest)?
-        .downcast::<FrameAllocation>()
+        .downcast::<Memory>()
         .map_err(|_| Error::InvalidRequest)?;
     if !frames.info()?.rights.contains(rights) {
         return Err(Error::InvalidRequest);

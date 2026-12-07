@@ -10,7 +10,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use runtime::{
-    Channel, FrameAllocation, Handle, Rights, Task,
+    Channel, Handle, Memory, Rights, Task,
     ipc::{Message, ReceivedMessage, WaitMode},
 };
 
@@ -152,7 +152,7 @@ impl<'a> Client<'a> {
         let sockets = length(socket_count, SOCKET_RECORD)?;
         let devices = length(device_count, DEVICE_RECORD)?;
         let total = sockets.checked_add(devices).ok_or(Error::InvalidRequest)?;
-        let frames = p::take::<FrameAllocation>(&mut response, Rights::READ)?;
+        let frames = p::take::<Memory>(&mut response, Rights::READ)?;
         if !response.handles().is_empty() {
             return Err(Error::InvalidRequest);
         }
@@ -214,7 +214,7 @@ pub enum Completion<'a> {
 
 /// An owned received payload. Only READ rights arrive from the service.
 pub struct Data {
-    frames: Handle<FrameAllocation>,
+    frames: Handle<Memory>,
     length: usize,
     pub peer: Option<crate::Endpoint>,
 }

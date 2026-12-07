@@ -3,7 +3,7 @@
 //! System V shared memory segments owned by the compatibility service.
 
 use alloc::{collections::BTreeMap, rc::Rc};
-use runtime::{FrameAllocation, Handle};
+use runtime::{Handle, Memory};
 
 /// Segment limit reported by `IPC_INFO` and enforced on creation.
 pub(crate) const MAX_SEGMENTS: usize = i32::MAX as usize;
@@ -36,7 +36,7 @@ pub(crate) struct Segment {
     pub(crate) ctime: u64,
     pub(crate) removed: bool,
     pub(crate) locked: bool,
-    pub(crate) frames: Option<Rc<Handle<FrameAllocation>>>,
+    pub(crate) frames: Option<Rc<Handle<Memory>>>,
 }
 
 /// An active attachment point recorded in a process address space.

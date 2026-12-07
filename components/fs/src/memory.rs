@@ -9,7 +9,7 @@
 use crate::{Error, ReadAt, Statistics, Timestamp};
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::RefCell;
-use runtime::{FrameAllocation, Handle};
+use runtime::{Handle, Memory};
 
 pub(crate) const BLOCK_SIZE: u64 = 4096;
 pub(crate) const MAX_FILE_SIZE: u64 = i64::MAX as u64;
@@ -33,7 +33,7 @@ struct Retired {
 }
 
 enum RetiredFrames {
-    Exclusive(Handle<FrameAllocation>),
+    Exclusive(Handle<Memory>),
     Shared(crate::content::Retained),
 }
 
@@ -56,7 +56,7 @@ impl Context<'_> {
     }
 
     /// Keeps a block charged after its file dropped it while a client may still map it.
-    pub(crate) fn retire(&mut self, frames: Handle<FrameAllocation>, bytes: usize) {
+    pub(crate) fn retire(&mut self, frames: Handle<Memory>, bytes: usize) {
         self.retired.push(Retired {
             frames: RetiredFrames::Exclusive(frames),
             bytes,
@@ -141,11 +141,7 @@ pub(crate) trait FileData: Sized {
     fn read(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error>;
 
     /// Materializes the block that contains `offset` and returns a handle for mapping it.
-    fn map(
-        &mut self,
-        _context: &mut Context<'_>,
-        _offset: u64,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    fn map(&mut self, _context: &mut Context<'_>, _offset: u64) -> Result<Handle<Memory>, Error> {
         Err(Error::Unsupported)
     }
 
@@ -729,11 +725,7 @@ impl<F: FileData> Volume<F> {
         }
     }
 
-    fn map_page(
-        &mut self,
-        inode: &InodeRef<F>,
-        offset: usize,
-    ) -> Result<Handle<FrameAllocation>, Error> {
+    fn map_page(&mut self, inode: &InodeRef<F>, offset: usize) -> Result<Handle<Memory>, Error> {
         let mut inode = inode.borrow_mut();
         let Content::File(file) = &mut inode.content else {
             return Err(if inode.kind() == Kind::Directory {
@@ -1048,7 +1040,7 @@ impl<F: FileData + 'static> crate::backend::File for MemoryFile<F> {
         F::hugepage_size()
     }
 
-    fn map_huge(&self, offset: usize) -> Result<Handle<FrameAllocation>, Error> {
+    fn map_huge(&self, offset: usize) -> Result<Handle<Memory>, Error> {
         self.volume.borrow_mut().map_page(&self.inode, offset)
     }
 }

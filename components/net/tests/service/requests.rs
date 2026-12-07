@@ -216,7 +216,7 @@ fn submit(
     id: u64,
     opcode: u64,
     args: &[u64],
-    frames: Option<Handle<runtime::FrameAllocation>>,
+    frames: Option<Handle<runtime::Memory>>,
 ) -> runtime::ipc::ReceivedMessage {
     let mut words = alloc::vec![id, opcode];
     words.extend_from_slice(args);

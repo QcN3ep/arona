@@ -5,7 +5,7 @@
 use core::ops::Range;
 
 use crate::{
-    Error, FrameAllocation, Handle, Port, Restricted, Rights, Task,
+    Error, Handle, Memory, Port, Restricted, Rights, Task,
     register::{ScalarFloat, UserState},
 };
 use abi::{
@@ -61,10 +61,7 @@ impl Handle<Task> {
         Ok(unsafe { Handle::from_raw(abi::Handle::from_raw(raw)) })
     }
 
-    pub fn bind_fast_page(
-        &self,
-        allocation: Option<&Handle<FrameAllocation>>,
-    ) -> Result<(), Error> {
+    pub fn bind_fast_page(&self, allocation: Option<&Handle<Memory>>) -> Result<(), Error> {
         let handle = allocation.map_or(0, |alloc| alloc.borrow().raw().raw());
         // SAFETY: BIND_FAST_PAGE takes only an optional allocation handle, with no local buffers.
         unsafe {
@@ -80,7 +77,7 @@ impl Handle<Task> {
         slot: u8,
         writable: bool,
         tag: u64,
-        allocation: Option<&Handle<FrameAllocation>>,
+        allocation: Option<&Handle<Memory>>,
         first_page: u64,
         byte_len: u64,
         base_offset: u64,

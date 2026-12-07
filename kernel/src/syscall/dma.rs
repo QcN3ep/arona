@@ -16,9 +16,9 @@ pub(super) fn invoke(
     match method {
         dma::MAP => {
             let direction = DmaDirection::from_raw(args[3]).ok_or(Error::InvalidArgument)?;
-            let ObjectReference::FrameAllocation(allocation) = caller.get(
+            let ObjectReference::Memory(allocation) = caller.get(
                 Handle::from_raw(args[0]),
-                ObjectType::FrameAllocation,
+                ObjectType::Memory,
                 direction.required_rights(),
             )?
             else {

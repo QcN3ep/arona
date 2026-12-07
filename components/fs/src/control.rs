@@ -5,7 +5,7 @@ use crate::{
     client::Pending,
     protocol::{self, CHANNEL_RIGHTS, call, response_result, transfer},
 };
-use runtime::{Channel, FrameAllocation, Handle, Rights, Task, ipc::Message};
+use runtime::{Channel, Handle, Memory, Rights, Task, ipc::Message};
 
 /// Administrative control channel used by init for disk volumes and startup mounts.
 pub struct Control<'a> {
@@ -17,7 +17,7 @@ impl<'a> Control<'a> {
     pub fn start(
         task: &'a Handle<Task>,
         channel: Handle<Channel>,
-        frames: Handle<FrameAllocation>,
+        frames: Handle<Memory>,
         length: usize,
         deadline: u64,
     ) -> Result<Self, Error> {
@@ -107,7 +107,7 @@ impl<'a> Control<'a> {
         })
     }
 
-    fn path(&self, path: &[u8]) -> Result<Handle<FrameAllocation>, Error> {
+    fn path(&self, path: &[u8]) -> Result<Handle<Memory>, Error> {
         path_frames(self.task, path)
     }
 }
@@ -249,7 +249,7 @@ fn block_mount_request(
     Ok(request)
 }
 
-fn path_frames(task: &Handle<Task>, path: &[u8]) -> Result<Handle<FrameAllocation>, Error> {
+fn path_frames(task: &Handle<Task>, path: &[u8]) -> Result<Handle<Memory>, Error> {
     crate::path::components(path)?;
     let mut frames = task.allocate(1, Rights::READ_WRITE | Rights::TRANSFER)?;
     frames.write(0, path)?;
