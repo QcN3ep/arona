@@ -1,147 +1,69 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Zircon-style Restricted Mode execution contexts and generic S-mode fast-filter evaluation.
-
-use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+//! S-mode fast-filter rule evaluation and capability-backed fast-window I/O.
 
 use crate::{
-    hardware::{
-        self,
-        cpu::InterruptGuard,
-        execution::{Context, ContextStart, RegisterWrite},
-        mmu::PAGE_SIZE,
-    },
-    memory::{self, FrameAccessReference, HeapArc, MemoryError},
+    hardware::mmu::PAGE_SIZE,
+    memory::{self, FrameAccessReference, FrameAllocation, HeapArc, MemoryError},
     task::Task,
-    trap::ForwardError,
 };
 use abi::restricted::{
-    ENTER_FULL, ENTER_REPLY, ENTER_RESUME, FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0,
-    FAST_FLAG_MATCH_ARG3, FAST_HEADER_CURSOR, FAST_HEADER_FILE_SIZE, FAST_IO_EXPLICIT_OFFSET,
-    FAST_IO_WRITE, FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_CURSOR_SEEK,
-    FAST_RULE_RETURN_CONST, FAST_RULE_WINDOW_IO, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK,
-    FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET,
+    FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0, FAST_FLAG_MATCH_ARG3, FAST_HEADER_CURSOR,
+    FAST_HEADER_FILE_SIZE, FAST_IO_EXPLICIT_OFFSET, FAST_IO_WRITE, FAST_MAX_RULES,
+    FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_CURSOR_SEEK, FAST_RULE_RETURN_CONST,
+    FAST_RULE_WINDOW_IO, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE,
+    FAST_RULES_WORD_OFFSET,
 };
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 const FAST_RULE_BYTES: usize = FAST_RULE_WORDS * 8;
 const FAST_COPY_OUT_MAX: usize = 512;
 
+/// A capability-backed physical data window for fast-filter cursor I/O.
 #[derive(Clone)]
-pub struct Restricted(HeapArc<RestrictedInner>);
-
-struct RestrictedInner {
-    id: u64,
-    task: Task,
-    state: Mutex<RestrictedStateData>,
+pub(crate) struct FastWindow {
+    pub allocation: HeapArc<FrameAllocation>,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+    pub base_offset: u64,
+    pub writable: bool,
+    pub tag: u64,
 }
 
-struct RestrictedStateData {
-    context: Context,
-    active: bool,
-    last_successor: usize,
-}
-
-impl Restricted {
-    pub fn new(task: Task) -> Result<Self, ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let context = Context::new(ContextStart::Restricted)?;
-        let id = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| ForwardError::Memory(MemoryError::NoMemory))?;
-        let inner = memory::manager().allocate_arc(RestrictedInner {
-            id,
-            task,
-            state: Mutex::new(RestrictedStateData {
-                context,
-                active: false,
-                last_successor: 0,
-            }),
-        })?;
-        Ok(Self(inner))
-    }
-
-    pub fn id(&self) -> u64 {
-        self.0.id
-    }
-
-    pub fn task(&self) -> &Task {
-        &self.0.task
-    }
-
-    pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        if self.0.state.lock().active {
-            return Err(ForwardError::InvalidState);
+impl FastWindow {
+    pub(crate) fn new(
+        allocation: HeapArc<FrameAllocation>,
+        first_page: u64,
+        byte_len: u64,
+        base_offset: u64,
+        writable: bool,
+        tag: u64,
+    ) -> Result<Self, MemoryError> {
+        let first_page = usize::try_from(first_page).map_err(|_| MemoryError::InvalidRequest)?;
+        let byte_len = usize::try_from(byte_len).map_err(|_| MemoryError::InvalidRequest)?;
+        let alloc_frames =
+            usize::try_from(allocation.info().frames).map_err(|_| MemoryError::InvalidRequest)?;
+        let alloc_byte_len = alloc_frames
+            .checked_mul(PAGE_SIZE)
+            .ok_or(MemoryError::InvalidRequest)?;
+        let byte_offset = first_page
+            .checked_mul(PAGE_SIZE)
+            .ok_or(MemoryError::InvalidRequest)?;
+        if byte_len == 0
+            || byte_offset
+                .checked_add(byte_len)
+                .ok_or(MemoryError::InvalidRequest)?
+                > alloc_byte_len
+        {
+            return Err(MemoryError::InvalidRequest);
         }
-        Ok(hardware::execution().register_size(group)?)
-    }
-
-    pub fn read_registers(&self, group: u64, output: &mut [u8]) -> Result<(), ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let state = self.0.state.lock();
-        if state.active {
-            return Err(ForwardError::InvalidState);
-        }
-        Ok(state.context.read_registers(group, output)?)
-    }
-
-    pub fn set_registers(&self, groups: &[RegisterWrite<'_>]) -> Result<(), ForwardError> {
-        let _interrupts = InterruptGuard::new();
-        let state = self.0.state.lock();
-        if state.active {
-            return Err(ForwardError::InvalidState);
-        }
-        Ok(state.context.set_registers(groups, &mut |_| Ok(()))?)
-    }
-
-    pub(crate) fn begin_enter(
-        &self,
-        flags: u64,
-        general_bytes: Option<&[u8; abi::register::General::SIZE]>,
-        reply_value: u64,
-    ) -> Result<(), ForwardError> {
-        let mut state = self.0.state.lock();
-        if state.active {
-            return Err(ForwardError::InvalidState);
-        }
-        match flags {
-            ENTER_FULL => {
-                if let Some(bytes) = general_bytes {
-                    state.context.write_general_bytes(bytes)?;
-                }
-            }
-            ENTER_REPLY => {
-                if state.last_successor == 0 {
-                    return Err(ForwardError::InvalidState);
-                }
-                state
-                    .context
-                    .set_syscall_return(state.last_successor, reply_value)?;
-            }
-            ENTER_RESUME => {}
-            _ => return Err(ForwardError::InvalidState),
-        }
-        state.last_successor = 0;
-        state.active = true;
-        Ok(())
-    }
-
-    pub(crate) fn with_context<R>(&self, action: impl FnOnce(&Context) -> R) -> R {
-        let state = self.0.state.lock();
-        action(&state.context)
-    }
-
-    pub(crate) fn finish_exit(&self, last_successor: usize) {
-        let mut state = self.0.state.lock();
-        state.active = false;
-        state.last_successor = last_successor;
-    }
-
-    pub(crate) fn abort_enter(&self) {
-        self.0.state.lock().active = false;
+        Ok(Self {
+            allocation,
+            byte_offset,
+            byte_len,
+            base_offset,
+            writable,
+            tag,
+        })
     }
 }
 

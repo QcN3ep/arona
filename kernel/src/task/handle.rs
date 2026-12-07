@@ -2,7 +2,7 @@
 
 use core::{mem, ptr};
 
-use super::{Object, ObjectReference, ObjectType};
+use super::{Object, ObjectReference, ObjectType, Task, TaskError, TaskState};
 pub use abi::{Handle, Rights};
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
@@ -318,7 +318,7 @@ impl HandleTable {
         reply: &ReplyReference,
         message: Message,
         requests: &[TransferRequest],
-    ) -> Result<Option<crate::thread::Waker>, super::TaskError> {
+    ) -> Result<Option<crate::thread::Waker>, TaskError> {
         let mut source = self.state.lock();
         source.entry(handle)?.require(Rights::WRITE)?;
         source.validate_transfer::<MESSAGE_HANDLES>(requests)?;
@@ -564,5 +564,195 @@ impl SlotHandle for Handle {
     }
     fn raw_generation(self) -> u32 {
         (self.raw() >> 32) as u32
+    }
+}
+
+pub(crate) struct ReservedHandles {
+    pub(crate) task: Task,
+    pub(crate) handles: ArrayVec<Handle, MESSAGE_HANDLES>,
+}
+
+struct PendingObjects<const N: usize> {
+    entries: ArrayVec<HandleEntry, N>,
+}
+
+impl<const N: usize> Drop for PendingObjects<N> {
+    fn drop(&mut self) {
+        for entry in &self.entries {
+            match &entry.object {
+                Object::Task(task) => task.terminate(0),
+                Object::Thread(thread) => {
+                    let _ = thread.terminate(0);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ReservedHandles {
+    pub(super) fn publish_received<const N: usize>(
+        &mut self,
+        entries: &mut ArrayVec<HandleEntry, N>,
+    ) -> Result<(), TaskError> {
+        let _interrupts = InterruptGuard::new();
+        self.task
+            .active_resources()?
+            .as_ref()
+            .unwrap()
+            .handles
+            .publish_received(&self.handles, entries)?;
+        self.handles.clear();
+        Ok(())
+    }
+
+    pub(crate) fn publish<const N: usize>(
+        &mut self,
+        entries: &mut ArrayVec<HandleEntry, N>,
+    ) -> Result<(), TaskError> {
+        let _interrupts = InterruptGuard::new();
+        self.task
+            .active_resources()?
+            .as_ref()
+            .unwrap()
+            .handles
+            .publish_reserved(&self.handles, entries)?;
+        self.handles.clear();
+        Ok(())
+    }
+}
+
+impl Drop for ReservedHandles {
+    fn drop(&mut self) {
+        let _interrupts = InterruptGuard::new();
+        let entries = self
+            .task
+            .0
+            .resources
+            .lock()
+            .as_ref()
+            .map(|resources| resources.handles.release_reply_handles(&self.handles));
+        drop(entries);
+    }
+}
+
+impl Task {
+    pub fn insert(&self, object: Object, rights: Rights) -> Result<Handle, TaskError> {
+        let _interrupts = InterruptGuard::new();
+        let mut entries = ArrayVec::from([HandleEntry { object, rights }]);
+        let mut reservation = self.reserve_handles(1)?;
+        let handle = reservation.handles[0];
+        reservation.publish(&mut entries)?;
+        Ok(handle)
+    }
+
+    pub(crate) fn create_handles<const N: usize, E: From<TaskError>>(
+        &self,
+        rights: [Rights; N],
+        build: impl FnOnce() -> Result<[Object; N], E>,
+    ) -> Result<[Handle; N], E> {
+        let _interrupts = InterruptGuard::new();
+        let mut reservation = self.reserve_handles(N)?;
+        let handles = core::array::from_fn(|index| reservation.handles[index]);
+        let objects = build()?;
+        let mut pending: PendingObjects<N> = PendingObjects {
+            entries: objects
+                .into_iter()
+                .zip(rights)
+                .map(|(object, rights)| HandleEntry { object, rights })
+                .collect(),
+        };
+        reservation.publish(&mut pending.entries)?;
+        Ok(handles)
+    }
+
+    pub(crate) fn with_handles<T>(
+        &self,
+        operation: impl FnOnce(&HandleTable) -> T,
+    ) -> Result<T, TaskError> {
+        let _interrupts = InterruptGuard::new();
+        let guard = self.active_resources()?;
+        Ok(operation(&guard.as_ref().unwrap().handles))
+    }
+
+    pub(crate) fn handle_info(&self, handle: Handle) -> Result<(ObjectType, Rights), TaskError> {
+        let _interrupts = InterruptGuard::new();
+        Ok(self
+            .active_resources()?
+            .as_ref()
+            .unwrap()
+            .handles
+            .info(handle)?)
+    }
+
+    pub fn get(
+        &self,
+        handle: Handle,
+        kind: ObjectType,
+        rights: Rights,
+    ) -> Result<ObjectReference, TaskError> {
+        let _interrupts = InterruptGuard::new();
+        let guard = self.active_resources()?;
+        Ok(guard.as_ref().unwrap().handles.get(handle, kind, rights)?)
+    }
+
+    pub fn close(&self, handle: Handle) -> Result<(), TaskError> {
+        let _interrupts = InterruptGuard::new();
+        let entry = self
+            .active_resources()?
+            .as_ref()
+            .unwrap()
+            .handles
+            .remove(handle)?;
+        drop(entry);
+        Ok(())
+    }
+
+    pub fn duplicate(&self, handle: Handle, rights: Rights) -> Result<Handle, TaskError> {
+        let _interrupts = InterruptGuard::new();
+        let guard = self.active_resources()?;
+        Ok(guard.as_ref().unwrap().handles.duplicate(handle, rights)?)
+    }
+
+    pub fn install_handle(
+        &self,
+        source: &Self,
+        request: TransferRequest,
+    ) -> Result<Handle, TaskError> {
+        let _interrupts = InterruptGuard::new();
+        // Multiple TaskRecord::resources locks must be acquired in ascending TaskRecord::id order.
+        let (target_guard, source_guard) = if self.same(source) {
+            (self.active_resources()?, None)
+        } else if self.0.id < source.0.id {
+            (self.active_resources()?, Some(source.active_resources()?))
+        } else {
+            let source_guard = source.active_resources()?;
+            let target_guard = self.active_resources()?;
+            (target_guard, Some(source_guard))
+        };
+        if self.state() != TaskState::Created {
+            return Err(TaskError::InvalidState);
+        }
+        let target_handles = &target_guard.as_ref().unwrap().handles;
+        let source_handles = source_guard
+            .as_ref()
+            .map_or(target_handles, |guard| &guard.as_ref().unwrap().handles);
+        let transfer = source_handles.prepare_transfer(target_handles, &[request])?;
+        let handle = transfer.handles().next().unwrap();
+        transfer.commit()?;
+        Ok(handle)
+    }
+
+    pub(crate) fn reserve_handles(&self, count: usize) -> Result<ReservedHandles, TaskError> {
+        let _interrupts = InterruptGuard::new();
+        Ok(ReservedHandles {
+            task: self.clone(),
+            handles: self
+                .active_resources()?
+                .as_ref()
+                .unwrap()
+                .handles
+                .reserve_handles(count)?,
+        })
     }
 }

@@ -10,8 +10,8 @@ use crate::{
     },
     logger::KernelLog,
     memory::{self, HeapArc},
+    restricted::Restricted,
     thread::Thread,
-    trap::restricted::Restricted,
 };
 pub use abi::ObjectType;
 

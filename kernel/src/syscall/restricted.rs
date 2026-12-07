@@ -4,11 +4,10 @@
 
 use super::error::CallError;
 use crate::{
-    hardware::mmu::PAGE_SIZE,
     memory::VirtRange,
-    task::{FastWindow, Object, ObjectReference, ObjectType, Task},
-    thread::{EnterRequest, Thread},
-    trap::restricted::Restricted,
+    restricted::{EnterRequest, FastWindow, Restricted},
+    task::{Object, ObjectReference, ObjectType, Task},
+    thread::Thread,
 };
 use abi::{
     Error, Handle, Return, Rights,
@@ -71,13 +70,10 @@ fn enter(
     caller.check_user_memory(output_address, RestrictedState::SIZE, true)?;
     let deadline = (args[3] != u64::MAX).then_some(args[3]);
     let wake_port = if args[4] != 0 {
-        let (object, rights) =
-            caller.with_handles(|table| table.lookup(Handle::from_raw(args[4])))??;
-        if !rights.contains(Rights::WAIT) {
-            return Err(Error::Denied.into());
-        }
-        let ObjectReference::Port(port) = object else {
-            return Err(Error::WrongType.into());
+        let ObjectReference::Port(port) =
+            caller.get(Handle::from_raw(args[4]), ObjectType::Port, Rights::WAIT)?
+        else {
+            unreachable!("invalid port handle type");
         };
         Some(port)
     } else {
@@ -127,13 +123,13 @@ pub(super) fn task(
             if args[0] == 0 {
                 target.bind_fast_page(None)?;
             } else {
-                let (object, rights) =
-                    caller.with_handles(|table| table.lookup(Handle::from_raw(args[0])))??;
-                if !rights.contains(Rights::READ | Rights::WRITE) {
-                    return Err(Error::Denied.into());
-                }
-                let ObjectReference::FrameAllocation(allocation) = object else {
-                    return Err(Error::WrongType.into());
+                let ObjectReference::FrameAllocation(allocation) = caller.get(
+                    Handle::from_raw(args[0]),
+                    ObjectType::FrameAllocation,
+                    Rights::READ | Rights::WRITE,
+                )?
+                else {
+                    unreachable!("invalid frame allocation handle type");
                 };
                 target.bind_fast_page(Some(&allocation))?;
             }
@@ -162,42 +158,20 @@ fn bind_fast_window(caller: &Task, target: &Task, args: [u64; 5]) -> Result<[u64
         target.bind_fast_window(slot, None)?;
         return Ok([0; 2]);
     }
-    let (object, rights) =
-        caller.with_handles(|table| table.lookup(Handle::from_raw(args[1])))??;
-    let ObjectReference::FrameAllocation(alloc) = object else {
-        return Err(Error::WrongType.into());
+    let required_rights = if writable {
+        Rights::READ | Rights::WRITE
+    } else {
+        Rights::READ
     };
-    if !rights.contains(Rights::READ) || (writable && !rights.contains(Rights::WRITE)) {
-        return Err(Error::Denied.into());
-    }
-    let first_page = usize::try_from(args[2]).map_err(|_| Error::InvalidArgument)?;
-    let byte_len = usize::try_from(args[3]).map_err(|_| Error::InvalidArgument)?;
-    let base_offset = args[4];
-    let alloc_frames = usize::try_from(alloc.info().frames).map_err(|_| Error::InvalidArgument)?;
-    let alloc_byte_len = alloc_frames
-        .checked_mul(PAGE_SIZE)
-        .ok_or(Error::InvalidArgument)?;
-    let byte_offset = first_page
-        .checked_mul(PAGE_SIZE)
-        .ok_or(Error::InvalidArgument)?;
-    if byte_len == 0
-        || byte_offset
-            .checked_add(byte_len)
-            .ok_or(Error::InvalidArgument)?
-            > alloc_byte_len
-    {
-        return Err(Error::InvalidArgument.into());
-    }
-    target.bind_fast_window(
-        slot,
-        Some(FastWindow {
-            allocation: alloc,
-            byte_offset,
-            byte_len,
-            base_offset,
-            writable,
-            tag,
-        }),
-    )?;
+    let ObjectReference::FrameAllocation(alloc) = caller.get(
+        Handle::from_raw(args[1]),
+        ObjectType::FrameAllocation,
+        required_rights,
+    )?
+    else {
+        unreachable!("invalid frame allocation handle type");
+    };
+    let window = FastWindow::new(alloc, args[2], args[3], args[4], writable, tag)?;
+    target.bind_fast_window(slot, Some(window))?;
     Ok([0; 2])
 }

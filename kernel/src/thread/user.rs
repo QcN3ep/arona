@@ -89,12 +89,8 @@ fn handle_restricted(thread: &Thread, supervisor: &crate::task::Task, trap: &Tra
             successor,
         } => {
             if let Some(page) = guest.fast_page()
-                && let Some(value) = crate::trap::restricted::try_fast_filter(
-                    &page,
-                    &guest,
-                    handle as u64,
-                    arguments,
-                )
+                && let Some(value) =
+                    crate::restricted::try_fast_filter(&page, &guest, handle as u64, arguments)
                 && thread.set_current_syscall_return(successor, value)
             {
                 return finish_restricted_return(thread, supervisor);

@@ -1,36 +1,61 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Per-thread Restricted Mode state, single-root address space gate, and wake-port observation.
+//! Zircon-style Restricted Mode execution contexts, thread state machine, and fast-filter dispatch.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+mod filter;
 
-use super::{Thread, ThreadError, scheduler};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use spin::Mutex;
+
 use crate::{
     hardware::{
         self,
         cpu::InterruptGuard,
-        execution::{Context, ContextStart},
+        execution::{Context, ContextStart, RegisterWrite},
     },
     ipc::{PortReference, wait::Observer},
-    memory::{self, Frame},
+    memory::{self, Frame, HeapArc, MemoryError},
     task::{Task, TaskError},
-    trap::{ForwardError, restricted::Restricted},
+    thread::{Thread, ThreadError, scheduler},
+    trap::ForwardError,
 };
 use abi::{
     Error,
     register::{GENERAL, GENERAL_ACTIVE, General},
-    restricted::{EXIT_ATTACHED, EXIT_INTERRUPTED, EXIT_TRAP, RestrictedState, SUPERVISOR_BASE},
+    restricted::{
+        ENTER_FULL, ENTER_REPLY, ENTER_RESUME, EXIT_ATTACHED, EXIT_INTERRUPTED, EXIT_TRAP,
+        RestrictedState, SUPERVISOR_BASE,
+    },
     trap::TrapInfo,
 };
 
-pub(super) struct ActiveRestricted {
-    pub(super) restricted: Restricted,
-    pub(super) guest: Task,
-    pub(super) supervisor_slots: [Frame; 2],
-    pub(super) output_address: usize,
-    pub(super) deadline: Option<u64>,
-    pub(super) deadline_expired: bool,
-    pub(super) has_wake_port: bool,
+pub(crate) use filter::{FastWindow, try_fast_filter};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+pub struct Restricted(HeapArc<RestrictedInner>);
+
+struct RestrictedInner {
+    id: u64,
+    task: Task,
+    state: Mutex<RestrictedStateData>,
+}
+
+struct RestrictedStateData {
+    context: Context,
+    active: bool,
+    last_successor: usize,
+}
+
+pub(crate) struct ActiveRestricted {
+    pub(crate) restricted: Restricted,
+    pub(crate) guest: Task,
+    pub(crate) supervisor_slots: [Frame; 2],
+    pub(crate) output_address: usize,
+    pub(crate) deadline: Option<u64>,
+    pub(crate) deadline_expired: bool,
+    pub(crate) has_wake_port: bool,
 }
 
 pub(crate) struct EnterRequest<'a> {
@@ -57,18 +82,119 @@ struct CommitEnter<'a> {
     successor: usize,
 }
 
+impl Restricted {
+    pub fn new(task: Task) -> Result<Self, ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let context = Context::new(ContextStart::Restricted)?;
+        let id = NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| ForwardError::Memory(MemoryError::NoMemory))?;
+        let inner = memory::manager().allocate_arc(RestrictedInner {
+            id,
+            task,
+            state: Mutex::new(RestrictedStateData {
+                context,
+                active: false,
+                last_successor: 0,
+            }),
+        })?;
+        Ok(Self(inner))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub fn task(&self) -> &Task {
+        &self.0.task
+    }
+
+    pub fn register_size(&self, group: u64) -> Result<usize, ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        if self.0.state.lock().active {
+            return Err(ForwardError::InvalidState);
+        }
+        Ok(hardware::execution().register_size(group)?)
+    }
+
+    pub fn read_registers(&self, group: u64, output: &mut [u8]) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let state = self.0.state.lock();
+        if state.active {
+            return Err(ForwardError::InvalidState);
+        }
+        Ok(state.context.read_registers(group, output)?)
+    }
+
+    pub fn set_registers(&self, groups: &[RegisterWrite<'_>]) -> Result<(), ForwardError> {
+        let _interrupts = InterruptGuard::new();
+        let state = self.0.state.lock();
+        if state.active {
+            return Err(ForwardError::InvalidState);
+        }
+        Ok(state.context.set_registers(groups, &mut |_| Ok(()))?)
+    }
+
+    pub(crate) fn begin_enter(
+        &self,
+        flags: u64,
+        general_bytes: Option<&[u8; General::SIZE]>,
+        reply_value: u64,
+    ) -> Result<(), ForwardError> {
+        let mut state = self.0.state.lock();
+        if state.active {
+            return Err(ForwardError::InvalidState);
+        }
+        match flags {
+            ENTER_FULL => {
+                if let Some(bytes) = general_bytes {
+                    state.context.write_general_bytes(bytes)?;
+                }
+            }
+            ENTER_REPLY => {
+                if state.last_successor == 0 {
+                    return Err(ForwardError::InvalidState);
+                }
+                state
+                    .context
+                    .set_syscall_return(state.last_successor, reply_value)?;
+            }
+            ENTER_RESUME => {}
+            _ => return Err(ForwardError::InvalidState),
+        }
+        state.last_successor = 0;
+        state.active = true;
+        Ok(())
+    }
+
+    pub(crate) fn with_context<R>(&self, action: impl FnOnce(&Context) -> R) -> R {
+        let state = self.0.state.lock();
+        action(&state.context)
+    }
+
+    pub(crate) fn finish_exit(&self, last_successor: usize) {
+        let mut state = self.0.state.lock();
+        state.active = false;
+        state.last_successor = last_successor;
+    }
+
+    pub(crate) fn abort_enter(&self) {
+        self.0.state.lock().active = false;
+    }
+}
+
 impl Thread {
     pub(crate) fn is_in_restricted(&self) -> bool {
         self.0.data.lock().active_restricted.is_some()
     }
 
-    pub(super) fn active_restricted_info(&self) -> Option<(Task, u64)> {
+    pub(crate) fn active_restricted_info(&self) -> Option<(Task, u64)> {
         let data = self.0.data.lock();
         let active = data.active_restricted.as_ref()?;
         Some((active.guest.clone(), active.restricted.id()))
     }
 
-    pub(super) fn active_space_task(&self, own: &Task) -> Task {
+    pub(crate) fn active_space_task(&self, own: &Task) -> Task {
         let mut data = self.0.data.lock();
         if let Some(guest) = &data.attached_guest {
             if guest.is_live() {
@@ -79,7 +205,7 @@ impl Thread {
         own.clone()
     }
 
-    pub(super) fn restricted_deadline(&self) -> Option<u64> {
+    pub(crate) fn restricted_deadline(&self) -> Option<u64> {
         self.0
             .data
             .lock()
@@ -88,7 +214,7 @@ impl Thread {
             .and_then(|active| active.deadline)
     }
 
-    pub(super) fn check_restricted_deadline(&self, now: u64) {
+    pub(crate) fn check_restricted_deadline(&self, now: u64) {
         let mut data = self.0.data.lock();
         if let Some(active) = data.active_restricted.as_mut()
             && active.deadline.is_some_and(|deadline| deadline <= now)
@@ -98,7 +224,7 @@ impl Thread {
         }
     }
 
-    pub(super) fn set_current_syscall_return(&self, successor: usize, value: u64) -> bool {
+    pub(crate) fn set_current_syscall_return(&self, successor: usize, value: u64) -> bool {
         let data = self.0.data.lock();
         data.resources.as_ref().is_some_and(|resources| {
             resources
@@ -108,7 +234,7 @@ impl Thread {
         })
     }
 
-    pub(super) fn should_exit_restricted(&self) -> bool {
+    pub(crate) fn should_exit_restricted(&self) -> bool {
         let (expired, deadline, has_wake, wake_flag, guest_live) = {
             let data = self.0.data.lock();
             let Some(active) = data.active_restricted.as_ref() else {
@@ -298,7 +424,7 @@ impl Thread {
         }
     }
 
-    pub(super) fn exit_restricted_trap(
+    pub(crate) fn exit_restricted_trap(
         &self,
         supervisor: &Task,
         info: TrapInfo,
@@ -307,7 +433,7 @@ impl Thread {
         self.exit_restricted(supervisor, EXIT_TRAP, Some((info, last_successor)));
     }
 
-    pub(super) fn exit_restricted_interrupted(&self, supervisor: &Task) {
+    pub(crate) fn exit_restricted_interrupted(&self, supervisor: &Task) {
         self.exit_restricted(supervisor, EXIT_INTERRUPTED, None);
     }
 

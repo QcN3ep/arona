@@ -4,7 +4,6 @@
 
 mod deadline;
 mod ready;
-mod restricted;
 pub mod scheduler;
 mod tree;
 mod user;
@@ -25,7 +24,6 @@ use crate::{
     memory::{self, HeapArc, KernelStack, MemoryError},
 };
 
-pub(crate) use restricted::EnterRequest;
 pub use scheduler::{current, exit, yield_now};
 pub(crate) use user::handle_trap;
 pub(crate) use wait::{Handoff, WaiterQueue, finish_task_exit, wait_for_task, wake_one_waiter};
@@ -85,12 +83,12 @@ impl From<TimerError> for ThreadError {
 }
 
 #[derive(Clone)]
-pub struct Thread(HeapArc<ThreadInner>);
+pub struct Thread(pub(crate) HeapArc<ThreadInner>);
 
-struct ThreadInner {
+pub(crate) struct ThreadInner {
     id: u64,
     kind: ThreadKind,
-    data: Mutex<ThreadData>,
+    pub(crate) data: Mutex<ThreadData>,
     _capacity: ThreadCapacity,
 }
 
@@ -99,9 +97,9 @@ enum ThreadKind {
     User(crate::task::Task),
 }
 
-struct ThreadData {
+pub(crate) struct ThreadData {
     state: ThreadState,
-    resources: Option<ThreadResources>,
+    pub(crate) resources: Option<ThreadResources>,
     ready: ready::Links,
     deadline: deadline::Links,
     fair: scheduler::Entity,
@@ -116,17 +114,17 @@ struct ThreadData {
     generation: u64,
     cpu_ns: u64,
     dispatched_ns: Option<u64>,
-    restricted_backup: Option<Context>,
-    attached_guest: Option<crate::task::Task>,
-    active_restricted: Option<restricted::ActiveRestricted>,
-    wake_port: Option<(
+    pub(crate) restricted_backup: Option<Context>,
+    pub(crate) attached_guest: Option<crate::task::Task>,
+    pub(crate) active_restricted: Option<crate::restricted::ActiveRestricted>,
+    pub(crate) wake_port: Option<(
         crate::ipc::PortReference,
         HeapArc<core::sync::atomic::AtomicBool>,
     )>,
 }
 
-struct ThreadResources {
-    context: Context,
+pub(crate) struct ThreadResources {
+    pub(crate) context: Context,
     _stack: KernelStack,
     executed: bool,
 }

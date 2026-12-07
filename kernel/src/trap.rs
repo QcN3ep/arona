@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-pub mod restricted;
-
 use crate::{hardware::execution::ExecutionError, memory::MemoryError, thread::ThreadError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
