@@ -1,63 +1,68 @@
-# Kernel Safety Boundaries
+# Safety Boundaries
 
-A buffer may first be allocated by a program, then mapped into an address space, and finally handed to a device for DMA.
-This memory has different users at different stages, and the reclamation time depends on when the last use ends.
-Arona expresses this relationship through ownership and references, controls operations through handle permissions, and leaves low-level access to architecture code.
+In a framekernel, memory safety and privilege isolation depend on **where** `unsafe` is permitted and **what invariants** safe kernel code must uphold when calling into the HAL.
 
-## Safe Rust and Hardware Interfaces
+## Source-Level Restrictions
 
-`kernel` defines hardware interfaces such as MMU, CPU, execution context, Trap, timer, interrupt controller, MMIO, DMA, and PCI.
-`arch` provides implementations and binds them to static slots before entering `boot_kernel`.
-The kernel obtains the bound implementations through functions such as `hardware::mmu()`.
+Workspace lints and repository checks enforce strict boundaries by directory:
 
-When establishing a mapping, the common kernel and the architecture implementation perform these steps in order:
+| Scope | `unsafe` | `#[cfg]` / `cfg!` | Rationale |
+|---|---|---|---|
+| `kernel/src/` | Forbidden | Forbidden | Core resource mechanisms must be 100% safe, target-independent Rust |
+| `kernel/tests/` | Allowed | Forbidden | Host tests implement mock HAL traits that have `# Safety` preconditions |
+| `arch/src/` | Allowed | Allowed | Minimal TCB encapsulating hardware registers, assembly, and raw pointers |
+| `abi/`, `testkit/` | Forbidden | Forbidden | Shared wire formats and test cases remain pure safe Rust |
+| `components/runtime/` | Allowed | Allowed | Syscall instructions, TLS, and user-space entry stubs |
+| `components/net/lwip/` | C adapter only | Platform selection only | Isolates lwIP C FFI behind a safe Rust socket API |
+| Other `components/` | Forbidden | Forbidden | System services operate exclusively through safe runtime wrappers |
 
-1. The kernel allocates the physical page frames used by the page table and maintains mapping records and page frame references.
-2. The kernel decides the virtual range, permissions, and the order in which mappings are established and revoked.
-3. The architecture implementation encodes, reads, and writes page table entries, and performs page table switches, TLB flushes, and instruction synchronization.
+Workspace `Cargo.toml` lints also set:
+- `unsafe_op_in_unsafe_fn = "deny"`
+- `clippy::undocumented_unsafe_blocks = "deny"` (every `unsafe` block requires `// SAFETY: ...`)
+- `clippy::missing_safety_doc = "deny"` (every `unsafe fn` and `unsafe trait` requires `# Safety`)
 
-The kernel implementation forbids the use of `unsafe` and conditional compilation.
-Raw pointers, inline assembly, registers, and raw physical memory access are concentrated in the architecture layer.
-See [Code Checks](../contributing/checks.md) for the specific file scope.
+## Core Kernel–HAL Invariants
 
-## Resource Lifetimes Expressed by Types
+Even though `kernel/src/` contains no `unsafe` blocks, safe kernel code is responsible for satisfying the `# Safety` contracts documented on `kernel::hardware` traits and `MemoryManager` / `AddressSpace`:
 
-`Frame` is a copyable physical page frame address identity, and `FrameAllocation` owns one page frame allocation.
-Mappings keep an allocation alive through `FrameAllocationReference`, and DMA access keeps backing page frames alive through references carrying an access direction.
-After a program closes the original allocation handle, the mapping and DMA references continue to hold the allocation until they are also released.
+### 1. Single-Bind Hardware Slots
 
-Object closure follows a similar process.
-When a channel is closed, a wait record may still reference it; the kernel first marks the object as closed and wakes the waiters, then destroys the storage as internal references are released.
-This way, the closure result can be delivered to threads that are waiting, and the object's storage covers the entire notification process.
+Every `Slot<T>` in `kernel/src/hardware/` may be bound at most once (`BindError::AlreadyBound` on duplicates) and must be bound before any kernel subsystem accesses it. `arch::boot::enter()` runs `crate::hardware::bind()` before `kernel::boot_kernel()`.
 
-## User Memory Access
+### 2. Interrupt-Disabled Execution Environment
 
-User addresses in system calls are interpreted in the caller's address space.
-The kernel checks the address range, length, and read/write permissions, and keeps the page frame references needed during access through `MemoryBuffer`.
-Cross-page input and output are performed per backing page frame.
+`Cpu::disable_interrupts` and `InterruptGuard` establish a local interrupt-disabled critical section on the current processor:
+- `Cpu` operations never block on locks or allocate memory.
+- `TrapControl::install` and `TrapControl::set_stack` must run with interrupts disabled, supplying an exclusive, resident, kernel-writable stack with at least `frame_size + STACK_HEADROOM` bytes.
+- `Execution::switch`, `switch_current`, and `restore` require local interrupts disabled, no locks held across the switch, and both `ContextStorage` allocations and kernel stacks to remain alive until the switch completes.
 
-For example, when reading a user slice that spans two pages, `MemoryBuffer` resolves the mappings of both pages and obtains access references, then reads their backing page frames separately.
-During access, these references keep the page frames alive.
-Synchronous copies also retain the address-space guards while resolving each backing page once.
-The validated frame and direct-map identities are stored inline for up to sixteen pages, with fallible spill storage for larger ranges.
-Physical alias checks use those cached identities; overlapping copies snapshot the complete source before changing the destination.
-`query` and `translate` query according to user address space boundaries; the processor enforces access control based on the user attribute and the read/write/execute bits of page table entries.
+### 3. Trap Reentrancy and Emergency Stack
 
-## Capabilities and Authorization
+`arch/src/trap.rs` maintains `EntryState` per processor with an `active` state machine:
+- `0`: outside trap entry (normal user or idle/kernel execution).
+- `1`: normal trap handling on the thread's kernel stack.
+- `2`: emergency handling on `EmergencyStack` (16 KiB); a nested exception while `active == 2` halts immediately rather than corrupting stack state.
 
-Handles belong to each Task's handle table and contain object references and permission bits.
-The dispatcher obtains the object from the caller's handle table, then checks the required permissions according to object type and method.
+Trap handlers must execute in bounded time without unwinding or re-enabling interrupts while `EntryState` is active.
 
-Copying and transferring handles can only preserve or reduce permissions.
-When transferring across Tasks, the kernel installs the object in the receiver's handle table and delivers the receiver's handle identity.
-Device authorization additionally checks the device group, mappings, interrupt bindings, and revocation state separately.
+### 4. Lazy FPU Ownership
 
-## Execution Environment Constraints
+`arch/src/execution.rs` tracks the current scalar FPU owner in `FPU_OWNER` (storing the stable address of the owning `FloatingState`). Before reading or overwriting registers, switching restricted mode, or retiring a `ContextStorage` (`retire_context`), `Execution` flushes dirty FPU state and clears `FPU_OWNER` so no dangling pointer can ever be dereferenced.
 
-`# Safety` in hardware interfaces describes the execution environment.
-For example, page table operations require the physical access window to be retained, execution context switches require the current stack and target address space to remain valid, and timer and interrupt control operations require local interrupts to be disabled on the owning processor.
+### 5. Physical Access Window and Direct Map W^X
 
-`InterruptGuard` saves the interrupt state at entry, disables local interrupts, and restores the original state on drop.
-Kernel critical sections use this common type.
-Locks are released before context switches.
-When a thread requests exit, the exit code still executes on its own stack; the scheduler first switches back to the dedicated scheduling stack, then reclaims the ended thread's context and stack, so reclamation happens after the last use.
+Before the direct map is active—or when accessing frames outside it—`arch/src/paging.rs` maps one physical frame at a time into `PAGE_TABLE_WINDOW` under `MEMORY_ACCESS_LOCK`, unmapping and invalidating the TLB entry via `WindowGuard` on drop.
+
+Once `DirectMap` is active:
+- Executable frames must not simultaneously be writable in the direct map.
+- `FrameMetadata` tracks active `Mapping`, `Dma`, and `Temporary` references along with `Read`, `Write`, and `Execute` access counts (`DUAL_WX_FRAMES`).
+- `MemoryManager::reserve_access` dynamically toggles direct-map writability (`DirectMap::set_writable`) and synchronizes instruction caches (`Mmu::synchronize_frame`) before granting execute access.
+
+### 6. RAII Resource Lifetimes
+
+Physical frames, DMA mappings, and external interrupts use RAII guards so failure paths cannot leak hardware state:
+- `OwnedFrames` / `Vmo` keep frames alive until the owner and all `FrameAllocationReference` / `FrameAccessReference` / `ReservedRangeReference` guards drop.
+- `InterruptClaim` in `kernel/src/hardware/interrupt.rs` masks and completes an external interrupt automatically on drop if `complete()` was not explicitly called.
+- `AddressSpace` and `PageTable` require that all processors switch away from an address space and flush TLB entries before its page tables are dropped.
+
+For the rules governing code reviews and `# Safety` documentation, see [Code Checks and Style](../contributing/checks.md) and [Contributing and Handbook Maintenance](../contributing/guidelines.md).

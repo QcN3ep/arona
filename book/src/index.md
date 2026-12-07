@@ -1,28 +1,22 @@
 # The Arona Book
 
-Welcome to The Arona Book! Arona is a microkernel operating system developed in Rust.
+Arona is a capability-based operating system written in Rust, targeting 64-bit RISC-V (`riscv64`) and LoongArch (`loongarch64`). Following the **framekernel** architecture introduced by [Asterinas](https://github.com/asterinas/asterinas), a small, architecture-isolated Trusted Computing Base (`arch`) encapsulates all `unsafe` hardware operations, while the privileged kernel (`kernel`) implements memory, execution, IPC, and I/O resource management in 100% safe, target-independent Rust (with zero `unsafe` and zero `#[cfg]` / `cfg!`).
 
-## Structure of This Book
+User-space services run on top of a native capability ABI (`abi`) and runtime (`components/runtime`), providing device management, logging, filesystems, networking, and a Linux compatibility layer.
 
-| Part | Contents |
-|---|---|
-| Arona System | Build, run, system images, configuration, and supported features |
-| Arona Kernel | Architecture, safety boundaries, and kernel mechanisms |
-| Arona Runtime | Runtime environment and kernel capability interfaces for native Rust programs |
-| Arona System Services | init, device management, logging, file, and Linux compatibility services |
-| Development Tools | Build, packaging, testing, and debugging |
-| Contributing | Code organization, contribution guidelines, checks, and documentation maintenance |
+## How This Book Is Organized
 
-[Getting Started](system/getting-started.md) covers building and running; [Kernel Architecture](kernel/architecture.md) describes how the parts of the system relate.
-Writing native programs starts with the [Runtime Overview](runtime/overview.md); see [Code Organization](contributing/code-organization.md) and [Contribution Guidelines](contributing/guidelines.md) for the directory layout and conventions for contributing.
+| Section | Focus | Key Chapters |
+|---|---|---|
+| **Overview & Quick Start** | Toolchain setup, QEMU boot, system layers, and hardware support | [Getting Started](system/getting-started.md), [System Architecture and Support](system/overview.md) |
+| **Architecture & Kernel** | Framekernel TCB, safety invariants, boot, memory, execution, IPC, ABI, I/O, and logging | [Framekernel Architecture and Minimal TCB](kernel/architecture.md), [Safety Boundaries](kernel/safety.md), [Boot and Hardware Discovery](kernel/boot.md), [Memory Management](kernel/memory.md), [Tasks, Threads, Scheduling, and Restricted Mode](kernel/execution.md), [IPC, Waiting, and Time](kernel/ipc.md), [Native ABI and System Calls](kernel/abi.md), [I/O Resource Delegation](kernel/io.md), [Kernel Logging and Entropy](kernel/logging.md) |
+| **Runtime & System Services** | Native user-space runtime, `init`, `devmgr`, `fs`, `net`, and Linux compatibility | [Native Runtime and Programming Model](runtime/overview.md), [Core System Services](services/core.md), [Storage and Networking Services](services/storage-net.md), [Linux Compatibility Layer](services/linux.md) |
+| **Tooling & Verification** | `xtask` CLI, QEMU/host test suites, and day-to-day workflows | [xtask Command Reference](tools/xtask.md), [Testing and Debugging](tools/testing.md), [Development Workflow](tools/workflow.md) |
+| **Contributing** | Crate layout, static checks, and contribution rules | [Code Organization](contributing/code-organization.md), [Code Checks and Style](contributing/checks.md), [Contributing and Handbook Maintenance](contributing/guidelines.md) |
 
-## Offline Reading and PDF
+## Design Principles
 
-Running `cargo xtask book` generates HTML and a PDF with chapter bookmarks.
-The published handbook also provides a [PDF download](docs/arona-book.pdf).
-See the [Maintenance Guide](contributing/book.md) for build instructions and output paths.
-
-## License
-
-The project, including this book, is licensed under the Mozilla Public License 2.0 or the GNU General Public License version 3.0 or later, at your option.
-Licenses for third-party files are recorded in the repository's `REUSE.toml` and `LICENSES/`.
+- **Minimal Unsafe TCB**: Only `arch/` (plus `kernel/tests/` and specific runtime/C-adapter boundaries) uses `unsafe` or target conditionals. Every `unsafe` block carries an explicit `// SAFETY:` justification.
+- **Zero-`unsafe`, Zero-`cfg` Kernel**: `kernel/src/` compiles identically for host tests and bare-metal targets, interacting with hardware exclusively through capability traits in `kernel/src/hardware/`.
+- **Explicit Capability Delegation**: Tasks hold opaque `Handle`s with fine-grained `Rights`. Memory (`ObjectType::Memory`), I/O (`DeviceSet`, `Device`, `DmaDomain`), IPC (`Channel`, `Port`, `Event`, `Timer`), and execution (`Task`, `Thread`, `Restricted`) are all governed by capability checks.
+- **Reproducible Verification**: Host unit/integration tests, QEMU full-system integration tests, `rustfmt`, `clippy`, and handbook builds are unified under `cargo` and `cargo xtask`.

@@ -91,16 +91,80 @@ fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> {
 
 fn book(mut arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
     let action = arguments.next().unwrap_or_else(|| "build".into());
-    if !matches!(action.to_str(), Some("build" | "serve")) {
-        return Err(usage());
+    let root = workspace_root()?;
+    match action.to_str() {
+        Some("build") => {
+            let extra: Vec<OsString> = arguments.collect();
+            let mut english = Command::new("mdbook");
+            english
+                .current_dir(&root)
+                .arg("build")
+                .arg("book")
+                .args(&extra);
+            execute(english)?;
+            let mut chinese = Command::new("mdbook");
+            chinese
+                .current_dir(&root)
+                .arg("build")
+                .arg("book/zh")
+                .args(&extra);
+            execute(chinese)?;
+            let zh_build = target_directory(&root).join("book-zh");
+            let source = if zh_build.join("html").is_dir() {
+                zh_build.join("html")
+            } else {
+                zh_build
+            };
+            let destination = target_directory(&root).join("book").join("html").join("zh");
+            if destination.exists() {
+                fs::remove_dir_all(&destination).map_err(|error| {
+                    format!("failed to clear {}: {error}", destination.display())
+                })?;
+            }
+            copy_dir_recursive(&source, &destination)
+        }
+        Some("serve") => {
+            let mut chinese = false;
+            let mut extra = Vec::new();
+            for argument in arguments {
+                if argument == "--zh" {
+                    chinese = true;
+                } else {
+                    extra.push(argument);
+                }
+            }
+            let mut command = Command::new("mdbook");
+            command
+                .current_dir(&root)
+                .arg("serve")
+                .arg(if chinese { "book/zh" } else { "book" })
+                .args(extra);
+            execute(command)
+        }
+        _ => Err(usage()),
     }
-    let mut command = Command::new("mdbook");
-    command
-        .current_dir(workspace_root()?)
-        .arg(action)
-        .arg("book")
-        .args(arguments);
-    execute(command)
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("failed to create {}: {error}", destination.display()))?;
+    for entry in fs::read_dir(source)
+        .map_err(|error| format!("failed to read {}: {error}", source.display()))?
+    {
+        let entry = entry.map_err(|error| format!("failed to inspect directory entry: {error}"))?;
+        let target = destination.join(entry.file_name());
+        if entry
+            .file_type()
+            .map_err(|error| format!("failed to read file type: {error}"))?
+            .is_dir()
+        {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)
+                .map_err(|error| format!("failed to copy to {}: {error}", target.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn build(arguments: impl Iterator<Item = OsString>, run: bool) -> Result<(), String> {

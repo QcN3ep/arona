@@ -1,40 +1,36 @@
 # Testing and Debugging
 
-Arona's integration tests observe results and resource state from the feature's entry point.
-For example, DTB parsing reads input on the host and checks the hardware description, thread switching runs actual contexts in QEMU, and IPC scenarios have different threads exchange messages and handles.
-These scenarios are carried by host Cargo tests, architecture test images, and user-space test programs respectively.
+Arona's tests verify observable behavior and post-failure resource state from the public entry point of each layer.
+Parsing and data-structure tests run on the host, kernel mechanisms run in `arona-arch` QEMU test images, and user-space runtime and service tests run as isolated component programs inside QEMU.
 
 ## Host Checks and Tests
 
+Run the full host check suite (formatting, Clippy, host tests, and `rustdoc`) with:
+
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings --force-warn clippy::too_many_lines
-cargo test --locked --workspace --tests --features arona-fs/host-tests
+cargo xtask check --host
 ```
 
-`cargo xtask test host` runs the same host integration tests.
+To run only the host integration tests:
 
-`cargo fmt` checks formatting, Clippy checks Rust code, and `cargo test` runs integration tests that satisfy the current target and feature conditions.
-Host tests include boot information parsing, hardware binding, and the log interface.
-Bare-metal test images are built with the corresponding `baremetal` or `program` feature.
+```sh
+cargo xtask test host
+```
 
-Run the DTB and boot archive parsing tests separately:
+`cargo xtask test host` runs `cargo test --locked --workspace --tests --features arona-devmgr/host-tests,arona-fs/host-tests`.
+You can also target an individual host test binary directly, for example:
 
 ```sh
 cargo test --locked -p arona-arch --test boot
 ```
 
-## Tests on Real Architectures
+Host tests cover `abi` encoding/validation, `kernel` DTB/logger/syscall unit-level integration scenarios in `kernel/tests/`, `arona-arch` boot and initramfs parsing, and host-capable `devmgr`/`fs` logic.
 
-Paging, the kernel heap, Trap, execution contexts, timers, and the interrupt controller are carried by test images in `arch/tests/`.
-Generic memory, Task, thread, IPC, and system call scenarios live in `testkit` and are invoked by the architecture entry point.
-Test programs for the runtime and system services run in user space and use the same native kernel interface.
+## Bare-Metal QEMU Tests
 
-The test images cover debug and release builds for RISC-V and LoongArch.
-These scenarios actually install exception entry points, manipulate page tables, switch execution contexts, and access emulated devices.
-For example, the file system scenario attaches a disk fixture, and the UART scenario feeds characters into QEMU and then observes what the user-space session reads.
+Architecture and system scenarios that require real page tables, trap vectors, thread switching, timers, interrupts, or VirtIO devices live in `arch/tests/`, `testkit/`, and `components/*/tests/`.
 
-Run the QEMU tests through xtask:
+Run them through `xtask`:
 
 ```sh
 cargo xtask test riscv64 --release
@@ -42,107 +38,64 @@ cargo xtask test loongarch64 --release --filter execution::kernel::ipc
 cargo xtask test riscv64 --list
 ```
 
-`#[testkit::ktest]` marks a safe `fn()` in an architecture test target.
-Rust's custom test harness collects the functions from that target and its modules.
-The architecture entry point initializes the boot console and calls the generated harness.
-Each selected case runs in a fresh QEMU instance, so initialization and global state do not depend on earlier cases.
-User-space scenarios retain their component programs and are launched by named cases in the interrupt image.
+How the harness works:
 
-The runner builds the required programs, prepares disk fixtures, and supplies console input and the Ethernet peer.
-It saves `serial.log`, `qemu.log`, the command, and a result summary under `target/tests/`.
-`--timeout SECONDS` sets the time limit for each QEMU run.
-An unexpected panic, an early QEMU exit, or a timeout fails the case.
-Cases that deliberately trigger fatal exceptions declare the expected diagnostics in `#[testkit::ktest("diagnostic", ...)]`.
-Those diagnostics must appear after the selected case starts.
+- `#[testkit::ktest]` registers a safe `fn()` in an `arona-arch` test target (`paging`, `allocator`, `trap`, `execution`, `timer`, `interrupt`, `kperf`).
+- `cargo xtask test` builds each test image, lists its cases, and launches a fresh QEMU instance for every matching case so global state never leaks across tests.
+- Cases that intentionally trigger fatal exceptions declare expected diagnostic strings via `#[testkit::ktest("diagnostic", ...)]`, which must appear on the serial console after the case starts.
+- User-space test programs (`components/runtime/tests/`, `components/devmgr/tests/`, `components/logger/tests/`, `components/fs/tests/`, `components/linux/tests/`, `components/net/tests/`, `components/net/lwip/`) are built and launched by named cases in the `interrupt` test image.
+- `xtask` saves `serial.log`, `qemu.log`, and `results.json` under `target/tests/<triple>/<profile>/`. An unexpected panic, early QEMU exit, missing expected diagnostic, or timeout fails the case.
 
-CI runs all functional QEMU tests for both architectures in debug and release builds.
-CI builds its container image before running the Rust checks, builds, and QEMU jobs, which all use the resulting image digest.
-The image contains the pinned Rust toolchain, LLVM, QEMU 11.1.3, OpenSBI, Python, and ext4 tools.
-Each QEMU job uploads the test logs, commands, and result summaries even when a test fails.
-QEMU jobs allow up to 900 seconds per case in release builds and 5400 seconds in debug builds.
-
-The `CI image` workflow can also be started manually.
-Pull requests from forks use the published `ghcr.io/qcn3ep/arona-ci:latest` image.
-Publish the image once and make the GHCR package public before running CI, so pull requests can use it without credentials.
-
-Performance cases use `#[testkit::kperf]` on `fn(&mut testkit::perf::Perf)` and share the same registration and selection mechanism.
-The `kperf` architecture target collects performance cases from its subsystem modules.
-
-User performance cases use the same `#[kperf]` macro and `Perf::iter` interval as kernel cases.
-Run `cargo xtask perf run riscv64 --release --case runtime --list` to list runtime cases, or use `--case fs` for filesystem cases.
-The runner packages the selected program as the initial Task and discovers its compiled case descriptors over the console.
-`--filter`, `--iterations`, and `--mode` have the same meaning for all three case collections.
-Reusable kernel scenarios live in `testkit` beside their functional counterparts.
-Run performance cases through [the perf command](xtask.md#performance-cases).
-
-`cargo xtask run` boots the normal system.
-
-## Ext4 Disk Images
-
-The file system scenarios mount an ext4 image from an attached block device.
-The Linux suite harness mounts a 16 MiB extent of the first block device at `/var`.
-The filesystem scenarios also exercise a larger image with flex block groups, indexed directories, lazy bitmaps, and metadata checksums.
-Create a compatible image with:
+Before merging changes, also run the bare-metal Clippy check for the target architecture(s):
 
 ```sh
-dd if=/dev/zero of=disk.img bs=1M count=16
-mkfs.ext4 -q -F -b 4096 -I 256 \
-  -O none,has_journal,extent,filetype,sparse_super,large_file \
-  -E lazy_itable_init=0 \
-  disk.img
+cargo xtask check --baremetal riscv64
+cargo xtask check --baremetal loongarch64
 ```
 
-The command retains the journal because the driver requires it for writes.
-The driver accepts block sizes of 1024, 2048, and 4096 bytes and inode sizes of 128 or 256 bytes.
-The driver supports `64bit` descriptors and metadata checksums, but block addresses and the filesystem block count must fit in 32 bits.
-The mounted block count times the block size must stay within the mount extent, so keep the image within the 16 MiB the Linux suite passes, and mount the image with a clean filesystem state.
+## CI Verification Matrix
 
-Attach the image to QEMU with a VirtIO block device:
+`.github/workflows/ci.yml` runs four stages using the pinned CI container image:
+
+1. **Check**: `cargo xtask check --host`.
+2. **Build** (`riscv64` and `loongarch64`): debug and release `cargo xtask build`, `cargo xtask check --baremetal`, `cargo xtask package-net-test`, `cargo xtask package-linux-test --release`, and linking checks for `arona-lwip` (`loopback`) and `arona-devmgr` (`net`).
+3. **QEMU** (`riscv64` and `loongarch64`, `debug` and `release`): runs `cargo xtask test` across all cases (with 900s per-case timeout in release and 5400s in debug) and uploads `target/tests/**/*.log` and `*.json` artifacts.
+4. **Book**: `cargo xtask book`.
+
+## Performance Cases and Instruction Counting
+
+Performance cases use `#[testkit::kperf]` on `fn(&mut testkit::perf::Perf)` and measure guest instruction dispatches inside `perf.iter(|| ...)`.
+Both kernel cases (`--case kperf`) and user-space cases (`--case runtime`, `--case fs`, `--case linux`) share the same discovery, `--filter`, `--iterations`, and `--mode count|profile` options.
 
 ```sh
--drive if=none,id=hd,file=disk.img,format=raw \
--device virtio-blk-pci,drive=hd
+cargo xtask perf run riscv64 --release --list
+cargo xtask perf run riscv64 --release --filter ipc:: --iterations 100
+cargo xtask perf run riscv64 --release --case calibration --mode profile
 ```
 
-PCI block devices use the modern interface, including transitional devices.
-The RISC-V block scenario also exercises the default legacy MMIO transport.
+See [xtask Command Reference](xtask.md#performance-commands) for `perf run`, `perf report`, `perf diff`, and `--case system` options.
 
-## VirtIO Net Frames
+## Storage, Network, and Linux Fixtures
 
-The `components/devmgr/tests/net/` program exchanges Ethernet frames with a host peer through a real QEMU VirtIO net device.
-The peer uses QEMU's socket network backend and QMP to echo frames, send invalid Ethernet lengths, and lower and restore the link.
-It needs no host TAP interface or IP configuration.
+- **Ext4 disk images**: Filesystem and Linux scenarios mount an ext4 image from a VirtIO block device. Compatible images use 1024-, 2048-, or 4096-byte blocks, 128- or 256-byte inodes, 32-bit block counts, and an active journal (`has_journal`). `xtask` prepares these fixtures automatically during `cargo xtask test`.
+- **VirtIO net frames**: `components/devmgr/tests/net/` exercises a real QEMU VirtIO net device against a host peer connected over QEMU's socket network backend and QMP (`--filter interrupt::net`). No host TAP interface is required.
+- **Linux block device tests**: `--filter interrupt::linux` attaches both an ext4 disk and an MBR-partitioned second disk, and drives `/bin/linux-block` and terminal input scenarios.
 
-Run the network cases with:
+## Debugging and Boot Logs
 
-```sh
-cargo xtask test riscv64 --release --filter interrupt::net
-cargo xtask test loongarch64 --release --filter interrupt::net
-```
+When booting the normal system with `cargo xtask run <riscv64|loongarch64> [--release]`:
 
-The runner starts the peer and assigns a separate port and QMP socket to each driver run.
-The driver scenario checks queue cycling, TX pressure, short-frame padding, session I/O, cancellation, session closure, and device reset before DMA revocation.
-The network service scenario checks loopback sockets without an Ethernet device.
+- The `arch` entry point logs CPU and DTB discovery first, followed by kernel subsystem initialization (memory, trap, interrupt controller, timers, scheduler).
+- `Started init` confirms that the initial user-space `init` Task and thread have started.
+- `System services ready` indicates that `init` has launched the base services (`devmgr`, `logger`, `fs`, `linux`, `net`).
 
-## Linux Block Device Tests
+For failing QEMU tests, inspect the per-case `serial.log` and `qemu.log` under `target/tests/<triple>/<profile>/`.
 
-The Linux test archive includes `/bin/linux-block`, which verifies the block device interface from a Linux guest.
-It expects a second disk with an MBR table and two primary partitions; the first disk remains mounted at `/var`.
+## Choosing Verification Scope
 
-`cargo xtask test riscv64 --release --filter interrupt::linux` runs this scenario with a fresh ext4 root disk and an MBR disk.
-The same case also supplies the terminal input used by the Linux tests.
-The block checks cover partition capacities, metadata, byte I/O, sector preservation, and partition boundaries.
+Match your local verification to the layers you modify:
 
-## Boot Logs
-
-In a normal boot log, the architecture entry point first prints CPU and DTB information, and the kernel then prints the state of memory, Trap, the interrupt controller, timers, and the scheduler in initialization order.
-`Started init` indicates that the first thread has been created and started; `System services ready` is logged by init after the base services start successfully.
-
-## Choosing the Scope of Verification
-
-Tests should be organized around features, representative errors, and necessary boundaries.
-Scenarios involving error returns should also check resources and state after the failure.
-For the specific principles and test file structure requirements, see the [Contribution Guidelines](../contributing/guidelines.md).
-
-The verification scope follows the change: parsing changes run the corresponding input scenarios, IPC changes observe communication and resource handoff, and hardware implementation changes run the corresponding architecture images.
-Handbook changes check commands, examples, and export results.
+- **Shared types or kernel logic**: `cargo xtask check --host` and relevant `cargo xtask test <arch>` filters.
+- **Architecture or hardware changes**: `cargo xtask check --baremetal <arch>` and the corresponding `arch/tests/` images (`paging`, `allocator`, `trap`, `execution`, `timer`, `interrupt`).
+- **System services or runtime**: `cargo xtask check --host`, `cargo xtask check --baremetal <arch>`, and the matching `--filter interrupt::...` QEMU cases.
+- **Handbook changes**: `cargo xtask book` (or `cargo xtask book serve`).

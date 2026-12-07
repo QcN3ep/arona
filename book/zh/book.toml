@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
+
+[book]
+title = "Arona 手册"
+description = "Arona 操作系统架构、使用与开发指南"
+authors = ["The Arona Authors"]
+language = "zh-CN"
+src = "src"
+
+[rust]
+edition = "2024"
+
+[build]
+build-dir = "../../target/book-zh"
+create-missing = false
+extra-watch-dirs = ["../../CONTRIBUTING.md"]
+
+[output.html]
+additional-css = ["../mdbook-admonish.css"]
+additional-js = ["../pdf-print-guard.js", "../lang-switch.js"]
+git-repository-url = "https://github.com/QcN3ep/arona"
+edit-url-template = "https://github.com/QcN3ep/arona/edit/main/book/zh/{path}"
+
+[output.html.playground]
+runnable = false
+
+[output.html.print]
+enable = true
+
+[preprocessor.admonish]
+command = "mdbook-admonish"
+assets_version = "3.1.0" # do not edit: managed by `mdbook-admonish install`

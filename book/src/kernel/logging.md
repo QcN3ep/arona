@@ -1,52 +1,50 @@
-# Kernel Logging
+# Kernel Logging and Entropy
 
-The kernel's first log records are produced before the memory allocator and timers are ready, so they are output through the early UART.
-They also enter a static ring buffer, so programs can still read these records through KernelLog after the serial port is handed over to user mode.
-`Logger` connects record storage with Sink output, and all kernel modules use the Rust `log` facade uniformly.
+`kernel/src/logger/` and `kernel/src/random.rs` provide two small, self-contained kernel services: a non-blocking ring-buffered log facility exposed through `KernelLog`, and a ChaCha20-based pseudorandom generator exposed through `Entropy`.
 
-## Log Production and Storage
+## Kernel Logging
 
-Logging uses the standard macros such as `error!`, `warn!`, `info!`, `debug!`, and `trace!`.
-The Logger filters records according to the current `LevelFilter`, then formats the target and the message text.
-Each record contains an incrementing sequence number, an optional timestamp, a level, a truncation flag, a target, and the body.
+The global `LOGGER` (`kernel/src/logger/mod.rs`) implements `log::Log` and is registered at boot via `logger::init(max_level)`.
+Every enabled `log!` event flows through two independent paths:
 
-The buffer is a statically allocated 64 KiB ring buffer that stores and evicts whole records.
-When space runs short, the oldest complete records are dropped to make room for new ones.
-Long messages are emitted as consecutive records split at UTF-8 character boundaries. Formatting does not allocate memory.
+1. **In-memory ring buffer (`Buffer`)**: Formats the record into one or more `abi::logger::Record` frames and appends them to a 64 KiB circular buffer (`CAPACITY = 65536`), attaching a monotonic nanosecond timestamp once `enable_timestamps` is initialized.
+2. **Active output `Sink`**: Forwards the `log::Record` to an optional `&'static dyn Sink` (installed with `set_sink` and flushed/detached with `remove_sink`). `dispatch` acquires the sink lock with `try_read()` so logging inside an interrupt handler or reentrant path never deadlocks.
 
-Logging can occur in interrupt context or while other logging is in progress, so the write path tries to take the lock; if the lock is held, this record is not stored and execution continues.
-This leaves a gap in the sequence numbers, which lets readers detect that content is missing between two records.
+### Ring Buffer and Record Format
 
-## Early Console Sink
+`Buffer` (`kernel/src/logger/buffer.rs`) stores whole variable-length records in a 64 KiB `Ring`, each prefixed by a 2-byte little-endian length.
+When free space is insufficient, the oldest complete records are evicted from `head`.
+Writes use `try_lock()` and drop gracefully under contention, and `sequence` starts at `1` (increasing monotonically up to `u64::MAX - 1`); a gap in `sequence` observed by a reader indicates a dropped or overwritten record.
 
-The Logger holds one early console Sink.
-`set_sink` registers it and rejects a second registration while it is present.
-`remove_sink` flushes pending output before detaching it.
-A failed flush leaves the Sink registered so the caller can retry.
-Registration and removal return `Busy` while output is in progress.
+Long `target` strings or messages are split at UTF-8 character boundaries (`floor_char_boundary`) into multiple records, each capped at `MAX_RECORD_SIZE = 1024` bytes (`HEADER_SIZE = 32` bytes plus payload):
 
-The Sink runs in the control flow that produces the log.
-The early serial Sink polls the UART registers directly.
+| Offset | Size | Field | Description |
+|---|---|---|---|
+| `0` | `8` | `sequence` | 1-based monotonic sequence number |
+| `8` | `8` | `timestamp_ns` | Monotonic nanoseconds (valid if `TIMESTAMP = 2` is set in `flags`) |
+| `16` | `4` | `level` | `Error = 1`, `Warn = 2`, `Info = 3`, `Debug = 4`, `Trace = 5` |
+| `20` | `4` | `flags` | `TRUNCATED = 1`, `TIMESTAMP = 2` |
+| `24` | `4` | `target_len` | Byte length of UTF-8 `target` |
+| `28` | `4` | `message_len` | Byte length of UTF-8 `message` |
+| `32` | `target_len + message_len` | payload | UTF-8 `target` bytes followed by UTF-8 `message` bytes |
 
-## From Early Output to the User Service
+### Reading `KernelLog` from User Space
 
-The architecture entry point initializes the UART and registers the early console Sink.
-During this stage, logs go to both the serial port and the buffer.
-After timer initialization, the kernel registers a timestamp callback, and later records carry a monotonic nanosecond timestamp.
+User programs holding a `KernelLog` capability (`ObjectType::KernelLog`, `Rights::READ`) inspect logs non-destructively:
 
-Once init is established, the boot path passes the KernelLog handle and releases the early console.
-devmgr then manages the UART, and the logger service provides interfaces for reading and outputting kernel records and handles user logs.
-The kernel buffer persists across the handoff, and the early records that remain use the same read interface as later records.
+- **`KernelLog::READ(sequence, output_address, capacity)`**: Copies the first retained record with `record.sequence >= sequence` (passing `0` starts from the earliest retained record) and returns `[bytes_written, 0]`. Reading does not consume records. If no matching record exists, it returns `[0, 0]`; if `capacity` is smaller than the record, it returns `BufferTooSmall` with `[required_bytes, 0]`; if the ring lock is contended, it returns `Busy`.
+- **`INFO` topic `CAPACITY (16)`**: Returns `[65536, 0]`.
 
-## Reading by Cursor
+## Kernel Entropy
 
-KernelLog's `READ` takes a cursor and an output buffer.
-A cursor of 0 starts from the earliest record currently retained; any other value finds the first record whose sequence number is greater than or equal to the cursor.
-A successful read returns one encoded record, and the reader uses that record's sequence number plus one as the next cursor.
+`kernel/src/random.rs` implements a ChaCha20 stream generator seeded once at boot via `random::initialize(seed: Option<&[u8; 32]>)` from firmware entropy.
+If firmware provides no 32-byte seed, the generator remains unseeded (`None`) rather than falling back to a predictable seed, so callers receive `InvalidState` and can obtain entropy from a hardware device driver instead.
 
-When no record matches, it returns 0.
-If the output is too small it returns `BufferTooSmall`, and if the buffer is busy it returns `Busy`.
-For example, after reading sequence number 42, the next read continues with cursor 43.
-Each reader keeps its own cursor independently, and reads leave the records in the buffer for other readers.
+When seeded, `random::fill(output)` executes under an `InterruptGuard`:
+1. Generates `output.len()` keystream bytes into the destination slice.
+2. Immediately generates 32 additional keystream bytes and rekeys the `ChaCha20` instance with `(new_key, [0; 12])`.
 
-For user logs and persistence, see [Logging Service](../services/logger.md).
+Rekeying after every request provides forward secrecy (limiting exposure if generator state is later compromised) and keeps each keystream well below ChaCha20's block counter limit.
+
+User space accesses this facility through the `Entropy` capability (`ObjectType::Entropy`, `Rights::READ`) by calling `Entropy::GENERATE(output_address, length)`.
+`kernel/src/syscall/entropy.rs` pins the user buffer and fills it in 256-byte chunks, returning `[0, 0]` on success (if a fault occurs mid-transfer, earlier chunks may already have been written).

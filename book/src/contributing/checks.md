@@ -1,67 +1,65 @@
-# Code Checks
+# Code Checks and Style
 
-Code checks consist of Rust tooling and host integration tests.
-They check types and lints, and actual functional behavior.
-Source restrictions are project conventions for module boundaries.
-Code review continues along the creation, use, and release of resources, verifying responsibilities, permissions, and the state after failures.
+Arona enforces strict automated checks, directory-level trust boundaries, and uniform Rust 2024 formatting and lint rules.
 
-## Rust Checks
+## Automated Checks
+
+Run the two check entry points from the repository root:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- \
-  -D warnings --force-warn clippy::too_many_lines
-cargo test --locked --workspace --tests --features arona-fs/host-tests
+cargo xtask check --host
+cargo xtask check --baremetal riscv64
+cargo xtask check --baremetal loongarch64
 ```
 
-Workspace lints set `unsafe_op_in_unsafe_fn` and Clippy correctness to deny, enabling general Clippy checks and unsafe code comment checks.
-`check-private-items = true` in `clippy.toml` applies the relevant checks to private items as well, and `too-many-lines-threshold = 80` provides a function size hint.
+- `cargo xtask check --host` runs `cargo fmt --all -- --check`, workspace `clippy` (with `arona-devmgr/host-tests,arona-fs/host-tests`), host `cargo test`, and `cargo doc --no-deps` with `RUSTDOCFLAGS="-D warnings"` for the workspace and `arona-kernel` on both `riscv64gc-unknown-none-elf` and `loongarch64-unknown-none`.
+- `cargo xtask check --baremetal <arch>` runs `cargo clippy --locked` across all bare-metal libraries/binaries, `arona-arch` test targets, and user-space component test targets.
 
+## Rust 2024, Module Layout, and Clippy Lints
 
-## Source Restrictions
+- **Edition and formatting**: Workspace packages use Rust 2024 (`edition = "2024"` in `Cargo.toml` and `rustfmt.toml`).
+- **Module layout**: `clippy::self_named_module_files` is enabled (`"warn"` promoted to error via `-D warnings`). Submodules with children must use the `foo/mod.rs` layout rather than `foo.rs` + `foo/`.
+- **Function length and complexity**: `clippy::too_many_lines` (`too-many-lines-threshold = 80` in `clippy.toml`, `--force-warn clippy::too_many_lines` in `xtask check`) and `clippy::cognitive_complexity` (`cognitive-complexity-threshold = 25`) encourage small, focused functions.
+- **Safety and private items**: `clippy.toml` sets `check-private-items = true`. Workspace lints deny `unsafe_op_in_unsafe_fn`, `clippy::correctness`, `clippy::missing_safety_doc`, and `clippy::undocumented_unsafe_blocks`, and warn on `elided_lifetimes_in_paths`, `unused_qualifications`, and `clippy::all`.
 
-The project follows these rules by directory:
+## Directory-Specific `unsafe` and Conditional Compilation Rules
 
-| Directory | unsafe | cfg, cfg_attr, and cfg! |
+| Directory / Crate | `unsafe` | `#[cfg]` / `cfg_attr` / `cfg!` |
 |---|---|---|
-| `kernel/` implementation | Forbidden | Forbidden |
+| `abi/` | Forbidden (`#![forbid(unsafe_code)]`) | Forbidden |
+| `kernel/src/` | Forbidden (zero `unsafe`) | Forbidden (zero `#[cfg]` / `cfg!`) |
 | `kernel/tests/` | Allowed | Forbidden |
-| `testkit/`, `abi/` | Forbidden | Forbidden |
+| `testkit/` | Forbidden | Forbidden |
+| `arch/src/` | Allowed (minimal TCB) | Allowed (target/feature selection) |
 | `components/runtime/` | Allowed | Allowed |
 | `components/net/lwip/` | Allowed for the C adapter | Allowed for native platform selection |
 | Other `components/` | Forbidden | Forbidden |
 
-Architecture implementations live in `arch/` and may use `unsafe` and conditional compilation corresponding to hardware operations.
+Keeping `kernel/src/` completely free of `unsafe` and conditional compilation ensures that all privileged resource logic is portable across architectures and relies exclusively on the contracts in [Safety Boundaries](../kernel/safety.md).
 
+## Naming, Comments, and SPDX Headers
 
-## Documentation Checks
+- Use `snake_case` for functions and modules, and `UpperCamelCase` for types.
+- Write all code, comments, documentation strings, and commit messages in English.
+- Doc comments may only use `///` and `//!` (never `/* */`), following rustdoc RFC 1574; every `unsafe` function or trait must include a `# Safety` section, and module docs should describe the module's purpose and exposed capabilities.
+- Line comments may only use `//` and must use standardized markers where applicable:
+  - `// TODO:` — pending work
+  - `// HACK:` — unconventional workaround required by external constraints
+  - `// FIXME:` — known functional or safety defect
+  - `// REFERENCE: <url>` — external specification or non-trivial algorithm reference
+  - `// SAFETY:` — justification for an `unsafe` block or unsafe precondition
+- Every source file must carry the project SPDX header:
 
+```rust
+// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
+```
 
-rustdoc builds interface documentation for the kernel and each target with warnings denied.
-The handbook build checks the table of contents, includes, plugins, and outputs via `cargo xtask book`.
+Non-commentable files (`.md`, `.json`, `.toml`, images, etc.) are covered by `REUSE.toml`, and full license texts reside in `LICENSES/`.
 
-## Review Responsibilities and Interfaces
+## Code Review Responsibilities
 
-A review can start from a single complete operation.
-For example, mapping user memory goes from the system call arguments into the address space, through page frame references and page table edits, and on to unmapping and reclamation.
-Along the way, verify who holds state, which records the public entry points update, and what resources failure paths leave behind.
-The responsibilities of each layer provide a reference for this path: arch performs hardware operations, kernel manages resources, services interpret device and file semantics, and runtime connects the program runtime environment with the call interface.
+When reviewing changes, trace each operation end to end (entry point, permission checks, state updates, resource ownership, and failure rollback):
 
-Interface review focuses on:
-
-- Whether the name accurately expresses the object, ownership, or address identity.
-- Whether state has a single clear holder, and whether derived information can be obtained from existing state.
-- Whether public entry points uniformly maintain permissions, mapping records, and resource lifetimes.
-- Whether input checks are performed in code, and whether environment requirements are documented in the necessary `# Safety`.
-- When a failure occurs, which operations have committed, and who holds handles, mappings, queues, and page frames respectively.
-- Whether locks, interrupt-disabled regions, and wait points are consistent with the calling environment.
-
-Comments explain the necessary conditions and reasons that the code cannot express directly.
-Established terminology, clear types, and shorter call paths carry the main readability work.
-
-## Verification by Feature
-
-Tests are organized around normal inputs, necessary boundaries, and representative errors.
-Error scenarios observe both the return value and the resource state after failure.
-Hardware scenarios are exercised through real architecture implementations and QEMU devices, and related tests are maintained together with feature changes.
-
+- Verify that state has a single clear owner and that public entry points preserve invariants on both success and error paths.
+- Check that locks, interrupt-disabled sections, and blocking wait points match the calling context.
+- Confirm that tests cover normal inputs, boundary values, and representative errors—including post-failure resource state—without adding regression tests or fake hardware backends.

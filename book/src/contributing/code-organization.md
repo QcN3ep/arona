@@ -1,94 +1,60 @@
 # Code Organization
 
-The repository divides Cargo crates by their responsibilities in the system.
-Reading from the bottom up, `abi` defines handover types, `kernel` provides resource mechanisms, and `arch` performs hardware operations and produces the kernel ELF; user-space runtime and services build the runtime environment and system functionality on these mechanisms.
+Arona separates its codebase into layered crates with strict dependency and trust boundaries.
+From the bottom up, `abi` defines shared types and system call conventions, `kernel` implements hardware-independent resource mechanisms without `unsafe`, and `arch` provides the minimal hardware TCB and produces the kernel ELF.
+User-space programs build on `components/runtime` and system services in `components/`.
 
 ## Workspace Members
 
-| Directory | Cargo Package Name | Main Contents |
+| Directory | Cargo Package | Responsibility |
 |---|---|---|
-| `abi/` | `arona-abi` | Object types, permissions, methods, and cross-boundary exchange formats |
-| `kernel/` | `arona-kernel` | Privileged kernel mechanisms and hardware interface definitions |
-| `arch/` | `arona-arch` | Hardware interface implementations and the kernel executable |
-| `testkit/` | `arona-testkit` | Kernel scenarios and shared case reexports |
-| `testkit/core/` | `arona-testkit-core` | Case descriptors, performance intervals, and the user program runner |
-| `testkit/macros/` | `arona-testkit-macros` | `ktest` and `kperf` case registration |
-| `components/runtime/` | `arona-runtime` | Native Rust runtime environment and kernel call wrappers |
-| `components/init/` | `arona-init` | Starting base services and supervising configured applications |
-| `components/devmgr/` | `arona-devmgr` | Device management, drivers, and device sessions |
-| `components/logger/` | `arona-logger` | User logging service and client |
-| `components/fs/` | `arona-fs` | File interfaces, clients, service, and file system implementations |
-| `components/linux/` | `arona-linux` | Linux program execution and ABI compatibility service |
-| `components/net/` | `arona-net` | Native socket client and network service |
-| `components/net/lwip/` | `arona-lwip` | Maintained lwIP C stack and its Rust adapter |
-| `xtask/` | `xtask` | Host build, packaging, and run tooling |
+| `abi/` | `arona-abi` | `#![forbid(unsafe_code)]` shared types, handles, rights, object methods, and trap/register layouts |
+| `kernel/` | `arona-kernel` | Privileged, `unsafe`-free kernel mechanisms and hardware interface traits/contracts |
+| `arch/` | `arona-arch` | Minimal TCB hardware implementations (`riscv64`, `loongarch64`), boot entry, and kernel ELF |
+| `testkit/` | `arona-testkit` | Portable kernel integration and performance scenarios |
+| `testkit/core/` | `arona-testkit-core` | Test/perf descriptors, `Perf::iter` intervals, and user-space test runner |
+| `testkit/macros/` | `arona-testkit-macros` | `#[ktest]` and `#[kperf]` attribute macros |
+| `components/runtime/` | `arona-runtime` | Native Rust user-space runtime, allocator, and kernel call wrappers |
+| `components/init/` | `arona-init` | Initial Task: starts core services and supervises configured applications |
+| `components/devmgr/` | `arona-devmgr` | Device discovery, VirtIO/UART/RTC/RNG/power drivers, and device sessions |
+| `components/logger/` | `arona-logger` | User-space logging service and client library |
+| `components/fs/` | `arona-fs` | Filesystem service, VFS namespace, tmpfs, hugepages, fat32, ext4, and client library |
+| `components/linux/` | `arona-linux` | Linux ELF loader, restricted-mode syscall/VFS/signal compatibility service |
+| `components/net/` | `arona-net` | Native socket client library and network service |
+| `components/net/lwip/` | `arona-lwip` | Vendored lwIP C stack and safe Rust FFI adapter |
+| `xtask/` | `xtask` | Host build, CPIO packaging, check, QEMU test, perf, and handbook CLI |
 
-Several crates use short Rust library names.
-For example, the Cargo package `arona-kernel` is referenced as `kernel` in code, and `arona-runtime` as `runtime`.
-The `-p` flag in Cargo commands takes the package name.
+Several crates expose short Rust library names (for example, `arona-kernel` is imported as `kernel`, and `arona-runtime` as `runtime`), while Cargo `-p` flags always take the package name.
 
-## Core Dependencies
+## Core Layering (`abi/`, `kernel/`, `arch/`)
 
-`abi` defines conventions and types used jointly by the kernel and programs; `kernel` and runtime depend on it separately.
+- **`abi/src/`**: `#![no_std]` and `#![forbid(unsafe_code)]`. Contains `device`, `dma`, `handle`, `info`, `ipc`, `logger`, `memory`, `method`, `object`, `process`, `register`, `restricted`, `status`, `system`, `thread`, and `trap`. Both `kernel` and `runtime` depend on `abi`.
+- **`kernel/src/`**: `#![no_std]`, zero `unsafe`, and zero conditional compilation (`#[cfg]` / `cfg!`). Organized into:
+  - `boot/` (`dtb/`, `initramfs/`, `memory.rs`, `program.rs`): DTB parsing, boot info, and initial Task loading
+  - `hardware/` (`cpu.rs`, `execution.rs`, `info/`, `interrupt.rs`, `memory.rs`, `mmio.rs`, `mmu.rs`, `timer.rs`, `trap.rs`): hardware capability traits and descriptors bound by `arch`
+  - `io/` (`dma.rs`, `pci/`, `reference.rs`): device resource authorization, PCI config/apertures, and DMA lifecycle
+  - `ipc/` (`call.rs`, `channel.rs`, `event.rs`, `port.rs`, `reply.rs`, `timer.rs`, `wait.rs`): capability IPC and multi-object waiting
+  - `logger/` (`buffer.rs`): kernel log ring buffer and sink
+  - `memory/` (`buffer.rs`, `direct_map.rs`, `heap.rs`, `paging.rs`, `phys/`, `stack.rs`, `virt/`, `vmo.rs`): buddy allocator, virtual address spaces, and VMOs
+  - `restricted/` (`filter.rs`): restricted-mode syscall filtering
+  - `syscall/`: native object method permission checks and dispatch
+  - `task/` (`handle.rs`, `ipc.rs`, `memory.rs`, `object.rs`): Task lifecycle and handle tables
+  - `thread/` (`deadline.rs`, `ready.rs`, `scheduler/`, `tree.rs`, `user.rs`, `wait.rs`): threads, fair scheduling, and user execution
+  - `random.rs` and `trap.rs`: kernel entropy and trap dispatch
+- **`arch/src/`**: Minimal Trusted Computing Base (TCB). Common hardware wrappers (`allocator.rs`, `boot.rs`, `builtins.rs`, `execution.rs`, `memory.rs`, `mmio.rs`, `paging.rs`, `trap.rs`, plus `hardware::bind()` / `declare_hardware!` in `lib.rs` and `main.rs`) sit alongside architecture-specific modules in `arch/src/riscv64/` and `arch/src/loongarch64/` (`boot/`, `cpu.rs`, `execution.rs`, `interrupt.rs`, `paging.rs`, `timer.rs`, `trap.rs`, and `link.ld`).
 
-`arch` depends on `kernel`, implements the hardware interfaces the latter defines, and links entry code and kernel mechanisms into the `arch` ELF.
-Architecture-specific RISC-V and LoongArch instructions, registers, and page table formats are placed under the corresponding architecture directories.
-Hardware wrappers shared between architectures are placed in common modules under `arch/src/`.
+See [Framekernel Architecture and Minimal TCB](../kernel/architecture.md) and [Safety Boundaries](../kernel/safety.md) for the design rationale.
 
-System services depend on the runtime to use kernel capabilities.
-Service crates also provide client libraries for other services to link against.
-For example, `components/fs/` contains both the File client and the fs binary: init links the former to encode read requests, and the latter handles requests in its own Task.
+## User-Space Runtime and Services (`components/`)
 
-## Kernel Directories
+`components/runtime/` provides the bare-metal entry, heap, synchronization, and safe wrappers over `abi` syscalls.
+Service crates (`devmgr`, `logger`, `fs`, `linux`, `net`) follow a client-and-service split: other crates link the client library to issue IPC requests, while the binary runs in its own Task.
+`components/net/lwip/` isolates the C build (`build.rs`), OS callbacks, and FFI pointers behind a safe Rust interface used only by the `net` service binary.
 
-| Module | Contents |
-|---|---|
-| `kernel/src/boot/` | Boot information, kernel initialization, the first program, and boot resource delivery |
-| `kernel/src/hardware/` | CPU, MMU, execution context, Trap, clock, and device access interfaces |
-| `kernel/src/memory/` | Page frames, allocator, mapping, address space, direct mapping, and kernel heap |
-| `kernel/src/task/` | Task lifecycle, objects, and handle table |
-| `kernel/src/thread/` | Threads, scheduling, waiting, deadlines, and user-space execution |
-| `kernel/src/ipc/` | Channels, calls, replies, events, ports, timers, and multi-object waiting |
-| `kernel/src/device/` | Device resource registration, authorization, PCI and DMA lifecycle |
-| `kernel/src/syscall/` | Permission checking and dispatch of native object methods |
-| `kernel/src/logger/` | Kernel logging, Sink, and record buffers |
-| `kernel/src/trap.rs` and `trap/` | Trap dispatch and user-space exception delivery |
+## Tests, Build Configuration, and Handbook
 
-To trace a cross-layer feature, follow the interfaces.
-For example, user mapping enters `memory` from `syscall`, page table management calls `hardware::mmu`, and the page table entry encoding for the corresponding architecture lives in `arch`.
-
-## Implementation Constraints and Test Locations
-
-The implementation follows these rules:
-
-| Scope | `unsafe` | Conditional Compilation |
-|---|---|---|
-| kernel implementation, testkit, abi | Forbidden | Forbidden |
-| `kernel/tests/` | Allowed | Forbidden |
-| `components/runtime/` | Allowed | Allowed |
-| `components/net/lwip/` | Allowed for the C adapter | Allowed for native platform selection |
-| Other `components/` | Forbidden | Forbidden |
-| `arch/` | Allowed | Allowed |
-
-See the [Contribution Guidelines](guidelines.md) for safety preconditions and comment rules in Rust implementations.
-
-The network service binary is the only production consumer of the lwIP adapter.
-Its client library defines native socket types and channel requests without a C dependency.
-
-The lwIP child crate owns the C build, OS callbacks, allocation, and FFI lifetime handling.
-Its safe Rust interface owns socket descriptors and accepts typed endpoints and slices.
-This keeps C pointers and layouts inside the child crate.
-The adapter uses the runtime's generic facilities without making the runtime depend on lwIP.
-
-Integration tests that can run on the host go in the `tests/` directory of the corresponding crate.
-Tests that require real page tables, exception entry points, thread switching, or devices are carried by architecture test images and component programs; general kernel scenarios go in `testkit`.
-See [Testing and Debugging](../tools/testing.md) for the test layout.
-
-## Build Files and Documentation
-
-The root `Cargo.toml` maintains workspace members, shared versions, lints, and build configuration.
-`Cargo.lock` pins the workspace dependency resolution, and `.cargo/config.toml` defines the `cargo xtask` alias.
-Architecture linker scripts live in `arch/src/<arch>/link.ld`, and the common linker script for native Rust programs lives in `components/runtime/link.ld`.
-
-This book is in `book/`, and its table of contents is defined by `book/src/SUMMARY.md`.
-The root `CONTRIBUTING.md` is where the contribution guidelines are maintained; the handbook includes it.
+- Host integration tests live in each crate's `tests/` directory, mirroring its `src/` structure.
+- Bare-metal kernel tests live in `arch/tests/` and `testkit/src/`.
+- Root `Cargo.toml` defines workspace members, Rust 2024 edition, shared lints, and `panic = "abort"` profiles.
+- `Cargo.lock` pins dependencies; `rust-toolchain.toml` pins the nightly toolchain; `.cargo/config.toml` defines `cargo xtask` and LoongArch flags; `clippy.toml`, `rustfmt.toml`, and `REUSE.toml` govern lints, formatting, and licensing.
+- The bilingual handbook lives in `book/src/` (English) and `book/zh/src/` (Chinese).

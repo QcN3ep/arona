@@ -1,85 +1,106 @@
-# IPC and Waiting
+# IPC, Waiting, and Time
 
-File reads, log submissions, and device opens all reach system services through IPC.
-A request carries an operation tag, short data, and object handles in the channel; larger data such as file contents lives in page frames, and the message hands over the ability to access it.
-The kernel delivers messages and resources, and services interpret the fields and perform the operations.
+Arona provides capability-based inter-process communication built around five kernel objects: **Channel** (bounded message and capability queues), **Call** / **Reply** (tracked request-reply transactions), **Event** (64-bit signal masks), **Timer** (deadline-driven event signaling), and **Port** (persistent keyed event aggregation).
+All blocking operations share a single monotonic nanosecond timebase and a unified deadline convention.
 
-## Messages and Channels
+## Channels and Capability Transfer
 
-A Channel object represents one endpoint of a bidirectional channel.
-Messages are sent to the peer's receive queue and received in queue order.
-Closing a channel changes the state observable by the peer and wakes the relevant waiters.
+`Channel` (`kernel/src/ipc/channel.rs`) is a bidirectional, bounded message pipe created in pairs via `Task::CHANNEL`.
+Each direction (`side = 0` and `side = 1`) holds an independent FIFO queue with a fixed capacity of `CAPACITY = 32` messages.
 
-A native message contains a tag, at most 8 `u64` data words, and at most 8 handle descriptors.
-A descriptor contains a handle, an object type, and transfer permissions.
-The ABI writes fixed-size records with an explicit little-endian encoding, and services define the meaning of tags and data words themselves.
+A wire message (`abi::ipc::Message`, `Message::SIZE = 288` bytes) carries:
+- `tag: u64` — application-defined message tag.
+- `words: [u64; 8]` and `word_count` — up to `MESSAGE_WORDS = 8` 64-bit data words.
+- `handles: [Option<HandleDescriptor>; 8]` and `handle_count` — up to `MESSAGE_HANDLES = 8` capability transfers, each specifying `{ handle, kind, rights }`.
+- `has_reply: bool` — set by the kernel when a `Call` attaches a `Reply` capability at handle slot 0.
 
-`SEND` adds a message to the queue.
-`RECEIVE` takes a message and installs the transferred objects into the receiver's handle table.
-In polling mode, an operation that cannot complete returns `WouldBlock`; waits can use an absolute deadline.
+```mermaid
+flowchart LR
+    A["Endpoint 0<br/>(credits[0])"] -->|"direction[0] (cap 32)"| B["Endpoint 1<br/>(credits[1])"]
+    B -->|"direction[1] (cap 32)"| A
+```
 
-## Requests, Replies, and Commit
+### Send, Receive, and Cycle Prevention
 
-A synchronous `CALL` submits a request to a service and waits for a single response.
-The kernel adds a Reply object to the request, and the service uses it to respond to the corresponding call once it receives the request.
-A Reply can complete one response only, and after it is used or abandoned it is closed according to the call state.
+- **`Channel::SEND`**: Requires `Rights::WRITE`. Before submission, a timeout or failure leaves both the message and all transferred handles owned by the caller. If the peer endpoint has closed (`credits[1 - side] == 0`), `SEND` returns `PeerClosed`.
+- **`Channel::RECEIVE`**: Requires `Rights::READ` and a `max_handles` bound. If the front message contains more handles than `max_handles`, `RECEIVE` returns `BufferTooSmall` with `values = [required_handles, 0]` without consuming the message. On success, it reserves target handle slots via `ReservedHandles`, copies out the 288-byte `Message`, publishes the handles, and returns `[288, 0]`. If the peer is closed and the queue is empty, it returns `EndOfStream`.
+- **Cyclic transfer rejection**: Before committing a transfer, `ChannelReference::check_transfer` performs a breadth-first search across all `Channel` handles being transferred and any `Channel` handles already queued inside them. If any path reaches the destination `ChannelState`, the transfer fails with `InvalidArgument` (`ChannelError::CyclicTransfer`).
+- **Iterative cleanup**: When an endpoint closes, `ChannelState::discard` links the channel onto a global `CLEANUP` list and drains queued `HandleEntry` items iteratively rather than recursively, preventing kernel stack exhaustion on deeply nested channel drops.
 
-A call has two stages: request submission and response delivery.
-If it fails before commit, the transferred handles stay with the caller; after commit, the kernel has taken over the request and the resources to be transferred, even if the thread waiting for the response later times out.
-The second result word of CALL reports the commit status, and the runtime converts it into `CallError`.
+## Request-Reply Transactions (`Call` and `Reply`)
 
-Receiving and response delivery use reserved handle slots and output callbacks:
+To support structured client-server RPC without exposing raw reply channels, Arona pairs `Channel::CALL` and `Channel::START_CALL` with one-shot `Reply` and `Call` objects (`kernel/src/ipc/call.rs`, `kernel/src/ipc/reply.rs`).
 
-1. Check that the user output memory is writable and hold it.
-2. Obtain the message to be delivered and reserve the receiving handles.
-3. Encode the message and the target handle descriptors, and write them into the output area.
-4. Commit message consumption and handle publication.
-
-For example, when a message carries a page frame handle, the output record the receiver obtains contains both the data words and the local handle value.
-The kernel finishes writing this record before publishing handles and consuming the message; if the preparation stage fails, the reserved entries are released.
-
-## Asynchronous Calls
-
-`START_CALL` submits a request and returns a Call object.
-The service puts the Call into a multi-object wait, continues receiving other requests, and takes the response once the result is ready.
-`CANCEL` ends the wait for the result and updates the call state.
-
-A Call manages the wait for the result and resource reclamation; an operation already delivered to a service runs along the service's own processing path.
-For example, a write already performed by the file service keeps its effect; what the caller cancels is the wait for this result.
-Peer disappearance, replier exit, and caller exit also enter the corresponding completion or close path.
-
-## Event and Timer
-
-An Event stores a set of pending bits.
-`SIGNAL(mask)` merges a non-zero mask into it, and sending the same bits multiple times coalesces into the same pending bits.
-A successful wait consumes the bits delivered by that wait, and other pending bits remain.
-
-A Timer associates an Event with a mask and signals when the configured monotonic deadline is reached.
-Programs can therefore include timeouts in the same wait loop as channels.
-For how Event, Timer, and thread waits relate in time, see [Time and Timers](time.md).
-
-## Multi-Object Waits
-
-`WAIT_MANY` takes a set of handles and conditions and returns the input index of a ready entry and the satisfied condition bits.
-
-| Source | Condition |
+| Operation | Behavior |
 |---|---|
-| Channel | `READABLE`, `WRITABLE`, `PEER_CLOSED` |
-| Event | Pending bits specified by the caller |
-| Port, TrapPort | `READABLE` while queued items remain |
-| Task, Thread | Exit |
-| Call | A result or an end state is available |
+| `Channel::CALL` | Submits a request with an implicit `Reply` at handle index 0 (leaving up to 7 caller handles) and blocks until replied, timed out, or failed. Returns `[288, 1]` on success. |
+| `Channel::START_CALL` | Submits the request non-blockingly and returns a `Call` handle (`ObjectType::Call`). |
+| `Call::RECEIVE` | Non-blocking check for the reply on a `Call` handle; returns `[288, 0]` when ready or `WouldBlock` while `Pending`. |
+| `Call::CANCEL` | Cancels an outstanding `Pending` call with `Cancelled` and invalidates its `Reply`. |
+| `Reply::SEND` | Delivers the reply once, wakes the waiting caller via `Handoff`, and consumes the `Reply` handle. |
 
-The same underlying source may appear only once in a single selection.
-The implementation first resolves object references, checks for duplicates by sorting on stable identity, and then registers observers.
-The duplicate check in this step has `O(n log n)` complexity, and small selections stay on the stack without heap allocation.
-Long lists set scheduling checkpoints in batches, and critical operations on a single object are protected by `InterruptGuard`.
+On `Channel::CALL` errors other than `BufferTooSmall`, `values[1]` indicates whether the request was committed (`1`) or not (`0`).
+Once committed, transferred handles belong to the receiver even if the caller times out.
+`Reply` and `Call` cannot be duplicated (`try_clone` returns `Denied`), and `Reply` cannot be transferred over another channel.
+If the server drops the `Reply` handle without calling `Reply::SEND`, the pending `Call` fails with `ServerGone`.
 
-Registration and wakeup are connected through a wait generation and a single completion result.
-When the result is ready, the deadline expires, the object is closed, or the current thread exits, the wait registration is removed along the cleanup path.
-When several threads wait on the same channel, they can all observe the readable state; actual receives compete for messages according to queue state, and a poll that gets no message returns `WouldBlock`.
+## Events and Timers
 
-## Event Ports
+`Event` (`kernel/src/ipc/event.rs`) holds a 64-bit `pending` signal bitmask.
+`Event::SIGNAL` bitwise-ORs a nonzero `signal_mask` into `pending` and notifies all registered observers.
+Waiting on an `Event` via `WAIT_MANY` or binding it to a `Port` is edge/consume-oriented: observing matching bits clears only those delivered bits (`pending &= !delivered`).
 
-A `Port` maintains persistent or one-shot (`PORT_ONCE`) observer bindings keyed by nonzero `u64` identifiers alongside user-submitted `QUEUE` packets.
-Binding samples initial readiness immediately, consumes matching `Event` bits, and coalesces repeated signals per key into a single `PortPacket` until `WAIT` dequeues a batch or `UNBIND` removes the key.
+`EventState` also supports an internal `close_hook: Option<fn(&EventReference)>` invoked when the last `Event` handle closes.
+The I/O subsystem uses this hook to mask and detach interrupt routes when a driver closes its IRQ event, keeping `kernel::ipc` decoupled from `kernel::io`.
+Closing an `Event` also automatically disarms any `Timer` bound to it.
+
+`Timer` (`kernel/src/ipc/timer.rs`) is created via `Task::TIMER(event_handle, signal_mask, rights)` (requiring `Rights::SIGNAL` on the `Event` and a nonzero `signal_mask`) and moves through `Disarmed`, `Armed(deadline_ns)`, `Fired`, and `Closed`:
+- `Timer::ARM(deadline_ns)` rejects `u64::MAX` (`InvalidArgument`). If `deadline_ns` is already in the past, the timer transitions immediately to `Fired` and signals the bound `Event`; otherwise it inserts into the sorted `TIMERS` list and calls `scheduler::refresh_timer()`. Rearming replaces any previous deadline.
+- `Timer::CANCEL()` disarms the timer without clearing bits already delivered to the `Event`.
+
+## Multi-Object Waiting (`WAIT_MANY`)
+
+`Thread::WAIT_MANY(items_address, item_count, deadline)` (`kernel/src/ipc/wait.rs`) waits on an array of `abi::ipc::WaitItem { handle, conditions }` (16 bytes each) until at least one source satisfies its requested conditions or the deadline expires.
+Returns `[index, ready_bits]`.
+
+| Object Type | Supported Conditions |
+|---|---|
+| `Channel` | `READABLE (1)`, `WRITABLE (2)`, `PEER_CLOSED (4)` |
+| `Call` | `READABLE (1)` |
+| `Port` | `READABLE (1)` |
+| `Event` | Any nonzero 64-bit mask |
+| `Task` | `EXITED (1)` |
+| `Thread` | `DEAD (1)` |
+
+An empty wait (`item_count == 0`, requiring `items_address == 0`) polls (`WouldBlock` for `deadline == 0`), sleeps until a finite `deadline` (`TimedOut`), or blocks indefinitely until thread termination (`deadline == u64::MAX`).
+
+`WAIT_MANY` enforces that all items resolve to distinct underlying objects (returning `InvalidArgument` on duplicates) using an open-addressed table for up to 256 items and heapsort beyond that.
+To keep large waits preemptible, `checkpoint` yields every `WAIT_BATCH = 128` items during resolution, polling, and observer registration.
+When blocking, `notify_selection` uses `selection.waker.wake()` as the atomic commit point so that at most one waking source consumes `Event` bits and records the winning `(index, ready)` result.
+
+## Ports
+
+`Port` (`kernel/src/ipc/port.rs`) provides persistent, keyed event aggregation for event loops (`ObjectType::Port`).
+Instead of re-registering an array on every iteration like `WAIT_MANY`, a thread binds sources once and dequeues `abi::ipc::PortPacket { key, signals }` (16 bytes each):
+
+- `Port::BIND(source_handle, key, conditions, options)`: Binds any waitable handle (requiring `Rights::WAIT`; `Port` targets are rejected) under a nonzero `key` for nonzero `conditions`. `options` accepts `0` (persistent) or `PORT_ONCE (1)` (automatically unbinds on first delivery). Rebinding an existing `key` replaces its source and conditions.
+- `Port::UNBIND(key)`: Removes the binding and any queued packet for `key` (`InvalidState` if neither exists).
+- `Port::QUEUE(key, signals)`: Manually queues or coalesces (`|=`) nonzero `signals` under nonzero `key`, waking one waiter.
+- `Port::WAIT(output_address, capacity, deadline)`: Dequeues up to `capacity` (`1..=4096`) packets, blocking up to `deadline` for the first packet, and returns `[packet_count, 0]`.
+
+Coalescing is per-key: if a packet for `key` is already queued, new signals are bitwise-ORed into it without growing the queue.
+A `Port` itself is waitable for `READABLE` (non-empty queue) via `WAIT_MANY` or `Restricted::ENTER`'s `wake_port` parameter.
+
+## Time and Deadlines
+
+All deadlines in Arona (`Channel::SEND`, `Channel::RECEIVE`, `Channel::CALL`, `Port::WAIT`, `Thread::WAIT_MANY`, `Restricted::ENTER`, and `Timer::ARM`) use a single monotonic nanosecond timebase (`hardware::timer().now_ns()`):
+
+| Deadline Value | Semantics |
+|---|---|
+| `0` | Non-blocking poll; returns `WouldBlock` immediately if not ready |
+| `u64::MAX` | Wait indefinitely (invalid for `Timer::ARM`) |
+| Any other `u64` | Absolute monotonic nanosecond deadline; returns `TimedOut` once `now >= deadline` |
+
+User programs read the monotonic clock through the `Clock` capability (`ObjectType::Clock`) via `INFO`:
+- `abi::info::clock::MONOTONIC`: Returns `[monotonic_ns, 0]`.
+- `abi::info::clock::CALIBRATION`: Returns `[frequency_hz, base_ticks]` for direct user-space monotonic conversion, or `[0, 0]` when unavailable.

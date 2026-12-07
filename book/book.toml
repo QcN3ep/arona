@@ -17,7 +17,7 @@ extra-watch-dirs = ["../CONTRIBUTING.md"]
 
 [output.html]
 additional-css = ["mdbook-admonish.css"]
-additional-js = ["pdf-print-guard.js"]
+additional-js = ["pdf-print-guard.js", "lang-switch.js"]
 git-repository-url = "https://github.com/QcN3ep/arona"
 edit-url-template = "https://github.com/QcN3ep/arona/edit/main/book/{path}"
 
