@@ -153,7 +153,14 @@ pub(super) fn start<'a>(
                 Walk::new(lookup, follow, missing, walk_credentials(&credentials))?
             };
             if number == abi::OPENAT && credentials.uid == 0 && !open::is_tmpfile(flags) {
-                walk.operation = open::resolve_action(flags, args[3], process.umask);
+                walk.operation = open::resolve_action(
+                    flags,
+                    args[3],
+                    process.umask,
+                    &process.credentials,
+                    services,
+                    process.namespace.inotify.active(),
+                );
             }
             if number == abi::UNLINKAT
                 && credentials.uid == 0

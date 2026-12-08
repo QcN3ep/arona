@@ -242,7 +242,8 @@ fn resolve_at(
     };
     let (arguments, inline) = match action {
         0 => (&[][..], rest),
-        1 if rest.len() >= 2 => rest.split_at(2),
+        1 if !rest.is_empty() && rest[0] & 0x200 != 0 && rest.len() >= 5 => rest.split_at(5),
+        1 if rest.len() >= 2 && rest[0] & 0x200 == 0 => rest.split_at(2),
         2 if !rest.is_empty() => rest.split_at(1),
         _ => return Err(Error::InvalidRequest),
     };
@@ -276,17 +277,38 @@ fn resolve_at(
         output.write(0, path)?;
         if action == 1 {
             let options = crate::OpenOptions::decode(arguments[0] & 0xff, arguments[1])?;
-            if arguments[0] & !0x1ff != 0 {
+            if arguments[0] & !0x3ff != 0 {
                 return Err(Error::InvalidRequest);
             }
+            let (owner, timestamp) = if arguments[0] & 0x200 != 0 {
+                let uid = arguments[2] as u32;
+                let gid = (arguments[2] >> 32) as u32;
+                let nanoseconds = u32::try_from(arguments[4]).map_err(|_| Error::InvalidRequest)?;
+                if nanoseconds >= 1_000_000_000 {
+                    return Err(Error::InvalidRequest);
+                }
+                (
+                    Some(crate::CreateOwner {
+                        uid,
+                        gid,
+                        groups: &[],
+                    }),
+                    Some(crate::Timestamp {
+                        seconds: arguments[3] as i64,
+                        nanoseconds,
+                    }),
+                )
+            } else {
+                (None, None)
+            };
             let (node, _) = open_node(
                 namespace,
                 state,
                 path,
                 options,
                 arguments[0] & 0x100 != 0,
-                None,
-                None,
+                owner,
+                timestamp,
             )?;
             let response = session_response(
                 &state

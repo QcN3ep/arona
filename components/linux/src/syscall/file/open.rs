@@ -636,20 +636,30 @@ pub(super) fn resolve_action(
     flags: u32,
     mode: usize,
     umask: u16,
+    credentials: &crate::process::Credentials,
+    services: &Services<'_>,
+    inotify_active: bool,
 ) -> Option<fs::client::ResolveAction> {
-    if flags & O_CREAT != 0 {
-        return None;
-    }
+    let creating = flags & O_CREAT != 0;
+    let create = if creating {
+        if inotify_active || !credentials.groups.is_empty() {
+            return None;
+        }
+        Some((credentials.euid, credentials.egid, creation_time(services)?))
+    } else {
+        None
+    };
     Some(fs::client::ResolveAction::Open {
         options: fs::OpenOptions {
             path_only: flags & O_PATH != 0,
             write: flags & 3 != 0,
-            create: false,
-            exclusive: false,
+            create: creating,
+            exclusive: creating && flags & O_EXCL != 0,
             truncate: flags & O_TRUNC != 0,
             permissions: mode as u16 & 0o7777 & !umask,
         },
         directory: flags & O_DIRECTORY != 0,
+        create,
     })
 }
 

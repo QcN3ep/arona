@@ -15,6 +15,7 @@ pub enum ResolveAction {
     Open {
         options: OpenOptions,
         directory: bool,
+        create: Option<(u32, u32, crate::Timestamp)>,
     },
     Unlink {
         directory: bool,
@@ -48,14 +49,23 @@ impl<'a> Client<'a> {
     ) -> Result<PendingResolvedOperation<'a>, Error> {
         path::check_path(path)?;
         let (kind, arguments, channel) = match action {
-            ResolveAction::Open { options, directory } => {
+            ResolveAction::Open {
+                options,
+                directory,
+                create,
+            } => {
                 options.validate()?;
                 let [flags, permissions] = options.encode();
-                (
-                    1,
-                    vec![flags | (u64::from(directory) << 8), permissions],
-                    Some(self.file_connection()?),
-                )
+                let mut args = vec![
+                    flags | (u64::from(directory) << 8) | (u64::from(create.is_some()) << 9),
+                    permissions,
+                ];
+                if let Some((uid, gid, timestamp)) = create {
+                    args.push(u64::from(uid) | (u64::from(gid) << 32));
+                    args.push(timestamp.seconds as u64);
+                    args.push(u64::from(timestamp.nanoseconds));
+                }
+                (1, args, Some(self.file_connection()?))
             }
             ResolveAction::Unlink {
                 directory,

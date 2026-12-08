@@ -52,6 +52,7 @@ pub(super) fn resolve_action() -> fs::client::ResolveAction {
             permissions: 0,
         },
         directory: false,
+        create: None,
     }
 }
 
