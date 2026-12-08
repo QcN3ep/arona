@@ -62,6 +62,9 @@ threads:
     lw t0, 0(s2)
     bne a0, t0, thread_failure
     mv s3, a0
+    mv a0, s0
+    mv a1, s3
+    call proc_check_task
     mv a0, s3
     invoke 155
     bne a0, s0, thread_failure
@@ -142,6 +145,7 @@ child:
     li a5, 4
     invoke 98
     expect 0
+    call proc_check_thread_no_new_privs
     addi sp, sp, -16
     sd zero, 0(sp)
     li t0, 20000000

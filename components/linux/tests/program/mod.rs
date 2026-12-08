@@ -103,12 +103,13 @@ fn main() {
         Some(reserved),
     )
     .entropy;
-    services.net = Some(net.connect().unwrap());
-    services.mounts = Some(mounts.mount_control(service::deadline()).unwrap());
+    services.net = Some(alloc::rc::Rc::new(net.connect().unwrap()));
+    let (linux_files, mount_control) = mounts.connect_with_mounts(service::deadline()).unwrap();
+    services.mounts = Some(mount_control);
     let linux = Control::start_with_services(
         process::task(),
         channel,
-        mounts.connect(service::deadline()).unwrap(),
+        linux_files,
         services,
         service::deadline(),
     )
@@ -123,6 +124,7 @@ fn main() {
         )
         .unwrap()
     };
+    loop_block(&linux, &output);
     vfs(&linux, &output);
     sockets(&linux, &output);
     mqueue(&linux, &output);
@@ -339,6 +341,8 @@ fn mqueue(linux: &Control<'_>, output: &impl Fn() -> devmgr::uart::Session) {
         b"path",
         b"lifecycle",
         b"perm",
+        b"sysv",
+        b"semaphore",
     ] {
         let result = linux
             .start_run(
@@ -614,6 +618,8 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         b"/var/misc-dir-root",
         b"/var/misc-exec-root",
         b"/var/misc-create-zero",
+        b"/var/misc-create-owned/zero",
+        b"/var/misc-create-owned",
         b"/var/misc-rlimit",
         b"/var/misc-send-src",
         b"/var/misc-send-dst",
@@ -624,8 +630,6 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         b"/var/misc-utimens-owned",
         b"/var/misc-utimens-writable",
         b"/var/misc-compat",
-        b"/var/misc-chmod-owned",
-        b"/var/misc-chmod-dir-owned",
         b"/var/misc-chown-suid1",
         b"/var/misc-chown-suid2",
         b"/var/misc-chown-nosuid",
@@ -666,7 +670,6 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         (b"/var/misc-utimens-owned", 0, 123, 456),
         (b"/var/misc-utimens-writable", 0o666, 42, 7),
         (b"/var/misc-wo", 0o222, 0, 0),
-        (b"/var/misc-chmod-owned", 0o600, 123, 999),
         (b"/var/misc-chown-suid1", 0o6755, 10, 20),
         (b"/var/misc-chown-suid2", 0o6744, 11, 21),
         (b"/var/misc-chown-nosuid", 0o6644, 12, 22),
@@ -684,22 +687,6 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
         ..fs::Attributes::default()
     };
     ro.set_attributes(ro_attrs, service::deadline()).unwrap();
-    files
-        .mkdir_bytes(b"/var/misc-chmod-dir-owned", service::deadline())
-        .unwrap();
-    files
-        .open_directory(b"/var/misc-chmod-dir-owned", service::deadline())
-        .unwrap()
-        .set_attributes(
-            fs::Attributes {
-                permissions: 0o755,
-                uid: 123,
-                gid: 999,
-                ..fs::Attributes::default()
-            },
-            service::deadline(),
-        )
-        .unwrap();
     files
         .mkdir_bytes(b"/var/misc-dir-root", service::deadline())
         .unwrap();
@@ -748,6 +735,7 @@ fn fs_misc_fixtures(files: &fs::Client<'_>) {
             )
             .unwrap();
     };
+    dir_fixture(b"/var/misc-create-owned", 0o700, 123, 456);
     dir_fixture(b"/var/misc-search-dir", 0o700, 0, 0);
     fixture(b"/var/misc-search-dir/child", 0o644, 0, 0);
     dir_fixture(b"/var/misc-search-rw", 0o666, 0, 0);
@@ -1331,6 +1319,31 @@ fn terminal(
             signal: 0
         }
     );
+}
+
+fn loop_block(linux: &Control<'_>, output: &impl Fn() -> devmgr::uart::Session) {
+    let status = linux
+        .run(
+            Program {
+                path: b"/bin/linux-block",
+                arguments: &[b"/bin/linux-block", b"loop"],
+                environment: &[],
+                mount: true,
+            },
+            output(),
+            WaitMode::Until(service::deadline()),
+        )
+        .unwrap();
+    assert_eq!(
+        status,
+        ExitStatus {
+            code: 42,
+            signal: 0
+        }
+    );
+    output()
+        .write_all(b"Linux loop block tests passed\n")
+        .unwrap();
 }
 
 fn block(

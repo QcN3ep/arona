@@ -19,6 +19,8 @@ pub struct Statistics {
 }
 
 impl Statistics {
+    pub const NO_SYMLINK_FOLLOW: u64 = 0x2000;
+
     pub(crate) const SIZE: usize = 80;
 
     pub(crate) fn encode(self) -> [u8; Self::SIZE] {

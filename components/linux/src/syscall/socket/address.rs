@@ -100,6 +100,17 @@ impl Output {
         self.copy(process, &bytes[..length])
     }
 
+    pub(super) fn unix_address(&self, process: &Process<'_>, name: Option<&[u8]>) -> SyscallResult {
+        let mut bytes = [0u8; 111];
+        bytes[0] = 1;
+        let mut length = 2;
+        if let Some(name) = name {
+            bytes[2..2 + name.len()].copy_from_slice(name);
+            length += name.len() + usize::from(!name.starts_with(&[0]));
+        }
+        self.copy(process, &bytes[..length])
+    }
+
     pub fn value(&self, process: &Process<'_>, value: usize) -> SyscallResult {
         let bytes = (value as u32).to_le_bytes();
         self.copy(process, &bytes[..bytes.len().min(self.capacity)])

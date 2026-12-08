@@ -48,6 +48,7 @@ struct ReadWindow {
     channel: Rc<super::FileConnection>,
     offset: usize,
     requested: usize,
+    extra_window: bool,
     output: Vec<u8>,
     copied: usize,
     call: Option<Handle<Call>>,
@@ -87,7 +88,12 @@ fn acquire(
 }
 
 impl PendingRead {
-    pub(super) fn file(file: &File<'_>, offset: usize, length: usize) -> Result<Self, Error> {
+    pub(super) fn file(
+        file: &File<'_>,
+        offset: usize,
+        length: usize,
+        sequential: bool,
+    ) -> Result<Self, Error> {
         offset.checked_add(length).ok_or(Error::FileTooLarge)?;
         if length == 0 {
             return Ok(Self {
@@ -108,25 +114,31 @@ impl PendingRead {
                 state: ReadState::Ready(Some(output)),
             });
         }
-        let requested =
-            cache.next_missing(offset, length.min(super::window::MAX_TRANSFER), false)?;
+        let transfer = length.min(super::window::MAX_TRANSFER);
+        let requested = cache.next_missing(offset, transfer, false)?;
         let channel = file.channel.try_clone(CHANNEL_RIGHTS)?;
-        let call = Some(acquire(
-            &channel,
-            &cache,
-            requested,
-            length.min(super::window::MAX_TRANSFER) - (requested - offset),
-            false,
-        )?);
+        let demand = transfer - (requested - offset);
+        let window_end = super::window::MAX_TRANSFER - requested % super::window::MAX_TRANSFER;
+        let window_end = window_end.min((i64::MAX as usize).saturating_sub(requested));
+        let speculative = sequential && window_end > demand;
+        let ahead = speculative
+            .then(|| acquire(&channel, &cache, requested, window_end, false).ok())
+            .flatten();
+        let extra_window = ahead.is_some();
+        let call = match ahead {
+            Some(call) => call,
+            None => acquire(&channel, &cache, requested, demand, false)?,
+        };
         Ok(Self {
             state: ReadState::Window(Box::new(ReadWindow {
                 cache,
                 channel,
                 offset,
                 requested,
+                extra_window,
                 output,
                 copied: 0,
-                call,
+                call: Some(call),
             })),
         })
     }
@@ -180,7 +192,20 @@ impl ReadWindow {
         if let Some(call) = self.call.as_ref() {
             let response = call.try_receive()?;
             self.call = None;
-            self.cache.receive(response, self.requested, false)?;
+            let result = self.cache.receive(response, self.requested, false);
+            if core::mem::take(&mut self.extra_window) && result.is_err() {
+                let demand = self.output.len().min(super::window::MAX_TRANSFER)
+                    - (self.requested - self.offset);
+                self.call = Some(acquire(
+                    &self.channel,
+                    &self.cache,
+                    self.requested,
+                    demand,
+                    false,
+                )?);
+                return Err(would_block());
+            }
+            result?;
         }
         loop {
             let length = (self.output.len() - self.copied).min(super::window::MAX_TRANSFER);
@@ -214,7 +239,7 @@ impl ReadWindow {
 
 impl<'a> PendingWrite<'a> {
     pub(super) fn file(file: &File<'a>, offset: usize, input: &[u8]) -> Result<Self, Error> {
-        if input.len() > super::window::MAX_TRANSFER {
+        if file.serial_writes || input.len() > super::window::MAX_TRANSFER {
             return write_call(
                 file.task,
                 &file.channel,

@@ -11,19 +11,22 @@ use super::file::filesystem_error;
 use super::{
     Outcome,
     abi::{
-        EACCES, EBADF, EEXIST, EFAULT, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, Errno,
-        SyscallResult,
+        EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EFAULT, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP,
+        EOVERFLOW, Errno, SyscallResult,
     },
 };
 use crate::{
     elf::PAGE_SIZE,
     file::OpenFileDescription,
-    memory::{AddressSpace, AnonymousOptions, HugeBlock, Origin, Reservation, VmaKind},
+    memory::{
+        AddressSpace, AnonymousOptions, HugeBlock, Origin, RemapExtension, Reservation, VmaKind,
+    },
     process::Process,
 };
 
 pub(super) use mapping::Pending;
 use mapping::{FileMapping, Stage};
+pub(super) mod lock;
 mod mapping;
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/mmap.2.html
@@ -31,11 +34,14 @@ const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 1;
 const MAP_SHARED: usize = 1;
 const MAP_PRIVATE: usize = 2;
+const MAP_SHARED_VALIDATE: usize = 3;
+const MAP_TYPE: usize = 0xf;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
 // Linux accepts MAP_DENYWRITE and MAP_STACK without changing the mapping behavior.
 const MAP_DENYWRITE: usize = 0x800;
 const MAP_STACK: usize = 0x20000;
+const MAP_LOCKED: usize = 0x2000;
 const MAP_NORESERVE: usize = 0x4000;
 const MAP_FIXED_NOREPLACE: usize = 0x100000;
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/mman-common.h?h=v6.12
@@ -60,6 +66,20 @@ const MS_SYNC: usize = 4;
 
 pub(super) fn mmap<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Outcome<'a> {
     let [address, length, protection, flags, raw, offset] = arguments;
+    if !offset.is_multiple_of(PAGE_SIZE) {
+        return Outcome::Complete(Err(EINVAL));
+    }
+    let file = if flags & MAP_ANONYMOUS == 0 {
+        let Some(descriptor) = process.files.get(raw as i32 as usize) else {
+            return Outcome::Complete(Err(EBADF));
+        };
+        if descriptor.description.path_only() {
+            return Outcome::Complete(Err(EBADF));
+        }
+        Some(Rc::clone(&descriptor.description))
+    } else {
+        None
+    };
     let parsed = match parse_mmap_flags(address, length, protection, flags) {
         Ok(parsed) => parsed,
         Err(error) => return Outcome::Complete(Err(error)),
@@ -70,37 +90,44 @@ pub(super) fn mmap<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Outcome<
         offset,
         flags,
         permissions: parsed.permissions,
+        readable: protection & 1 != 0,
         exact: parsed.exact,
         replace: parsed.replace,
     };
-    if parsed.huge && parsed.anonymous {
+    if parsed.huge && file.is_none() {
         return Outcome::Complete(anonymous_huge_mapping(process, request));
     }
     let rounded = match validate_ordinary_request(process, &request) {
         Ok(rounded) => rounded,
         Err(error) => return Outcome::Complete(Err(error)),
     };
-    if parsed.anonymous {
-        let result = process
-            .address_space
-            .map_anonymous(
-                (address != 0).then_some(address & !(PAGE_SIZE - 1)),
-                rounded,
-                parsed.permissions,
-                AnonymousOptions {
-                    exact: parsed.exact,
-                    replace: parsed.replace,
-                    shared: flags & 3 == MAP_SHARED,
-                    noreserve: flags & MAP_NORESERVE != 0,
-                },
-            )
-            .map_err(|error| mmap_error(error, parsed.exact, parsed.replace));
-        return Outcome::Complete(result);
+    if let Some(description) = file {
+        return match start_file_mapping(description, request, rounded) {
+            Ok(pending) => Outcome::Pending(super::Operation::Memory(pending)),
+            Err(error) => Outcome::Complete(Err(error)),
+        };
     }
-    match start_file_mapping(process, raw, request, rounded) {
-        Ok(pending) => Outcome::Pending(super::Operation::Memory(pending)),
-        Err(error) => Outcome::Complete(Err(error)),
-    }
+    let lock = match lock::mapping_lock(process, flags & MAP_LOCKED != 0) {
+        Ok(lock) => lock,
+        Err(error) => return Outcome::Complete(Err(error)),
+    };
+    let result = process
+        .address_space
+        .map_anonymous(
+            (address != 0).then_some(address & !(PAGE_SIZE - 1)),
+            rounded,
+            parsed.permissions,
+            AnonymousOptions {
+                exact: parsed.exact,
+                replace: parsed.replace,
+                shared: flags & MAP_TYPE != MAP_PRIVATE,
+                noreserve: flags & MAP_NORESERVE != 0,
+                readable: protection & 1 != 0,
+                lock,
+            },
+        )
+        .map_err(|error| mmap_error(error, parsed.exact, parsed.replace));
+    Outcome::Complete(result)
 }
 
 struct ParsedFlags {
@@ -108,7 +135,6 @@ struct ParsedFlags {
     huge: bool,
     exact: bool,
     replace: bool,
-    anonymous: bool,
 }
 
 fn parse_mmap_flags(
@@ -117,23 +143,36 @@ fn parse_mmap_flags(
     protection: usize,
     flags: usize,
 ) -> Result<ParsedFlags, Errno> {
-    if length == 0 || !matches!(flags & 3, MAP_SHARED | MAP_PRIVATE) {
+    let mapping_type = flags & MAP_TYPE;
+    let anonymous = flags & MAP_ANONYMOUS != 0;
+    let huge = flags & MAP_HUGETLB != 0;
+    if length == 0 || !matches!(mapping_type, MAP_PRIVATE | MAP_SHARED | MAP_SHARED_VALIDATE) {
+        return Err(EINVAL);
+    }
+    if anonymous && !huge && mapping_type == MAP_SHARED_VALIDATE {
         return Err(EINVAL);
     }
     let permissions = permissions(protection)?;
-    let valid_mask = 3
+    let valid_mask = MAP_TYPE
         | MAP_ANONYMOUS
         | MAP_DENYWRITE
+        | MAP_LOCKED
         | MAP_NORESERVE
         | MAP_FIXED
         | MAP_STACK
         | MAP_FIXED_NOREPLACE
         | MAP_HUGETLB
         | MAP_HUGE_MASK;
-    if flags & !valid_mask != 0 || (flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE != 0) {
+    if flags & !valid_mask != 0 {
+        return Err(if mapping_type == MAP_SHARED_VALIDATE {
+            EOPNOTSUPP
+        } else {
+            EINVAL
+        });
+    }
+    if flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE != 0 {
         return Err(EINVAL);
     }
-    let huge = flags & MAP_HUGETLB != 0;
     let encoding = flags & MAP_HUGE_MASK;
     if encoding != 0 && (!huge || encoding != MAP_HUGE_2MB) {
         return Err(EINVAL);
@@ -147,14 +186,10 @@ fn parse_mmap_flags(
         huge,
         exact,
         replace: flags & MAP_FIXED != 0,
-        anonymous: flags & MAP_ANONYMOUS != 0,
     })
 }
 
 fn validate_ordinary_request(process: &Process<'_>, request: &MapRequest) -> Result<usize, Errno> {
-    if !request.offset.is_multiple_of(PAGE_SIZE) {
-        return Err(EINVAL);
-    }
     let length = request
         .length
         .checked_next_multiple_of(PAGE_SIZE)
@@ -185,21 +220,10 @@ fn validate_ordinary_request(process: &Process<'_>, request: &MapRequest) -> Res
 }
 
 fn start_file_mapping<'a>(
-    process: &Process<'a>,
-    raw: usize,
+    description: Rc<OpenFileDescription<'a>>,
     request: MapRequest,
     rounded: usize,
 ) -> Result<Pending<'a>, Errno> {
-    let description = Rc::clone(
-        &process
-            .files
-            .get(raw as i32 as usize)
-            .ok_or(EBADF)?
-            .description,
-    );
-    if description.path_only() {
-        return Err(EBADF);
-    }
     let OpenFileDescription::Regular {
         file,
         path,
@@ -237,6 +261,7 @@ pub(super) struct MapRequest {
     offset: usize,
     flags: usize,
     permissions: Permissions,
+    readable: bool,
     exact: bool,
     replace: bool,
 }
@@ -293,7 +318,7 @@ fn anonymous_huge_mapping(process: &Process<'_>, request: MapRequest) -> Syscall
     }
     let start = reserve_huge_start(process, &request)?;
     let count = request.length / HUGE_PAGE_SIZE;
-    let shared = request.flags & 3 == MAP_SHARED;
+    let shared = request.flags & MAP_TYPE != MAP_PRIVATE;
     let base_kind = if shared {
         VmaKind::new_shared()
     } else {
@@ -311,7 +336,7 @@ fn anonymous_huge_mapping(process: &Process<'_>, request: MapRequest) -> Syscall
     }
     process
         .address_space
-        .install_huge(&blocks, request.replace)
+        .install_huge(&blocks, request.replace, request.readable)
         .map_err(|error| mmap_error(error, request.exact, request.replace))?;
     Ok(start)
 }
@@ -359,7 +384,7 @@ pub(super) fn check_huge_file_mapping(
     if mode == O_WRONLY {
         return Err(EACCES);
     }
-    if flags & 3 == MAP_SHARED && mode == O_RDONLY && permissions.writable() {
+    if flags & MAP_TYPE != MAP_PRIVATE && mode == O_RDONLY && permissions.writable() {
         return Err(EACCES);
     }
     Ok(())
@@ -425,7 +450,10 @@ pub(super) fn msync(
     let range = range(address, length)?;
     space
         .msync(range, flags & MS_INVALIDATE != 0)
-        .map_err(mapping_error)?;
+        .map_err(|error| match error {
+            runtime::Error::Kernel(runtime::KernelError::Busy) => EBUSY,
+            error => mapping_error(error),
+        })?;
     Ok(0)
 }
 
@@ -440,7 +468,7 @@ pub(super) fn mprotect(
     let range = range(address, length)?;
     if !range.is_empty() {
         space
-            .protect(range, permissions)
+            .protect(range, permissions, protection & 1 != 0)
             .map_err(|error| match error {
                 runtime::Error::Kernel(runtime::KernelError::InvalidArgument) => EINVAL,
                 error => mapping_error(error),
@@ -454,7 +482,8 @@ const MREMAP_FIXED: usize = 2;
 const MREMAP_DONTUNMAP: usize = 4;
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/mremap.2.html
-pub(super) fn mremap(space: &AddressSpace, arguments: [usize; 6]) -> SyscallResult {
+pub(super) fn mremap(process: &Process<'_>, arguments: [usize; 6]) -> SyscallResult {
+    let space = &process.address_space;
     let [old_address, old_size, new_size, flags, new_address, ..] = arguments;
     if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
         || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
@@ -478,7 +507,11 @@ pub(super) fn mremap(space: &AddressSpace, arguments: [usize; 6]) -> SyscallResu
         return Err(EFAULT);
     }
     let extension = space
-        .validate_remap(&old, new_length > old.len())
+        .validate_remap(
+            &old,
+            new_length.saturating_sub(old.len()),
+            lock::limit(process),
+        )
         .map_err(old_error)?;
     if flags & MREMAP_FIXED != 0 {
         return move_fixed(space, old, new_length, new_address, extension);
@@ -491,9 +524,9 @@ pub(super) fn mremap(space: &AddressSpace, arguments: [usize; 6]) -> SyscallResu
         }
         return Ok(old_address);
     }
-    let (perm, shared) = extension.ok_or(ENOMEM)?;
+    let extension = extension.ok_or(ENOMEM)?;
     if space
-        .try_expand(old.end, new_length - old.len(), perm, shared)
+        .try_expand(old.end, new_length - old.len(), extension)
         .map_err(mapping_error)?
     {
         return Ok(old_address);
@@ -502,7 +535,7 @@ pub(super) fn mremap(space: &AddressSpace, arguments: [usize; 6]) -> SyscallResu
         return Err(ENOMEM);
     }
     space
-        .relocate_remap(old, new_length, None, Some((perm, shared)))
+        .relocate_remap(old, new_length, None, Some(extension))
         .map_err(mapping_error)
 }
 
@@ -522,7 +555,7 @@ fn move_fixed(
     old: Range<usize>,
     new_length: usize,
     new_address: usize,
-    extension: Option<(Permissions, bool)>,
+    extension: Option<RemapExtension>,
 ) -> SyscallResult {
     if new_address == 0 || !new_address.is_multiple_of(PAGE_SIZE) {
         return Err(EINVAL);
@@ -568,6 +601,7 @@ fn permissions(protection: usize) -> Result<Permissions, Errno> {
 
 fn mapping_error(error: runtime::Error) -> Errno {
     match error {
+        runtime::Error::Kernel(runtime::KernelError::WouldBlock) => EAGAIN,
         runtime::Error::Kernel(runtime::KernelError::Denied | runtime::KernelError::Busy) => EACCES,
         runtime::Error::Kernel(runtime::KernelError::Unsupported) => EOPNOTSUPP,
         runtime::Error::Kernel(
@@ -579,14 +613,35 @@ fn mapping_error(error: runtime::Error) -> Errno {
     }
 }
 
+// REFERENCE: https://man7.org/linux/man-pages/man2/madvise.2.html
 pub(super) fn madvise(space: &AddressSpace, arguments: [usize; 6]) -> SyscallResult {
+    use crate::file::ReadAdvice;
+    use crate::memory::MappingAdvice;
+
     let [address, length, advice, ..] = arguments;
-    if advice as i32 != 4 {
-        return Err(EOPNOTSUPP);
-    }
+    let change = match advice as i32 {
+        0 => Some(MappingAdvice::Read(ReadAdvice::Normal)),
+        1 => Some(MappingAdvice::Read(ReadAdvice::Random)),
+        2 => Some(MappingAdvice::Read(ReadAdvice::Sequential)),
+        3 | 4 => None,
+        10 => Some(MappingAdvice::Omit(true)),
+        11 => Some(MappingAdvice::Omit(false)),
+        18 => Some(MappingAdvice::Wipe(true)),
+        19 => Some(MappingAdvice::Wipe(false)),
+        _ => return Err(EOPNOTSUPP),
+    };
     let range = range(address, length)?;
-    space.discard(range).map_err(|error| match error {
+    if range.is_empty() {
+        return Ok(0);
+    }
+    let result = match change {
+        Some(change) => space.advise_mapping(range, change),
+        None if advice as i32 == 3 => space.prefetch_mapping(range),
+        None => space.discard(range),
+    };
+    result.map_err(|error| match error {
         runtime::Error::Kernel(runtime::KernelError::Unsupported) => EOPNOTSUPP,
+        runtime::Error::Kernel(runtime::KernelError::InvalidArgument) => EINVAL,
         error => mapping_error(error),
     })?;
     Ok(0)

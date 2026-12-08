@@ -25,21 +25,17 @@ pub(super) fn complete_open<'a>(
 ) -> Result<File<'a>, Error> {
     hold.recycle();
     let mut response = protocol::response_status(response)?;
-    let words = response.words();
-    let words = if words.last() == Some(&4) && words.len() >= 5 {
-        &words[..words.len() - 2]
-    } else {
-        words
-    };
-    let (size, revision, offsets) = match *words {
-        [size] => (size, 0, None),
-        [size, 0, revision] => (size, revision, None),
-        [size, 0, revision, status, completion] if status & 0xff == 1 && completion & 0xff == 1 => {
-            (
-                size,
-                revision,
-                Some(((status >> 8) as usize, (completion >> 8) as usize)),
-            )
+    let (size, revision, identity, offsets) = match *response.words() {
+        [size, revision, device, inode, status, completion]
+        | [size, revision, device, inode, status, completion, _, 4] => {
+            let offsets = match (status, completion) {
+                (0, 0) => None,
+                (status, completion) if status & 0xff == 1 && completion & 0xff == 1 => {
+                    Some(((status >> 8) as usize, (completion >> 8) as usize))
+                }
+                _ => return Err(Error::InvalidData),
+            };
+            (size, revision, Some((device, inode)), offsets)
         }
         _ => return Err(Error::InvalidData),
     };
@@ -62,6 +58,9 @@ pub(super) fn complete_open<'a>(
         channel,
         length,
         revision,
+        inode_identity: identity,
+        serial_writes: false,
+        creation: None,
         data: core::cell::RefCell::new(data),
         scratch,
     })
@@ -126,7 +125,7 @@ pub(super) fn complete_page_map(response: ReceivedMessage) -> Result<crate::Fram
     crate::FrameSlice::new(frames, first, pages)
 }
 
-pub(super) fn complete_metadata(response: ReceivedMessage) -> Result<Metadata, Error> {
+pub(crate) fn complete_metadata(response: ReceivedMessage) -> Result<Metadata, Error> {
     let mut response = protocol::response_status(response)?;
     if response.handles().is_empty() {
         let words: &[u64; 8] = response
@@ -254,14 +253,11 @@ pub(super) fn complete_directory<'a>(
 ) -> Result<Directory<'a>, Error> {
     hold.recycle();
     let response = response_result(response)?;
-    let words = response.words();
-    let words = if words.len() == 4 && words[3] == 4 {
-        &words[..2]
-    } else {
-        words
-    };
-    let [0, id] = *words else {
-        return Err(Error::InvalidData);
+    let (id, identity) = match *response.words() {
+        [u64::MAX, id, device, inode] | [u64::MAX, id, device, inode, _, 4] => {
+            (id, (device, inode))
+        }
+        _ => return Err(Error::InvalidData),
     };
     if id == 0 {
         return Err(Error::InvalidData);
@@ -272,6 +268,9 @@ pub(super) fn complete_directory<'a>(
             channel,
             length: Arc::new(AtomicUsize::new(0)),
             revision: 0,
+            inode_identity: Some(identity),
+            serial_writes: false,
+            creation: None,
             data: core::cell::RefCell::new(None),
             scratch,
         },

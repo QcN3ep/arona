@@ -3,12 +3,14 @@
 //! Child process exit waiting and reclamation.
 
 use crate::{
-    process::{Process, namespace::ChildChange},
+    file::{O_NONBLOCK, OpenFileDescription},
+    process::{Process, namespace::ChildChange, pidfd::Pidfd},
     syscall::{
         Operation, Outcome,
-        abi::{self, ECHILD, EFAULT, EINVAL, SyscallResult},
+        abi::{self, EAGAIN, EBADF, ECHILD, EFAULT, EINVAL, SyscallResult},
     },
 };
+use alloc::rc::Rc;
 
 pub(in crate::syscall) struct Pending {
     selector: Selector,
@@ -17,6 +19,9 @@ pub(in crate::syscall) struct Pending {
     options: u32,
     info: bool,
 }
+
+const WALL: u32 = 0x4000_0000;
+const WCLONE: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy)]
 enum Event {
@@ -29,41 +34,58 @@ enum Selector {
     All,
     Pid(usize),
     Group(usize),
+    Pidfd {
+        target: Rc<Pidfd>,
+        nonblocking: bool,
+    },
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/wait.2.html
 pub(super) fn start<'a>(process: &Process<'a>, number: usize, args: [usize; 6]) -> Outcome<'a> {
     let result = (|| {
         let info = number == abi::WAITID;
-        let (selector, output, options, usage) = if info {
-            let selector = match args[0] as u32 {
-                0 => Selector::All,
-                1 if args[1] != 0 => Selector::Pid(args[1] as u32 as usize),
-                2 => Selector::Group(if args[1] == 0 {
-                    process.namespace.group(process.pid)
-                } else {
-                    args[1] as u32 as usize
-                }),
-                _ => return Err(EINVAL),
-            };
-            (selector, args[2], args[3] as u32, args[4])
-        } else {
-            let selector = match args[0] as i32 {
-                -1 => Selector::All,
-                0 => Selector::Group(process.namespace.group(process.pid)),
-                pid if pid > 0 => Selector::Pid(pid as usize),
-                group => Selector::Group(group.unsigned_abs() as usize),
-            };
-            (selector, args[1], args[2] as u32, args[3])
-        };
+        let options = if info { args[3] } else { args[2] } as u32;
         let supported = if info {
             1 | 2 | 4 | 8 | 0x1000000
         } else {
             1 | 2 | 8
         };
-        if options & !supported != 0 || info && options & (2 | 4 | 8) == 0 {
+        if options & !(supported | WALL | WCLONE) != 0 || info && options & (2 | 4 | 8) == 0 {
             return Err(EINVAL);
         }
+        let (selector, output, usage) = if info {
+            let id = args[1] as i32;
+            let selector = match args[0] as u32 {
+                0 => Selector::All,
+                1 if id > 0 => Selector::Pid(id as usize),
+                2 if id >= 0 => Selector::Group(if id == 0 {
+                    process.namespace.group(process.pid)
+                } else {
+                    id as usize
+                }),
+                3 if id >= 0 => {
+                    let description = &process.files.get(id as usize).ok_or(EBADF)?.description;
+                    let OpenFileDescription::Pidfd { target, flags } = description.as_ref() else {
+                        return Err(EBADF);
+                    };
+                    Selector::Pidfd {
+                        target: Rc::clone(target),
+                        nonblocking: flags.get() & O_NONBLOCK != 0,
+                    }
+                }
+                _ => return Err(EINVAL),
+            };
+            (selector, args[2], args[4])
+        } else {
+            let selector = match args[0] as i32 {
+                i32::MIN => return Err(abi::ESRCH),
+                -1 => Selector::All,
+                0 => Selector::Group(process.namespace.group(process.pid)),
+                pid if pid > 0 => Selector::Pid(pid as usize),
+                group => Selector::Group(group.unsigned_abs() as usize),
+            };
+            (selector, args[1], args[3])
+        };
         Ok(Pending {
             selector,
             output,
@@ -84,12 +106,23 @@ impl Pending {
         let mut child = false;
         let mut dead = None;
         for (&pid, record) in records.iter() {
-            let matches = match self.selector {
+            let matches = match &self.selector {
                 Selector::All => true,
-                Selector::Pid(target) => target == pid,
-                Selector::Group(group) => group == record.group,
+                Selector::Pid(target) => *target == pid,
+                Selector::Group(group) => *group == record.group,
+                Selector::Pidfd { target, .. } => {
+                    target.pid == pid
+                        && record
+                            .pidfd
+                            .as_ref()
+                            .is_some_and(|current| Rc::ptr_eq(current, target))
+                }
             };
-            if record.parent != process.pid || !matches {
+            let clone = record.exit_signal != 17;
+            if record.parent != process.pid
+                || !matches
+                || self.options & WALL == 0 && clone != (self.options & WCLONE != 0)
+            {
                 continue;
             }
             child = true;
@@ -131,6 +164,14 @@ impl Pending {
             Some(Err(ECHILD))
         } else if self.options & 1 != 0 {
             Some(self.finish(process, 0, Event::None))
+        } else if matches!(
+            &self.selector,
+            Selector::Pidfd {
+                nonblocking: true,
+                ..
+            }
+        ) {
+            Some(Err(EAGAIN))
         } else {
             None
         }

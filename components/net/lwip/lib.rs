@@ -129,6 +129,7 @@ pub struct Interface {
     pub netmask: Ipv4Addr,
     pub gateway: Ipv4Addr,
     pub mtu: u16,
+    pub index: u8,
 }
 
 impl Interface {

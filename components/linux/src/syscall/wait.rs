@@ -19,9 +19,22 @@ impl Deadline {
         Ok(Self { end })
     }
 
+    /// A deadline driven by the Linux service's shared monotonic wait queue.
+    pub fn shared(duration: Option<u64>) -> Result<Self, Errno> {
+        let end = match duration {
+            None => None,
+            Some(0) => Some(0),
+            Some(duration) => Some(now()?.saturating_add(duration)),
+        };
+        Ok(Self { end })
+    }
+
     pub fn expired(&self) -> Result<bool, Errno> {
-        self.end
-            .map_or(Ok(false), |end| now().map(|now| now >= end))
+        match self.end {
+            None => Ok(false),
+            Some(0) => Ok(true),
+            Some(end) => now().map(|now| now >= end),
+        }
     }
 
     pub fn deadline(&self) -> Option<u64> {
@@ -29,9 +42,11 @@ impl Deadline {
     }
 
     pub fn remaining(&self) -> Result<Option<u64>, Errno> {
-        self.end
-            .map(|end| now().map(|now| end.saturating_sub(now)))
-            .transpose()
+        match self.end {
+            None => Ok(None),
+            Some(0) => Ok(Some(0)),
+            Some(end) => now().map(|now| Some(end.saturating_sub(now))),
+        }
     }
 
     pub fn waits<'a>(&'a self, _items: &mut [WaitItem<'a>]) {}

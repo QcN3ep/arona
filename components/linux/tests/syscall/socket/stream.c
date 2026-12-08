@@ -181,7 +181,7 @@ static void refused(void) {
     CHECK(option(fd, 1, 4) == 0);
     close_fd(fd);
     CHECK(SC(200, 1, P(&address), sizeof(address)) == -88);
-    CHECK(SC(198, 1, 1, 0) == -97);
+    CHECK(SC(198, 0, 1, 0) == -97);
 }
 
 static void fork_socket(void) {

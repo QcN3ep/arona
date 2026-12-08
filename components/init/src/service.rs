@@ -171,19 +171,20 @@ pub fn start_linux(
     let entropy = devmgr::device::next(devices, devmgr::device::DriverKind::Rng, 0, deadline()?)?
         .map(|id| devmgr::rng::Session::open(process::task(), devices, id, until))
         .transpose()?;
+    let (linux_files, mounts) = filesystem.connect_with_mounts(deadline()?)?;
     let control = linux::Control::start_with_services(
         process::task(),
         channel,
-        filesystem.connect(deadline()?)?,
+        linux_files,
         linux::Services {
             loads: Default::default(),
             system: Some(system.try_clone(Rights::READ | Rights::TRANSFER)?),
             generator: Some(generator.try_clone(Rights::READ | Rights::TRANSFER)?),
             clock,
             entropy,
-            net: Some(network.connect()?),
+            net: Some(alloc::rc::Rc::new(network.connect()?)),
             log: linux::Log::new(Some(kernel_log.try_clone(Rights::READ | Rights::TRANSFER)?)),
-            mounts: Some(filesystem.mount_control(deadline()?)?),
+            mounts: Some(mounts),
             devices: Some(devices.try_clone(Rights::READ_WRITE | Rights::WAIT | Rights::TRANSFER)?),
             reserved,
             ..Default::default()

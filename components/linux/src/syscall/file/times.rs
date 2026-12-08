@@ -43,6 +43,7 @@ pub(in crate::syscall) struct Utimens<'a> {
 
 enum Phase {
     Metadata(fs::client::PendingMetadata),
+    Mount(fs::client::PendingStatistics, fs::Metadata),
     Update(fs::client::Pending<()>),
     UpdatePath(fs::client::PendingOp),
 }
@@ -192,6 +193,7 @@ impl<'a> Utimens<'a> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
             Phase::Metadata(request) => request.call(),
+            Phase::Mount(request, _) => Some(request.call()),
             Phase::Update(request) => Some(request.call()),
             Phase::UpdatePath(request) => Some(request.call()),
         }
@@ -207,12 +209,35 @@ impl<'a> Utimens<'a> {
                 if matches!(self.times, [Time::Omit, Time::Omit]) {
                     return Some(Ok(0));
                 }
+                let request = match &self.target {
+                    Target::Path {
+                        directory,
+                        name,
+                        follow,
+                    } => files
+                        .start_statistics_following_at(anchor_directory(directory), name, *follow)
+                        .map_err(filesystem_error),
+                    Target::Descriptor(description) => {
+                        super::statistics::native_descriptor(description)
+                            .and_then(|request| request.ok_or(EINVAL))
+                    }
+                };
+                match request {
+                    Ok(request) => self.phase = Phase::Mount(request, info),
+                    Err(error) => return Some(Err(error)),
+                }
+                None
+            }
+            Phase::Mount(request, info) => {
+                if let Err(error) = super::statistics::check_writable(request)? {
+                    return Some(Err(error));
+                }
                 if self.identity.uid != 0 && self.identity.uid != info.uid {
                     if !matches!(self.times, [Time::Now, Time::Now]) {
                         return Some(Err(EPERM));
                     }
                     if let Err(error) =
-                        super::access::permit(&info, super::access::W_OK, &self.identity)
+                        super::access::permit(info, super::access::W_OK, &self.identity)
                     {
                         return Some(Err(error));
                     }

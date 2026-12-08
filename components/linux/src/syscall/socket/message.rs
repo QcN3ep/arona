@@ -43,6 +43,12 @@ impl Send {
         })
     }
 
+    pub(super) fn length(&self) -> usize {
+        self.buffers
+            .as_ref()
+            .map_or(self.bytes.len(), IoVectors::total_length)
+    }
+
     pub fn advance(&mut self, process: &Process<'_>, count: usize) -> Result<bool, Errno> {
         if count > self.bytes.len() - self.offset {
             return Err(EIO);

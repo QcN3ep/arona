@@ -14,7 +14,7 @@ use super::{
     AddressSpace, EAGER_ANON_BYTES, HUGE_FRAMES, HugeBlock, Origin, SharedTasks, files,
     frames::{FRAME_RIGHTS, Span, SpanFrames, strip_write},
     next_address_space_id,
-    space::{FaultGrowth, Vma, VmaKind},
+    space::{FaultGrowth, Vma, VmaAdvice, VmaKind},
 };
 use crate::elf::PAGE_SIZE;
 
@@ -28,6 +28,16 @@ pub(crate) struct AnonymousOptions {
     pub replace: bool,
     pub shared: bool,
     pub noreserve: bool,
+    pub readable: bool,
+    pub lock: super::MappingLock,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct RemapExtension {
+    permissions: Permissions,
+    readable: bool,
+    shared: bool,
+    lock: super::LockMode,
 }
 
 pub(super) struct Detached {
@@ -184,36 +194,34 @@ impl AddressSpace {
             |start| {
                 self.install_anonymous_policy(
                     start..start + length,
-                    permissions,
+                    (permissions, options.readable),
                     options.shared,
                     None,
                     !options.noreserve,
-                )
+                    VmaAdvice::default(),
+                )?;
+                if options.lock.mode.active() {
+                    self.lock_new_mapping(start..start + length, options.lock)?;
+                }
+                Ok(())
             },
         )
-    }
-
-    pub(super) fn install_anonymous(
-        &self,
-        range: Range<usize>,
-        permissions: Permissions,
-        shared: bool,
-        origin: Option<Rc<Origin>>,
-    ) -> Result<(), runtime::Error> {
-        self.install_anonymous_policy(range, permissions, shared, origin, true)
     }
 
     fn install_anonymous_policy(
         &self,
         range: Range<usize>,
-        permissions: Permissions,
+        (permissions, readable): (Permissions, bool),
         shared: bool,
         origin: Option<Rc<Origin>>,
         eager: bool,
+        advice: VmaAdvice,
     ) -> Result<(), runtime::Error> {
         let count = (range.len() / PAGE_SIZE) as u64;
-        if shared
-            || (eager && permissions != Permissions::NoAccess && range.len() <= EAGER_ANON_BYTES)
+        if !shared
+            && eager
+            && permissions != Permissions::NoAccess
+            && range.len() <= EAGER_ANON_BYTES
         {
             let frames = Rc::new(self.native.task().allocate(count, FRAME_RIGHTS)?);
             self.tasks
@@ -223,16 +231,16 @@ impl AddressSpace {
                 start: range.start,
                 end: range.end,
                 permissions,
-                kind: if shared {
-                    VmaKind::new_shared()
-                } else {
-                    VmaKind::Anonymous
-                },
+                readable,
+                kind: VmaKind::Anonymous,
                 origin,
                 file_offset: 0,
                 file: None,
                 huge: false,
                 fault_growth: FaultGrowth::default(),
+                advice,
+                lock: Default::default(),
+                shared_pages: None,
             });
             state.insert_span(Span {
                 start: range.start,
@@ -248,12 +256,20 @@ impl AddressSpace {
             start: range.start,
             end: range.end,
             permissions,
-            kind: VmaKind::Anonymous,
+            readable,
+            kind: if shared {
+                VmaKind::new_shared()
+            } else {
+                VmaKind::Anonymous
+            },
             origin,
             file_offset: 0,
             file: None,
             huge: false,
             fault_growth: FaultGrowth::default(),
+            advice,
+            lock: Default::default(),
+            shared_pages: shared.then(Default::default),
         });
         Ok(())
     }
@@ -265,10 +281,11 @@ impl AddressSpace {
         exact: bool,
         replace: bool,
         length: usize,
-        permissions: Permissions,
+        (permissions, readable): (Permissions, bool),
         file_offset: u64,
         origin: Option<Rc<Origin>>,
         view: files::View,
+        lock: super::MappingLock,
     ) -> Result<usize, runtime::Error> {
         let kind = if view.file.shared && !view.file.writable {
             VmaKind::ReadOnlyFile
@@ -287,12 +304,16 @@ impl AddressSpace {
                     start,
                     end: start + active_len,
                     permissions,
+                    readable,
                     kind,
                     origin: origin.clone(),
                     file_offset,
                     file: Some(view.clone()),
                     huge: false,
                     fault_growth: FaultGrowth::default(),
+                    advice: Default::default(),
+                    lock: Default::default(),
+                    shared_pages: None,
                 });
             }
             if active_len < length {
@@ -300,13 +321,21 @@ impl AddressSpace {
                     start: start + active_len,
                     end: start + length,
                     permissions,
+                    readable,
                     kind: VmaKind::BeyondEof,
                     origin,
                     file_offset: file_offset + active_len as u64,
                     file: Some(view),
                     huge: false,
                     fault_growth: FaultGrowth::default(),
+                    advice: Default::default(),
+                    lock: Default::default(),
+                    shared_pages: None,
                 });
+            }
+            drop(state);
+            if lock.mode.active() {
+                self.lock_new_mapping(start..start + length, lock)?;
             }
             Ok(())
         })
@@ -316,6 +345,7 @@ impl AddressSpace {
         &self,
         blocks: &[HugeBlock],
         replace: bool,
+        readable: bool,
     ) -> Result<(), runtime::Error> {
         let first = blocks
             .first()
@@ -344,12 +374,16 @@ impl AddressSpace {
                         start: block.address,
                         end: block.address + HUGE_PAGE_SIZE,
                         permissions: block.permissions,
+                        readable,
                         kind: block.kind,
                         origin: None,
                         file_offset: 0,
                         file: None,
                         huge: true,
                         fault_growth: FaultGrowth::default(),
+                        advice: Default::default(),
+                        lock: Default::default(),
+                        shared_pages: None,
                     });
                     state.insert_span(Span {
                         start: block.address,
@@ -379,6 +413,7 @@ impl AddressSpace {
         &self,
         range: Range<usize>,
         permissions: Permissions,
+        readable: bool,
     ) -> Result<(), runtime::Error> {
         if range.start < self.bounds.start || range.end > self.bounds.end {
             return Err(runtime::Error::Kernel(KernelError::BadAddress));
@@ -396,6 +431,7 @@ impl AddressSpace {
         let old = state.remove_vmas(range);
         for mut vma in old {
             vma.permissions = permissions;
+            vma.readable = readable;
             vma.fault_growth = FaultGrowth::default();
             state.insert_vma(vma);
         }
@@ -457,35 +493,141 @@ impl AddressSpace {
         Ok(changes)
     }
 
+    pub fn advise_mapping(
+        &self,
+        range: Range<usize>,
+        change: super::MappingAdvice,
+    ) -> Result<(), runtime::Error> {
+        use super::MappingAdvice;
+        let mut state = self.state.borrow_mut();
+        let mut cursor = range.start;
+        let mut changed = false;
+        while cursor < range.end {
+            let vma = state
+                .find_vma(cursor)
+                .ok_or(runtime::Error::Kernel(KernelError::BadAddress))?;
+            let end = vma.end.min(range.end);
+            let differs = vma.advice.with(change) != vma.advice;
+            changed |= differs;
+            if matches!(change, MappingAdvice::Wipe(true))
+                && (vma.kind != VmaKind::Anonymous || vma.file.is_some() || vma.huge)
+                || vma.huge
+                    && differs
+                    && (!cursor.is_multiple_of(HUGE_PAGE_SIZE)
+                        || !end.is_multiple_of(HUGE_PAGE_SIZE))
+            {
+                return Err(runtime::Error::Kernel(KernelError::InvalidArgument));
+            }
+            cursor = end;
+        }
+        if !changed {
+            return Ok(());
+        }
+        for boundary in [range.start, range.end] {
+            if state
+                .find_vma(boundary)
+                .is_some_and(|vma| vma.advice.with(change) != vma.advice)
+            {
+                state.split_vma(boundary);
+            }
+        }
+        for (_, vma) in state.vmas.range_mut(range.clone()) {
+            vma.advice = vma.advice.with(change);
+        }
+        let boundaries: Vec<usize> = state
+            .vmas
+            .range(range.start..=range.end)
+            .map(|(&start, _)| start)
+            .collect();
+        for boundary in boundaries {
+            state.coalesce_around(boundary);
+        }
+        Ok(())
+    }
+
+    /// Warms mapped file windows without installing guest page-table entries.
+    pub fn prefetch_mapping(&self, range: Range<usize>) -> Result<(), runtime::Error> {
+        use super::space::FILE_FAULT_PAGES;
+
+        let mut remaining = FILE_FAULT_PAGES * PAGE_SIZE;
+        let mut cursor = range.start;
+        let mut has_hole = false;
+        while cursor < range.end {
+            let mapping = {
+                let state = self.state.borrow();
+                state.find_vma(cursor).cloned().ok_or_else(|| {
+                    state
+                        .vmas
+                        .range(cursor..range.end)
+                        .next()
+                        .map_or(range.end, |(&start, _)| start)
+                })
+            };
+            let vma = match mapping {
+                Ok(vma) => vma,
+                Err(next) => {
+                    has_hole = true;
+                    cursor = next;
+                    continue;
+                }
+            };
+            let length = (vma.end.min(range.end) - cursor).min(remaining);
+            if let Some(view) = vma.file.as_ref().filter(|_| !vma.huge && length != 0) {
+                let source = &view.file.source;
+                let offset = vma.file_offset as usize + (cursor - vma.start);
+                let (size, _) = source.state().map_err(files::fs_error)?;
+                let end = offset.saturating_add(length).min(size);
+                let mut next = offset;
+                while next < end {
+                    let Ok(slice) = source.map_block(next, false) else {
+                        // Readahead is best-effort. A later demand fault handles I/O errors.
+                        break;
+                    };
+                    next = slice.base + slice.pages as usize * PAGE_SIZE;
+                }
+                remaining -= length;
+            }
+            cursor = vma.end;
+        }
+        if has_hole {
+            return Err(runtime::Error::Kernel(KernelError::BadAddress));
+        }
+        Ok(())
+    }
+
     pub fn discard(&self, range: Range<usize>) -> Result<(), runtime::Error> {
         if range.start < self.bounds.start || range.end > self.bounds.end {
             return Err(runtime::Error::Kernel(KernelError::BadAddress));
         }
-        let anon_ranges = {
+        let discardable = {
             let state = self.state.borrow();
-            let mut anon = Vec::new();
+            let mut ranges = Vec::new();
             let mut cursor = range.start;
             while cursor < range.end {
                 let vma = state
                     .find_vma(cursor)
                     .ok_or(runtime::Error::Kernel(KernelError::BadAddress))?;
-                if vma.huge
-                    || matches!(
-                        vma.kind,
-                        VmaKind::File | VmaKind::ReadOnlyFile | VmaKind::BeyondEof
-                    )
-                {
+                let end = vma.end.min(range.end);
+                if vma.lock.active() {
+                    return Err(runtime::Error::Kernel(KernelError::InvalidArgument));
+                }
+                if vma.huge {
                     return Err(runtime::Error::Kernel(KernelError::Unsupported));
                 }
-                let end = vma.end.min(range.end);
-                if vma.kind == VmaKind::Anonymous {
-                    anon.push(cursor..end);
+                if vma.kind == VmaKind::Anonymous || vma.file.is_some() {
+                    ranges.push(cursor..end);
+                } else if matches!(
+                    vma.kind,
+                    VmaKind::File | VmaKind::ReadOnlyFile | VmaKind::BeyondEof
+                ) {
+                    // ELF segments without a mapping source cannot be faulted back in.
+                    return Err(runtime::Error::Kernel(KernelError::Unsupported));
                 }
                 cursor = end;
             }
-            anon
+            ranges
         };
-        for sub in anon_ranges {
+        for sub in discardable {
             if sub.len() <= DISCARD_ZERO_BYTES && self.unique_writable(&sub) {
                 self.native
                     .task()
@@ -529,6 +671,9 @@ impl AddressSpace {
                 let vma = state
                     .find_vma(cursor)
                     .ok_or(runtime::Error::Kernel(KernelError::BadAddress))?;
+                if invalidate && vma.lock.active() {
+                    return Err(runtime::Error::Kernel(KernelError::Busy));
+                }
                 if let Some(view) = &vma.file
                     && view.file.shared
                     && view.file.writable
@@ -573,18 +718,19 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Validates `old` for `mremap` and returns `(permissions, shared)` when growing.
+    /// Validates the source mapping and checks the budget for any locked extension.
     pub(crate) fn validate_remap(
         &self,
         old: &Range<usize>,
-        grow: bool,
-    ) -> Result<Option<(Permissions, bool)>, runtime::Error> {
+        extra: usize,
+        lock_limit: usize,
+    ) -> Result<Option<RemapExtension>, runtime::Error> {
         let state = self.state.borrow();
         if state.has_partial_huge(old, HUGE_PAGE_SIZE) {
             return Err(runtime::Error::Kernel(KernelError::BadAddress));
         }
         let mut cursor = old.start;
-        let mut first: Option<(Permissions, bool)> = None;
+        let mut first = None;
         while cursor < old.end {
             let vma = state
                 .find_vma(cursor)
@@ -592,7 +738,7 @@ impl AddressSpace {
             if vma.huge {
                 return Err(runtime::Error::Kernel(KernelError::BadAddress));
             }
-            if grow {
+            if extra > 0 {
                 let file_like = matches!(
                     vma.kind,
                     VmaKind::File
@@ -600,21 +746,29 @@ impl AddressSpace {
                         | VmaKind::BeyondEof
                         | VmaKind::SystemV { .. }
                 );
-                let shared = matches!(vma.kind, VmaKind::Shared { .. });
+                let extension = RemapExtension {
+                    permissions: vma.permissions,
+                    readable: vma.readable,
+                    shared: matches!(vma.kind, VmaKind::Shared { .. }),
+                    lock: vma.lock,
+                };
                 match first {
                     None if file_like => {
                         return Err(runtime::Error::Kernel(KernelError::NoMemory));
                     }
-                    None => first = Some((vma.permissions, shared)),
-                    Some((perm, is_shared))
-                        if file_like || vma.permissions != perm || shared != is_shared =>
-                    {
+                    None => first = Some(extension),
+                    Some(initial) if file_like || initial != extension => {
                         return Err(runtime::Error::Kernel(KernelError::BadAddress));
                     }
                     Some(_) => {}
                 }
             }
             cursor = vma.end.min(old.end);
+        }
+        if first.is_some_and(|extension| extension.lock.active())
+            && state.locked_bytes().saturating_add(extra) > lock_limit
+        {
+            return Err(runtime::Error::Kernel(KernelError::WouldBlock));
         }
         Ok(first)
     }
@@ -623,8 +777,7 @@ impl AddressSpace {
         &self,
         end: usize,
         extra: usize,
-        permissions: Permissions,
-        shared: bool,
+        extension: RemapExtension,
     ) -> Result<bool, runtime::Error> {
         let Some(new_end) = end.checked_add(extra) else {
             return Ok(false);
@@ -632,13 +785,27 @@ impl AddressSpace {
         if new_end > self.bounds.end || self.state.borrow().overlaps_any(&(end..new_end)) {
             return Ok(false);
         }
-        let origin = self
+        let (origin, advice) = self
             .state
             .borrow()
             .find_vma(end - PAGE_SIZE)
-            .and_then(|vma| vma.origin.clone());
-        match self.install_anonymous(end..new_end, permissions, shared, origin) {
-            Ok(()) => Ok(true),
+            .map(|vma| (vma.origin.clone(), vma.advice))
+            .unwrap_or_default();
+        match self.install_anonymous_policy(
+            end..new_end,
+            (extension.permissions, extension.readable),
+            extension.shared,
+            origin,
+            true,
+            advice,
+        ) {
+            Ok(()) => {
+                if let Err(error) = self.lock_remap_extension(end..new_end, extension) {
+                    self.detach_range(end..new_end)?;
+                    return Err(error);
+                }
+                Ok(true)
+            }
             Err(runtime::Error::Kernel(
                 KernelError::Busy | KernelError::InvalidArgument | KernelError::NoMemory,
             )) => Ok(false),
@@ -651,7 +818,7 @@ impl AddressSpace {
         old: Range<usize>,
         new_length: usize,
         fixed_dest: Option<usize>,
-        extension: Option<(Permissions, bool)>,
+        extension: Option<RemapExtension>,
     ) -> Result<usize, runtime::Error> {
         let (dest, saved) = match fixed_dest {
             Some(addr) => (addr, Some(self.detach_range(addr..addr + new_length)?)),
@@ -679,11 +846,15 @@ impl AddressSpace {
         old: &Range<usize>,
         dest: usize,
         new_length: usize,
-        extension: Option<(Permissions, bool)>,
+        extension: Option<RemapExtension>,
     ) -> Result<(), runtime::Error> {
         let moved = old.len().min(new_length);
         let source = old.start..old.start + moved;
-        let (vmas, spans, ext_origin) = self.snapshot_slice(&source, dest);
+        let (vmas, spans) = self.snapshot_slice(&source, dest);
+        let ext_origin = vmas.first().and_then(|vma| vma.origin.clone());
+        let advice = vmas
+            .last()
+            .map_or_else(VmaAdvice::default, |vma| vma.advice);
         for span in spans {
             self.tasks.map(
                 span.frames.handle(),
@@ -701,24 +872,41 @@ impl AddressSpace {
             }
         }
         if new_length > moved {
-            let (permissions, shared) =
+            let extension =
                 extension.ok_or(runtime::Error::Kernel(KernelError::InvalidArgument))?;
-            self.install_anonymous(
-                dest + moved..dest + new_length,
-                permissions,
-                shared,
+            let range = dest + moved..dest + new_length;
+            self.install_anonymous_policy(
+                range.clone(),
+                (extension.permissions, extension.readable),
+                extension.shared,
                 ext_origin,
+                true,
+                advice,
             )?;
+            self.lock_remap_extension(range, extension)?;
         }
         self.detach_range(old.clone())?;
         Ok(())
     }
 
-    fn snapshot_slice(
+    fn lock_remap_extension(
         &self,
-        source: &Range<usize>,
-        dest: usize,
-    ) -> (Vec<Vma>, Vec<Span>, Option<Rc<Origin>>) {
+        range: Range<usize>,
+        extension: RemapExtension,
+    ) -> Result<(), runtime::Error> {
+        if extension.lock.active() {
+            self.lock_new_mapping(
+                range,
+                super::MappingLock {
+                    mode: extension.lock,
+                    limit: usize::MAX,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_slice(&self, source: &Range<usize>, dest: usize) -> (Vec<Vma>, Vec<Span>) {
         let state = self.state.borrow();
         let mut vmas = Vec::new();
         let mut cursor = source.start;
@@ -730,6 +918,7 @@ impl AddressSpace {
                 start: dest + (cursor - source.start),
                 end: dest + (end - source.start),
                 permissions: vma.permissions,
+                readable: vma.readable,
                 kind: vma.kind.shift(delta),
                 origin: vma.origin.clone(),
                 file_offset: if vma.has_file_offset() {
@@ -740,10 +929,12 @@ impl AddressSpace {
                 file: vma.file.clone(),
                 huge: vma.huge,
                 fault_growth: FaultGrowth::default(),
+                advice: vma.advice,
+                lock: vma.lock,
+                shared_pages: vma.shared_pages.clone(),
             });
             cursor = end;
         }
-        let ext_origin = vmas.first().and_then(|vma| vma.origin.clone());
         let first_span = state
             .spans
             .range(..=source.start)
@@ -760,7 +951,7 @@ impl AddressSpace {
                 spans.push(sliced);
             }
         }
-        (vmas, spans, ext_origin)
+        (vmas, spans)
     }
 
     pub fn fork(&self, parent: &Handle<Task>) -> Result<Self, runtime::Error> {
@@ -788,6 +979,7 @@ impl AddressSpace {
                 registry: Rc::clone(&self.registry),
                 stack_origin: Rc::clone(&self.stack_origin),
                 heap_origin: Rc::clone(&self.heap_origin),
+                executable: self.executable.clone(),
             });
         }
         // Downgrade private parent spans to CoW read-only before cloning them into the child.
@@ -805,14 +997,34 @@ impl AddressSpace {
             dst.stack_payload = parent_state.stack_payload;
             dst.free_cursor.set(parent_state.free_cursor.get());
             dst.mapped_bytes = parent_state.mapped_bytes;
-            dst.resident_bytes = parent_state.resident_bytes;
+            let mut filter_spans = false;
             for (&start, vma) in &parent_state.vmas {
+                filter_spans |= vma.advice.omit_on_fork || vma.advice.wipe_on_fork;
+                if vma.advice.omit_on_fork {
+                    dst.mapped_bytes -= vma.end - start;
+                    dst.release_gap(start);
+                    continue;
+                }
                 let mut vma = vma.clone();
                 vma.fault_growth = FaultGrowth::default();
+                vma.lock = super::LockMode::None;
                 dst.vmas.insert(start, vma);
             }
-            map_spans_into(&child_native, parent_state.spans.values())?;
-            dst.spans = parent_state.spans.clone();
+            if filter_spans {
+                for span in parent_state.spans.values() {
+                    if dst
+                        .find_vma(span.start)
+                        .is_some_and(|vma| !vma.advice.wipe_on_fork)
+                    {
+                        dst.insert_span(span.clone());
+                    }
+                }
+                map_spans_into(&child_native, dst.spans.values())?;
+            } else {
+                map_spans_into(&child_native, parent_state.spans.values())?;
+                dst.spans = parent_state.spans.clone();
+                dst.resident_bytes = parent_state.resident_bytes;
+            }
         }
         self.registry.register(&child_tasks, &child_state);
         Ok(Self {
@@ -825,6 +1037,7 @@ impl AddressSpace {
             registry: Rc::clone(&self.registry),
             stack_origin: Rc::clone(&self.stack_origin),
             heap_origin: Rc::clone(&self.heap_origin),
+            executable: self.executable.clone(),
         })
     }
 
@@ -845,7 +1058,10 @@ impl AddressSpace {
                 let Some(vma) = state.find_vma(start) else {
                     continue;
                 };
-                if vma.kind.is_private_cow(vma.file.as_ref()) {
+                if !vma.advice.omit_on_fork
+                    && !vma.advice.wipe_on_fork
+                    && vma.kind.is_private_cow(vma.file.as_ref())
+                {
                     if !span.cow && span.mapped_permissions.writable() {
                         to_protect.push((
                             span.start..span.end,

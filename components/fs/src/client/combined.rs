@@ -3,7 +3,7 @@
 //! Native resolution followed by an operation without another path traversal request.
 
 use super::{
-    Client, Directory, OpenedNode, Pending, ResolveState, path, request::encode_path_request,
+    Client, Directory, OpenedNode, PathRequest, ResolveState, path, request::encode_path_request,
     scratch::ScratchPool,
 };
 use crate::{Error, OpenOptions, ResolveOptions, ResolveOutcome, protocol};
@@ -36,7 +36,7 @@ pub struct OperationState<'a> {
     resolve: ResolveState,
 }
 
-pub type PendingResolvedOperation<'a> = Pending<ResolvedOperation<'a>, OperationState<'a>>;
+pub type PendingResolvedOperation<'a> = PathRequest<ResolvedOperation<'a>, OperationState<'a>>;
 
 impl<'a> Client<'a> {
     pub fn start_resolved_operation(
@@ -80,8 +80,9 @@ impl<'a> Client<'a> {
         if let Some(channel) = &channel {
             channel.address(&mut request);
         }
-        Ok(Pending::new(
-            self.channel.start_call(&mut request)?,
+        PathRequest::start(
+            &self.channel,
+            request,
             OperationState {
                 task: self.task,
                 channel,
@@ -94,7 +95,7 @@ impl<'a> Client<'a> {
                 },
             },
             complete,
-        ))
+        )
     }
 }
 
@@ -103,9 +104,11 @@ fn complete<'a>(
     response: ReceivedMessage,
 ) -> Result<ResolvedOperation<'a>, Error> {
     let response = protocol::response_status(response)?;
-    let open = response.words().last() == Some(&4)
-        && (response.words().len() >= 5 || matches!(response.words(), [0, _, _, 4]))
-        && state.channel.is_some();
+    let open = state.channel.is_some()
+        && matches!(
+            response.words(),
+            [u64::MAX, _, _, _, _, 4] | [_, _, _, _, _, _, _, 4]
+        );
     let removed = matches!(response.words(), [5, _]);
     if !open && !removed {
         return Ok(ResolvedOperation {

@@ -30,6 +30,11 @@ pub fn run(mut startup: ReceivedMessage) {
         .unwrap()
         .downcast::<runtime::Entropy>()
         .unwrap();
+    assert_eq!(system.boot_cpu_id().unwrap(), startup.words()[1]);
+    assert_eq!(
+        system.try_clone(Rights::NONE).unwrap().boot_cpu_id(),
+        Err(Error::Kernel(abi::Error::Denied))
+    );
     let sample = system.runnable_integral().unwrap();
     assert!(sample.runnable_count > 0);
     assert!(sample.integral > 0);

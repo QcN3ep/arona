@@ -57,8 +57,18 @@ int utimens_main(void) {
     remove_path(directory_path, 0x200);
     remove_path(path, 0);
 
-    long descriptor = misc_open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    struct timespec creation_before, creation_after;
+    CHECK(SC(SYS_CLOCK_GETTIME, 0, P(&creation_before)) == 0);
+    long descriptor = misc_open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(descriptor >= 0);
+    CHECK(SC(SYS_CLOCK_GETTIME, 0, P(&creation_after)) == 0);
+    CHECK(misc_statx(path, 0, &info) == 0);
+    CHECK(info.modified.seconds > creation_before.seconds ||
+          (info.modified.seconds == creation_before.seconds &&
+           info.modified.nanoseconds >= creation_before.nanoseconds));
+    CHECK(info.modified.seconds < creation_after.seconds ||
+          (info.modified.seconds == creation_after.seconds &&
+           info.modified.nanoseconds <= creation_after.nanoseconds));
     CHECK(misc_write(descriptor, "time", 4) == 4);
 
     // Explicit timestamps are stored with their nanoseconds.
@@ -72,6 +82,14 @@ int utimens_main(void) {
     CHECK(info.modified.seconds == 2000 && info.modified.nanoseconds == 123456789);
     CHECK(info.changed.seconds > 0);
     CHECK(info.size == 4);
+
+    long reopened = misc_open(path, O_RDWR | O_CREAT, 0600);
+    CHECK(reopened >= 0);
+    struct statx reopened_info;
+    CHECK(misc_statx(path, 0, &reopened_info) == 0);
+    unchanged(&info, &reopened_info);
+    CHECK(reopened_info.size == 4);
+    CHECK(misc_close(reopened) == 0);
 
     // UTIME_NOW and UTIME_OMIT apply per field.
     struct timespec before;

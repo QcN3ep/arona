@@ -24,6 +24,18 @@ use crate::{
 };
 use alloc::rc::Rc;
 
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/termios.h?h=v6.12
+const TERMIO_SIZE: usize = 18;
+
+const TCGETS: u32 = 0x5401;
+const TCSETS: u32 = 0x5402;
+const TCSETSW: u32 = 0x5403;
+const TCSETSF: u32 = 0x5404;
+const TCGETA: u32 = 0x5405;
+const TCSETA: u32 = 0x5406;
+const TCSETAW: u32 = 0x5407;
+const TCSETAF: u32 = 0x5408;
+
 pub(in crate::syscall) struct Read<'a> {
     description: Rc<OpenFileDescription<'a>>,
     buffers: IoVectors,
@@ -254,14 +266,11 @@ impl Change {
 
     pub fn poll(&mut self) -> Option<SyscallResult> {
         if self.terminal.is_pty() {
-            if self.terminal.output_pending() {
+            if self.terminal.output_pending(self.settings.is_some()) {
                 return None;
             }
-            if self.flush {
-                self.terminal.flush(0);
-            }
             if let Some(settings) = self.settings.take() {
-                self.terminal.set_termios(settings, false);
+                self.terminal.set_termios(settings, self.flush);
             }
             return Some(Ok(0));
         }
@@ -299,7 +308,7 @@ pub(super) fn start<'a>(
     }
     if matches!(
         command as u32,
-        0x5402..=0x5404 | 0x5409 | 0x540a | 0x540b | 0x5410 | 0x5425
+        TCSETS..=TCSETSF | TCSETA..=TCSETAF | 0x5409 | 0x540a | 0x540b | 0x5410 | 0x5425
     ) && let Some(descriptor) = process.files.get(raw as i32 as usize)
         && let OpenFileDescription::Terminal { terminal, .. } = descriptor.description.as_ref()
     {
@@ -314,7 +323,10 @@ pub(super) fn start<'a>(
             Err(error) => return Outcome::Complete(Err(error)),
         }
     }
-    if !matches!(command as u32, 0x5403 | 0x5404 | 0x5409 | 0x5425) {
+    if !matches!(
+        command as u32,
+        TCSETSW | TCSETSF | TCSETAW | TCSETAF | 0x5409 | 0x5425
+    ) {
         return Outcome::Complete(ioctl(process, raw, command, address));
     }
     start_change(process, raw, command as u32, address)
@@ -334,7 +346,8 @@ fn start_change<'a>(
         // Drain requests complete after the output queue empties; the attribute requests
         // apply their settings afterwards, while break-only requests apply nothing.
         let settings = match command {
-            0x5403 | 0x5404 => Some(settings(process, address)?),
+            TCSETSW | TCSETSF => Some(settings(process, address)?),
+            TCSETAW | TCSETAF => Some(termio_settings(process, terminal, address)?),
             _ => None,
         };
         let request = if terminal.is_pty() {
@@ -346,7 +359,7 @@ fn start_change<'a>(
             request,
             terminal: Rc::clone(terminal),
             settings,
-            flush: command == 0x5404,
+            flush: matches!(command, TCSETSF | TCSETAF),
         }))
     })();
     outcome(operation)
@@ -361,13 +374,42 @@ fn settings(process: &Process<'_>, address: usize) -> Result<[u8; 36], Errno> {
     Ok(value)
 }
 
-// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/ioctls.h?h=v6.12
-pub(super) fn ioctl(
+fn termio_settings(
     process: &Process<'_>,
-    raw: usize,
-    command: usize,
+    terminal: &Terminal,
     address: usize,
-) -> SyscallResult {
+) -> Result<[u8; 36], Errno> {
+    let mut legacy = [0; TERMIO_SIZE];
+    process
+        .address_space
+        .read(address, &mut legacy)
+        .map_err(|_| EFAULT)?;
+    let mut current = terminal.termios();
+    for (flags, low) in current[..16]
+        .chunks_exact_mut(4)
+        .zip(legacy[..8].chunks_exact(2))
+    {
+        flags[..2].copy_from_slice(low);
+    }
+    current[16..25].copy_from_slice(&legacy[8..17]);
+    Ok(current)
+}
+
+fn read_termio(process: &Process<'_>, terminal: &Terminal, address: usize) -> SyscallResult {
+    let current = terminal.termios();
+    let mut legacy = [0; TERMIO_SIZE];
+    for (low, flags) in legacy[..8]
+        .chunks_exact_mut(2)
+        .zip(current[..16].chunks_exact(4))
+    {
+        low.copy_from_slice(&flags[..2]);
+    }
+    legacy[8..17].copy_from_slice(&current[16..25]);
+    write(process, address, &legacy)
+}
+
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/asm-generic/ioctls.h?h=v6.12
+fn ioctl<'a>(process: &Process<'a>, raw: usize, command: usize, address: usize) -> SyscallResult {
     let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
     if descriptor.description.path_only() {
         return Err(EBADF);
@@ -388,6 +430,9 @@ pub(super) fn ioctl(
     if command == 0x541b {
         let length = match descriptor.description.as_ref() {
             OpenFileDescription::Pipe { end, .. } => end.available(),
+            OpenFileDescription::Inotify { state, .. } => {
+                state.events.borrow().iter().map(|event| event.size()).sum()
+            }
             OpenFileDescription::Terminal { terminal, .. } => terminal.available(),
             _ => return Err(ENOTTY),
         };
@@ -397,8 +442,20 @@ pub(super) fn ioctl(
             .map_err(|_| EFAULT)?;
         return Ok(0);
     }
-    if let OpenFileDescription::Block { device, .. } = descriptor.description.as_ref() {
-        return crate::file::block::ioctl(device, command, address, process);
+    if let OpenFileDescription::PerfClock { event, .. } = descriptor.description.as_ref() {
+        return super::perf_clock::ioctl(event, command as u32, address);
+    }
+    match descriptor.description.as_ref() {
+        OpenFileDescription::Block { device, flags, .. } => {
+            return crate::file::block::ioctl(device, flags.get(), command, address, process);
+        }
+        OpenFileDescription::Virtual {
+            kind: crate::file::Virtual::LoopControl,
+            ..
+        } => {
+            return process.loops.control(command, address);
+        }
+        _ => {}
     }
     let OpenFileDescription::Terminal { terminal, .. } = descriptor.description.as_ref() else {
         return Err(ENOTTY);
@@ -447,13 +504,14 @@ fn terminal_ioctl(
             let (session, _) = process.namespace.foreground(process.pid, terminal)?;
             write(process, address, &(session as u32).to_le_bytes())
         }
-        0x5401 => write(process, address, &terminal.termios()),
-        0x5402 => {
+        TCGETS => write(process, address, &terminal.termios()),
+        TCGETA => read_termio(process, terminal, address),
+        TCSETS => {
             terminal.set_termios(settings(process, address)?, false);
             Ok(0)
         }
-        0x5403 | 0x5404 => {
-            terminal.set_termios(settings(process, address)?, true);
+        TCSETA => {
+            terminal.set_termios(termio_settings(process, terminal, address)?, false);
             Ok(0)
         }
         0x5413 => write(process, address, &terminal.window()),

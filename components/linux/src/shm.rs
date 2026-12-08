@@ -2,18 +2,27 @@
 
 //! System V shared memory segments owned by the compatibility service.
 
-use alloc::{collections::BTreeMap, rc::Rc};
+use crate::client::RealtimeClock;
+use alloc::{collections::BTreeMap, rc::Rc, string::String};
+use core::fmt::Write;
 use runtime::{Handle, Memory};
 
 /// Segment limit reported by `IPC_INFO` and enforced on creation.
-pub(crate) const MAX_SEGMENTS: usize = i32::MAX as usize;
+pub(crate) const MAX_SEGMENTS: usize = 4096;
 /// Maximum segment size accepted by `shmget`, matching the reported `shmmax`.
 pub(crate) const MAX_SIZE: usize = (isize::MAX as usize) & !4095;
+pub(crate) const MAX_PAGES: usize = MAX_SIZE / crate::elf::PAGE_SIZE;
+
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/ipc/util.h?h=v6.12
+const SLOT_BITS: usize = 15;
+const SLOT_MASK: usize = (1 << SLOT_BITS) - 1;
 
 pub(crate) struct Table {
     segments: BTreeMap<usize, Segment>,
+    pages: usize,
     keys: BTreeMap<i32, usize>,
-    next: usize,
+    sequence: u16,
+    clock: RealtimeClock,
 }
 
 pub(crate) struct Segment {
@@ -31,9 +40,9 @@ pub(crate) struct Segment {
     pub(crate) cpid: usize,
     pub(crate) lpid: usize,
     pub(crate) nattch: usize,
-    pub(crate) atime: u64,
-    pub(crate) dtime: u64,
-    pub(crate) ctime: u64,
+    pub(crate) atime: i64,
+    pub(crate) dtime: i64,
+    pub(crate) ctime: i64,
     pub(crate) removed: bool,
     pub(crate) locked: bool,
     pub(crate) frames: Option<Rc<Handle<Memory>>>,
@@ -49,6 +58,22 @@ pub(crate) struct Attach {
 }
 
 impl Segment {
+    pub(crate) fn sequence(&self) -> u16 {
+        (self.id >> SLOT_BITS) as u16
+    }
+
+    pub(crate) fn status_mode(&self) -> u16 {
+        self.mode | if self.removed { 0o1000 } else { 0 } | if self.locked { 0o2000 } else { 0 }
+    }
+
+    fn resident_pages(&self) -> usize {
+        if self.frames.is_some() {
+            self.mapped_length / crate::elf::PAGE_SIZE
+        } else {
+            0
+        }
+    }
+
     /// Check requested permission bits (`rwx` repeated for owner, group, and other).
     pub(crate) fn permits(
         &self,
@@ -83,33 +108,44 @@ impl Segment {
 }
 
 impl Table {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(clock: RealtimeClock) -> Self {
         Self {
             segments: BTreeMap::new(),
+            pages: 0,
             keys: BTreeMap::new(),
-            next: 1,
+            sequence: 0,
+            clock,
         }
     }
 
     pub(crate) fn by_key(&self, key: i32) -> Option<&Segment> {
-        self.keys.get(&key).and_then(|id| self.segments.get(id))
+        self.keys.get(&key).and_then(|id| self.get(*id))
     }
 
     pub(crate) fn get(&self, id: usize) -> Option<&Segment> {
-        self.segments.get(&id)
+        self.segments
+            .get(&(id & SLOT_MASK))
+            .filter(|entry| entry.id == id)
     }
 
     pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut Segment> {
-        self.segments.get_mut(&id)
+        self.segments
+            .get_mut(&(id & SLOT_MASK))
+            .filter(|entry| entry.id == id)
     }
 
     pub(crate) fn slot(&self, index: usize) -> Option<&Segment> {
-        self.segments.values().nth(index)
+        self.segments.get(&(index & SLOT_MASK))
+    }
+
+    pub(crate) fn realtime_seconds(&self) -> i64 {
+        self.clock.seconds()
     }
 
     /// Record one attachment and its last attaching process.
-    pub(crate) fn attach(&mut self, id: usize, pid: usize, now: u64) {
-        if let Some(segment) = self.segments.get_mut(&id) {
+    pub(crate) fn attach(&mut self, id: usize, pid: usize) {
+        let now = self.realtime_seconds();
+        if let Some(segment) = self.get_mut(id) {
             segment.nattch = segment.nattch.saturating_add(1);
             segment.atime = now;
             segment.lpid = pid;
@@ -120,12 +156,10 @@ impl Table {
     ///
     /// The key is released immediately so a later `shmget` cannot find it,
     /// while existing attachments keep the segment until the last detach.
-    pub(crate) fn mark_removed(&mut self, id: usize, pid: usize, now: u64) {
-        let destroy = match self.segments.get_mut(&id) {
+    pub(crate) fn mark_removed(&mut self, id: usize) {
+        let destroy = match self.get_mut(id) {
             Some(segment) => {
                 segment.removed = true;
-                segment.ctime = now;
-                segment.lpid = pid;
                 segment.nattch == 0
             }
             None => return,
@@ -140,72 +174,91 @@ impl Table {
         self.segments.len()
     }
 
-    pub(crate) fn max_id(&self) -> usize {
+    pub(crate) fn max_slot(&self) -> usize {
         self.segments.keys().next_back().copied().unwrap_or(0)
     }
 
-    pub(crate) fn total_size(&self) -> usize {
-        self.segments
-            .values()
-            .map(|segment| segment.mapped_length)
-            .sum()
+    pub(crate) fn pages(&self) -> usize {
+        self.pages
     }
 
     pub(crate) fn resident_pages(&self) -> usize {
-        self.segments
-            .values()
-            .filter(|s| s.frames.is_some())
-            .map(|s| s.mapped_length / crate::elf::PAGE_SIZE)
-            .sum()
+        self.segments.values().map(Segment::resident_pages).sum()
     }
 
-    /// Reserve a fresh identifier. Identifiers are never reused while allocated.
-    pub(crate) fn allocate_id(&mut self) -> Option<usize> {
-        let start = self.next;
-        loop {
-            let id = self.next;
-            self.next = self
-                .next
-                .checked_add(1)
-                .filter(|id| *id <= i32::MAX as usize)?;
-            if !self.segments.contains_key(&id) {
-                return Some(id);
-            }
-            if self.next == start {
-                return None;
-            }
+    pub(crate) fn proc_snapshot(&self) -> alloc::vec::Vec<u8> {
+        let mut text = String::from(
+            "key shmid perms size cpid lpid nattch uid gid cuid cgid atime dtime ctime rss swap\n",
+        );
+        for segment in self.segments.values() {
+            writeln!(
+                text,
+                "{} {} {:o} {} {} {} {} {} {} {} {} {} {} {} {} 0",
+                segment.key.unwrap_or(0),
+                segment.id,
+                segment.status_mode(),
+                segment.size,
+                segment.cpid,
+                segment.lpid,
+                segment.nattch,
+                segment.uid,
+                segment.gid,
+                segment.cuid,
+                segment.cgid,
+                segment.atime,
+                segment.dtime,
+                segment.ctime,
+                segment.resident_pages() * crate::elf::PAGE_SIZE,
+            )
+            .unwrap();
         }
+        text.into_bytes()
+    }
+
+    /// Allocate an identifier whose low bits are the stable enumeration slot.
+    pub(crate) fn allocate_id(&mut self) -> Option<usize> {
+        let slot = self
+            .segments
+            .keys()
+            .enumerate()
+            .take_while(|(expected, occupied)| *expected == **occupied)
+            .count();
+        if slot == MAX_SEGMENTS {
+            return None;
+        }
+        let sequence = self.sequence;
+        self.sequence = self.sequence.wrapping_add(1);
+        Some((usize::from(sequence) << SLOT_BITS) | slot)
     }
 
     pub(crate) fn insert(&mut self, segment: Segment) {
+        self.pages += segment.mapped_length / crate::elf::PAGE_SIZE;
         if let Some(key) = segment.key {
             self.keys.insert(key, segment.id);
         }
-        self.segments.insert(segment.id, segment);
+        self.segments.insert(segment.id & SLOT_MASK, segment);
     }
 
     /// Remove a segment from key lookup while keeping it alive for existing users.
     pub(crate) fn detach_key(&mut self, id: usize) {
-        if let Some(segment) = self.segments.get_mut(&id)
-            && let Some(key) = segment.key.take()
-            && self.keys.get(&key) == Some(&id)
-        {
+        if let Some(key) = self.get_mut(id).and_then(|segment| segment.key.take()) {
             self.keys.remove(&key);
         }
     }
 
     pub(crate) fn remove(&mut self, id: usize) {
-        if let Some(segment) = self.segments.remove(&id)
-            && let Some(key) = segment.key
-            && self.keys.get(&key) == Some(&id)
-        {
-            self.keys.remove(&key);
+        if self.get(id).is_none() {
+            return;
         }
+        self.detach_key(id);
+        let segment = self.segments.remove(&(id & SLOT_MASK)).unwrap();
+        self.pages -= segment.mapped_length / crate::elf::PAGE_SIZE;
     }
 
     /// Account one detachment and destroy a removed segment after its last attachment.
-    pub(crate) fn detach(&mut self, id: usize, pid: usize, now: u64) {
-        let destroyed = match self.segments.get_mut(&id) {
+    pub(crate) fn detach(&mut self, id: usize, pid: usize) {
+        let now = self.realtime_seconds();
+        let destroyed = match self.get_mut(id) {
             Some(segment) => {
                 segment.nattch = segment.nattch.saturating_sub(1);
                 segment.lpid = pid;

@@ -50,6 +50,7 @@ impl Volume {
         }
         self.transaction(|volume| {
             let number = volume.allocate_inode(false)?;
+            let extents = !volume.indirect;
             volume.edit_inode(number, |bytes| {
                 bytes.fill(0);
                 bytes[..2].copy_from_slice(&0xa1ffu16.to_le_bytes());
@@ -58,7 +59,7 @@ impl Volume {
                 if bytes.len() >= 160 {
                     bytes[128..130].copy_from_slice(&32u16.to_le_bytes());
                 }
-                if target.len() >= 60 {
+                if target.len() >= 60 && extents {
                     bytes[32..36].copy_from_slice(&0x80000u32.to_le_bytes());
                     bytes[40..42].copy_from_slice(&0xf30au16.to_le_bytes());
                     bytes[44..46].copy_from_slice(&4u16.to_le_bytes());

@@ -7,15 +7,15 @@ use crate::{
     file::Descriptor,
     process::Process,
     syscall::abi::{EMFILE, SyscallResult},
-    vfs::mount::{self, Backend, MOUNTS},
+    vfs::mount::{Format, Table},
 };
-use alloc::vec::Vec;
 use runtime::{Call, Handle};
 
 pub(in crate::syscall) struct Read {
     request: fs::client::PendingVolume,
     index: usize,
-    bytes: Vec<u8>,
+    table: Table,
+    format: Format,
     inode: u64,
     flags: u32,
 }
@@ -23,13 +23,15 @@ pub(in crate::syscall) struct Read {
 impl Read {
     pub fn new(
         files: &fs::Client<'_>,
+        format: Format,
         inode: u64,
         flags: u32,
     ) -> Result<Self, crate::syscall::abi::Errno> {
         Ok(Self {
             request: files.start_volume(0).map_err(filesystem_error)?,
             index: 0,
-            bytes: Vec::new(),
+            table: Table::default(),
+            format,
             inode,
             flags,
         })
@@ -44,7 +46,7 @@ impl Read {
     ) -> Option<SyscallResult> {
         match completion(self.request.try_complete())? {
             Ok(Some(volume)) => {
-                mount::append_volume(&mut self.bytes, &volume);
+                self.table.insert_volume(volume);
                 self.index += 1;
                 match files.start_volume(self.index) {
                     Ok(request) => self.request = request,
@@ -53,20 +55,8 @@ impl Read {
                 None
             }
             Ok(None) => {
-                for mount in MOUNTS
-                    .iter()
-                    .filter(|mount| !matches!(mount.backend, Backend::Native))
-                {
-                    mount::line(
-                        &mut self.bytes,
-                        mount.name.as_bytes(),
-                        mount.path,
-                        mount.name,
-                        mount.readonly,
-                    );
-                }
                 let descriptor = Descriptor::snapshot(
-                    core::mem::take(&mut self.bytes),
+                    self.table.render(self.format),
                     self.inode,
                     self.flags & !super::O_CLOEXEC,
                     self.flags & super::O_CLOEXEC != 0,

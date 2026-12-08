@@ -62,6 +62,9 @@ threads:
     ld.w $t0, $s2, 0
     bne $a0, $t0, thread_failure
     move $s3, $a0
+    move $a0, $s0
+    move $a1, $s3
+    bl proc_check_task
     move $a0, $s3
     invoke 155
     bne $a0, $s0, thread_failure

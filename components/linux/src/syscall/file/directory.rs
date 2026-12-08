@@ -95,6 +95,20 @@ impl ReadDirectory<'_> {
         files: &fs::Client<'_>,
         services: &crate::Services<'_>,
     ) -> Option<SyscallResult> {
+        let result = self.transfer(process, files, services)?;
+        Some(super::inotify::io(
+            &self.description,
+            crate::file::inotify::ACCESS,
+            result,
+        ))
+    }
+
+    fn transfer(
+        &mut self,
+        process: &Process<'_>,
+        files: &fs::Client<'_>,
+        services: &crate::Services<'_>,
+    ) -> Option<SyscallResult> {
         if self.position.is_none() {
             self.position = Some(self.description.position()?);
         }

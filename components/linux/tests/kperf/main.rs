@@ -74,6 +74,16 @@ fn measure(perf: &mut Perf, operation: &[u8]) {
 }
 
 #[kperf]
+fn nanosleep_64(perf: &mut Perf) {
+    measure(perf, b"nanosleep");
+}
+
+#[kperf]
+fn futex_timeout_64(perf: &mut Perf) {
+    measure(perf, b"futex");
+}
+
+#[kperf]
 fn getppid_alarm_256(perf: &mut Perf) {
     measure(perf, b"getppid");
 }

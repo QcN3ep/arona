@@ -49,10 +49,60 @@ fn split_unwritten_extent(
 }
 
 impl Volume {
+    fn max_file_size(&self) -> usize {
+        let blocks = if self.indirect {
+            self.indirect_capacity()
+        } else {
+            u32::MAX
+        };
+        blocks as usize * self.block_size
+    }
+
+    pub fn allocate_range(
+        &mut self,
+        number: u32,
+        offset: usize,
+        end: usize,
+        keep_size: bool,
+    ) -> Result<(), Error> {
+        self.check_writable()?;
+        if offset >= end || end > self.max_file_size() {
+            return Err(Error::FileTooLarge);
+        }
+        let mut inode = self.inode(number)?;
+        if inode.directory() {
+            return Err(Error::IsDirectory);
+        }
+        if inode.symlink() || inode.special() {
+            return Err(Error::InvalidRequest);
+        }
+        let mut extents = self.extents(&inode)?;
+        let reservation = self.take_reservation(number);
+        let result = self.check_space(&extents, offset, end).and_then(|()| {
+            self.transaction(|volume| {
+                let first = (offset / volume.block_size) as u32;
+                let last = end.div_ceil(volume.block_size) as u32;
+                volume.allocate_holes(&mut extents, first, last)?;
+                if !keep_size && end as u64 > inode.size {
+                    volume.zero_tail(&inode, end)?;
+                    inode.size = end as u64;
+                }
+                volume.replace_extents(&mut inode, extents)?;
+                volume.store_inode(&inode)
+            })
+        });
+        if result.is_ok() {
+            self.reconcile_reservation(number, reservation, None)?;
+        } else {
+            self.put_reservation(number, reservation);
+        }
+        result
+    }
+
     pub fn write(&mut self, number: u32, offset: usize, input: &[u8]) -> Result<usize, Error> {
         let end = offset
             .checked_add(input.len())
-            .filter(|end| *end <= (u32::MAX as usize) * self.block_size)
+            .filter(|end| *end <= self.max_file_size())
             .ok_or(Error::FileTooLarge)?;
         let inode = self.inode(number)?;
         if inode.directory() {
@@ -221,7 +271,7 @@ impl Volume {
     }
 
     pub fn truncate(&mut self, number: u32, size: usize) -> Result<(), Error> {
-        if size > (u32::MAX as usize) * self.block_size {
+        if size > self.max_file_size() {
             return Err(Error::FileTooLarge);
         }
         let mut inode = self.inode(number)?;
@@ -245,6 +295,7 @@ impl Volume {
         let mut extents = self.extents(inode)?;
         let block_size = self.block_size;
         let keep = size.div_ceil(block_size) as u32;
+        let mut released = Vec::new();
         if size as u64 <= inode.size
             || extents
                 .iter()
@@ -252,7 +303,9 @@ impl Volume {
         {
             for extent in &mut extents {
                 let remaining = keep.saturating_sub(extent.logical).min(extent.length);
-                self.free_run(extent.physical + remaining..extent.physical + extent.length)?;
+                if remaining < extent.length {
+                    released.push(extent.physical + remaining..extent.physical + extent.length);
+                }
                 extent.length = remaining;
             }
             extents.retain(|extent| extent.length != 0);
@@ -272,7 +325,12 @@ impl Volume {
             self.zero_tail(inode, size)?;
         }
         inode.size = size as u64;
+        // Replacing an indirect tree validates its old pointers. The data blocks
+        // must stay allocated until the replacement no longer references them.
         self.replace_extents(inode, extents)?;
+        for blocks in released {
+            self.free_run(blocks)?;
+        }
         self.store_inode(inode)
     }
 
@@ -281,6 +339,9 @@ impl Volume {
         inode: &mut Inode,
         mut extents: Vec<Extent>,
     ) -> Result<(), Error> {
+        if self.indirect {
+            return self.replace_indirect(inode, extents);
+        }
         let old_nodes = self.extent_blocks(inode)?;
         for number in old_nodes {
             self.free_block(number)?;
@@ -360,11 +421,13 @@ impl Volume {
             }
         }
         inode.flags &= !0x40000;
-        inode.sectors = (data_blocks + tree_blocks) * (self.block_size as u64 / 512);
+        inode.sectors = (data_blocks + tree_blocks) * (self.block_size as u64 / 512)
+            + inode.attribute_sectors(self.block_size);
         Ok(())
     }
 
     pub fn store_inode(&mut self, inode: &Inode) -> Result<(), Error> {
+        let mut inode = inode.clone();
         let sectors = if inode.flags & 0x40000 != 0 {
             inode.sectors / (self.block_size as u64 / 512)
         } else {
@@ -376,23 +439,24 @@ impl Volume {
             bytes[24..26].copy_from_slice(&(inode.gid as u16).to_le_bytes());
             bytes[120..122].copy_from_slice(&((inode.uid >> 16) as u16).to_le_bytes());
             bytes[122..124].copy_from_slice(&((inode.gid >> 16) as u16).to_le_bytes());
-            store_timestamp(bytes, 8, 140, inode.accessed)?;
-            store_timestamp(bytes, 16, 136, inode.modified)?;
-            store_timestamp(bytes, 12, 132, inode.changed)?;
-            store_timestamp(bytes, 144, 148, inode.birth)?;
+            store_timestamp(bytes, 8, 140, &mut inode.accessed)?;
+            store_timestamp(bytes, 16, 136, &mut inode.modified)?;
+            store_timestamp(bytes, 12, 132, &mut inode.changed)?;
+            store_timestamp(bytes, 144, 148, &mut inode.birth)?;
             bytes[4..8].copy_from_slice(&(inode.size as u32).to_le_bytes());
             bytes[26..28].copy_from_slice(&inode.links.to_le_bytes());
             bytes[28..32].copy_from_slice(&(sectors as u32).to_le_bytes());
             bytes[116..118].copy_from_slice(&((sectors >> 32) as u16).to_le_bytes());
             bytes[32..36].copy_from_slice(&inode.flags.to_le_bytes());
             bytes[40..100].copy_from_slice(&inode.root);
+            bytes[104..108].copy_from_slice(&inode.attribute_block.to_le_bytes());
             bytes[108..112].copy_from_slice(&((inode.size >> 32) as u32).to_le_bytes());
             Ok(())
         })?;
         if self.inode_cache.len() >= 256 {
             self.inode_cache.pop_first();
         }
-        self.inode_cache.insert(inode.number, inode.clone());
+        self.inode_cache.insert(inode.number, inode);
         Ok(())
     }
 }
@@ -401,7 +465,7 @@ fn store_timestamp(
     bytes: &mut [u8],
     offset: usize,
     extra: usize,
-    time: crate::Timestamp,
+    time: &mut crate::Timestamp,
 ) -> Result<(), Error> {
     let base = time.seconds as i32;
     let epoch = time
@@ -411,21 +475,21 @@ fn store_timestamp(
         >> 32;
     let extended =
         bytes.len() >= extra + 4 && usize::from(super::half(bytes, 128)) >= extra + 4 - 128;
-    if time.nanoseconds >= 1_000_000_000
-        || !(0..=3).contains(&epoch)
-        || !extended && (epoch != 0 || time.nanoseconds != 0)
-    {
+    if time.nanoseconds >= 1_000_000_000 || !(0..=3).contains(&epoch) || !extended && epoch != 0 {
         return Err(Error::Unsupported);
     }
     if offset >= 128
         && (bytes.len() < offset + 4 || usize::from(super::half(bytes, 128)) < offset + 4 - 128)
     {
+        *time = crate::Timestamp::default();
         return Ok(());
     }
     bytes[offset..offset + 4].copy_from_slice(&base.to_le_bytes());
     if extended {
         bytes[extra..extra + 4]
             .copy_from_slice(&((time.nanoseconds << 2) | epoch as u32).to_le_bytes());
+    } else {
+        time.nanoseconds = 0;
     }
     Ok(())
 }

@@ -12,8 +12,16 @@ pub(crate) const CPU: usize = 0;
 pub(crate) const FSIZE: usize = 1;
 pub(crate) const STACK: usize = 3;
 pub(crate) const NOFILE: usize = 7;
+/// System-wide upper bound on a process's maximum descriptor count.
+pub(crate) const NR_OPEN: u64 = 1 << 20;
+pub(crate) const MEMLOCK: usize = 8;
 pub(crate) const AS: usize = 9;
+pub(crate) const SIGPENDING: usize = 11;
+pub(crate) const DEFAULT_SIGPENDING: u64 = 4096;
+pub(crate) const MSGQUEUE: usize = 12;
+pub(crate) const NICE: usize = 13;
 pub(crate) const RTPRIO: usize = 14;
+const RTTIME: usize = 15;
 
 /// The current and maximum value of one resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +57,22 @@ impl Default for Limits {
             current: 1024,
             maximum: 4096,
         };
+        values[MEMLOCK] = Rlimit {
+            current: 8 * 1024 * 1024,
+            maximum: 8 * 1024 * 1024,
+        };
+        values[SIGPENDING] = Rlimit {
+            current: DEFAULT_SIGPENDING,
+            maximum: DEFAULT_SIGPENDING,
+        };
+        values[MSGQUEUE] = Rlimit {
+            current: 819_200,
+            maximum: 819_200,
+        };
+        values[NICE] = Rlimit {
+            current: 0,
+            maximum: 0,
+        };
         values[RTPRIO] = Rlimit {
             current: 0,
             maximum: 0,
@@ -59,7 +83,7 @@ impl Default for Limits {
 
 impl Limits {
     pub fn get(&self, resource: usize) -> Option<Rlimit> {
-        if resource >= 10 && resource != RTPRIO {
+        if resource == RTTIME {
             return None;
         }
         self.values.get(resource).copied()
@@ -85,6 +109,11 @@ impl Limits {
         self.bytes(FSIZE)
     }
 
+    /// The maximum amount of memory an unprivileged process may lock.
+    pub fn memory_lock(&self) -> usize {
+        self.bytes(MEMLOCK).unwrap_or(usize::MAX)
+    }
+
     /// The largest address space the process may map.
     pub fn address_space(&self) -> Option<usize> {
         self.bytes(AS)
@@ -100,6 +129,14 @@ impl Limits {
     /// The initial stack allowance of a newly executed image.
     pub fn stack(&self) -> usize {
         self.bytes(STACK).unwrap_or(usize::MAX)
+    }
+
+    pub fn pending_signals(&self) -> u64 {
+        self.values[SIGPENDING].current
+    }
+
+    pub fn message_queue_bytes(&self) -> u64 {
+        self.values[MSGQUEUE].current
     }
 
     pub fn cpu(&self) -> Rlimit {

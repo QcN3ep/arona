@@ -8,7 +8,7 @@ import shutil
 SLICE = 16 * 1024 * 1024
 
 
-def create_volume(directory):
+def create_volume(directory, *, loop_image=False):
     directory.mkdir(parents=True, exist_ok=True)
     tree = directory / "root"
     data = tree / "data"
@@ -18,6 +18,24 @@ def create_volume(directory):
     (data / "tree").write_bytes(b"")
     with open(bytes(data) + b"/\xff", "wb") as output:
         output.write(b"raw")
+    if loop_image:
+        image = tree / "loop.ext4"
+        with image.open("wb") as output:
+            output.truncate(SLICE // 4)
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "1024", "-I", "256",
+                        "-O", "none,has_journal,extent,filetype,sparse_super,large_file",
+                        "-E", "lazy_itable_init=0", str(image)], check=True)
+        for kind, features in (("ext2", "dir_index,filetype,sparse_super"),
+                               ("ext3", "has_journal,dir_index,filetype,sparse_super")):
+            image = tree / ("loop." + kind)
+            with image.open("wb") as output:
+                output.truncate(SLICE // 4)
+            subprocess.run(["mke2fs", "-q", "-F", "-t", kind, "-b", "1024", "-I", "128",
+                            "-O", "none," + features, str(image)], check=True)
+        image = tree / "loop.fat32"
+        with image.open("wb") as output:
+            output.truncate(4 * SLICE)
+        subprocess.run(["mformat", "-i", str(image), "-F", "-c", "1", "::"], check=True)
     volume = directory / "volume.ext4"
     with volume.open("wb") as output:
         output.truncate(SLICE)
@@ -235,12 +253,12 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="Prepare and inspect ext4 test volumes")
-    parser.add_argument("action", choices=["volume", "prepare", "recover", "check"])
+    parser.add_argument("action", choices=["volume", "linux", "prepare", "recover", "check"])
     parser.add_argument("directory", type=Path)
     arguments = parser.parse_args()
     directory = arguments.directory
-    if arguments.action == "volume":
-        create_volume(directory)
+    if arguments.action in ("volume", "linux"):
+        create_volume(directory, loop_image=arguments.action == "linux")
     elif arguments.action == "prepare":
         create_persistence_images(directory)
     elif arguments.action == "recover":

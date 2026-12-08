@@ -3,13 +3,13 @@
 //! System V shared memory: `shmget`, `shmat`, `shmdt`, and `shmctl`.
 
 use super::abi::{
-    EACCES, EEXIST, EFAULT, EINVAL, EIO, ENOENT, ENOMEM, EPERM, Errno, SyscallResult,
+    EACCES, EEXIST, EFAULT, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC, EPERM, Errno, SyscallResult,
 };
 use crate::{
     elf::PAGE_SIZE,
     memory::VmaKind,
     process::Process,
-    shm::{Attach, MAX_SEGMENTS, MAX_SIZE, Segment},
+    shm::{Attach, MAX_PAGES, MAX_SEGMENTS, MAX_SIZE, Segment},
 };
 use alloc::rc::Rc;
 use runtime::{Handle, Memory, Rights, memory::Permissions};
@@ -27,7 +27,6 @@ const SHM_UNLOCK: i32 = 12;
 const SHM_STAT: i32 = 13;
 const SHM_INFO: i32 = 14;
 const SHM_STAT_ANY: i32 = 15;
-const SHM_LOCKED: u32 = 0o2000;
 // REFERENCE: https://man7.org/linux/man-pages/man2/shmat.2.html
 const SHM_RDONLY: u32 = 0x1000;
 const SHM_RND: u32 = 0x2000;
@@ -78,11 +77,11 @@ pub(super) fn shmget(process: &Process<'_>, arguments: [usize; 6]) -> SyscallRes
     if length > MAX_SIZE {
         return Err(EINVAL);
     }
-    if table.len() >= MAX_SEGMENTS {
-        return Err(ENOMEM);
+    if table.len() >= MAX_SEGMENTS || length / PAGE_SIZE > MAX_PAGES - table.pages() {
+        return Err(ENOSPC);
     }
     let id = table.allocate_id().ok_or(ENOMEM)?;
-    let now = now()?;
+    let now = table.realtime_seconds();
     table.insert(Segment {
         id,
         key: (key != 0).then_some(key),
@@ -94,10 +93,10 @@ pub(super) fn shmget(process: &Process<'_>, arguments: [usize; 6]) -> SyscallRes
         cuid: uid,
         cgid: gid,
         cpid: process.pid,
-        lpid: process.pid,
+        lpid: 0,
         nattch: 0,
-        atime: now,
-        dtime: now,
+        atime: 0,
+        dtime: 0,
         ctime: now,
         removed: false,
         locked: false,
@@ -169,15 +168,14 @@ pub(super) fn shmat(process: &mut Process<'_>, arguments: [usize; 6]) -> Syscall
             0,
         )
         .map_err(mapping_error)?;
-    let now = now().unwrap_or(0);
     // A successful mapping proves the range was free; a surviving record for
     // this address belongs to a mapping the guest removed with munmap.
     if let Some(stale) = process.attaches.remove(&address)
         && stale.counted
     {
-        table.detach(stale.id, process.pid, now);
+        table.detach(stale.id, process.pid);
     }
-    table.attach(id, process.pid, now);
+    table.attach(id, process.pid);
     drop(table);
     process.attaches.insert(
         address,
@@ -255,14 +253,16 @@ pub(super) fn shmdt(process: &mut Process<'_>, address: usize) -> SyscallResult 
     }
     if attach.counted {
         let shm = Rc::clone(&process.shm);
-        shm.borrow_mut()
-            .detach(attach.id, process.pid, now().unwrap_or(0));
+        shm.borrow_mut().detach(attach.id, process.pid);
     }
     Ok(0)
 }
 
 pub(super) fn shmctl(process: &Process<'_>, arguments: [usize; 6]) -> SyscallResult {
     let id = arguments[0] as u32 as usize;
+    if (arguments[0] as i32) < 0 {
+        return Err(EINVAL);
+    }
     let command = arguments[1] as i32;
     let address = arguments[2];
     match command {
@@ -301,15 +301,11 @@ fn rmid(process: &Process<'_>, id: usize) -> SyscallResult {
     {
         return Err(EPERM);
     }
-    let now = now().unwrap_or(0);
-    table.mark_removed(id, process.pid, now);
+    table.mark_removed(id);
     Ok(0)
 }
 
 fn stat(process: &Process<'_>, id: usize, address: usize) -> SyscallResult {
-    if address == 0 {
-        return Err(EFAULT);
-    }
     let shm = Rc::clone(&process.shm);
     let table = shm.borrow();
     let Some(segment) = table.get(id) else {
@@ -333,9 +329,6 @@ fn stat_slot(
     address: usize,
     check_perms: bool,
 ) -> SyscallResult {
-    if address == 0 {
-        return Err(EFAULT);
-    }
     let shm = Rc::clone(&process.shm);
     let table = shm.borrow();
     let Some(segment) = table.slot(index) else {
@@ -380,6 +373,7 @@ fn set(process: &Process<'_>, id: usize, address: usize) -> SyscallResult {
     let uid = read_u32(&bytes, 4);
     let gid = read_u32(&bytes, 8);
     let mut table = shm.borrow_mut();
+    let now = table.realtime_seconds();
     let Some(segment) = table.get_mut(id) else {
         return Err(EINVAL);
     };
@@ -392,7 +386,7 @@ fn set(process: &Process<'_>, id: usize, address: usize) -> SyscallResult {
     segment.mode = mode;
     segment.uid = uid;
     segment.gid = gid;
-    segment.ctime = now().unwrap_or(0);
+    segment.ctime = now;
     Ok(0)
 }
 
@@ -409,8 +403,8 @@ fn info(process: &Process<'_>, address: usize) -> SyscallResult {
     write_u64(&mut bytes, 8, 1);
     write_u64(&mut bytes, 16, MAX_SEGMENTS as u64);
     write_u64(&mut bytes, 24, MAX_SEGMENTS as u64);
-    write_u64(&mut bytes, 32, (MAX_SIZE / PAGE_SIZE) as u64);
-    let id = table.max_id();
+    write_u64(&mut bytes, 32, MAX_PAGES as u64);
+    let id = table.max_slot();
     drop(table);
     process
         .address_space
@@ -428,9 +422,9 @@ fn shm_info(process: &Process<'_>, address: usize) -> SyscallResult {
     let mut bytes = [0; SHM_INFO_SIZE];
     // `shm_info`: used identifiers, then total and resident page counts.
     write_u32(&mut bytes, 0, table.len() as u32);
-    write_u64(&mut bytes, 8, (table.total_size() / PAGE_SIZE) as u64);
+    write_u64(&mut bytes, 8, table.pages() as u64);
     write_u64(&mut bytes, 16, table.resident_pages() as u64);
-    let id = table.max_id();
+    let id = table.max_slot();
     drop(table);
     process
         .address_space
@@ -441,33 +435,23 @@ fn shm_info(process: &Process<'_>, address: usize) -> SyscallResult {
 
 fn encode(segment: &Segment) -> [u8; STAT_SIZE] {
     let mut bytes = [0; STAT_SIZE];
-    // `ipc64_perm`: key, owner and creator identities, then mode. Bytes 24-47
-    // are the sequence and padding fields, which stay zero.
+    // `ipc64_perm`: key, owner and creator identities, mode and sequence.
     write_u32(&mut bytes, 0, segment.key.unwrap_or(0) as u32);
     write_u32(&mut bytes, 4, segment.uid);
     write_u32(&mut bytes, 8, segment.gid);
     write_u32(&mut bytes, 12, segment.cuid);
     write_u32(&mut bytes, 16, segment.cgid);
-    write_u32(
-        &mut bytes,
-        20,
-        u32::from(segment.mode)
-            | if segment.removed { 0o1000 } else { 0 }
-            | if segment.locked { SHM_LOCKED } else { 0 },
-    );
+    write_u32(&mut bytes, 20, u32::from(segment.status_mode()));
+    bytes[24..26].copy_from_slice(&segment.sequence().to_le_bytes());
     // `segsz` is the requested byte count; the timestamps are seconds.
     write_u64(&mut bytes, 48, segment.size as u64);
-    write_u64(&mut bytes, 56, seconds(segment.atime));
-    write_u64(&mut bytes, 64, seconds(segment.dtime));
-    write_u64(&mut bytes, 72, seconds(segment.ctime));
+    write_u64(&mut bytes, 56, segment.atime as u64);
+    write_u64(&mut bytes, 64, segment.dtime as u64);
+    write_u64(&mut bytes, 72, segment.ctime as u64);
     write_u32(&mut bytes, 80, segment.cpid as u32);
     write_u32(&mut bytes, 84, segment.lpid as u32);
     write_u64(&mut bytes, 88, segment.nattch as u64);
     bytes
-}
-
-fn seconds(nanoseconds: u64) -> u64 {
-    nanoseconds / 1_000_000_000
 }
 
 fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
@@ -485,10 +469,6 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
-}
-
-fn now() -> Result<u64, Errno> {
-    super::wait::now()
 }
 
 fn mapping_error(error: runtime::Error) -> Errno {

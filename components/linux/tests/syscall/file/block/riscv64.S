@@ -4,6 +4,7 @@
 .option norelax
 .global _start
 _start:
+    mv a0, sp
     call block_main
     li a7, 94
     ecall

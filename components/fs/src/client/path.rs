@@ -10,8 +10,8 @@ use super::{
     Client, Directory, File, PAGE_SIZE, Pending, PendingBytes, PendingMetadata, PendingOp,
 };
 use crate::{
-    Error, Metadata, OpenOptions, ResolveOptions, ResolveOutcome,
-    protocol::{self, transfer},
+    CreateOwner, Error, Metadata, OpenOptions, ResolveOptions, ResolveOutcome,
+    protocol::{self, response_result, transfer},
 };
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
 use runtime::{
@@ -24,7 +24,7 @@ pub enum OpenedNode<'a> {
     Directory(Directory<'a>),
 }
 
-pub type PendingNode<'a> = Pending<
+pub type PendingNode<'a> = super::PathRequest<
     OpenedNode<'a>,
     (
         &'a Handle<Task>,
@@ -32,6 +32,7 @@ pub type PendingNode<'a> = Pending<
         Arc<()>,
         Rc<ScratchPool>,
         ScratchHold,
+        Option<ScratchBuffer>,
     ),
 >;
 
@@ -42,9 +43,84 @@ pub struct ResolveState {
     pub(super) output: Option<ScratchBuffer>,
 }
 
-pub type PendingResolve = Pending<ResolveOutcome, ResolveState>;
+pub type PendingResolve = super::PathRequest<ResolveOutcome, ResolveState>;
+
+/// A created socket inode and the session that prevents its identity from being reused.
+pub type PendingSocket =
+    Pending<(Metadata, Rc<super::FileConnection>), (Rc<super::FileConnection>, ScratchHold)>;
+
+/// The parent and basename captured during a committed pathname operation.
+pub struct NamedEntry {
+    pub parent: (u64, u64),
+    pub name: Vec<u8>,
+}
+
+pub type PendingObservedAttributes = Pending<Option<NamedEntry>, (ScratchHold, ScratchBuffer)>;
+
+/// Ownership, timestamp, and optional creation reporting for a new file.
+pub struct CreateOptions<'a> {
+    pub owner: CreateOwner<'a>,
+    pub timestamp: Option<crate::Timestamp>,
+    pub observe: bool,
+}
+
+/// Inodes captured by the service in the same request as a committed rename.
+pub struct Rename {
+    pub from: (u64, u64),
+    pub to: (u64, u64),
+    pub moved: (u64, u64),
+    pub directory: bool,
+    pub replaced: Option<((u64, u64), bool)>,
+}
+
+pub type PendingRename = Pending<Option<Rename>, ScratchHold>;
+
+/// The inode and parent affected by a committed unlink.
+pub struct Unlink {
+    pub inode: (u64, u64),
+    pub parent: (u64, u64),
+    pub directory: bool,
+    pub last_link: bool,
+}
+
+pub type PendingUnlink = Pending<Unlink, ScratchHold>;
 
 impl<'a> Client<'a> {
+    /// Opens a linked inode in a particular mounted filesystem instance.
+    pub fn start_open_inode(
+        &self,
+        mount: u64,
+        inode: u64,
+        options: OpenOptions,
+        require_directory: bool,
+    ) -> Result<PendingNode<'a>, Error> {
+        if options.create || options.exclusive {
+            return Err(Error::InvalidRequest);
+        }
+        let mode = u64::from(options.path_only)
+            | (u64::from(options.write) << 1)
+            | (u64::from(options.truncate) << 2)
+            | (u64::from(require_directory) << 3);
+        let channel = self.file_connection()?;
+        let mut request = Message::new(protocol::OPEN_INODE, &[mount, inode, mode])?;
+        channel.address(&mut request);
+        super::PathRequest::start(
+            &self.channel,
+            request,
+            (
+                self.task,
+                channel,
+                Arc::clone(&self.identity),
+                Rc::clone(&self.scratch),
+                ScratchHold::default(),
+                None,
+            ),
+            |(task, channel, identity, scratch, hold, _), response| {
+                complete_node((task, channel, identity, scratch, hold), response)
+            },
+        )
+    }
+
     pub fn start_resolve_at(
         &self,
         directory: Option<&Directory<'_>>,
@@ -67,15 +143,16 @@ impl<'a> Client<'a> {
         } else {
             None
         };
-        Ok(Pending::new(
-            self.channel.start_call(&mut request)?,
+        super::PathRequest::start(
+            &self.channel,
+            request,
             ResolveState {
                 canonical,
                 hold,
                 output,
             },
             complete_resolve,
-        ))
+        )
     }
 
     pub fn start_statistics_at(
@@ -83,7 +160,17 @@ impl<'a> Client<'a> {
         directory: Option<&Directory<'_>>,
         path: &[u8],
     ) -> Result<super::PendingStatistics, Error> {
-        let (request, hold) = self.relative_path(protocol::STATFS, directory, 0, path, &[])?;
+        self.start_statistics_following_at(directory, path, true)
+    }
+
+    pub fn start_statistics_following_at(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        follow: bool,
+    ) -> Result<super::PendingStatistics, Error> {
+        let (request, hold) =
+            self.relative_path(protocol::STATFS, directory, u64::from(!follow), path, &[])?;
         statistics_call(&self.scratch, self.task, &self.channel, request, hold)
     }
 
@@ -95,39 +182,127 @@ impl<'a> Client<'a> {
         follow: bool,
         require_directory: bool,
     ) -> Result<PendingNode<'a>, Error> {
+        self.start_open_with_owner(directory, path, options, follow, require_directory, None)
+    }
+
+    pub fn start_open_with_owner(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        options: OpenOptions,
+        follow: bool,
+        require_directory: bool,
+        owner: Option<CreateOwner<'_>>,
+    ) -> Result<PendingNode<'a>, Error> {
+        let creation = owner.map(|owner| CreateOptions {
+            owner,
+            timestamp: None,
+            observe: false,
+        });
+        self.start_open_with_creation(
+            directory,
+            path,
+            options,
+            follow,
+            (require_directory, false),
+            creation,
+        )
+    }
+
+    /// Opens a file and supplies the ownership and timestamp for any newly created inode.
+    pub fn start_open_with_creation(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        options: OpenOptions,
+        follow: bool,
+        (require_directory, track): (bool, bool),
+        creation: Option<CreateOptions<'_>>,
+    ) -> Result<PendingNode<'a>, Error> {
         options.validate()?;
+        if creation.is_some() && (!options.create || require_directory) {
+            return Err(Error::InvalidRequest);
+        }
         check_path(path)?;
         let anchor = self.anchor_id(directory)?;
         let channel = self.file_connection()?;
-        let [open_flags, permissions] = options.encode();
+        let [mut open_flags, permissions] = options.encode();
+        let observe = creation.as_ref().is_some_and(|creation| creation.observe);
+        if observe {
+            open_flags |= protocol::OBSERVE_CREATE;
+        }
+        let path_flags = u64::from(follow) | if track { protocol::TRACK_DENTRY } else { 0 };
         let (mut request, hold) = if require_directory {
             let header = [
-                protocol::OPEN_DIRECTORY | (u64::from(follow) << 8),
+                protocol::OPEN_DIRECTORY | (path_flags << 8),
                 anchor,
                 path.len() as u64,
             ];
             encode_path_request(&self.scratch, self.task, protocol::RELATIVE, &header, path)?
         } else {
-            let header = [
-                protocol::OPEN | (u64::from(follow) << 8),
+            let mut header = [
+                protocol::OPEN | (path_flags << 8),
                 anchor,
                 (path.len() as u64) | (permissions << 32),
                 open_flags,
+                0,
+                0,
+                0,
             ];
-            encode_path_request(&self.scratch, self.task, protocol::RELATIVE, &header, path)?
+            match creation {
+                Some(CreateOptions {
+                    owner,
+                    timestamp: Some(time),
+                    ..
+                }) => {
+                    header[3] |= protocol::OPEN_CREATE_TIME;
+                    header[4] = time.seconds as u64;
+                    header[5] = u64::from(time.nanoseconds);
+                    self.creation_request(&mut header, path, owner)?
+                }
+                Some(CreateOptions {
+                    owner,
+                    timestamp: None,
+                    ..
+                }) => self.creation_request(&mut header[..5], path, owner)?,
+                None => encode_path_request(
+                    &self.scratch,
+                    self.task,
+                    protocol::RELATIVE,
+                    &header[..4],
+                    path,
+                )?,
+            }
+        };
+        let report = if observe {
+            let (buffer, handle) = self.scratch.output(self.task, PAGE_SIZE)?;
+            transfer(&mut request, handle, Rights::WRITE)?;
+            Some(buffer)
+        } else {
+            None
         };
         channel.address(&mut request);
-        Ok(Pending::new(
-            self.channel.start_call(&mut request)?,
+        super::PathRequest::start(
+            &self.channel,
+            request,
             (
                 self.task,
                 channel,
                 Arc::clone(&self.identity),
                 Rc::clone(&self.scratch),
                 hold,
+                report,
             ),
-            complete_node,
-        ))
+            |(task, channel, identity, scratch, hold, report), response| {
+                let mut node = complete_node((task, channel, identity, scratch, hold), response)?;
+                if let Some(report) = report
+                    && let OpenedNode::File(file) = &mut node
+                {
+                    file.creation = complete_named_entry(report)?;
+                }
+                Ok(node)
+            },
+        )
     }
 
     pub fn start_metadata_at(
@@ -162,22 +337,158 @@ impl<'a> Client<'a> {
         op_call(&self.channel, request, hold)
     }
 
+    /// Updates the resolved inode if its identity still matches the caller's lookup.
+    pub fn start_observed_attributes_at(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        attributes: crate::Attributes,
+        follow: bool,
+        (device, inode): (u64, u64),
+    ) -> Result<PendingObservedAttributes, Error> {
+        attributes.validate()?;
+        let (request, mut hold) = self.relative_path(
+            protocol::SET_ATTRIBUTES,
+            directory,
+            u64::from(follow) | protocol::OBSERVE_ATTRIBUTES,
+            path,
+            &[device, inode],
+        )?;
+        let (attr_buf, attr_handle) = self.scratch.input(self.task, &attributes.encode())?;
+        let (mut request, report) = output_request(&self.scratch, self.task, request, PAGE_SIZE)?;
+        // The service consumes the output before the attribute input.
+        transfer(&mut request, attr_handle, Rights::READ)?;
+        hold.push(attr_buf);
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            (hold, report),
+            |(hold, report), response| {
+                super::response::complete_op(hold, response)?;
+                complete_named_entry(report)
+            },
+        ))
+    }
+
     pub fn start_mkdir_at(
         &self,
         directory: Option<&Directory<'_>>,
         path: &[u8],
         permissions: u16,
     ) -> Result<PendingOp, Error> {
+        self.start_mkdir_with_owner(directory, path, permissions, None)
+    }
+
+    pub fn start_mkdir_with_owner(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<CreateOwner<'_>>,
+    ) -> Result<PendingOp, Error> {
         check_path(path)?;
         let anchor = self.anchor_id(directory)?;
-        let header = [
+        let mut header = [
             protocol::MKDIR,
             anchor,
             (path.len() as u64) | (u64::from(permissions) << 32),
+            0,
         ];
-        let (request, hold) =
-            encode_path_request(&self.scratch, self.task, protocol::RELATIVE, &header, path)?;
+        let (request, hold) = if let Some(owner) = owner {
+            self.creation_request(&mut header, path, owner)?
+        } else {
+            encode_path_request(
+                &self.scratch,
+                self.task,
+                protocol::RELATIVE,
+                &header[..3],
+                path,
+            )?
+        };
         op_call(&self.channel, request, hold)
+    }
+
+    fn creation_request(
+        &self,
+        header: &mut [u64],
+        path: &[u8],
+        owner: CreateOwner<'_>,
+    ) -> Result<(Message, ScratchHold), Error> {
+        encode_identity(header, owner)?;
+        let (mut request, mut hold) =
+            encode_path_request(&self.scratch, self.task, protocol::RELATIVE, header, path)?;
+        self.attach_groups(&mut request, &mut hold, owner.groups)?;
+        Ok((request, hold))
+    }
+
+    fn attach_groups(
+        &self,
+        request: &mut Message,
+        hold: &mut ScratchHold,
+        groups: &[u32],
+    ) -> Result<(), Error> {
+        if !groups.is_empty() {
+            let bytes: Vec<u8> = groups.iter().flat_map(|gid| gid.to_le_bytes()).collect();
+            let (groups, handle) = self.scratch.input(self.task, &bytes)?;
+            transfer(request, handle, Rights::READ)?;
+            hold.push(groups);
+        }
+        Ok(())
+    }
+
+    pub fn start_make_node_at(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        mode: u16,
+        rdev: u32,
+        owner: CreateOwner<'_>,
+    ) -> Result<PendingOp, Error> {
+        check_path(path)?;
+        let anchor = self.anchor_id(directory)?;
+        let mut header = [
+            protocol::MAKE_NODE,
+            anchor,
+            (path.len() as u64) | (u64::from(mode) << 32),
+            u64::from(rdev),
+            0,
+        ];
+        let (request, hold) = self.creation_request(&mut header, path, owner)?;
+        op_call(&self.channel, request, hold)
+    }
+
+    pub fn start_create_socket_at(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        permissions: u16,
+        owner: CreateOwner<'_>,
+    ) -> Result<PendingSocket, Error> {
+        check_path(path)?;
+        let anchor = self.anchor_id(directory)?;
+        let channel = self.file_connection()?;
+        let mut header = [
+            protocol::CREATE_SOCKET,
+            anchor,
+            (path.len() as u64) | (u64::from(permissions) << 32),
+            0,
+        ];
+        let (mut request, hold) = self.creation_request(
+            &mut header,
+            path,
+            CreateOwner {
+                groups: &[],
+                ..owner
+            },
+        )?;
+        channel.address(&mut request);
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            (channel, hold),
+            |(channel, hold), response| {
+                let metadata = super::response::complete_metadata_held(hold, response)?;
+                Ok((metadata, channel))
+            },
+        ))
     }
 
     pub fn start_unlink_at(
@@ -186,14 +497,67 @@ impl<'a> Client<'a> {
         path: &[u8],
         remove_directory: bool,
     ) -> Result<PendingOp, Error> {
-        let (request, hold) = self.relative_path(
-            protocol::UNLINK,
-            directory,
-            u64::from(remove_directory),
-            path,
-            &[],
-        )?;
+        self.start_unlink_as(directory, path, remove_directory, None)
+    }
+
+    pub fn start_unlink_as(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        remove_directory: bool,
+        owner: Option<CreateOwner<'_>>,
+    ) -> Result<PendingOp, Error> {
+        let (request, hold) =
+            self.unlink_request(directory, path, remove_directory, owner, false)?;
         op_call(&self.channel, request, hold)
+    }
+
+    pub fn start_observed_unlink(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        remove_directory: bool,
+        owner: Option<CreateOwner<'_>>,
+    ) -> Result<PendingUnlink, Error> {
+        let (mut request, hold) =
+            self.unlink_request(directory, path, remove_directory, owner, true)?;
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            hold,
+            |hold, response| {
+                hold.recycle();
+                let [device, inode, parent_device, parent_inode, flags @ 0..=3] =
+                    *response_result(response)?.words()
+                else {
+                    return Err(Error::InvalidData);
+                };
+                Ok(Unlink {
+                    inode: (device, inode),
+                    parent: (parent_device, parent_inode),
+                    directory: flags & 1 != 0,
+                    last_link: flags & 2 != 0,
+                })
+            },
+        ))
+    }
+
+    fn unlink_request(
+        &self,
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        remove_directory: bool,
+        owner: Option<CreateOwner<'_>>,
+        observe: bool,
+    ) -> Result<(Message, ScratchHold), Error> {
+        let mask = u64::from(remove_directory) | if observe { protocol::OBSERVE_UNLINK } else { 0 };
+        if let Some(owner) = owner {
+            check_path(path)?;
+            let anchor = self.anchor_id(directory)?;
+            let mut header = [protocol::UNLINK | (mask << 8), anchor, path.len() as u64, 0];
+            self.creation_request(&mut header, path, owner)
+        } else {
+            self.relative_path(protocol::UNLINK, directory, mask, path, &[])
+        }
     }
 
     pub fn start_rename_at(
@@ -201,7 +565,7 @@ impl<'a> Client<'a> {
         source: (Option<&Directory<'_>>, &[u8]),
         target: (Option<&Directory<'_>>, &[u8]),
     ) -> Result<PendingOp, Error> {
-        self.pair_at(protocol::RENAME, source, target, false)
+        self.start_link_as(source, target, None, None)
     }
 
     pub fn start_hard_link_at(
@@ -210,38 +574,88 @@ impl<'a> Client<'a> {
         target: (Option<&Directory<'_>>, &[u8]),
         follow: bool,
     ) -> Result<PendingOp, Error> {
-        self.pair_at(protocol::HARD_LINK, source, target, follow)
+        self.start_link_as(source, target, Some(follow), None)
     }
 
-    fn pair_at(
+    /// Requests a hard link with the chosen source following mode, or a rename.
+    pub fn start_link_as(
         &self,
-        method: u64,
         source: (Option<&Directory<'_>>, &[u8]),
         target: (Option<&Directory<'_>>, &[u8]),
-        follow: bool,
+        follow_link: Option<bool>,
+        owner: Option<CreateOwner<'_>>,
     ) -> Result<PendingOp, Error> {
+        let (request, hold) = self.link_request(source, target, follow_link, owner, false)?;
+        op_call(&self.channel, request, hold)
+    }
+
+    pub fn start_observed_rename(
+        &self,
+        source: (Option<&Directory<'_>>, &[u8]),
+        target: (Option<&Directory<'_>>, &[u8]),
+        owner: Option<CreateOwner<'_>>,
+    ) -> Result<PendingRename, Error> {
+        let (mut request, hold) = self.link_request(source, target, None, owner, true)?;
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            hold,
+            |hold, response| {
+                hold.recycle();
+                match response_result(response)?.words() {
+                    [] => Ok(None),
+                    &[device, from, to, moved, replaced, flags] => Ok(Some(Rename {
+                        from: (device, from),
+                        to: (device, to),
+                        moved: (device, moved),
+                        directory: flags & 1 != 0,
+                        replaced: (flags & 2 != 0).then_some(((device, replaced), flags & 4 != 0)),
+                    })),
+                    _ => Err(Error::InvalidData),
+                }
+            },
+        ))
+    }
+
+    fn link_request(
+        &self,
+        source: (Option<&Directory<'_>>, &[u8]),
+        target: (Option<&Directory<'_>>, &[u8]),
+        follow_link: Option<bool>,
+        owner: Option<CreateOwner<'_>>,
+        observe: bool,
+    ) -> Result<(Message, ScratchHold), Error> {
+        let method = if follow_link.is_some() {
+            protocol::HARD_LINK
+        } else {
+            protocol::RENAME
+        };
         check_path(source.1)?;
         check_path(target.1)?;
         let source_anchor = self.anchor_id(source.0)?;
         let target_anchor = self.anchor_id(target.0)?;
         let (first_buf, first_handle) = self.scratch.input(self.task, source.1)?;
         let (second_buf, second_handle) = self.scratch.input(self.task, target.1)?;
-        let mut request = Message::new(
-            protocol::RELATIVE,
-            &[
-                method | (u64::from(follow) << 8),
-                source_anchor,
-                source.1.len() as u64,
-                target.1.len() as u64,
-                target_anchor,
-            ],
-        )?;
+        let mut words = [
+            method
+                | ((u64::from(follow_link.unwrap_or(false))
+                    | if observe { protocol::OBSERVE_RENAME } else { 0 })
+                    << 8),
+            source_anchor,
+            source.1.len() as u64,
+            target.1.len() as u64,
+            target_anchor,
+            0,
+        ];
+        let mut request = Message::new(protocol::RELATIVE, identity_words(&mut words, owner)?)?;
         transfer(&mut request, first_handle, Rights::READ)?;
         transfer(&mut request, second_handle, Rights::READ)?;
         let mut hold = ScratchHold::default();
         hold.push(first_buf);
         hold.push(second_buf);
-        op_call(&self.channel, request, hold)
+        if let Some(owner) = owner {
+            self.attach_groups(&mut request, &mut hold, owner.groups)?;
+        }
+        Ok((request, hold))
     }
 
     pub fn start_symlink_at(
@@ -250,25 +664,37 @@ impl<'a> Client<'a> {
         directory: Option<&Directory<'_>>,
         path: &[u8],
     ) -> Result<PendingOp, Error> {
+        self.start_symlink_as(target, directory, path, None)
+    }
+
+    pub fn start_symlink_as(
+        &self,
+        target: &[u8],
+        directory: Option<&Directory<'_>>,
+        path: &[u8],
+        owner: Option<CreateOwner<'_>>,
+    ) -> Result<PendingOp, Error> {
         check_path(target)?;
         check_path(path)?;
         let anchor = self.anchor_id(directory)?;
         let (target_buf, target_handle) = self.scratch.input(self.task, target)?;
         let (path_buf, path_handle) = self.scratch.input(self.task, path)?;
-        let mut request = Message::new(
-            protocol::RELATIVE,
-            &[
-                protocol::SYMLINK,
-                anchor,
-                target.len() as u64,
-                path.len() as u64,
-            ],
-        )?;
+        let mut words = [
+            protocol::SYMLINK,
+            anchor,
+            target.len() as u64,
+            path.len() as u64,
+            0,
+        ];
+        let mut request = Message::new(protocol::RELATIVE, identity_words(&mut words, owner)?)?;
         transfer(&mut request, target_handle, Rights::READ)?;
         transfer(&mut request, path_handle, Rights::READ)?;
         let mut hold = ScratchHold::default();
         hold.push(target_buf);
         hold.push(path_buf);
+        if let Some(owner) = owner {
+            self.attach_groups(&mut request, &mut hold, owner.groups)?;
+        }
         op_call(&self.channel, request, hold)
     }
 
@@ -296,7 +722,7 @@ impl<'a> Client<'a> {
         Ok(directory.id)
     }
 
-    fn relative_path(
+    pub(super) fn relative_path(
         &self,
         method: u64,
         directory: Option<&Directory<'_>>,
@@ -313,20 +739,61 @@ impl<'a> Client<'a> {
     }
 }
 
+fn identity_words<'a>(
+    words: &'a mut [u64],
+    owner: Option<CreateOwner<'_>>,
+) -> Result<&'a [u64], Error> {
+    if let Some(owner) = owner {
+        encode_identity(words, owner)?;
+        Ok(words)
+    } else {
+        Ok(&words[..words.len() - 1])
+    }
+}
+
+fn encode_identity(words: &mut [u64], owner: CreateOwner<'_>) -> Result<(), Error> {
+    if owner.groups.len() > protocol::MAX_CREATE_GROUPS {
+        return Err(Error::InvalidRequest);
+    }
+    words[0] |= (protocol::CREATE_OWNER
+        | (owner.groups.len() as u64) << protocol::CREATE_GROUP_COUNT_SHIFT)
+        << 8;
+    *words.last_mut().unwrap() = u64::from(owner.uid) | (u64::from(owner.gid) << 32);
+    Ok(())
+}
+
 impl Directory<'_> {
     pub fn start_path(&self) -> Result<PendingBytes, Error> {
-        let (mut request, output) = output_request(
-            &self.file.scratch,
-            self.file.task,
-            Message::new(protocol::DIRECTORY_PATH, &[])?,
-            PAGE_SIZE,
-        )?;
-        Ok(Pending::new(
-            self.file.channel.start_call(&mut request)?,
-            (output, PAGE_SIZE - 1, ScratchHold::default()),
-            complete_read_held,
-        ))
+        start_directory_path(&self.file.channel, &self.file.scratch, self.file.task)
     }
+}
+
+impl Client<'_> {
+    /// Reads the current path of a retained directory session.
+    pub fn start_directory_path(
+        &self,
+        directory: &super::FileConnection,
+    ) -> Result<PendingBytes, Error> {
+        start_directory_path(directory, &self.scratch, self.task)
+    }
+}
+
+fn start_directory_path(
+    directory: &super::FileConnection,
+    scratch: &Rc<ScratchPool>,
+    task: &Handle<Task>,
+) -> Result<PendingBytes, Error> {
+    let (mut request, output) = output_request(
+        scratch,
+        task,
+        Message::new(protocol::DIRECTORY_PATH, &[])?,
+        PAGE_SIZE,
+    )?;
+    Ok(Pending::new(
+        directory.start_call(&mut request)?,
+        (output, PAGE_SIZE - 1, ScratchHold::default()),
+        complete_read_held,
+    ))
 }
 
 pub(super) fn check_path(path: &[u8]) -> Result<(), Error> {
@@ -334,6 +801,30 @@ pub(super) fn check_path(path: &[u8]) -> Result<(), Error> {
         return Err(Error::InvalidRequest);
     }
     Ok(())
+}
+
+fn complete_named_entry(report: ScratchBuffer) -> Result<Option<NamedEntry>, Error> {
+    let mut header = [0; 24];
+    report.read(0, &mut header)?;
+    let [length, device, inode] = header.as_chunks::<8>().0 else {
+        unreachable!()
+    };
+    let length = u64::from_le_bytes(*length);
+    if length > 255 {
+        return Err(Error::InvalidData);
+    }
+    let creation = if length != 0 {
+        let mut name = alloc::vec![0; length as usize];
+        report.read(24, &mut name)?;
+        Some(NamedEntry {
+            parent: (u64::from_le_bytes(*device), u64::from_le_bytes(*inode)),
+            name,
+        })
+    } else {
+        None
+    };
+    report.recycle();
+    Ok(creation)
 }
 
 pub(super) fn complete_node<'a>(
@@ -346,7 +837,7 @@ pub(super) fn complete_node<'a>(
     ),
     response: ReceivedMessage,
 ) -> Result<OpenedNode<'a>, Error> {
-    if response.words().len() == 2 || matches!(response.words(), [0, _, _, 4]) {
+    if response.words().first() == Some(&u64::MAX) {
         complete_directory(state, response).map(OpenedNode::Directory)
     } else {
         complete_open((state.0, state.1, state.3, state.4), response).map(OpenedNode::File)

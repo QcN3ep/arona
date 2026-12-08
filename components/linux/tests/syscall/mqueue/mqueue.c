@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-// POSIX message queue scenarios for /bin/linux-mqueue.
+// POSIX and System V message queue scenarios for /bin/linux-mqueue.
 
 extern long mqueue_syscall(long number, const long arguments[6]);
 
@@ -17,6 +17,7 @@ extern long mqueue_syscall(long number, const long arguments[6]);
 #define O_NONBLOCK 0x800
 #define O_DIRECTORY 0x10000
 #define O_CLOEXEC 0x80000
+#define O_PATH 0x200000
 #define AT_FDCWD (-100)
 #define AT_REMOVEDIR 0x200
 
@@ -26,6 +27,10 @@ extern long mqueue_syscall(long number, const long arguments[6]);
 #define MQ_TIMEDRECEIVE 183
 #define MQ_NOTIFY 184
 #define MQ_GETSETATTR 185
+#define PRLIMIT64 261
+#define RLIMIT_NOFILE 7
+#define RLIMIT_MSGQUEUE 12
+#define SETRESUID 147
 
 #define EINTR 4
 #define EBADF 9
@@ -36,6 +41,7 @@ extern long mqueue_syscall(long number, const long arguments[6]);
 #define EEXIST 17
 #define EISDIR 21
 #define EINVAL 22
+#define EMFILE 24
 #define ENOENT 2
 #define ENOTDIR 20
 #define EMSGSIZE 90
@@ -52,6 +58,7 @@ extern long mqueue_syscall(long number, const long arguments[6]);
 
 struct timespec { long seconds, nanoseconds; };
 struct mq_attr { long flags, maxmsg, msgsize, curmsgs, reserved[4]; };
+struct rlimit { unsigned long current, maximum; };
 struct sigevent {
     unsigned long value;
     int signo;
@@ -186,6 +193,8 @@ static long fork_child(void) {
 
 static void large_queue(void) {
     static char message[131072], received[131072];
+    struct rlimit original, large = {512UL * 1024 * 1024, 512UL * 1024 * 1024};
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, P(&large), P(&original)) == 0);
     struct mq_attr attr = attributes(2048, sizeof(message));
     long fd = open_queue("mq-large", O_CREAT | O_RDWR | O_NONBLOCK, 0600, &attr);
     CHECK(fd >= 0);
@@ -195,6 +204,70 @@ static void large_queue(void) {
     for (unsigned index = 0; index < sizeof(message); ++index) CHECK(message[index] == received[index]);
     CHECK(SC(57, fd) == 0);
     CHECK(SC(MQ_UNLINK, P("mq-large")) == 0);
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, P(&original), 0) == 0);
+}
+
+static void queue_limits(void) {
+    struct rlimit original, limit;
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, 0, P(&original)) == 0);
+    CHECK(original.current == 819200 && original.maximum == 819200);
+    limit = original;
+    struct mq_attr attr = attributes(2, 32);
+    // Two 32-byte payloads, each with 48 bytes for a message and a priority node.
+    limit.current = 255;
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, P(&limit), 0) == 0);
+    CHECK(open_queue("mq-budget", O_CREAT | O_RDWR, 0600, &attr) == -EMFILE);
+    CHECK(open_queue("mq-budget", O_RDONLY, 0, 0) == -ENOENT);
+    limit.current = 256;
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, P(&limit), 0) == 0);
+
+    struct rlimit nofile;
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_NOFILE, 0, P(&nofile)) == 0);
+    struct rlimit zero_files = {0, nofile.maximum};
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_NOFILE, P(&zero_files), 0) == 0);
+    CHECK(open_queue("mq-budget", O_CREAT | O_RDWR, 0600, &attr) == -EMFILE);
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_NOFILE, P(&nofile), 0) == 0);
+    CHECK(open_queue("mq-budget", O_RDONLY, 0, 0) == -ENOENT);
+    long fd = open_queue("mq-budget", O_CREAT | O_RDWR, 0600, &attr);
+    CHECK(fd >= 0 && SC(57, fd) == 0);
+    CHECK(open_queue("mq-other-user", O_CREAT | O_RDWR, 0600, &attr) == -EMFILE);
+    fd = open_queue("mq-budget", O_RDWR, 0, 0);
+    CHECK(fd >= 0);
+
+    long child = fork_child();
+    if (!child) {
+        struct rlimit inherited;
+        CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, 0, P(&inherited)) == 0);
+        CHECK(inherited.current == limit.current && inherited.maximum == limit.maximum);
+        CHECK(SC(SETRESUID, -1, 1000, -1) == 0);
+        CHECK(open_queue("mq-other-user", O_CREAT | O_RDWR, 0600, &attr) == -EMFILE);
+        CHECK(SC(SETRESUID, -1, 0, -1) == 0);
+        CHECK(SC(SETRESUID, 1000, -1, -1) == 0);
+        long other = open_queue("mq-other-user", O_CREAT | O_RDWR, 0600, &attr);
+        CHECK(other >= 0);
+        CHECK(SC(MQ_UNLINK, P("mq-other-user")) == 0 && SC(57, other) == 0);
+        SC(94, 0);
+        for (;;) {}
+    }
+    wait_child(child);
+
+    limit.current = 0;
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, P(&limit), 0) == 0);
+    long existing = open_queue("mq-budget", O_RDONLY | O_CREAT, 0600, &attr);
+    CHECK(existing >= 0 && send(fd, "q", 1, 0) == 0);
+    CHECK(SC(57, existing) == 0);
+
+    long holder = SC(56, AT_FDCWD, P("/dev/mqueue/mq-budget"), O_PATH, 0);
+    CHECK(holder >= 0);
+    CHECK(SC(MQ_UNLINK, P("mq-budget")) == 0 && SC(57, fd) == 0);
+    limit.current = 256;
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, P(&limit), 0) == 0);
+    CHECK(open_queue("mq-budget", O_CREAT | O_RDWR, 0600, &attr) == -EMFILE);
+    CHECK(SC(57, holder) == 0);
+    fd = open_queue("mq-budget", O_CREAT | O_RDWR, 0600, &attr);
+    CHECK(fd >= 0);
+    CHECK(SC(MQ_UNLINK, P("mq-budget")) == 0 && SC(57, fd) == 0);
+    CHECK(SC(PRLIMIT64, 0, RLIMIT_MSGQUEUE, P(&original), 0) == 0);
 }
 
 static void basic(void) {
@@ -566,13 +639,216 @@ static void permission(void) {
     CHECK(SC(166, previous_umask) == 0);
 }
 
+#define MSGGET 186
+#define MSGCTL 187
+#define MSGRCV 188
+#define MSGSND 189
+#define IPC_CREAT 01000
+#define IPC_EXCL 02000
+#define IPC_NOWAIT 04000
+#define MSG_NOERROR 010000
+#define MSG_EXCEPT 020000
+#define MSG_COPY 040000
+#define E2BIG 7
+#define ENOMSG 42
+
+struct sysv_permissions {
+    int key;
+    unsigned uid, gid, cuid, cgid, mode;
+    unsigned short sequence, pad;
+    unsigned long reserved[2];
+};
+struct sysv_status {
+    struct sysv_permissions permission;
+    long sent, received, changed;
+    unsigned long bytes, count, limit;
+    int sender, receiver;
+    unsigned long reserved[2];
+};
+struct sysv_message { long type; char data[4]; };
+_Static_assert(sizeof(struct sysv_status) == 120, "System V message queue status layout");
+
+static void sysv(void) {
+    const int key = 0x1234;
+    long queue = SC(MSGGET, key, IPC_CREAT | IPC_EXCL | 0600);
+    CHECK(queue >= 0);
+    CHECK(SC(MSGGET, key, 0400) == queue);
+    CHECK(SC(MSGGET, key, IPC_CREAT | IPC_EXCL | 0600) == -EEXIST);
+    long anonymous = SC(MSGGET, 0, 0600);
+    CHECK(anonymous >= 0 && anonymous != queue);
+    CHECK(SC(MSGCTL, anonymous, 0, 0) == 0);
+
+    struct sysv_message first = {5, {'a', 'b', 'c', 'd'}};
+    struct sysv_message second = {2, {'z'}};
+    struct sysv_message result;
+    CHECK(SC(MSGSND, queue, P(&first), 4, 0) == 0);
+    CHECK(SC(MSGSND, queue, P(&second), 1, 0) == 0);
+    CHECK(SC(MSGRCV, queue, P(&result), 1, 5, IPC_NOWAIT) == -E2BIG);
+    CHECK(SC(MSGRCV, queue, P(&result), 4, 0, IPC_NOWAIT | MSG_COPY) == 4);
+    CHECK(result.type == 5 && result.data[3] == 'd');
+
+    struct sysv_status status;
+    CHECK(SC(MSGCTL, queue, 2, P(&status)) == 0);
+    CHECK(status.permission.key == key && status.count == 2 && status.bytes == 5);
+    CHECK(status.sender == SC(172, 0));
+    char listing[512];
+    CHECK(read_file("/proc/sysvipc/msg", listing, sizeof(listing)) > 0);
+    CHECK(contains(listing, "msqid perms") && contains(listing, "4660"));
+    CHECK(SC(MSGRCV, queue, P(&result), 4, -8, IPC_NOWAIT) == 1);
+    CHECK(result.type == 2 && result.data[0] == 'z');
+    CHECK(SC(MSGRCV, queue, P(&result), 2, 2, IPC_NOWAIT | MSG_EXCEPT | MSG_NOERROR) == 2);
+    CHECK(result.type == 5 && result.data[1] == 'b');
+    CHECK(SC(MSGRCV, queue, P(&result), 4, 0, IPC_NOWAIT) == -ENOMSG);
+
+    status.limit = 1;
+    CHECK(SC(MSGCTL, queue, 1, P(&status)) == 0);
+    CHECK(SC(MSGSND, queue, P(&second), 0, 0) == 0);
+    CHECK(SC(MSGSND, queue, P(&second), 0, IPC_NOWAIT) == -EAGAIN);
+    CHECK(SC(MSGRCV, queue, P(&result), 0, 0, IPC_NOWAIT) == 0);
+    CHECK(result.type == 2);
+
+    long child = fork_child();
+    if (child == 0) {
+        pause_ns(10 * 1000 * 1000);
+        CHECK(SC(MSGSND, queue, P(&second), 1, 0) == 0);
+        SC(94, 0);
+        for (;;) {}
+    }
+    CHECK(SC(MSGRCV, queue, P(&result), 4, 0, 0) == 1);
+    CHECK(result.type == 2 && result.data[0] == 'z');
+    wait_child(child);
+
+    child = fork_child();
+    if (child == 0) {
+        CHECK(SC(146, 1234) == 0);
+        CHECK(SC(MSGGET, key, 0400) == -EACCES);
+        CHECK(SC(MSGSND, queue, P(&second), 1, IPC_NOWAIT) == -EACCES);
+        CHECK(SC(MSGCTL, queue, 0, 0) == -1);
+        SC(94, 0);
+        for (;;) {}
+    }
+    wait_child(child);
+    CHECK(SC(MSGCTL, queue, 2, P(&status)) == 0);
+    CHECK(status.count == 0 && status.bytes == 0 && status.receiver == SC(172, 0));
+    CHECK(SC(MSGCTL, queue, 0, 0) == 0);
+    CHECK(SC(MSGGET, key, 0) == -ENOENT);
+    CHECK(read_file("/proc/sysvipc/msg", listing, sizeof(listing)) > 0);
+    CHECK(!contains(listing, "4660"));
+    CHECK(SC(MSGCTL, queue, 2, P(&status)) == -EINVAL);
+}
+
+#define SEMGET 190
+#define SEMCTL 191
+#define SEMTIMEDOP 192
+#define SEMOP 193
+#define SEM_UNDO 0x1000
+#define SEM_GETVAL 12
+#define SEM_GETALL 13
+#define SEM_GETNCNT 14
+#define SEM_GETZCNT 15
+#define SEM_SETVAL 16
+#define SEM_SETALL 17
+#define EIDRM 43
+#define ERANGE 34
+
+struct semaphore_action { unsigned short index; short delta; unsigned short flags; };
+struct semaphore_status {
+    struct sysv_permissions permission;
+    long operated, changed;
+    unsigned long count, reserved[2];
+};
+_Static_assert(sizeof(struct semaphore_action) == 6, "System V semaphore operation layout");
+_Static_assert(sizeof(struct semaphore_status) == 88, "System V semaphore status layout");
+
+static void semaphore_waiter(long set, int command) {
+    for (unsigned attempt = 0; attempt < 500; ++attempt) {
+        if (SC(SEMCTL, set, 0, command) == 1) return;
+        pause_ns(1000 * 1000);
+    }
+    mqueue_fail(__LINE__);
+}
+
+static void semaphore(void) {
+    const int key = 0x1235;
+    long set = SC(SEMGET, key, 2, IPC_CREAT | IPC_EXCL | 0600);
+    CHECK(set >= 0);
+    CHECK(SC(SEMGET, key, 0, 0400) == set);
+    CHECK(SC(SEMGET, key, 3, 0400) == -EINVAL);
+    CHECK(SC(SEMGET, key, 2, IPC_CREAT | IPC_EXCL | 0600) == -EEXIST);
+
+    struct semaphore_status status;
+    CHECK(SC(SEMCTL, set, 0, 2, P(&status)) == 0);
+    CHECK(status.permission.key == key && status.count == 2 && status.operated == 0);
+    char listing[512];
+    CHECK(read_file("/proc/sysvipc/sem", listing, sizeof(listing)) > 0);
+    CHECK(contains(listing, "semid perms") && contains(listing, "\n      4661 "));
+    unsigned short values[2] = {1, 0};
+    CHECK(SC(SEMCTL, set, 0, SEM_SETALL, P(values)) == 0);
+    const struct semaphore_action reject[] = {{0, -1, 0}, {1, -1, IPC_NOWAIT}};
+    CHECK(SC(SEMOP, set, P(reject), 2) == -EAGAIN);
+    CHECK(SC(SEMCTL, set, 0, SEM_GETALL, P(values)) == 0);
+    CHECK(values[0] == 1 && values[1] == 0);
+    const struct semaphore_action invalid[] = {{0, -1, 0}, {1, 32767, 0}, {1, 1, 0}};
+    CHECK(SC(SEMOP, set, P(invalid), 3) == -ERANGE);
+    CHECK(SC(SEMCTL, set, 0, SEM_GETALL, P(values)) == 0);
+    CHECK(values[0] == 1 && values[1] == 0);
+    const struct semaphore_action advance[] = {{0, -1, 0}, {0, 0, 0}, {1, 2, 0}};
+    CHECK(SC(SEMOP, set, P(advance), 3) == 0);
+    CHECK(SC(SEMCTL, set, 0, SEM_GETALL, P(values)) == 0);
+    CHECK(values[0] == 0 && values[1] == 2);
+    CHECK(SC(SEMCTL, set, 0, 2, P(&status)) == 0 && status.operated >= status.changed);
+
+    const struct semaphore_action down = {0, -1, 0};
+    const struct timespec timeout = {0, 5 * 1000 * 1000};
+    CHECK(SC(SEMTIMEDOP, set, P(&down), 1, P(&timeout)) == -EAGAIN);
+    CHECK(SC(SEMCTL, set, 0, SEM_GETNCNT) == 0);
+    CHECK(SC(SEMCTL, set, 0, SEM_GETVAL) == 0);
+
+    long child = fork_child();
+    if (child == 0) {
+        const struct semaphore_action zero = {0, 0, 0};
+        CHECK(SC(SEMOP, set, P(&down), 1) == 0);
+        CHECK(SC(SEMCTL, set, 0, SEM_GETVAL) == 1);
+        CHECK(SC(SEMOP, set, P(&zero), 1) == -EIDRM);
+        SC(94, 0);
+        for (;;) {}
+    }
+    semaphore_waiter(set, SEM_GETNCNT);
+    CHECK(SC(SEMCTL, set, 0, SEM_SETVAL, 2) == 0);
+    semaphore_waiter(set, SEM_GETZCNT);
+    CHECK(SC(SEMCTL, set, 0, 0, 0) == 0);
+    wait_child(child);
+    CHECK(SC(SEMCTL, set, 0, SEM_GETVAL) == -EINVAL);
+    CHECK(SC(SEMGET, key, 0, 0) == -ENOENT);
+    CHECK(read_file("/proc/sysvipc/sem", listing, sizeof(listing)) > 0);
+    CHECK(!contains(listing, "\n      4661 "));
+
+    set = SC(SEMGET, 0, 1, 0600);
+    CHECK(set >= 0 && SC(SEMCTL, set, 0, SEM_SETVAL, 2) == 0);
+    child = fork_child();
+    if (child == 0) {
+        const struct semaphore_action undo = {0, -1, SEM_UNDO};
+        CHECK(SC(SEMOP, set, P(&undo), 1) == 0);
+        CHECK(SC(SEMCTL, set, 0, SEM_GETVAL) == 1);
+        CHECK(SC(146, 1234) == 0);
+        CHECK(SC(SEMOP, set, P(&down), 1) == -EACCES);
+        SC(94, 0);
+        for (;;) {}
+    }
+    wait_child(child);
+    CHECK(SC(SEMCTL, set, 0, SEM_GETVAL) == 2);
+    CHECK(SC(SEMCTL, set, 0, 0, 0) == 0);
+}
+
 int mqueue_main(const char *mode) {
-    if (mode[0] == 'b' && mode[1] == 'a') { large_queue(); basic(); }
+    if (mode[0] == 'b' && mode[1] == 'a') { queue_limits(); large_queue(); basic(); }
     else if (mode[0] == 'p' && mode[1] == 'r') priority();
     else if (mode[0] == 'b' && mode[1] == 'l') block();
     else if (mode[0] == 'n') notify();
     else if (mode[0] == 'p' && mode[1] == 'a') path_view();
     else if (mode[0] == 'l') lifecycle();
+    else if (mode[0] == 's' && mode[1] == 'y') sysv();
+    else if (mode[0] == 's' && mode[1] == 'e') semaphore();
     else if (mode[0] == 'p' && mode[1] == 'e') permission();
     else mqueue_fail(__LINE__);
     return 42;

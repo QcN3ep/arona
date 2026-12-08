@@ -2,15 +2,15 @@
 
 //! Linux path and file open options.
 
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use fs::ReadAt;
-use runtime::{Call, Handle};
+use runtime::ipc::{READABLE, WaitItem};
 
 use super::super::{
     Outcome,
     abi::{
-        EBUSY, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR,
+        EBUSY, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR, ENXIO,
         EOPNOTSUPP, EOVERFLOW, EROFS, Errno, SyscallResult,
     },
 };
@@ -19,7 +19,9 @@ use crate::{
     Services,
     elf::PAGE_SIZE,
     file::{
-        Descriptor, O_APPEND, O_ASYNC, O_DSYNC, O_NONBLOCK, O_PATH, OpenFileDescription, Virtual,
+        Descriptor, O_APPEND, O_ASYNC, O_DSYNC, O_NONBLOCK, O_PATH, OpenFileDescription, ProcFd,
+        Virtual,
+        pipe::{NamedNode, OpenError},
         terminal::{Side, Terminal},
     },
     process::Process,
@@ -31,7 +33,7 @@ const O_CREAT: u32 = 0x40;
 const O_EXCL: u32 = 0x80;
 const O_TRUNC: u32 = 0x200;
 const O_DIRECTORY: u32 = 0x10000;
-const O_NOFOLLOW: u32 = 0x20000;
+pub(super) const O_NOFOLLOW: u32 = 0x20000;
 const O_SYNC_BIT: u32 = 0x100000;
 const O_TMPFILE_BIT: u32 = 0x400000;
 const O_TMPFILE: u32 = O_TMPFILE_BIT | O_DIRECTORY;
@@ -47,9 +49,36 @@ pub(in crate::syscall) struct Open<'a> {
 }
 
 enum OpenPhase<'a> {
+    FdInfo {
+        request: fs::client::PendingMetadata,
+        entry: Box<ProcFd>,
+        inode: u64,
+    },
+
+    CheckingProcFd {
+        source: Box<ProcFd>,
+        request: fs::client::PendingMetadata,
+    },
+    ReopeningProcFd {
+        request: fs::client::PendingReopen<'a>,
+        memfd: Option<Rc<crate::file::Memfd>>,
+    },
+    PathReference {
+        request: fs::client::PendingReopen<'a>,
+        _source: Rc<OpenFileDescription<'a>>,
+    },
     Opening {
         request: fs::client::PendingNode<'a>,
         temporary: Option<Vec<u8>>,
+    },
+    OpeningFifo(fs::client::PendingNode<'a>),
+    CheckingFifo {
+        file: Option<Box<fs::File<'a>>>,
+        request: fs::client::PendingMetadata,
+    },
+    WaitingFifo {
+        description: Rc<OpenFileDescription<'a>>,
+        generation: u64,
     },
     Unlinking {
         file: Option<fs::File<'a>>,
@@ -68,8 +97,13 @@ pub(in crate::syscall) fn openat<'a>(
     let operation = (|| {
         let flags = validate_flags(flags)?;
         let mut resolved = paths.take()?;
+        if resolved.local
+            && crate::vfs::procfs::fd_path(&resolved.path).is_some_and(|(_, fd)| fd.is_some())
+        {
+            return open_proc_fd(process, resolved, flags);
+        }
         if is_tmpfile(flags) {
-            return open_tmpfile(process, files, resolved, flags, mode);
+            return open_tmpfile(process, files, services, resolved, flags, mode);
         }
         if let Some(node) = resolved.opened.take() {
             return Ok(Outcome::Complete(install_opened(
@@ -83,6 +117,13 @@ pub(in crate::syscall) fn openat<'a>(
             && let Some(info) = resolved.info.as_ref()
         {
             check_existing(process, info, flags)?;
+            if flags & O_PATH == 0 && info.mode & 0o170000 == 0o010000 {
+                return open_fifo(files, resolved, flags);
+            }
+            if flags & O_PATH == 0 && matches!(info.mode & 0o170000, 0o020000 | 0o060000) {
+                return open_device(process, services, flags, *info)
+                    .map(|fd| Outcome::Complete(Ok(fd)));
+            }
         }
         let lookup = resolved.lookup;
         let name = lookup.name.clone();
@@ -102,6 +143,11 @@ pub(in crate::syscall) fn openat<'a>(
             }
             let info = resolved.info.unwrap();
             check_access(process, &info, flags)?;
+            let target = if flags & O_PATH == 0 {
+                crate::syscall::process::pidfd::proc_directory(process, &resolved.path)?
+            } else {
+                None
+            };
             return process
                 .files
                 .insert(
@@ -110,6 +156,7 @@ pub(in crate::syscall) fn openat<'a>(
                         info.inode,
                         flags & !O_CLOEXEC,
                         flags & O_CLOEXEC != 0,
+                        target,
                     ),
                     0,
                 )
@@ -122,14 +169,16 @@ pub(in crate::syscall) fn openat<'a>(
                 return Err(ENOTDIR);
             }
             let data = crate::vfs::local::link(process, &resolved.path).unwrap_or_default();
+            let queue = super::super::mqueue::path_queue(process, &resolved.path);
             return process
                 .files
                 .insert(
-                    Descriptor::snapshot_node(
+                    Descriptor::snapshot_node_with_queue(
                         data,
                         info,
                         flags & !O_CLOEXEC,
                         flags & O_CLOEXEC != 0,
+                        queue,
                     ),
                     0,
                 )
@@ -155,12 +204,20 @@ pub(in crate::syscall) fn openat<'a>(
             if flags & (3 | O_CREAT | O_TRUNC) != 0 {
                 return Err(EROFS);
             }
-            let read = super::mounts::Read::new(files, resolved.info.ok_or(ENOENT)?.inode, flags)?;
+            let read = super::mounts::Read::new(
+                files,
+                crate::vfs::mount::Format::Mounts,
+                resolved.info.ok_or(ENOENT)?.inode,
+                flags,
+            )?;
             return Ok(outcome(Ok(Pending::MountTable(read))));
         }
+        if let Some((owner, Some(fd))) = crate::vfs::procfs::fdinfo_path(&name) {
+            let inode = resolved.info.ok_or(ENOENT)?.inode;
+            return open_fdinfo(process, owner, fd, inode, flags);
+        }
         if name.starts_with(b"/proc/") || name.starts_with(b"/sys/") {
-            return open_snapshot(process, services, &name, flags)
-                .map(|fd| Outcome::Complete(Ok(fd)));
+            return open_snapshot(process, files, services, &name, flags);
         }
         if let Some(result) = super::super::mqueue::open_path(process, &name, flags) {
             return match result {
@@ -181,12 +238,21 @@ pub(in crate::syscall) fn openat<'a>(
             return open_pty(process, Some(number), flags).map(|fd| Outcome::Complete(Ok(fd)));
         }
         match name.as_slice() {
+            b"/dev/loop-control" => {
+                let fd = open_virtual(process, flags, Virtual::LoopControl)?;
+                process.files.get_mut(fd).unwrap().node = resolved.info;
+                return Ok(Outcome::Complete(Ok(fd)));
+            }
             b"/dev/null" => {
                 return open_virtual(process, flags, Virtual::Null)
                     .map(|fd| Outcome::Complete(Ok(fd)));
             }
             b"/dev/zero" => {
                 return open_virtual(process, flags, Virtual::Zero)
+                    .map(|fd| Outcome::Complete(Ok(fd)));
+            }
+            b"/dev/full" => {
+                return open_virtual(process, flags, Virtual::Full)
                     .map(|fd| Outcome::Complete(Ok(fd)));
             }
             b"/dev/random" | b"/dev/urandom" => {
@@ -207,7 +273,7 @@ pub(in crate::syscall) fn openat<'a>(
         }
         let path = Rc::new(resolved.path);
         let request = files
-            .start_open_at(
+            .start_open_with_creation(
                 lookup.directory(),
                 &lookup.name,
                 fs::OpenOptions {
@@ -219,7 +285,12 @@ pub(in crate::syscall) fn openat<'a>(
                     permissions: mode as u16 & 0o7777 & !process.umask,
                 },
                 flags & O_NOFOLLOW == 0,
-                flags & O_DIRECTORY != 0,
+                (flags & O_DIRECTORY != 0, true),
+                (flags & O_CREAT != 0).then(|| fs::client::CreateOptions {
+                    owner: creation_owner(process),
+                    timestamp: creation_time(services),
+                    observe: process.namespace.inotify.active(),
+                }),
             )
             .map_err(filesystem_error)?;
         Ok(outcome(Ok(Pending::Open(Open {
@@ -233,6 +304,151 @@ pub(in crate::syscall) fn openat<'a>(
         }))))
     })();
     operation.unwrap_or_else(|error| Outcome::Complete(Err(error)))
+}
+
+pub(super) fn reopen_path<'a>(
+    files: &fs::Client<'a>,
+    source: Rc<OpenFileDescription<'a>>,
+    flags: u32,
+) -> Result<Pending<'a>, Errno> {
+    let (file, path) = match source.as_ref() {
+        OpenFileDescription::Regular { file, path, .. } => (file, path.clone()),
+        OpenFileDescription::Pipe {
+            node: Some(node), ..
+        } => (&node.file, Some(Rc::clone(&node.path))),
+        _ => return Err(EOPNOTSUPP),
+    };
+    let request = files
+        .start_reopen_regular(file.channel(), true, false, false, false)
+        .map_err(filesystem_error)?;
+    Ok(Pending::Open(Open {
+        phase: OpenPhase::PathReference {
+            request,
+            _source: source,
+        },
+        flags,
+        path,
+        _directory: None,
+    }))
+}
+
+fn open_fifo<'a>(
+    files: &fs::Client<'a>,
+    resolved: crate::vfs::Resolved<'a>,
+    flags: u32,
+) -> Result<Outcome<'a>, Errno> {
+    let request = files
+        .start_open_at(
+            resolved.lookup.directory(),
+            &resolved.lookup.name,
+            fs::OpenOptions {
+                path_only: true,
+                write: false,
+                create: false,
+                exclusive: false,
+                truncate: false,
+                permissions: 0,
+            },
+            false,
+            false,
+        )
+        .map_err(filesystem_error)?;
+    Ok(outcome(Ok(Pending::Open(Open {
+        phase: OpenPhase::OpeningFifo(request),
+        flags,
+        path: Some(Rc::new(resolved.path)),
+        _directory: resolved.lookup.anchor,
+    }))))
+}
+
+fn fifo_description<'a>(
+    process: &Process<'a>,
+    node: NamedNode<'a>,
+    info: &fs::Metadata,
+    flags: u32,
+) -> Result<(Rc<OpenFileDescription<'a>>, Option<u64>), Errno> {
+    if info.mode & 0o170000 != 0o010000 {
+        return Err(ENOENT);
+    }
+    check_access(process, info, flags)?;
+    let (end, waiting) = process
+        .namespace
+        .named_pipes
+        .borrow_mut()
+        .open((info.device, info.inode), &process.namespace.woken, flags)
+        .map_err(|error| match error {
+            OpenError::NoReader => ENXIO,
+            OpenError::NoMemory => ENOMEM,
+        })?;
+    let description = Rc::new(OpenFileDescription::Pipe {
+        end,
+        node: Some(node),
+        flags: core::cell::Cell::new(status_flags(flags, 3 | O_NONBLOCK | O_ASYNC)),
+    });
+    Ok((description, waiting))
+}
+
+fn install_fifo<'a>(
+    process: &mut Process<'a>,
+    description: Rc<OpenFileDescription<'a>>,
+    flags: u32,
+) -> SyscallResult {
+    process
+        .files
+        .insert(
+            Descriptor {
+                description,
+                node: None,
+                close_on_exec: flags & O_CLOEXEC != 0,
+            },
+            0,
+        )
+        .ok_or(EMFILE)
+}
+
+fn open_proc_fd<'a>(
+    process: &mut Process<'a>,
+    resolved: crate::vfs::Resolved<'a>,
+    flags: u32,
+) -> Result<Outcome<'a>, Errno> {
+    let flags = if flags & O_PATH != 0 {
+        flags & (O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+    } else {
+        flags
+    };
+    let source = crate::vfs::procfs::descriptor(process, &resolved.path)?;
+    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        return Err(super::super::abi::EEXIST);
+    }
+    if flags & O_NOFOLLOW != 0 {
+        if flags & O_PATH == 0 {
+            return Err(super::super::abi::ELOOP);
+        }
+        let info = resolved.info.ok_or(ENOENT)?;
+        let descriptor = Descriptor::snapshot_node(
+            source.name.as_ref().clone(),
+            info,
+            O_PATH,
+            flags & O_CLOEXEC != 0,
+        );
+        return Ok(Outcome::Complete(
+            process.files.insert(descriptor, 0).ok_or(EMFILE),
+        ));
+    }
+    if flags & O_DIRECTORY != 0 {
+        return Err(ENOTDIR);
+    }
+    let native = source.regular.as_ref().ok_or(ENXIO)?;
+    let request = native.start_metadata().map_err(filesystem_error)?;
+    Ok(outcome(Ok(Pending::Open(Open {
+        path: Some(Rc::clone(&source.name)),
+        phase: OpenPhase::CheckingProcFd {
+            source: Box::new(source),
+            request,
+        },
+        flags,
+        _directory: None,
+    }))))
 }
 
 fn check_access(process: &Process<'_>, info: &fs::Metadata, flags: u32) -> Result<(), Errno> {
@@ -264,7 +480,11 @@ fn check_existing(process: &Process<'_>, info: &fs::Metadata, flags: u32) -> Res
     if kind != 0o040000 && flags & O_DIRECTORY != 0 {
         return Err(ENOTDIR);
     }
-    check_access(process, info, flags)
+    check_access(process, info, flags)?;
+    if kind == 0o140000 && flags & O_PATH == 0 {
+        return Err(ENXIO);
+    }
+    Ok(())
 }
 
 /// Requests an anonymous temporary file in one directory. The name only
@@ -272,6 +492,7 @@ fn check_existing(process: &Process<'_>, info: &fs::Metadata, flags: u32) -> Res
 fn open_tmpfile<'a>(
     process: &Process<'a>,
     files: &fs::Client<'a>,
+    services: &Services<'_>,
     resolved: crate::vfs::Resolved<'a>,
     flags: u32,
     mode: usize,
@@ -293,7 +514,7 @@ fn open_tmpfile<'a>(
     )?;
     let temp_path = temporary_path(&resolved.path, process.pid)?;
     let request = files
-        .start_open_at(
+        .start_open_with_creation(
             None,
             &temp_path,
             fs::OpenOptions {
@@ -305,7 +526,12 @@ fn open_tmpfile<'a>(
                 permissions: mode as u16 & 0o7777 & !process.umask,
             },
             false,
-            false,
+            (false, false),
+            Some(fs::client::CreateOptions {
+                owner: creation_owner(process),
+                timestamp: creation_time(services),
+                observe: false,
+            }),
         )
         .map_err(filesystem_error)?;
     Ok(outcome(Ok(Pending::Open(Open {
@@ -317,6 +543,22 @@ fn open_tmpfile<'a>(
         path: None,
         _directory: resolved.lookup.anchor,
     }))))
+}
+
+fn creation_time(services: &Services<'_>) -> Option<fs::Timestamp> {
+    let (time, _) = services.realtime().ok()?;
+    Some(fs::Timestamp {
+        seconds: time.seconds,
+        nanoseconds: time.nanoseconds,
+    })
+}
+
+pub(super) fn creation_owner<'a>(process: &'a Process<'_>) -> fs::CreateOwner<'a> {
+    fs::CreateOwner {
+        uid: process.credentials.euid,
+        gid: process.credentials.egid,
+        groups: &process.credentials.groups,
+    }
 }
 
 fn temporary_path(directory: &[u8], pid: usize) -> Result<Vec<u8>, Errno> {
@@ -395,12 +637,15 @@ pub(super) fn resolve_action(
     mode: usize,
     umask: u16,
 ) -> Option<fs::client::ResolveAction> {
+    if flags & O_CREAT != 0 {
+        return None;
+    }
     Some(fs::client::ResolveAction::Open {
         options: fs::OpenOptions {
             path_only: flags & O_PATH != 0,
             write: flags & 3 != 0,
-            create: flags & O_CREAT != 0,
-            exclusive: flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL,
+            create: false,
+            exclusive: false,
             truncate: flags & O_TRUNC != 0,
             permissions: mode as u16 & 0o7777 & !umask,
         },
@@ -408,12 +653,89 @@ pub(super) fn resolve_action(
     })
 }
 
-fn open_snapshot(
+fn open_fdinfo<'a>(
+    process: &mut Process<'a>,
+    owner: &[u8],
+    fd: usize,
+    inode: u64,
+    flags: u32,
+) -> Result<Outcome<'a>, Errno> {
+    if flags & O_DIRECTORY != 0 {
+        return Err(ENOTDIR);
+    }
+    if flags & (3 | O_CREAT | O_TRUNC) != 0 {
+        return Err(EROFS);
+    }
+    let entry = crate::vfs::procfs::fdinfo(process, owner, fd)?;
+    if let Some((mount, target_inode)) = entry.info.as_ref().and_then(|info| info.local) {
+        return Ok(Outcome::Complete(install_fdinfo(
+            process,
+            &entry,
+            inode,
+            mount,
+            target_inode,
+            flags,
+        )));
+    }
+    let connection = entry
+        .regular
+        .as_ref()
+        .or(entry.directory.as_ref())
+        .ok_or(ENOENT)?;
+    let request = connection.start_metadata().map_err(filesystem_error)?;
+    Ok(outcome(Ok(Pending::Open(Open {
+        phase: OpenPhase::FdInfo {
+            request,
+            entry: Box::new(entry),
+            inode,
+        },
+        flags,
+        path: None,
+        _directory: None,
+    }))))
+}
+
+fn install_fdinfo(
     process: &mut Process<'_>,
+    entry: &ProcFd,
+    inode: u64,
+    mount: u64,
+    target_inode: u64,
+    flags: u32,
+) -> SyscallResult {
+    let info = entry.info.as_ref().ok_or(ENOENT)?;
+    let descriptor_flags = info.flags.get() | if entry.close_on_exec { O_CLOEXEC } else { 0 };
+    let mut data = alloc::format!(
+        "pos:\t{}\nflags:\t{:07o}\nmnt_id:\t{}\nino:\t{}\n",
+        info.pos.get(),
+        descriptor_flags,
+        mount,
+        target_inode,
+    );
+    if let Some(instance) = info.inotify.as_ref().and_then(alloc::rc::Weak::upgrade) {
+        instance.append_fdinfo(&mut data);
+    }
+    process
+        .files
+        .insert(
+            Descriptor::snapshot(
+                data.into_bytes(),
+                inode,
+                status_flags(flags, O_NONBLOCK | O_APPEND),
+                flags & O_CLOEXEC != 0,
+            ),
+            0,
+        )
+        .ok_or(EMFILE)
+}
+
+fn open_snapshot<'a>(
+    process: &mut Process<'a>,
+    files: &fs::Client<'a>,
     services: &Services<'_>,
     name: &[u8],
     flags: u32,
-) -> Result<usize, Errno> {
+) -> Result<Outcome<'a>, Errno> {
     let Some(file) = crate::vfs::procfs::resolve(process, name) else {
         return Err(ENOENT);
     };
@@ -423,19 +745,70 @@ fn open_snapshot(
     if flags & (3 | O_CREAT | O_TRUNC) != 0 {
         return Err(EROFS);
     }
+    let inode = file.inode(process.pid);
+    if let crate::vfs::procfs::File::MountTable(_, format) = file {
+        let read = super::mounts::Read::new(files, format, inode, flags)?;
+        return Ok(outcome(Ok(Pending::MountTable(read))));
+    }
+    if let crate::vfs::procfs::File::LoopStat { minor, .. } = file {
+        let stats = process.loops.statistics(minor)?;
+        let metadata = crate::vfs::local::metadata(process, services, name)?;
+        let descriptor = Descriptor::loop_statistics(
+            stats,
+            metadata,
+            status_flags(flags, O_NONBLOCK | O_APPEND),
+            flags & O_CLOEXEC != 0,
+        );
+        return process
+            .files
+            .insert(descriptor, 0)
+            .ok_or(EMFILE)
+            .map(|fd| Outcome::Complete(Ok(fd)));
+    }
     let data = file.content(process, services)?;
     process
         .files
         .insert(
             Descriptor::snapshot(
                 data,
-                file.inode(process.pid),
+                inode,
                 status_flags(flags, O_NONBLOCK | O_APPEND),
                 flags & O_CLOEXEC != 0,
             ),
             0,
         )
+        .map(|fd| Outcome::Complete(Ok(fd)))
         .ok_or(EMFILE)
+}
+
+fn open_device(
+    process: &mut Process<'_>,
+    services: &Services<'_>,
+    flags: u32,
+    info: fs::Metadata,
+) -> Result<usize, Errno> {
+    let (major, minor) = crate::vfs::mount::device_parts(info.rdev);
+    let fd = if info.mode & 0o170000 == 0o060000 {
+        let descriptor = crate::file::block::open_device(process, services, major, minor, flags)?;
+        process.files.insert(descriptor, 0).ok_or(EMFILE)
+    } else {
+        match (major, minor) {
+            (1, 3) => open_virtual(process, flags, Virtual::Null),
+            (1, 5) => open_virtual(process, flags, Virtual::Zero),
+            (1, 7) => open_virtual(process, flags, Virtual::Full),
+            (1, 8 | 9) => open_virtual(process, flags, Virtual::Random),
+            (5, 0) => open_terminal(process, flags, false),
+            (5, 1) => open_terminal(process, flags, true),
+            (5, 2) => open_pty(process, None, flags),
+            (136, 0..=255) => open_pty(process, Some(minor), flags)
+                .map_err(|error| if error == ENOENT { ENXIO } else { error }),
+            (10, 237) => open_virtual(process, flags, Virtual::LoopControl),
+            (254, 0) => open_rtc(process, flags),
+            _ => Err(ENXIO),
+        }
+    }?;
+    process.files.get_mut(fd).unwrap().node = Some(info);
+    Ok(fd)
 }
 
 fn open_virtual(process: &mut Process<'_>, flags: u32, kind: Virtual) -> Result<usize, Errno> {
@@ -554,11 +927,27 @@ fn pty_slave_number(name: &[u8]) -> Option<u32> {
 }
 
 impl<'a> Open<'a> {
-    pub fn call(&self) -> &Handle<Call> {
-        match &self.phase {
-            OpenPhase::Opening { request, .. } => request.call(),
+    pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
+        matches!(&self.phase, OpenPhase::WaitingFifo { .. })
+            .then_some((true, Err(super::super::abi::EINTR)))
+    }
+
+    pub fn wait(&self) -> Option<WaitItem<'_>> {
+        let call = match &self.phase {
+            OpenPhase::FdInfo { request, .. } => request.call()?,
+            OpenPhase::CheckingProcFd { request, .. } => {
+                request.call().expect("native metadata call")
+            }
+            OpenPhase::ReopeningProcFd { request, .. }
+            | OpenPhase::PathReference { request, .. } => request.call(),
+            OpenPhase::Opening { request, .. } | OpenPhase::OpeningFifo(request) => {
+                return request.wait_item();
+            }
+            OpenPhase::CheckingFifo { request, .. } => request.call()?,
+            OpenPhase::WaitingFifo { .. } => return None,
             OpenPhase::Unlinking { request, .. } => request.call(),
-        }
+        };
+        Some(WaitItem::new(call, READABLE))
     }
 
     pub fn poll(
@@ -568,13 +957,84 @@ impl<'a> Open<'a> {
     ) -> Option<SyscallResult> {
         loop {
             match &mut self.phase {
+                OpenPhase::FdInfo {
+                    request,
+                    entry,
+                    inode,
+                } => {
+                    return Some(
+                        completion(request.try_complete())?
+                            .map_err(filesystem_error)
+                            .and_then(|info| {
+                                install_fdinfo(
+                                    process, entry, *inode, info.mount, info.inode, self.flags,
+                                )
+                            }),
+                    );
+                }
+                OpenPhase::CheckingProcFd { source, request } => {
+                    let metadata = completion(request.try_complete())?.map_err(filesystem_error);
+                    let reopened = metadata.and_then(|metadata| {
+                        check_existing(process, &metadata, self.flags)?;
+                        files
+                            .start_reopen_regular(
+                                source.regular.as_ref().ok_or(ENOENT)?,
+                                self.flags & O_PATH != 0,
+                                self.flags & 3 != 0,
+                                self.flags & O_TRUNC != 0,
+                                source.memfd.is_some(),
+                            )
+                            .map_err(filesystem_error)
+                    });
+                    match reopened {
+                        Ok(request) => {
+                            self.phase = OpenPhase::ReopeningProcFd {
+                                request,
+                                memfd: source.memfd.clone(),
+                            };
+                        }
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                OpenPhase::ReopeningProcFd { request, memfd } => {
+                    let file = completion(request.try_complete())?.map_err(filesystem_error);
+                    return Some(file.and_then(|file| {
+                        let flags =
+                            status_flags(self.flags, !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
+                        process
+                            .files
+                            .insert(
+                                Descriptor::regular_with_memfd(
+                                    file,
+                                    flags,
+                                    self.flags & O_CLOEXEC != 0,
+                                    self.path.clone(),
+                                    memfd.clone(),
+                                ),
+                                0,
+                            )
+                            .ok_or(EMFILE)
+                    }));
+                }
+                OpenPhase::PathReference { request, .. } => {
+                    return Some(
+                        completion(request.try_complete())?
+                            .map_err(filesystem_error)
+                            .and_then(|file| {
+                                install_file(process, file, self.flags, self.path.clone())
+                            }),
+                    );
+                }
                 OpenPhase::Opening { request, temporary } => {
                     let node = match completion(request.try_complete())? {
                         Ok(node) => node,
                         Err(error) => return Some(Err(filesystem_error(error))),
                     };
                     match node {
-                        fs::client::OpenedNode::File(file) => {
+                        fs::client::OpenedNode::File(mut file) => {
+                            if let Some(creation) = file.take_creation() {
+                                super::inotify::created(process, creation);
+                            }
                             if let Some(temp_path) = temporary.take() {
                                 let request = match files.start_unlink_at(None, &temp_path, false) {
                                     Ok(request) => request,
@@ -597,9 +1057,63 @@ impl<'a> Open<'a> {
                             if temporary.is_some() || self.flags & (3 | O_CREAT | O_TRUNC) != 0 {
                                 return Some(Err(EISDIR));
                             }
-                            return Some(install_directory(process, session, self.flags));
+                            return Some(install_directory(
+                                process,
+                                session,
+                                self.path.clone(),
+                                self.flags,
+                            ));
                         }
                     }
+                }
+                OpenPhase::OpeningFifo(request) => {
+                    let file = match completion(request.try_complete())? {
+                        Ok(fs::client::OpenedNode::File(file)) => file,
+                        Ok(fs::client::OpenedNode::Directory(_)) => return Some(Err(EISDIR)),
+                        Err(error) => return Some(Err(filesystem_error(error))),
+                    };
+                    let request = match file.start_metadata() {
+                        Ok(request) => request,
+                        Err(error) => return Some(Err(filesystem_error(error))),
+                    };
+                    self.phase = OpenPhase::CheckingFifo {
+                        file: Some(Box::new(file)),
+                        request,
+                    };
+                }
+                OpenPhase::CheckingFifo { file, request } => {
+                    let metadata = completion(request.try_complete())?.map_err(filesystem_error);
+                    let node = NamedNode {
+                        file: *file.take().unwrap(),
+                        path: Rc::clone(self.path.as_ref().unwrap()),
+                    };
+                    match metadata
+                        .and_then(|info| fifo_description(process, node, &info, self.flags))
+                    {
+                        Ok((description, Some(generation))) => {
+                            self.phase = OpenPhase::WaitingFifo {
+                                description,
+                                generation,
+                            };
+                        }
+                        Ok((description, None)) => {
+                            return Some(install_fifo(process, description, self.flags));
+                        }
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                OpenPhase::WaitingFifo {
+                    description,
+                    generation,
+                } => {
+                    let OpenFileDescription::Pipe { end, .. } = description.as_ref() else {
+                        unreachable!();
+                    };
+                    if !end.rendezvous(*generation) {
+                        end.add_waiter(process.pid);
+                        return None;
+                    }
+                    return Some(install_fifo(process, Rc::clone(description), self.flags));
                 }
                 OpenPhase::Unlinking { file, request } => {
                     if let Err(error) = completion(request.try_complete())? {
@@ -623,11 +1137,13 @@ fn install_opened<'a>(
 ) -> SyscallResult {
     match node {
         fs::client::OpenedNode::File(file) => install_file(process, file, flags, Some(path)),
-        fs::client::OpenedNode::Directory(session) => install_directory(process, session, flags),
+        fs::client::OpenedNode::Directory(session) => {
+            install_directory(process, session, Some(path), flags)
+        }
     }
 }
 
-fn install_file<'a>(
+pub(super) fn install_file<'a>(
     process: &mut Process<'a>,
     file: fs::File<'a>,
     flags: u32,
@@ -638,15 +1154,14 @@ fn install_file<'a>(
     }
     let close_on_exec = flags & O_CLOEXEC != 0;
     let flags = status_flags(flags, !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
-    process
-        .files
-        .insert(Descriptor::regular(file, flags, close_on_exec, path), 0)
-        .ok_or(EMFILE)
+    let descriptor = Descriptor::regular(file, flags, close_on_exec, path, &process.namespace);
+    install_native(process, descriptor)
 }
 
-fn install_directory<'a>(
+pub(super) fn install_directory<'a>(
     process: &mut Process<'a>,
     session: fs::Directory<'a>,
+    path: Option<Rc<Vec<u8>>>,
     flags: u32,
 ) -> SyscallResult {
     if flags & (3 | O_CREAT | O_TRUNC) != 0 {
@@ -654,8 +1169,34 @@ fn install_directory<'a>(
     }
     let close_on_exec = flags & O_CLOEXEC != 0;
     let flags = status_flags(flags, !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
-    let descriptor = super::path::directory_descriptor(session, flags, close_on_exec);
-    process.files.insert(descriptor, 0).ok_or(EMFILE)
+    let descriptor =
+        super::path::directory_descriptor(session, path, flags, close_on_exec, &process.namespace);
+    install_native(process, descriptor)
+}
+
+fn install_native<'a>(process: &mut Process<'a>, descriptor: Descriptor<'a>) -> SyscallResult {
+    let description = Rc::clone(&descriptor.description);
+    let fd = process.files.insert(descriptor, 0).ok_or(EMFILE)?;
+    if !description.path_only() {
+        match description.as_ref() {
+            OpenFileDescription::Regular {
+                _lifetime: Some(lifetime),
+                file,
+                ..
+            } => {
+                lifetime.opened(description.flags() & 3 != 0, false, file.identity());
+            }
+            OpenFileDescription::Directory {
+                _lifetime: lifetime,
+                session,
+                ..
+            } => {
+                lifetime.opened(false, true, session.identity());
+            }
+            _ => {}
+        }
+    }
+    Ok(fd)
 }
 
 pub(crate) fn path(process: &Process<'_>, address: usize) -> Result<Vec<u8>, Errno> {

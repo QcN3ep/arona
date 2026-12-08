@@ -5,9 +5,15 @@
 pub(crate) mod delivery;
 pub(crate) mod frame;
 
-use crate::syscall::abi::{ENOMEM, Errno};
-use alloc::{collections::VecDeque, vec::Vec};
+use crate::syscall::abi::{EAGAIN, ENOMEM, Errno};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+    vec::Vec,
+};
+use core::cell::{Cell, RefCell};
 
+pub const TIMER: i32 = -2;
 pub const KILL: u8 = 9;
 pub const ALRM: u8 = 14;
 pub const CONT: u8 = 18;
@@ -90,21 +96,115 @@ impl AltStack {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Charges(Rc<RefCell<BTreeMap<u32, u64>>>);
+
+pub(crate) struct Charge {
+    charges: Charges,
+    uid: u32,
+}
+
+impl Charges {
+    pub fn count(&self, uid: u32) -> u64 {
+        self.0.borrow().get(&uid).copied().unwrap_or(0)
+    }
+
+    pub fn acquire(&self, uid: u32, limit: u64) -> Result<Charge, Errno> {
+        let mut counts = self.0.borrow_mut();
+        let count = counts.entry(uid).or_default();
+        if *count >= limit {
+            if *count == 0 {
+                counts.remove(&uid);
+            }
+            return Err(EAGAIN);
+        }
+        *count += 1;
+        Ok(Charge {
+            charges: self.clone(),
+            uid,
+        })
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let mut counts = self.charges.0.borrow_mut();
+        let count = counts.get_mut(&self.uid).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.uid);
+        }
+    }
+}
+
+struct Queued {
+    info: Info,
+    timer: Option<Rc<Cell<i32>>>,
+    _charge: Option<Charge>,
+}
+
 #[derive(Default)]
 pub struct Queue {
-    standard: [Option<Info>; 31],
-    realtime: VecDeque<Info>,
+    standard: [Option<Queued>; 31],
+    queued: VecDeque<Queued>,
+    fallback: [Option<Info>; 32],
+    // Bits track occupied standard and fallback slots. Queued entries can share a signal number.
+    slots: u64,
     epoch: u64,
     bits: u64,
 }
 
 impl Queue {
     pub fn push(&mut self, info: Info) -> Result<(), Errno> {
+        self.push_entry(info, None)
+    }
+
+    pub fn push_limited(
+        &mut self,
+        info: Info,
+        charge: impl FnOnce() -> Result<Charge, Errno>,
+        require_payload: bool,
+    ) -> Result<(), Errno> {
+        if info.number < 32 && self.standard[usize::from(info.number) - 1].is_some() {
+            return Ok(());
+        }
+        match charge() {
+            Ok(charge) => self.push_entry(info, Some(charge)),
+            Err(error) if require_payload => Err(error),
+            Err(_) => {
+                // Linux still records that the signal is pending when it cannot retain siginfo.
+                let info = Info {
+                    code: 0,
+                    sender: 0,
+                    uid: 0,
+                    address: 0,
+                    value: 0,
+                    ..info
+                };
+                if info.number < 32 {
+                    self.push_entry(info, None)?;
+                } else {
+                    self.fallback[usize::from(info.number) - 32].get_or_insert(info);
+                    self.slots |= bit(info.number);
+                    self.epoch = self.epoch.wrapping_add(1);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn push_entry(&mut self, info: Info, charge: Option<Charge>) -> Result<(), Errno> {
+        let entry = Queued {
+            info,
+            timer: None,
+            _charge: charge,
+        };
         if info.number < 32 {
-            self.standard[usize::from(info.number) - 1].get_or_insert(info);
+            self.standard[usize::from(info.number) - 1].get_or_insert(entry);
+            self.slots |= bit(info.number);
         } else {
-            self.realtime.try_reserve(1).map_err(|_| ENOMEM)?;
-            self.realtime.push_back(info);
+            self.queued.try_reserve(1).map_err(|_| ENOMEM)?;
+            self.queued.push_back(entry);
         }
         self.bits |= bit(info.number);
         self.epoch = self.epoch.wrapping_add(1);
@@ -114,51 +214,97 @@ impl Queue {
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
+
     pub fn first(&self, mask: u64) -> Option<Info> {
-        let active = self.bits & mask;
-        if active == 0 {
+        if self.slots & mask == 0 && self.queued.is_empty() {
             return None;
         }
-        let standard_active = active & ((1u64 << 31) - 1);
-        if standard_active != 0 {
-            let idx = standard_active.trailing_zeros() as usize;
-            return self.standard[idx];
-        }
-        self.realtime
+        self.standard
             .iter()
+            .flatten()
+            .chain(self.queued.iter())
+            .map(|entry| &entry.info)
+            .chain(self.fallback.iter().flatten())
             .filter(|info| mask & bit(info.number) != 0)
             .min_by_key(|info| info.number)
             .copied()
     }
     pub fn mask(&self) -> u64 {
-        self.bits
+        self.queued
+            .iter()
+            .fold(self.slots, |mask, entry| mask | bit(entry.info.number))
     }
     pub fn take(&mut self, mask: u64) -> Option<Info> {
         let info = self.first(mask)?;
-        if info.number < 32 {
-            let res = self.standard[usize::from(info.number) - 1].take();
-            self.bits &= !bit(info.number);
-            res
-        } else {
-            let index = self
-                .realtime
-                .iter()
-                .position(|pending| pending.number == info.number)?;
-            let res = self.realtime.remove(index);
-            if !self.realtime.iter().any(|p| p.number == info.number) {
-                self.bits &= !bit(info.number);
-            }
-            res
+        if info.number < 32
+            && let Some(info) = self.standard[usize::from(info.number) - 1].take()
+        {
+            self.slots &= !bit(info.info.number);
+            return Some(info.info);
         }
+        let Some(index) = self
+            .queued
+            .iter()
+            .position(|entry| entry.info.number == info.number)
+        else {
+            let fallback = self
+                .fallback
+                .get_mut(usize::from(info.number).wrapping_sub(32))?
+                .take();
+            self.slots &= !bit(info.number);
+            return fallback;
+        };
+        let entry = self.queued.remove(index)?;
+        if let Some(timer) = entry.timer {
+            timer.set(entry.info.uid as i32);
+        }
+        Some(entry.info)
     }
+
     pub fn discard(&mut self, number: u8) {
         if number < 32 {
             self.standard[usize::from(number) - 1] = None;
         } else {
-            self.realtime.retain(|info| info.number != number);
+            self.fallback[usize::from(number) - 32] = None;
         }
+        self.slots &= !bit(number);
         self.bits &= !bit(number);
+        self.queued.retain(|entry| entry.info.number != number);
     }
+
+    pub fn push_timer(&mut self, info: Info, timer: &Rc<Cell<i32>>) -> Result<bool, Errno> {
+        if let Some(entry) = self
+            .queued
+            .iter_mut()
+            .find(|entry| same_timer(entry, timer))
+        {
+            entry.info.uid = entry
+                .info
+                .uid
+                .saturating_add(info.uid + 1)
+                .min(i32::MAX as u32);
+            return Ok(false);
+        }
+        self.queued.try_reserve(1).map_err(|_| ENOMEM)?;
+        self.queued.push_back(Queued {
+            info,
+            timer: Some(Rc::clone(timer)),
+            _charge: None,
+        });
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(true)
+    }
+
+    pub fn discard_timer(&mut self, timer: &Rc<Cell<i32>>) {
+        self.queued.retain(|entry| !same_timer(entry, timer));
+    }
+}
+
+fn same_timer(entry: &Queued, timer: &Rc<Cell<i32>>) -> bool {
+    entry
+        .timer
+        .as_ref()
+        .is_some_and(|owner| Rc::ptr_eq(owner, timer))
 }
 
 pub struct Signals {

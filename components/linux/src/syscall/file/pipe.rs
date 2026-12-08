@@ -49,6 +49,7 @@ pub(super) fn create(process: &mut Process<'_>, address: usize, flags: usize) ->
         description: Rc::new(OpenFileDescription::Pipe {
             flags: Cell::new(u32::from(!end.read) | flags & O_NONBLOCK),
             end,
+            node: None,
         }),
     };
     let first = process.files.insert(descriptor(reader), 0).ok_or(EMFILE)?;
@@ -74,15 +75,20 @@ pub(super) fn capacity(description: &OpenFileDescription<'_>) -> SyscallResult {
     }
 }
 
-pub(super) fn set_capacity(description: &OpenFileDescription<'_>, size: usize) -> SyscallResult {
+pub(super) fn set_capacity(
+    description: &OpenFileDescription<'_>,
+    size: u32,
+    privileged: bool,
+) -> SyscallResult {
     let OpenFileDescription::Pipe { end, .. } = description else {
         return Err(EBADF);
     };
-    end.set_capacity(size).map_err(|error| match error {
-        CapacityError::TooLarge => EPERM,
-        CapacityError::Busy => EBUSY,
-        CapacityError::NoMemory => ENOMEM,
-    })
+    end.set_capacity(size, privileged)
+        .map_err(|error| match error {
+            CapacityError::InvalidSize => EINVAL,
+            CapacityError::PermissionDenied => EPERM,
+            CapacityError::Busy => EBUSY,
+        })
 }
 
 pub(super) fn start<'a>(
@@ -98,11 +104,11 @@ pub(super) fn start<'a>(
         let OpenFileDescription::Pipe { end, .. } = description.as_ref() else {
             unreachable!()
         };
-        if end.read == write {
-            return Err(EBADF);
-        }
         if offset.is_some() {
             return Err(ESPIPE);
+        }
+        if if write { !end.write } else { !end.read } {
+            return Err(EBADF);
         }
         let buffers = buffer.import(process)?;
         Ok((description, buffers))
@@ -191,8 +197,8 @@ fn try_read(
     if total == 0 {
         return Some(Ok(0));
     }
-    if end.available() == 0 {
-        return if end.peer_closed() {
+    if end.readable() == 0 {
+        return if end.available() == 0 && end.peer_closed() {
             Some(Ok(0))
         } else if nonblocking {
             Some(Err(EAGAIN))
@@ -268,7 +274,7 @@ fn try_write(
         }
         let target = remaining.min(free).min(CHUNK_SIZE);
         let copied = match buffers.with_gathered(process, *written, target, |chunk| {
-            end.write(chunk);
+            end.write(chunk).map_err(|_| ENOMEM)?;
             Ok(chunk.len())
         }) {
             Ok(copied) => copied,

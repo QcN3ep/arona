@@ -31,15 +31,34 @@ pub(crate) const ROBUST_LIST_HEAD_SIZE: usize = 24;
 pub(crate) const ROBUST_LIST_LIMIT: usize = 2048;
 
 pub(crate) struct Futexes {
-    queues: RefCell<BTreeMap<Key, VecDeque<Weak<Waiter>>>>,
+    queues: RefCell<BTreeMap<Key, VecDeque<QueueEntry>>>,
     woken: Rc<RefCell<Vec<usize>>>,
 }
 
 struct Waiter {
     pid: usize,
-    key: Cell<Key>,
+    keys: Keys,
     mask: u32,
-    ready: Cell<bool>,
+    woken_index: Cell<Option<usize>>,
+}
+
+enum Keys {
+    One(Cell<Key>),
+    Many(Vec<Cell<Key>>),
+}
+
+impl Keys {
+    fn entries(&self) -> &[Cell<Key>] {
+        match self {
+            Self::One(key) => core::slice::from_ref(key),
+            Self::Many(keys) => keys,
+        }
+    }
+}
+
+struct QueueEntry {
+    waiter: Weak<Waiter>,
+    index: usize,
 }
 
 pub(crate) struct Registration {
@@ -75,17 +94,27 @@ impl Futexes {
     }
 
     pub fn register(self: &Rc<Self>, pid: usize, key: Key, mask: u32) -> Registration {
+        self.enqueue(pid, Keys::One(Cell::new(key)), mask)
+    }
+
+    pub fn register_vector(self: &Rc<Self>, pid: usize, keys: Vec<Cell<Key>>) -> Registration {
+        self.enqueue(pid, Keys::Many(keys), u32::MAX)
+    }
+
+    fn enqueue(self: &Rc<Self>, pid: usize, keys: Keys, mask: u32) -> Registration {
         let waiter = Rc::new(Waiter {
             pid,
-            key: Cell::new(key),
+            keys,
             mask,
-            ready: Cell::new(false),
+            woken_index: Cell::new(None),
         });
-        self.queues
-            .borrow_mut()
-            .entry(key)
-            .or_default()
-            .push_back(Rc::downgrade(&waiter));
+        let mut queues = self.queues.borrow_mut();
+        for (index, key) in waiter.keys.entries().iter().enumerate() {
+            queues.entry(key.get()).or_default().push_back(QueueEntry {
+                waiter: Rc::downgrade(&waiter),
+                index,
+            });
+        }
         Registration {
             table: Rc::clone(self),
             waiter,
@@ -99,12 +128,15 @@ impl Futexes {
         };
         let mut woken = 0;
         let mut pids = self.woken.borrow_mut();
-        queue.retain(|waiter| {
-            let Some(waiter) = waiter.upgrade() else {
+        queue.retain(|entry| {
+            let Some(waiter) = entry.waiter.upgrade() else {
                 return false;
             };
+            if waiter.woken_index.get().is_some() {
+                return false;
+            }
             if woken < count && waiter.mask & mask != 0 {
-                waiter.ready.set(true);
+                waiter.woken_index.set(Some(entry.index));
                 pids.push(waiter.pid);
                 woken += 1;
                 false
@@ -132,8 +164,10 @@ impl Futexes {
             let Some(entry) = queue.pop_front() else {
                 break;
             };
-            if let Some(waiter) = entry.upgrade() {
-                waiter.key.set(target);
+            if let Some(waiter) = entry.waiter.upgrade()
+                && waiter.woken_index.get().is_none()
+            {
+                waiter.keys.entries()[entry.index].set(target);
                 target_queue.push_back(entry);
                 moved += 1;
             }
@@ -149,21 +183,24 @@ impl Futexes {
 }
 
 impl Registration {
-    pub fn ready(&self) -> bool {
-        self.waiter.ready.get()
+    pub fn woken_index(&self) -> Option<usize> {
+        self.waiter.woken_index.get()
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut queues = self.table.queues.borrow_mut();
-        let key = self.waiter.key.get();
-        if let Some(queue) = queues.get_mut(&key) {
-            queue.retain(|waiter| {
-                !waiter.ptr_eq(&Rc::downgrade(&self.waiter)) && waiter.strong_count() != 0
-            });
-            if queue.is_empty() {
-                queues.remove(&key);
+        let weak = Rc::downgrade(&self.waiter);
+        for key in self.waiter.keys.entries() {
+            let key = key.get();
+            if let Some(queue) = queues.get_mut(&key) {
+                queue.retain(|entry| {
+                    !entry.waiter.ptr_eq(&weak) && entry.waiter.strong_count() != 0
+                });
+                if queue.is_empty() {
+                    queues.remove(&key);
+                }
             }
         }
     }

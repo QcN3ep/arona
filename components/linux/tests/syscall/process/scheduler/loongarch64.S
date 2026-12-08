@@ -54,7 +54,7 @@ scheduler:
     li.d $a0, 0
     li.d $a1, 0
     invoke 121
-    expect -14
+    expect -22
     li.d $a0, -1
     move $a1, $sp
     invoke 121
@@ -79,7 +79,7 @@ scheduler:
     li.d $a0, 0
     li.d $a1, 0
     invoke 118
-    expect -14
+    expect -22
     li.d $a0, -1
     move $a1, $sp
     invoke 118
@@ -138,7 +138,7 @@ scheduler:
     li.d $a1, 0
     li.d $a2, 0
     invoke 119
-    expect -14
+    expect -22
     li.d $a0, -1
     li.d $a1, 0
     move $a2, $sp
@@ -227,8 +227,8 @@ scheduler:
     li.d $a1, 0
     invoke 141
     expect 20
-    # Unsupported priority targets and missing threads.
-    li.d $a0, 1
+    # Invalid priority selectors and missing threads.
+    li.d $a0, 3
     li.d $a1, 0
     li.d $a2, 0
     invoke 140

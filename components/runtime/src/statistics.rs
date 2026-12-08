@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! System-wide memory and scheduler statistics.
+//! System-wide CPU information and resource statistics.
 
 use crate::{Error, Handle, SystemInfo};
 pub use abi::system::RunnableIntegral;
@@ -10,6 +10,12 @@ impl Handle<SystemInfo> {
     pub fn memory_stats(&self) -> Result<(u64, u64), Error> {
         let [total, free] = self.borrow().query(abi::info::system::MEMORY)?;
         Ok((total, free))
+    }
+
+    /// Hardware ID of the processor that entered the kernel.
+    pub fn boot_cpu_id(&self) -> Result<u64, Error> {
+        let [id, _] = self.borrow().query(abi::info::system::BOOT_CPU_ID)?;
+        Ok(id)
     }
 
     pub fn runnable_integral(&self) -> Result<RunnableIntegral, Error> {

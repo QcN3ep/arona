@@ -70,39 +70,84 @@ impl Volume {
         Ok((inode, name.to_vec()))
     }
 
-    pub fn create(&mut self, path: &[u8], directory: bool, permissions: u16) -> Result<u32, Error> {
+    pub fn create(
+        &mut self,
+        path: &[u8],
+        kind: crate::FileType,
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+    ) -> Result<u32, Error> {
+        self.create_with_device(path, kind, permissions, owner, 0, None)
+    }
+
+    pub fn create_with_device(
+        &mut self,
+        path: &[u8],
+        kind: crate::FileType,
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+        rdev: u32,
+        timestamp: Option<crate::Timestamp>,
+    ) -> Result<u32, Error> {
+        let mode = match kind {
+            crate::FileType::Directory => 0x4000,
+            crate::FileType::Regular => 0x8000,
+            crate::FileType::Socket => 0xc000,
+            crate::FileType::Fifo => 0x1000,
+            crate::FileType::CharacterDevice => 0x2000,
+            crate::FileType::BlockDevice => 0x6000,
+            _ => return Err(Error::InvalidRequest),
+        };
+        let directory = kind == crate::FileType::Directory;
         let (mut parent, name) = self.parent(path)?;
         if self.entry(&parent, &name)?.is_some() {
             return Err(Error::AlreadyExists);
         }
+        let (permissions, uid, gid) =
+            crate::open::creation_metadata(permissions, directory, owner, parent.mode, parent.gid);
         self.transaction(|volume| {
             let number = volume.allocate_inode(directory)?;
+            let mut time = timestamp.unwrap_or_default();
+            let mut birth = crate::Timestamp::default();
             volume.edit_inode(number, |bytes| {
                 bytes.fill(0);
+                let min = i64::from(i32::MIN);
+                let max = i64::from(i32::MAX);
                 if bytes.len() >= 160 {
                     bytes[128..130].copy_from_slice(&32u16.to_le_bytes());
+                    time.seconds = time.seconds.clamp(min, max + (3_i64 << 32));
+                    birth = time;
+                } else {
+                    time.seconds = time.seconds.clamp(min, max);
+                    time.nanoseconds = 0;
                 }
                 Ok(())
             })?;
             let mut inode = Inode {
                 number,
                 generation: 0,
-                mode: (if directory { 0x4000 } else { 0x8000 }) | permissions,
+                mode: mode | permissions,
                 size: 0,
                 sectors: 0,
+                attribute_block: 0,
                 orphan_next: 0,
                 links: if directory { 2 } else { 1 },
                 root: [0; 60],
-                uid: 0,
-                gid: 0,
-                accessed: crate::Timestamp::default(),
-                modified: crate::Timestamp::default(),
-                changed: crate::Timestamp::default(),
-                birth: crate::Timestamp::default(),
-                flags: 0x80000,
+                uid,
+                gid,
+                accessed: time,
+                modified: time,
+                changed: time,
+                birth,
+                flags: 0,
             };
-            inode.root[..2].copy_from_slice(&0xf30au16.to_le_bytes());
-            inode.root[4..6].copy_from_slice(&4u16.to_le_bytes());
+            if inode.device_node() {
+                inode.root[4..8].copy_from_slice(&rdev.to_le_bytes());
+            } else if !inode.special() && !volume.indirect {
+                inode.flags = 0x80000;
+                inode.root[..2].copy_from_slice(&0xf30au16.to_le_bytes());
+                inode.root[4..6].copy_from_slice(&4u16.to_le_bytes());
+            }
             if directory {
                 volume.rebuild_directory(
                     &mut inode,
@@ -128,7 +173,7 @@ impl Volume {
                 Entry {
                     inode: number,
                     name,
-                    file_type: if directory { 2 } else { 1 },
+                    file_type: inode.file_type(),
                 },
             )?;
             Ok(number)
@@ -242,6 +287,7 @@ impl Volume {
         self.store_inode(inode)?;
         if inode.links == 0 {
             if self.is_open(inode.number) {
+                self.check_inode_attributes(inode)?;
                 self.add_orphan(inode)?;
             } else {
                 self.destroy_inode(inode)?;
@@ -251,12 +297,13 @@ impl Volume {
     }
 
     pub fn destroy_inode(&mut self, inode: &mut Inode) -> Result<(), Error> {
-        if inode.symlink() && inode.flags == 0 {
+        if inode.inline_symlink(self.block_size) {
             inode.size = 0;
             inode.root.fill(0);
-        } else {
+        } else if !inode.special() {
             self.resize(inode, 0)?;
         }
+        self.release_inode_attributes(inode)?;
         self.take_reservation(inode.number);
         self.directories.remove(inode.number);
         self.free_inode(inode.number, inode.directory())

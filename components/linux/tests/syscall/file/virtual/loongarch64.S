@@ -38,32 +38,9 @@ files_virtual:
     read_fd $s0, 256
     blez $a0, virtual_failure
     move $s1, $a0
-    li.d $t0, 11
-    sltu $t1, $s1, $t0
-    bnez $t1, virtual_failure
-    ld.d $t0, $sp, 0
-    li.d $t1, 0x696c093a656d614e
-    bne $t0, $t1, virtual_failure
-    ld.d $t0, $sp, 8
-    li.d $t1, 0x747365742d78756e
-    bne $t0, $t1, virtual_failure
-    ld.bu $t0, $sp, 16
-    li.d $t1, 10
-    bne $t0, $t1, virtual_failure
-    add.d $t0, $sp, $s1
-    addi.d $t0, $t0, -11
-    ld.d $t1, $t0, 0
-    li.d $t2, 0x3a73646165726854
-    bne $t1, $t2, virtual_failure
-    ld.bu $t1, $t0, 8
-    li.d $t2, 9
-    bne $t1, $t2, virtual_failure
-    ld.bu $t1, $t0, 9
-    li.d $t2, 49
-    bne $t1, $t2, virtual_failure
-    ld.bu $t1, $t0, 10
-    li.d $t2, 10
-    bne $t1, $t2, virtual_failure
+    move $a1, $s1
+    move $a0, $sp
+    bl proc_check_status_fields
 
     move $a0, $s0
     li.d $a1, 6

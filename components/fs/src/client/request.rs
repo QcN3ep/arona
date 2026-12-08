@@ -84,9 +84,22 @@ impl File<'_> {
         method: u64,
         offset: usize,
         input: &[u8],
+        maximum: Option<usize>,
     ) -> Result<(Message, ScratchBuffer), Error> {
         let (buffer, handle) = self.scratch.input(self.task, input)?;
-        let mut request = Message::new(method, &[offset as u64, input.len() as u64])?;
+        let words = [
+            offset as u64,
+            input.len() as u64,
+            maximum.unwrap_or(0) as u64,
+        ];
+        let mut request = Message::new(
+            method,
+            if maximum.is_some() {
+                &words
+            } else {
+                &words[..2]
+            },
+        )?;
         transfer(&mut request, handle, Rights::READ)?;
         Ok((request, buffer))
     }

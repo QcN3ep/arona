@@ -7,6 +7,7 @@ mod checksum;
 mod directory;
 mod extent;
 mod group;
+mod indirect;
 mod inode;
 mod journal;
 mod metadata;
@@ -16,6 +17,7 @@ mod seal;
 mod transaction;
 mod volume;
 mod write;
+mod xattr;
 
 use crate::path::components;
 use crate::{Error, FileSystem, ReadAt, block::Disk};
@@ -43,7 +45,14 @@ impl Ext4 {
     }
 
     pub fn mount(disk: Rc<Disk>, start: u64, length: u64) -> Result<Self, Error> {
-        let volume = Volume::mount(disk, start, length)?;
+        let volume = Volume::mount(disk, start, length, false)?;
+        Ok(Self {
+            volume: Rc::new(RefCell::new(volume)),
+        })
+    }
+
+    pub(crate) fn mount_indirect(disk: Rc<Disk>, start: u64, length: u64) -> Result<Self, Error> {
+        let volume = Volume::mount(disk, start, length, true)?;
         Ok(Self {
             volume: Rc::new(RefCell::new(volume)),
         })
@@ -82,6 +91,9 @@ impl Ext4 {
                 Error::IsDirectory
             });
         }
+        if inode.special() && !path_only {
+            return Err(Error::Unavailable);
+        }
         if inode.symlink() && !path_only {
             return Err(Error::InvalidRequest);
         }
@@ -112,11 +124,28 @@ impl Ext4 {
     }
 
     pub fn create_with_permissions(&self, path: &[u8], permissions: u16) -> Result<File, Error> {
+        self.create_file(path, permissions, None, None)
+    }
+
+    fn create_file(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<crate::Timestamp>,
+    ) -> Result<File, Error> {
         if permissions & !0o7777 != 0 {
             return Err(Error::InvalidRequest);
         }
         let mut volume = self.volume.borrow_mut();
-        let number = volume.create(path, false, permissions)?;
+        let number = volume.create_with_device(
+            path,
+            crate::FileType::Regular,
+            permissions,
+            owner,
+            0,
+            timestamp,
+        )?;
         Ok(self.file(&mut volume, number, 0))
     }
     pub fn metadata(&self, path: &[u8]) -> Result<crate::Metadata, Error> {
@@ -140,12 +169,21 @@ impl Ext4 {
         self.mkdir_with_permissions(path, 0o755)
     }
     pub fn mkdir_with_permissions(&self, path: &[u8], permissions: u16) -> Result<(), Error> {
+        self.create_directory(path, permissions, None)
+    }
+
+    fn create_directory(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+    ) -> Result<(), Error> {
         if permissions & !0o7777 != 0 {
             return Err(Error::InvalidRequest);
         }
         self.volume
             .borrow_mut()
-            .create(path, true, permissions)
+            .create(path, crate::FileType::Directory, permissions, owner)
             .map(|_| ())
     }
     pub fn unlink(&self, path: &[u8]) -> Result<(), Error> {
@@ -214,6 +252,10 @@ impl File {
                 kind: match entry.file_type {
                     1 => crate::FileType::Regular,
                     2 => crate::FileType::Directory,
+                    3 => crate::FileType::CharacterDevice,
+                    4 => crate::FileType::BlockDevice,
+                    5 => crate::FileType::Fifo,
+                    6 => crate::FileType::Socket,
                     7 => crate::FileType::SymbolicLink,
                     _ => crate::FileType::Unknown,
                 },
@@ -294,6 +336,31 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 }
 
 impl crate::backend::Backend for Ext4 {
+    fn create_special(
+        &self,
+        path: &[u8],
+        mode: u16,
+        rdev: u32,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<(), Error> {
+        let kind = crate::FileType::from_mode(u32::from(mode));
+        if !matches!(
+            kind,
+            crate::FileType::CharacterDevice | crate::FileType::BlockDevice | crate::FileType::Fifo
+        ) {
+            return Err(Error::InvalidRequest);
+        }
+        self.volume.borrow_mut().create_with_device(
+            path,
+            kind,
+            mode & 0o7777,
+            Some(owner),
+            rdev,
+            None,
+        )?;
+        Ok(())
+    }
+
     fn sync(&self) -> Result<(), Error> {
         Ext4::sync(self)
     }
@@ -303,6 +370,10 @@ impl crate::backend::Backend for Ext4 {
 
     fn statistics(&self) -> Result<crate::Statistics, Error> {
         Ext4::statistics(self)
+    }
+
+    fn busy(&self) -> bool {
+        Ext4::busy(self)
     }
 
     fn unmount(&self) -> Result<(), Error> {
@@ -326,6 +397,31 @@ impl crate::backend::Backend for Ext4 {
             .map(|file| Box::new(file) as Box<dyn crate::backend::File>)
     }
 
+    fn create_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<crate::Timestamp>,
+    ) -> Result<Box<dyn crate::backend::File>, Error> {
+        self.create_file(path, permissions, owner, timestamp)
+            .map(|file| Box::new(file) as Box<dyn crate::backend::File>)
+    }
+
+    fn create_socket(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<Box<dyn crate::backend::File>, Error> {
+        if permissions & !0o7777 != 0 {
+            return Err(Error::InvalidRequest);
+        }
+        let mut volume = self.volume.borrow_mut();
+        let number = volume.create(path, crate::FileType::Socket, permissions, Some(owner))?;
+        Ok(Box::new(self.file(&mut volume, number, 0)))
+    }
+
     fn metadata(&self, path: &[u8]) -> Result<crate::Metadata, Error> {
         Ext4::metadata(self, path)
     }
@@ -346,6 +442,15 @@ impl crate::backend::Backend for Ext4 {
         Ext4::mkdir_with_permissions(self, path, permissions)
     }
 
+    fn mkdir_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+    ) -> Result<(), Error> {
+        self.create_directory(path, permissions, owner)
+    }
+
     fn unlink(&self, path: &[u8]) -> Result<(), Error> {
         Ext4::unlink(self, path)
     }
@@ -360,6 +465,16 @@ impl crate::backend::Backend for Ext4 {
 }
 
 impl crate::backend::File for File {
+    fn allocate_range(&self, offset: usize, end: usize, keep_size: bool) -> Result<(), Error> {
+        self.volume
+            .borrow_mut()
+            .allocate_range(self.identity.number, offset, end, keep_size)?;
+        if !keep_size {
+            self.identity.size.set(self.identity.size.get().max(end));
+        }
+        Ok(())
+    }
+
     fn prepare_write(&self, offset: usize, length: usize) -> Result<(), Error> {
         self.volume
             .borrow_mut()
@@ -394,12 +509,27 @@ impl crate::backend::File for File {
         File::set_attributes(self, attributes)
     }
 
+    fn xattr(
+        &self,
+        owner: crate::CreateOwner<'_>,
+        operation: crate::Xattr<'_>,
+        changed: Option<crate::Timestamp>,
+    ) -> Result<Vec<u8>, Error> {
+        self.volume
+            .borrow_mut()
+            .xattr(self.identity.number, owner, operation, changed)
+    }
+
     fn append(&self, bytes: &[u8]) -> Result<(usize, usize), Error> {
         File::append(self, bytes)
     }
 
     fn fsync(&self) -> Result<(), Error> {
         File::fsync(self)
+    }
+
+    fn submit_writeback(&self) -> Result<(), Error> {
+        self.volume.borrow_mut().submit_writeback()
     }
 
     fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {

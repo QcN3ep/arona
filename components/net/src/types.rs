@@ -82,6 +82,7 @@ pub struct DeviceInfo {
     pub netmask: Ipv4Addr,
     pub gateway: Ipv4Addr,
     pub mtu: u16,
+    pub index: u8,
 }
 
 impl DeviceInfo {
@@ -112,6 +113,7 @@ impl DeviceInfo {
         output[8..12].copy_from_slice(&self.netmask.octets());
         output[12..16].copy_from_slice(&self.gateway.octets());
         output[16..18].copy_from_slice(&self.mtu.to_le_bytes());
+        output[18] = self.index;
         output
     }
 
@@ -135,6 +137,7 @@ impl DeviceInfo {
             netmask,
             gateway,
             mtu: u16::from_le_bytes(bytes[16..18].try_into().ok()?),
+            index: bytes[18],
         })
     }
 }

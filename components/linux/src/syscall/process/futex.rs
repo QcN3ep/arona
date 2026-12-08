@@ -4,21 +4,24 @@
 
 // TODO: Complete the remaining futex operations.
 
+use alloc::vec::Vec;
+use core::cell::Cell;
+
 use crate::{
     Services,
     process::{Process, futex::Registration},
     syscall::{
         Operation, Outcome,
         abi::{EAGAIN, EFAULT, EINVAL, ENOSYS, EOPNOTSUPP, ETIMEDOUT, Errno, SyscallResult},
-        wait::{self, Deadline},
+        wait,
     },
 };
-use runtime::ipc::WaitItem;
 
 pub(in crate::syscall) struct Pending {
     registration: Registration,
-    deadline: Deadline,
+    pub(in crate::syscall) deadline: Option<u64>,
     realtime: Option<u64>,
+    save_deadline: bool,
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/futex.2.html
@@ -62,6 +65,7 @@ pub(super) fn start<'a>(
                     registration,
                     deadline,
                     realtime: realtime_deadline,
+                    save_deadline: true,
                 })))
             }
             1 | 10 => {
@@ -101,6 +105,65 @@ pub(super) fn start<'a>(
     result.unwrap_or_else(|error| Outcome::Complete(Err(error)))
 }
 
+// REFERENCE: https://docs.kernel.org/userspace-api/futex2.html
+pub(super) fn wait_vector(
+    process: &Process<'_>,
+    services: &Services<'_>,
+    [address, count, flags, timeout, clock, _]: [usize; 6],
+) -> Result<Pending, Errno> {
+    let count = count as u32 as usize;
+    if address == 0 || !(1..=128).contains(&count) || flags as u32 != 0 {
+        return Err(EINVAL);
+    }
+    if timeout != 0 && !matches!(clock as i32, 0 | 1) {
+        return Err(EINVAL);
+    }
+    let (deadline, realtime) =
+        wait_deadline(process, services, 9, timeout, clock as i32 == 0, None)?;
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut entry = [0; 24];
+        process
+            .address_space
+            .read(
+                address.checked_add(index * entry.len()).ok_or(EFAULT)?,
+                &mut entry,
+            )
+            .map_err(|_| EFAULT)?;
+        let value = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let address = usize::from_le_bytes(entry[8..16].try_into().unwrap());
+        let flags = u32::from_le_bytes(entry[16..20].try_into().unwrap());
+        if flags & !128 != 2 || entry[20..] != [0; 4] || value > u64::from(u32::MAX) {
+            return Err(EINVAL);
+        }
+        entries.push((address, flags & 128 != 0, value as u32));
+    }
+    let mut keys = Vec::with_capacity(count);
+    let mut matches = true;
+    for (address, private, expected) in entries {
+        let (key, value) = process.address_space.futex_key(address, private)?;
+        keys.push(Cell::new(key));
+        matches &= value == expected;
+    }
+    if !matches {
+        return Err(EAGAIN);
+    }
+    // The Linux service serializes wake, requeue, and registration for all guest processes.
+    let registration = process.namespace.futexes.register_vector(process.pid, keys);
+    Ok(Pending {
+        registration,
+        deadline,
+        realtime,
+        save_deadline: false,
+    })
+}
+
+fn realtime_deadline(services: &Services<'_>, target: u64) -> Result<u64, Errno> {
+    let (timestamp, monotonic) = services.realtime()?;
+    let wall = i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanoseconds);
+    Ok((i128::from(monotonic) + i128::from(target) - wall).clamp(0, i128::from(u64::MAX)) as u64)
+}
+
 fn wait_deadline(
     process: &Process<'_>,
     services: &Services<'_>,
@@ -108,29 +171,23 @@ fn wait_deadline(
     timeout: usize,
     realtime: bool,
     restart: Option<(u64, bool)>,
-) -> Result<(Deadline, Option<u64>), Errno> {
+) -> Result<(Option<u64>, Option<u64>), Errno> {
     let target = match restart {
         Some((saved, saved_realtime)) if saved_realtime == realtime => Some(saved),
         _ => wait::duration(process, timeout)?,
     };
     if realtime {
-        let (timestamp, _) = services.realtime()?;
         let Some(target) = target else {
-            return Ok((Deadline::new(process.supervisor, None)?, None));
+            return Ok((None, None));
         };
-        let now = i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanoseconds);
-        let remaining = u64::try_from((i128::from(target) - now).max(0)).unwrap_or(u64::MAX);
-        return Ok((
-            Deadline::new(process.supervisor, Some(remaining))?,
-            Some(target),
-        ));
+        return Ok((Some(realtime_deadline(services, target)?), Some(target)));
     }
-    let duration = match (target, command == 9 || restart.is_some()) {
-        (Some(absolute), true) => Some(absolute.saturating_sub(wait::now()?)),
-        (relative, false) => relative,
-        (None, true) => None,
+    let deadline = match target {
+        Some(absolute) if command == 9 || restart.is_some() => Some(absolute),
+        Some(relative) => Some(wait::now()?.saturating_add(relative)),
+        None => None,
     };
-    Ok((Deadline::new(process.supervisor, duration)?, None))
+    Ok((deadline, None))
 }
 
 /// Applies `FUTEX_WAKE_OP`: optionally updates the second futex word and wakes
@@ -204,28 +261,28 @@ fn write_word(process: &Process<'_>, address: usize, value: u32) -> Result<(), E
 
 impl Pending {
     pub fn deadline(&self) -> Option<u64> {
-        self.deadline.deadline()
+        self.deadline
     }
 
     pub fn restart_info(&self) -> Option<(u64, bool)> {
-        self.realtime
-            .map(|deadline| (deadline, true))
-            .or_else(|| self.deadline.deadline().map(|deadline| (deadline, false)))
+        self.deadline
+            .filter(|_| self.save_deadline)
+            .map(|end| (end, false))
     }
 
-    pub fn waits<'a>(&'a self, items: &mut alloc::vec::Vec<WaitItem<'a>>) {
-        self.deadline.waits(items);
-    }
-
-    pub fn poll(&mut self, _process: &Process<'_>) -> Option<SyscallResult> {
-        if self.registration.ready() {
-            // A robust owner marked this wait as owner-died. Return zero and let
-            // userspace inspect the futex word, as Linux does.
-            return Some(Ok(0));
+    pub fn poll(&mut self, services: &Services<'_>) -> Option<SyscallResult> {
+        if let Some(index) = self.registration.woken_index() {
+            return Some(Ok(index));
         }
-        match self.deadline.expired() {
-            Ok(true) => Some(Err(ETIMEDOUT)),
-            Ok(false) => None,
+        if let Some(target) = self.realtime {
+            match realtime_deadline(services, target) {
+                Ok(end) => self.deadline = Some(end),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        let end = self.deadline?;
+        match wait::now() {
+            Ok(now) => (now >= end).then_some(Err(ETIMEDOUT)),
             Err(error) => Some(Err(error)),
         }
     }

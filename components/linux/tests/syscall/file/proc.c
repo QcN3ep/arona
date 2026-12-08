@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-// Guest scenarios for `/proc` statistics: maps, smaps, meminfo, uptime, exe,
-// and per-process cmdline and stat lookups.
+// Guest scenarios for `/proc` statistics: maps, smaps, cpuinfo, meminfo, uptime, exe,
+// and per-process cmdline, stat, and per-thread names.
 
 extern long test_syscall(long number, const long arguments[6]);
 
@@ -87,6 +87,12 @@ static long find_text(const char *haystack, long length, const char *needle) {
     return find(haystack, length, needle, (long)text_length(needle));
 }
 
+void proc_check_status_fields(const char *status, long length) {
+    const char *name = "Name:\tlinux-test\n";
+    CHECK(find_text(status, length, name) == 0);
+    CHECK(find_text(status, length, "\nThreads:\t1\n") >= 0);
+}
+
 static long first_number(const char *text, long length) {
     long index = 0;
     while (index < length && (text[index] < '0' || text[index] > '9')) index++;
@@ -153,6 +159,82 @@ static void test_smaps(void) {
     close_fd(fd);
 }
 
+static void check_mapping(const char *name, unsigned long address, const char *permissions) {
+    const char digits[] = "0123456789abcdef";
+    char prefix[2 * sizeof(address) + 1];
+    unsigned index = sizeof(prefix) - 1;
+    prefix[index] = '-';
+    do {
+        prefix[--index] = digits[address & 15];
+        address >>= 4;
+    } while (address || sizeof(prefix) - 1 - index < 8);
+    long length;
+    long fd = read_file(name, &length);
+    close_fd(fd);
+    unsigned prefix_length = sizeof(prefix) - index;
+    for (long line = 0; line < length;) {
+        long end = line;
+        while (end < length && page[end] != '\n') ++end;
+        if (end - line >= prefix_length && find(page + line, prefix_length, prefix + index, prefix_length) == 0) {
+            long field = line + prefix_length;
+            while (field < end && page[field] != ' ') ++field;
+            CHECK(field + 5 <= end && range_equals(page + field + 1, 4, permissions));
+            return;
+        }
+        line = end + 1;
+    }
+    CHECK(0);
+}
+
+static void test_mapping_permissions(void) {
+    const long page_size = 4096;
+    const long anonymous = 0x20, fixed = 0x10, private = 2, shared = 1;
+    const long write = 2, read_write = 3;
+    long start = SC(222, 0, page_size * 3, write, anonymous | private, -1, 0);
+    CHECK(start > 0);
+    long middle = start + page_size;
+    long last = middle + page_size;
+    CHECK(SC(222, middle, page_size, write, anonymous | shared | fixed, -1, 0) == middle);
+    CHECK(SC(226, last, page_size, read_write) == 0);
+    check_mapping("/proc/self/maps", start, "-w-p");
+    check_mapping("/proc/self/maps", middle, "-w-s");
+    check_mapping("/proc/self/maps", last, "rw-p");
+    check_mapping("/proc/self/smaps", middle, "-w-s");
+    CHECK(SC(226, middle, page_size, read_write) == 0);
+    check_mapping("/proc/self/maps", middle, "rw-s");
+    check_mapping("/proc/self/maps", last, "rw-p");
+    long destination = SC(222, 0, page_size, 0, anonymous | private, -1, 0);
+    CHECK(destination > 0);
+    CHECK(SC(216, middle, page_size, page_size, 3, destination) == destination);
+    check_mapping("/proc/self/maps", destination, "rw-s");
+    CHECK(SC(215, destination, page_size) == 0);
+    CHECK(SC(215, start, page_size * 3) == 0);
+
+    long file = SC(279, P("maps"), 0);
+    CHECK(file >= 0 && SC(46, file, page_size) == 0);
+    start = SC(222, 0, page_size * 2, write, shared, file, 0);
+    CHECK(start > 0);
+    check_mapping("/proc/self/maps", start, "-w-s");
+    CHECK(SC(215, start, page_size * 2) == 0);
+    close_fd(file);
+}
+
+static void test_cpuinfo(void) {
+    long length;
+    long fd = read_file("/proc/cpuinfo", &length);
+#if defined(__riscv)
+    const char *prefix = "processor\t: 0\nhart\t\t: ";
+#elif defined(__loongarch__)
+    const char *prefix = "processor\t\t: 0\nglobal_id\t\t: ";
+#endif
+    CHECK(find_text(page, length, prefix) == 0);
+    long offset = (long)text_length(prefix);
+    CHECK(page[offset] >= '0' && page[offset] <= '9');
+    while (offset < length && page[offset] >= '0' && page[offset] <= '9') offset++;
+    CHECK(range_equals(page + offset, length - offset, "\n\n"));
+    close_fd(fd);
+}
+
 static void test_meminfo(void) {
     long length;
     long fd = read_file("/proc/meminfo", &length);
@@ -187,9 +269,7 @@ static void test_stat_self(void) {
     close_fd(fd);
 }
 
-static void build_pid_path(char *out, long pid, const char *suffix) {
-    const char *prefix = "/proc/";
-    while (*prefix) *out++ = *prefix++;
+static char *append_id(char *out, long pid) {
     if (pid == 0) {
         *out++ = '0';
     } else {
@@ -202,8 +282,130 @@ static void build_pid_path(char *out, long pid, const char *suffix) {
         }
         while (count) *out++ = digits[--count];
     }
+    *out = 0;
+    return out;
+}
+
+static char *build_pid_path(char *out, long pid, const char *suffix) {
+    const char *prefix = "/proc/";
+    while (*prefix) *out++ = *prefix++;
+    out = append_id(out, pid);
     while (*suffix) *out++ = *suffix++;
     *out = 0;
+    return out;
+}
+
+static void check_comm(const char *name, const char *expected) {
+    long length;
+    long fd = read_file(name, &length);
+    CHECK(page[length - 1] == '\n');
+    CHECK(range_equals(page, length - 1, expected));
+    close_fd(fd);
+}
+
+static void test_comm(void) {
+    char name[17];
+    CHECK(SC(167, 16, P(name)) == 0);
+    CHECK(text_equals(name, "linux-test"));
+    CHECK(SC(167, 15, P("task-name-0123456789")) == 0);
+    CHECK(SC(167, 15, 0) == -14);
+    CHECK(SC(167, 16, 0) == -14);
+    name[16] = 'X';
+    CHECK(SC(167, 16, P(name)) == 0);
+    CHECK(text_equals(name, "task-name-01234"));
+    CHECK(name[16] == 'X');
+    check_comm("/proc/self/comm", name);
+    char *end = build_pid_path(path, SC(172), "/task/");
+    end = append_id(end, SC(178));
+    const char *suffix = "/comm";
+    while ((*end++ = *suffix++)) {}
+    check_comm(path, name);
+
+    long child = SC(220, 17, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(SC(167, 16, P(name)) == 0);
+        CHECK(text_equals(name, "task-name-01234"));
+        CHECK(SC(167, 15, P("child")) == 0);
+        check_comm("/proc/self/comm", "child");
+        CHECK(SC(149, 120, 121, 122) == 0);
+        CHECK(SC(147, 210, 211, 212) == 0);
+        long length;
+        long fd = read_file("/proc/self/status", &length);
+        CHECK(find_text(page, length, "\nUid:\t210\t211\t212\t211\n") >= 0);
+        CHECK(find_text(page, length, "\nGid:\t120\t121\t122\t121\n") >= 0);
+        close_fd(fd);
+        SC(94, 0);
+        for (;;) {}
+    }
+    int status = -1;
+    CHECK(SC(260, child, P(&status), 0, 0) == child);
+    CHECK(status == 0);
+    check_comm("/proc/self/comm", "task-name-01234");
+}
+
+static void check_no_new_privs(const char *name, int expected) {
+    char status[512];
+    long fd = open_path(name);
+    CHECK(fd >= 0);
+    long length = read_fd(fd, status, sizeof(status));
+    const char *line = expected ? "\nNoNewPrivs:\t1\n" : "\nNoNewPrivs:\t0\n";
+    CHECK(length > 0 && find_text(status, length, line) >= 0);
+    close_fd(fd);
+}
+
+void proc_check_thread_no_new_privs(void) {
+    CHECK(SC(167, 38, 1, 0, 0, 0) == 0);
+    check_no_new_privs("/proc/thread-self/status", 1);
+    check_no_new_privs("/proc/self/status", 0);
+}
+
+static void test_no_new_privs_status(void) {
+    check_no_new_privs("/proc/self/status", 0);
+    check_no_new_privs("/proc/thread-self/status", 0);
+    CHECK(SC(167, 38, 1, 0, 0, 0) == 0);
+    check_no_new_privs("/proc/self/status", 1);
+    check_no_new_privs("/proc/thread-self/status", 1);
+}
+
+void proc_check_task(long owner, long tid) {
+    char *end = build_pid_path(path, owner, "/task");
+    long dir = open_path(path);
+    CHECK(dir >= 0);
+    long length = SC(61, dir, P(page), sizeof(page));
+    CHECK(length > 0);
+    char name[24];
+    append_id(name, tid);
+    int found = 0;
+    for (long offset = 0; offset < length;) {
+        CHECK(length - offset >= 20);
+        unsigned short size = (unsigned char)page[offset + 16] | ((unsigned char)page[offset + 17] << 8);
+        CHECK(size >= 20 && size <= length - offset);
+        if (page[offset + 18] == 4 && text_equals(page + offset + 19, name)) found = 1;
+        offset += size;
+    }
+    CHECK(found);
+    close_fd(dir);
+    *end++ = '/';
+    end = append_id(end, tid);
+    char *entry = end;
+    const char *suffix = "/stat";
+    while ((*end++ = *suffix++)) {}
+    long fd = read_file(path, &length);
+    CHECK(first_number(page, length) == tid);
+    close_fd(fd);
+    char inherited[16];
+    CHECK(SC(167, 16, P(inherited)) == 0);
+    suffix = "/comm";
+    while ((*entry++ = *suffix++)) {}
+    check_comm(path, inherited);
+    if (owner == SC(172)) {
+        end = build_pid_path(path, owner, "/task/");
+        end = append_id(end, tid);
+        suffix = "/status";
+        while ((*end++ = *suffix++)) {}
+        check_no_new_privs(path, 0);
+    }
 }
 
 static void child_loop(void) {
@@ -217,6 +419,10 @@ static void test_other_process(void) {
     long child = SC(220, 17, 0, 0, 0, 0);
     CHECK(child >= 0);
     if (child == 0) child_loop();
+    proc_check_task(child, child);
+    char *end = build_pid_path(path, child, "/task/");
+    append_id(end, SC(172));
+    CHECK(open_path(path) == -2);
     build_pid_path(path, child, "/cmdline");
     long fd = open_path(path);
     CHECK(fd >= 0);
@@ -251,8 +457,12 @@ void proc_stats_main(const char *mode) {
     test_exe_link();
     test_maps();
     test_smaps();
+    test_mapping_permissions();
+    test_cpuinfo();
     test_meminfo();
     test_uptime();
     test_stat_self();
     test_other_process();
+    test_comm();
+    test_no_new_privs_status();
 }

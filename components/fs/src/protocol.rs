@@ -31,12 +31,21 @@ pub const FILE_INFO: u64 = 13;
 pub const FSYNC: u64 = 14;
 pub const METADATA: u64 = 15;
 pub const SET_ATTRIBUTES: u64 = 16;
+pub(crate) const OBSERVE_ATTRIBUTES: u64 = 2;
 pub const HARD_LINK: u64 = 17;
 pub const SYMLINK: u64 = 18;
 pub const READ_LINK: u64 = 19;
 pub const APPEND: u64 = 20;
 pub const OPEN_DIRECTORY: u64 = 21;
 pub const RELATIVE: u64 = 22;
+pub(crate) const CREATE_OWNER: u64 = 2;
+pub(crate) const OBSERVE_RENAME: u64 = 1 << 32;
+pub(crate) const OBSERVE_UNLINK: u64 = 1 << 32;
+pub(crate) const TRACK_DENTRY: u64 = 1 << 32;
+pub(crate) const OBSERVE_CREATE: u64 = 1 << 6;
+pub(crate) const OPEN_CREATE_TIME: u64 = 1 << 5;
+pub(crate) const CREATE_GROUP_COUNT_SHIFT: u32 = 2;
+pub(crate) const MAX_CREATE_GROUPS: usize = 65536;
 pub const DIRECTORY_PATH: u64 = 23;
 pub const STATFS: u64 = 24;
 pub const TMPFS: u64 = 25;
@@ -55,14 +64,58 @@ pub const CLOSE: u64 = 39;
 pub const EXPORT: u64 = 40;
 
 pub const MOUNT_BLOCK: u64 = 41;
+pub const REMOUNT_MEMORY: u64 = 42;
+pub(crate) const MOUNT_NO_SYMLINK_FOLLOW: u64 = 1 << 63;
+pub const MOUNT_TMPFS_READ_ONLY: u64 = 43;
+pub const CREATE_ANONYMOUS: u64 = 44;
+pub const CREATE_SOCKET: u64 = 45;
+pub const ADD_SEALS: u64 = 46;
+pub const REOPEN_FILE: u64 = 48;
+pub const ALLOCATE_RANGE: u64 = 49;
+pub const EXEC_METADATA: u64 = 50;
+pub const MAKE_NODE: u64 = 51;
+pub const MOUNT_IMAGE: u64 = 52;
+
+pub const TOUCH_WRITE: u64 = 53;
+pub const WRITEBACK_RANGE: u64 = 54;
+pub const XATTR: u64 = 55;
+pub const OPEN_INODE: u64 = 56;
+pub const SEEK_DATA_OR_HOLE: u64 = 57;
+pub const EXPIRE_MOUNT: u64 = 58;
+pub const PREPARE_TMPFS: u64 = 59;
+pub const ATTACH_TMPFS: u64 = 60;
+pub const SYNCFS: u64 = 61;
+pub const PREPARE_IMAGE: u64 = 62;
+pub const RECONFIGURE_MOUNT: u64 = 63;
+
+pub const SESSION_DENTRY: u64 = 64;
 
 pub const BLOCK_FS_AUTO: u64 = 0;
 pub const BLOCK_FS_EXT4: u64 = 1;
 pub const BLOCK_FS_FAT32: u64 = 2;
+pub const BLOCK_FS_EXT2: u64 = 3;
+pub const BLOCK_FS_EXT3: u64 = 4;
+
+pub(crate) fn block_mount_options(fs_type: Option<crate::BlockFsType>, read_only: bool) -> u64 {
+    encode_block_fs_type(fs_type) | (u64::from(read_only) << 32)
+}
+
+pub(crate) fn decode_block_mount_options(
+    raw: u64,
+) -> Result<(Option<crate::BlockFsType>, bool), Error> {
+    let read_only = match raw >> 32 {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::InvalidRequest),
+    };
+    Ok((decode_block_fs_type(raw & u64::from(u32::MAX))?, read_only))
+}
 
 pub(crate) fn encode_block_fs_type(fs_type: Option<crate::BlockFsType>) -> u64 {
     match fs_type {
         None => BLOCK_FS_AUTO,
+        Some(crate::BlockFsType::Ext2) => BLOCK_FS_EXT2,
+        Some(crate::BlockFsType::Ext3) => BLOCK_FS_EXT3,
         Some(crate::BlockFsType::Ext4) => BLOCK_FS_EXT4,
         Some(crate::BlockFsType::Fat32) => BLOCK_FS_FAT32,
     }
@@ -71,6 +124,8 @@ pub(crate) fn encode_block_fs_type(fs_type: Option<crate::BlockFsType>) -> u64 {
 pub(crate) fn decode_block_fs_type(raw: u64) -> Result<Option<crate::BlockFsType>, Error> {
     match raw {
         BLOCK_FS_AUTO => Ok(None),
+        BLOCK_FS_EXT2 => Ok(Some(crate::BlockFsType::Ext2)),
+        BLOCK_FS_EXT3 => Ok(Some(crate::BlockFsType::Ext3)),
         BLOCK_FS_EXT4 => Ok(Some(crate::BlockFsType::Ext4)),
         BLOCK_FS_FAT32 => Ok(Some(crate::BlockFsType::Fat32)),
         _ => Err(Error::InvalidRequest),
@@ -116,6 +171,14 @@ statuses! {
     NAME_TOO_LONG = 15 => NameTooLong,
     UNSUPPORTED = 16 => Unsupported,
     INVALID_DATA = 17 => InvalidData,
+    SEALED = 18 => Sealed,
+    TEXT_BUSY = 19 => TextBusy,
+    ACCESS_DENIED = 20 => AccessDenied,
+    OPERATION_NOT_PERMITTED = 21 => OperationNotPermitted,
+    NO_ATTRIBUTE = 22 => NoAttribute,
+    BUFFER_TOO_SMALL = 23 => BufferTooSmall,
+    TOO_BIG = 24 => TooBig,
+    RETRY = 25 => Retry,
 }
 
 pub const CHANNEL_RIGHTS: Rights = Rights::READ_WRITE.union(Rights::WAIT);

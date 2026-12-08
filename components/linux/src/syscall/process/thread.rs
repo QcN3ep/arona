@@ -13,14 +13,10 @@ use alloc::{boxed::Box, rc::Rc};
 use core::cell::{Cell, RefCell};
 use runtime::thread::UserEntry;
 
-const VM: usize = 0x100;
-const FS: usize = 0x200;
+use super::clone::{Arguments, PARENT_SETTID, SETTLS, SIGHAND, THREAD, VM};
+pub(super) const FS: usize = 0x200;
 const FILES: usize = 0x400;
-const SIGHAND: usize = 0x800;
-const THREAD: usize = 0x10000;
 const SYSVSEM: usize = 0x40000;
-const SETTLS: usize = 0x80000;
-const PARENT_SETTID: usize = 0x100000;
 pub(super) const CHILD_CLEARTID: usize = 0x200000;
 pub(super) const DETACHED: usize = 0x400000;
 pub(super) const CHILD_SETTID: usize = 0x1000000;
@@ -30,13 +26,31 @@ pub(super) fn clone(
     process: &mut Process<'_>,
     index: usize,
     context: &Context,
-    args: [usize; 6],
+    args: &Arguments,
 ) -> SyscallResult {
-    let [flags, stack, parent_tid, tls, child_tid] = arguments(process.machine, args);
+    let &Arguments {
+        flags,
+        stack,
+        parent_tid,
+        tls,
+        child_tid,
+        ..
+    } = args;
     let required = VM | FS | FILES | SIGHAND | THREAD;
+    let parent = super::child::CLONE_PARENT;
+    if flags & parent != 0 && process.pid == 1 {
+        return Err(EINVAL);
+    }
     // CLONE_DETACHED is ignored by Linux and does not change join or exit handling.
-    let supported =
-        required | SYSVSEM | SETTLS | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID | DETACHED;
+    let supported = required
+        | SYSVSEM
+        | SETTLS
+        | PARENT_SETTID
+        | CHILD_CLEARTID
+        | CHILD_SETTID
+        | DETACHED
+        | parent
+        | 0xff;
     if flags & required != required || flags & !supported != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -63,11 +77,7 @@ pub(super) fn clone(
         thread_pointer: process.machine.thread_pointer(&state) as u64,
         argument: 0,
     };
-    let (policy, nice, priority) = (
-        process.threads[index].policy,
-        process.threads[index].nice,
-        process.threads[index].priority,
-    );
+    let scheduling = Rc::new(Cell::new(process.threads[index].scheduling.get()));
     let restricted = match process.restricted_pool.pop() {
         Some(restricted) => restricted,
         None => process
@@ -102,16 +112,25 @@ pub(super) fn clone(
         mask: process.threads[index].signals.borrow().mask,
         ..Default::default()
     }));
-    process
-        .namespace
-        .register_thread(process.pid, tid, &cpu_ns, &signals);
+    process.namespace.register_thread(
+        process.pid,
+        tid,
+        &cpu_ns,
+        &signals,
+        &scheduling,
+        process
+            .namespace
+            .thread_name(process.pid, process.threads[index].tid)
+            .expect("calling thread is registered"),
+    );
     process.threads.push(Thread {
         restricted,
         tid,
-        policy,
-        nice,
-        priority,
+        personality: process.threads[index].personality,
+        no_new_privs: process.threads[index].no_new_privs,
         cpu_ns,
+        perf_clock: RefCell::default(),
+        scheduling,
         clear_tid: if flags & CHILD_CLEARTID != 0 {
             child_tid
         } else {
@@ -130,14 +149,4 @@ pub(super) fn clone(
     });
     process.refresh_record();
     Ok(tid)
-}
-
-pub(super) fn arguments(machine: crate::elf::Machine, args: [usize; 6]) -> [usize; 5] {
-    // REFERENCE: https://git.musl-libc.org/cgit/musl/tree/src/thread/loongarch64/clone.s
-    let [flags, stack, parent_tid, fourth, fifth, _] = args;
-    let (tls, child_tid) = match machine {
-        crate::elf::Machine::Riscv64 => (fourth, fifth),
-        crate::elf::Machine::LoongArch64 => (fifth, fourth),
-    };
-    [flags, stack, parent_tid, tls, child_tid]
 }

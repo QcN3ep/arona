@@ -3,6 +3,7 @@
 //! Shared socket ownership and independent readiness registrations.
 
 use super::OpenFileDescription;
+use crate::syscall::abi::Errno;
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
 use runtime::ipc::{self, WaitItem};
@@ -19,11 +20,12 @@ pub(crate) struct Socket<'a> {
     pub family: net::AddressFamily,
     pub ipv6_only: Cell<bool>,
     native: RefCell<Option<net::Socket<'a>>>,
-    lazy_net: Cell<Option<(&'a net::Client<'a>, u32)>>,
+    lazy_net: RefCell<Option<(Rc<net::Client<'a>>, u32)>>,
     pub connection: Cell<Connection>,
     failed: Cell<bool>,
     pub received: RefCell<Option<Received>>,
     pub read_eof: Cell<bool>,
+    pub pending_error: Cell<Option<Errno>>,
     pub receive_timeout: Cell<Option<u64>>,
     pub send_timeout: Cell<Option<u64>>,
     pub local_endpoint: Cell<Option<net::Endpoint>>,
@@ -73,7 +75,7 @@ impl<'a> Socket<'a> {
             family: native.family(),
             ipv6_only: Cell::new(true),
             native: RefCell::new(Some(native)),
-            lazy_net: Cell::new(None),
+            lazy_net: RefCell::new(None),
             connection: Cell::new(if connected {
                 Connection::Connected
             } else {
@@ -82,6 +84,7 @@ impl<'a> Socket<'a> {
             failed: Cell::new(false),
             received: RefCell::new(None),
             read_eof: Cell::new(false),
+            pending_error: Cell::new(None),
             receive_timeout: Cell::new(None),
             send_timeout: Cell::new(None),
             local_endpoint: Cell::new(None),
@@ -105,7 +108,7 @@ impl<'a> Socket<'a> {
     pub fn new_lazy(
         family: net::AddressFamily,
         kind: net::SocketKind,
-        client: &'a net::Client<'a>,
+        client: Rc<net::Client<'a>>,
         euid: u32,
     ) -> Self {
         Self {
@@ -113,11 +116,12 @@ impl<'a> Socket<'a> {
             family,
             ipv6_only: Cell::new(true),
             native: RefCell::new(None),
-            lazy_net: Cell::new(Some((client, euid))),
+            lazy_net: RefCell::new(Some((client, euid))),
             connection: Cell::new(Connection::Initial),
             failed: Cell::new(false),
             received: RefCell::new(None),
             read_eof: Cell::new(false),
+            pending_error: Cell::new(None),
             receive_timeout: Cell::new(None),
             send_timeout: Cell::new(None),
             local_endpoint: Cell::new(None),
@@ -139,11 +143,11 @@ impl<'a> Socket<'a> {
     }
 
     pub fn is_lazy(&self) -> bool {
-        self.lazy_net.get().is_some()
+        self.lazy_net.borrow().is_some()
     }
 
     pub fn clear_lazy(&self) {
-        self.lazy_net.set(None);
+        *self.lazy_net.borrow_mut() = None;
     }
 
     pub fn new_fast_stream(
@@ -155,11 +159,12 @@ impl<'a> Socket<'a> {
             family,
             ipv6_only: Cell::new(true),
             native: RefCell::new(None),
-            lazy_net: Cell::new(None),
+            lazy_net: RefCell::new(None),
             connection: Cell::new(Connection::Connected),
             failed: Cell::new(false),
             received: RefCell::new(None),
             read_eof: Cell::new(false),
+            pending_error: Cell::new(None),
             receive_timeout: Cell::new(None),
             send_timeout: Cell::new(None),
             local_endpoint: Cell::new(Some(stream.local)),
@@ -224,7 +229,7 @@ impl<'a> Socket<'a> {
                 description: Rc::clone(description),
             }));
         }
-        if let Some((client, euid)) = state.lazy_net.take() {
+        if let Some((client, euid)) = state.lazy_net.borrow_mut().take() {
             let native = client.start_socket_in_as(state.kind, state.family, euid)?;
             return Ok(Some(Lease {
                 recovering: native.has_pending(),
@@ -309,7 +314,7 @@ impl Watch {
         if self.subscription.is_none() {
             if self.registration.is_none() {
                 if socket.native.borrow().is_none()
-                    && let Some((client, euid)) = socket.lazy_net.take()
+                    && let Some((client, euid)) = socket.lazy_net.borrow_mut().take()
                 {
                     let native = client.start_socket_in_as(socket.kind, socket.family, euid)?;
                     *socket.native.borrow_mut() = Some(native);

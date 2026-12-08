@@ -21,6 +21,7 @@ pub struct Namespace {
     archive: Archive,
     cache: crate::cache::Cache,
     next_directory: Cell<u64>,
+    dentries: crate::dentry::Registry,
     mounts: RefCell<BTreeMap<Vec<u8>, MountEntry>>,
 }
 
@@ -28,6 +29,16 @@ pub struct Namespace {
 struct MountEntry {
     filesystem: Mounted,
     owner: MountOwner,
+    source: Vec<u8>,
+    block_type: Option<crate::BlockFsType>,
+    no_symlink_follow: Cell<bool>,
+    expiry_mark: Cell<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct MountSource {
+    pub name: Vec<u8>,
+    pub no_symlink_follow: bool,
 }
 
 /// Owner of a mount table entry.
@@ -39,9 +50,14 @@ pub(crate) enum MountOwner {
     Service,
 }
 
-type Mounted = Box<dyn backend::Backend>;
+pub(crate) type Mounted = Box<dyn backend::Backend>;
 
 type MountedFile = Box<dyn backend::File>;
+
+pub(crate) enum OpenInode {
+    File(File),
+    Directory(Rc<Directory>),
+}
 
 pub enum File {
     Archive(MountedFile),
@@ -61,6 +77,19 @@ enum DirectoryNode {
 }
 
 impl Directory {
+    pub(crate) fn xattr(
+        &self,
+        owner: crate::CreateOwner<'_>,
+        operation: crate::Xattr<'_>,
+        changed: Option<crate::Timestamp>,
+    ) -> Result<Vec<u8>, Error> {
+        match &self.node {
+            DirectoryNode::Archive(_) if operation.mutates() => Err(Error::ReadOnly),
+            DirectoryNode::Archive(_) => Err(Error::Unsupported),
+            DirectoryNode::Mounted(file) => file.xattr(owner, operation, changed),
+        }
+    }
+
     pub fn statistics(&self) -> Result<crate::Statistics, Error> {
         match &self.node {
             DirectoryNode::Archive(directory) => directory.statistics(),
@@ -131,12 +160,41 @@ impl Directory {
 }
 
 impl Namespace {
+    pub(crate) fn open_inode(&self, mount: u64, inode: u64) -> Result<OpenInode, Error> {
+        let mounts = self.mounts.borrow();
+        for (path, entry) in mounts.iter() {
+            if entry.filesystem.inode_mount() != Some(mount) {
+                continue;
+            }
+            let file = entry.filesystem.open_inode(inode)?;
+            if crate::FileType::from_mode(file.metadata()?.mode) != crate::FileType::Directory {
+                return Ok(OpenInode::File(File::Mounted(self.cache.wrap(file)?)));
+            }
+            let parent_path = path
+                .iter()
+                .rposition(|byte| *byte == b'/')
+                .map_or(b"/".as_slice(), |end| &path[..end]);
+            let parent = self.metadata(parent_path)?;
+            let id = self.next_directory.get();
+            self.next_directory
+                .set(id.checked_add(1).ok_or(Error::NoSpace)?);
+            return Ok(OpenInode::Directory(Rc::new(Directory {
+                id,
+                node: DirectoryNode::Mounted(file),
+                parent,
+                path: path.clone(),
+            })));
+        }
+        Err(Error::NotFound)
+    }
     pub fn volume(&self, index: usize) -> Result<Option<crate::Volume>, Error> {
         if index == 0 {
             return Ok(Some(crate::Volume {
                 path: b"/".to_vec(),
                 root: self.archive.metadata(b"/")?,
                 statistics: self.archive.statistics()?,
+                source: Vec::new(),
+                block_type: None,
             }));
         }
         let mounts = self.mounts.borrow();
@@ -148,16 +206,53 @@ impl Namespace {
         Ok(Some(crate::Volume {
             path: absolute,
             root: entry.filesystem.metadata(b"/")?,
-            statistics: entry.filesystem.statistics()?,
+            statistics: entry.statistics()?,
+            source: entry.source.clone(),
+            block_type: entry.block_type,
         }))
     }
 
     pub fn statistics(&self, path: &[u8]) -> Result<crate::Statistics, Error> {
+        self.statistics_resolved(&self.resolve(b"/", path, true, false)?)
+    }
+
+    pub(crate) fn check_symlink_traversal(&self, path: &[u8]) -> Result<(), Error> {
+        let path = path.strip_prefix(b"/").unwrap_or(path);
+        if mount_entry_at(&self.mounts.borrow(), path)
+            .is_some_and(|(_, entry)| entry.no_symlink_follow.get())
+        {
+            return Err(Error::TooManyLinks);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_mount_statistics(&self, statistics: &mut crate::Statistics) {
+        for entry in self
+            .mounts
+            .borrow()
+            .values()
+            .filter(|entry| entry.no_symlink_follow.get())
+        {
+            if entry
+                .filesystem
+                .metadata(b"/")
+                .is_ok_and(|root| root.device == statistics.device)
+            {
+                statistics.flags |= crate::Statistics::NO_SYMLINK_FOLLOW;
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn statistics_resolved(&self, path: &[u8]) -> Result<crate::Statistics, Error> {
         self.cache.reclaim()?;
-        let path = normalize(&self.resolve(b"/", path, true, false)?)?;
+        let path = normalize(path)?;
         let mounts = self.mounts.borrow();
-        match mounted_at(&mounts, &path) {
-            Some((_, filesystem)) => filesystem.statistics(),
+        match mount_entry_at(&mounts, &path) {
+            Some((_, entry)) => {
+                entry.expiry_mark.set(false);
+                entry.statistics()
+            }
             None => self.archive.statistics(),
         }
     }
@@ -167,60 +262,73 @@ impl Namespace {
             archive,
             cache: crate::cache::Cache::default(),
             next_directory: Cell::new(1),
+            dentries: crate::dentry::Registry::default(),
             mounts: RefCell::new(BTreeMap::new()),
         }
     }
 
     pub fn mount(&self, path: &[u8], disk: Rc<Disk>, start: u64, length: u64) -> Result<(), Error> {
-        self.mount_block(path, disk, start, length, MountOwner::Service, None)
+        self.mount_block(
+            path,
+            disk,
+            start..start.checked_add(length).ok_or(Error::InvalidData)?,
+            MountOwner::Service,
+            None,
+            MountSource::default(),
+        )
     }
 
     pub(crate) fn mount_block(
         &self,
         path: &[u8],
         disk: Rc<Disk>,
-        start: u64,
-        length: u64,
+        range: core::ops::Range<u64>,
         owner: MountOwner,
         expected_kind: Option<crate::BlockFsType>,
+        source: MountSource,
     ) -> Result<(), Error> {
         let path = match owner {
             MountOwner::User(_) => self.check_user_mount_target(self.check_mount_point(path)?)?,
             MountOwner::Service => normalize(path)?,
         };
         self.check_install(&path)?;
-        if length < 4096
-            || start
-                .checked_add(length)
-                .is_none_or(|end| end > disk.capacity())
-        {
+        let (filesystem, kind) = Self::prepare_block(disk, range, expected_kind)?;
+        self.install(&path, filesystem, owner, source, Some(kind))
+    }
+
+    pub(crate) fn prepare_block(
+        disk: Rc<Disk>,
+        range: core::ops::Range<u64>,
+        expected_kind: Option<crate::BlockFsType>,
+    ) -> Result<(Mounted, crate::BlockFsType), Error> {
+        let start = range.start;
+        let length = range.end.saturating_sub(start);
+        if length < 4096 || range.end > disk.capacity() {
             return Err(Error::InvalidData);
         }
         let mut header = [0; 4096];
         disk.read(start, &mut header)?;
-        let is_ext4 = header[1080..1082] == [0x53, 0xef];
-        let filesystem: Mounted = match expected_kind {
-            Some(crate::BlockFsType::Ext4) => {
-                if !is_ext4 {
-                    return Err(Error::InvalidRequest);
-                }
-                Box::new(Ext4::mount(disk, start, length)?)
-            }
-            Some(crate::BlockFsType::Fat32) => {
-                if is_ext4 {
-                    return Err(Error::InvalidRequest);
-                }
-                Box::new(Fat32::mount(disk, start, length)?)
-            }
-            None => {
-                if is_ext4 {
-                    Box::new(Ext4::mount(disk, start, length)?)
-                } else {
-                    Box::new(Fat32::mount(disk, start, length)?)
-                }
-            }
+        let ext_family = header[1080..1082] == [0x53, 0xef];
+        let kind = if !ext_family {
+            crate::BlockFsType::Fat32
+        } else if header[1120] & 0x40 != 0 {
+            crate::BlockFsType::Ext4
+        } else if header[1116] & 0x04 != 0 {
+            crate::BlockFsType::Ext3
+        } else {
+            crate::BlockFsType::Ext2
         };
-        self.install(&path, filesystem, owner)
+        if expected_kind.is_some_and(|expected| expected != kind) {
+            return Err(Error::InvalidRequest);
+        }
+        let filesystem: Mounted = match kind {
+            crate::BlockFsType::Ext2 | crate::BlockFsType::Ext3 => {
+                Box::new(Ext4::mount_indirect(disk, start, length)?)
+            }
+            crate::BlockFsType::Ext4 => Box::new(Ext4::mount(disk, start, length)?),
+            crate::BlockFsType::Fat32 => Box::new(Fat32::mount(disk, start, length)?),
+        };
+        Ok((filesystem, kind))
     }
 
     pub fn mount_tmpfs(&self, path: &[u8], capacity: usize) -> Result<(), Error> {
@@ -229,7 +337,13 @@ impl Namespace {
         } else {
             Tmpfs::with_capacity(capacity)?
         };
-        self.install(path, Box::new(volume), MountOwner::Service)
+        self.install(
+            path,
+            Box::new(volume),
+            MountOwner::Service,
+            MountSource::default(),
+            None,
+        )
     }
 
     pub(crate) fn mount_tmpfs_user(
@@ -237,18 +351,127 @@ impl Namespace {
         path: &[u8],
         channel: u64,
         capacity: usize,
+        read_only: bool,
+        source: MountSource,
     ) -> Result<(), Error> {
         let path = self.check_mount_point(path)?;
         let path = self.check_user_mount_target(path)?;
+        let volume = if capacity == 0 {
+            Tmpfs::new()?
+        } else {
+            Tmpfs::with_capacity(capacity)?
+        };
+        let root = volume.open_directory(b"/")?;
+        root.set_attributes(crate::Attributes {
+            permissions: 0o1777,
+            ..root.metadata()?.attributes()
+        })?;
+        drop(root);
+        if read_only {
+            backend::Backend::remount_read_only(&volume, true, &mut || Ok(()))?;
+        }
         self.install(
             &path,
-            Box::new(if capacity == 0 {
-                Tmpfs::new()?
-            } else {
-                Tmpfs::with_capacity(capacity)?
-            }),
+            Box::new(volume),
             MountOwner::User(channel),
+            source,
+            None,
         )
+    }
+
+    pub(crate) fn attach_detached(
+        &self,
+        path: &[u8],
+        target: (u64, u64),
+        owner: u64,
+        volume: &mut Option<Mounted>,
+        source: &mut MountSource,
+        (block_type, read_only): (Option<crate::BlockFsType>, bool),
+    ) -> Result<(), Error> {
+        let detached = volume.as_ref().ok_or(Error::Busy)?;
+        let path = self.resolve(b"/", path, false, false)?;
+        let metadata = self.metadata(&path)?;
+        if (metadata.device, metadata.inode) != target {
+            return Err(Error::Retry);
+        }
+        if crate::FileType::from_mode(metadata.mode) != crate::FileType::Directory {
+            return Err(Error::NotDirectory);
+        }
+        let path = self.check_user_mount_target(normalize(&path)?)?;
+        self.check_install(&path)?;
+        if read_only && detached.statistics()?.flags & 1 == 0 {
+            detached.remount_read_only(true, &mut || Ok(()))?;
+        }
+        self.insert_mount(
+            path,
+            volume.take().unwrap(),
+            MountOwner::User(owner),
+            core::mem::take(source),
+            block_type,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn reconfigure_mount(
+        &self,
+        identity: (u64, u64),
+        channel: u64,
+        capacity: Option<usize>,
+        read_only: Option<bool>,
+        check_writers: impl Fn(u64) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mounts = self.mounts.borrow();
+        for entry in mounts.values() {
+            let root = entry.filesystem.metadata(b"/")?;
+            if (root.device, root.inode) == identity {
+                if entry.owner != MountOwner::User(channel) {
+                    return Err(Error::OperationNotPermitted);
+                }
+                return entry
+                    .filesystem
+                    .reconfigure_tmpfs(capacity, read_only, &mut || {
+                        check_writers(root.device)?;
+                        self.cache.seal_device_completion(root.device)
+                    });
+            }
+        }
+        let root = self.archive.metadata(b"/")?;
+        if (root.device, root.inode) == identity {
+            if capacity.is_some() {
+                return Err(Error::Unsupported);
+            }
+            return if read_only == Some(false) {
+                Err(Error::ReadOnly)
+            } else {
+                Ok(())
+            };
+        }
+        Err(Error::InvalidRequest)
+    }
+
+    pub(crate) fn remount_user_memory(
+        &self,
+        path: &[u8],
+        channel: u64,
+        read_only: bool,
+        no_symlink_follow: bool,
+        check_writers: impl Fn(u64) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let path = normalize(path)?;
+        let mounts = self.mounts.borrow();
+        let entry = mounts.get(&path).ok_or(Error::InvalidRequest)?;
+        if entry.owner != MountOwner::User(channel) {
+            return Err(Error::InvalidRequest);
+        }
+        if read_only != (entry.filesystem.statistics()?.flags & 1 != 0) {
+            entry.filesystem.remount_read_only(read_only, &mut || {
+                let device = entry.filesystem.metadata(b"/")?.device;
+                check_writers(device)?;
+                self.cache.seal_device_completion(device)
+            })?;
+        }
+        entry.no_symlink_follow.set(no_symlink_follow);
+        Ok(())
     }
 
     pub(crate) fn mount_hugepages(
@@ -257,6 +480,7 @@ impl Namespace {
         path: &[u8],
         owner: MountOwner,
         capacity: usize,
+        source: MountSource,
     ) -> Result<(), Error> {
         let path = self.check_mount_point(path)?;
         let path = match owner {
@@ -271,6 +495,8 @@ impl Namespace {
                 Hugepages::with_capacity(task, capacity)?
             }),
             owner,
+            source,
+            None,
         )
     }
 
@@ -305,21 +531,52 @@ impl Namespace {
         Ok(())
     }
 
-    fn install(&self, path: &[u8], filesystem: Mounted, owner: MountOwner) -> Result<(), Error> {
+    fn install(
+        &self,
+        path: &[u8],
+        filesystem: Mounted,
+        owner: MountOwner,
+        source: MountSource,
+        block_type: Option<crate::BlockFsType>,
+    ) -> Result<(), Error> {
         let path = normalize(path)?;
         self.check_install(&path)?;
-        self.mounts
-            .borrow_mut()
-            .insert(path, MountEntry { filesystem, owner });
+        self.insert_mount(path, filesystem, owner, source, block_type);
         Ok(())
     }
 
-    pub fn unmount(&self, path: &[u8]) -> Result<(), Error> {
-        self.remove_mount(path, None)
+    fn insert_mount(
+        &self,
+        path: Vec<u8>,
+        filesystem: Mounted,
+        owner: MountOwner,
+        source: MountSource,
+        block_type: Option<crate::BlockFsType>,
+    ) {
+        self.mounts.borrow_mut().insert(
+            path,
+            MountEntry {
+                filesystem,
+                owner,
+                source: source.name,
+                block_type,
+                no_symlink_follow: Cell::new(source.no_symlink_follow),
+                expiry_mark: Cell::new(false),
+            },
+        );
     }
 
-    pub(crate) fn unmount_user_memory(&self, path: &[u8], channel: u64) -> Result<(), Error> {
-        self.remove_mount(path, Some(MountOwner::User(channel)))
+    pub fn unmount(&self, path: &[u8]) -> Result<(), Error> {
+        self.remove_mount(path, None, false).map(|_| ())
+    }
+
+    pub(crate) fn unmount_user_memory(
+        &self,
+        path: &[u8],
+        channel: u64,
+        expire: bool,
+    ) -> Result<u64, Error> {
+        self.remove_mount(path, Some(MountOwner::User(channel)), expire)
     }
 
     pub(crate) fn release_user_mounts(&self, channel: u64) {
@@ -340,14 +597,19 @@ impl Namespace {
         }
     }
 
-    fn remove_mount(&self, path: &[u8], owner: Option<MountOwner>) -> Result<(), Error> {
+    fn remove_mount(
+        &self,
+        path: &[u8],
+        owner: Option<MountOwner>,
+        expire: bool,
+    ) -> Result<u64, Error> {
         self.cache.reclaim()?;
         let path = normalize(path)?;
-        {
+        let device = {
             let mounts = self.mounts.borrow();
             let Some(entry) = mounts.get(&path) else {
                 drop(mounts);
-                return match self.metadata(&path) {
+                return match self.lookup_metadata(&path, false) {
                     Err(Error::NotFound) => Err(Error::NotFound),
                     _ => Err(Error::InvalidRequest),
                 };
@@ -361,12 +623,22 @@ impl Namespace {
             {
                 return Err(Error::Busy);
             }
-            self.cache
-                .release_device(entry.filesystem.metadata(b"/")?.device)?;
+            let device = entry.filesystem.metadata(b"/")?.device;
+            self.cache.release_device(device)?;
+            // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/namespace.c?h=v6.12
+            if expire {
+                if entry.filesystem.busy() {
+                    return Err(Error::Busy);
+                }
+                if !entry.expiry_mark.replace(true) {
+                    return Err(Error::Retry);
+                }
+            }
             entry.filesystem.unmount()?;
-        }
+            device
+        };
         self.mounts.borrow_mut().remove(&path);
-        Ok(())
+        Ok(device)
     }
 
     fn mounted<T>(
@@ -405,6 +677,10 @@ impl Namespace {
         self.cache.reclaim()
     }
 
+    pub(crate) fn writeback_device(&self, device: u64) -> Result<(), Error> {
+        self.cache.writeback_device(device)
+    }
+
     pub fn sync(&self) -> Result<(), Error> {
         self.cache.sync()?;
         for entry in self.mounts.borrow().values() {
@@ -422,6 +698,17 @@ impl Namespace {
     }
 
     pub fn open_with(&self, path: &[u8], options: crate::OpenOptions) -> Result<File, Error> {
+        self.open_with_owner(path, options, None, None)
+            .map(|(file, _)| file)
+    }
+
+    pub(crate) fn open_with_owner(
+        &self,
+        path: &[u8],
+        options: crate::OpenOptions,
+        owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<crate::Timestamp>,
+    ) -> Result<(File, bool), Error> {
         options.validate()?;
         let mut created = false;
         let file = match if options.path_only {
@@ -438,7 +725,7 @@ impl Namespace {
                 created = true;
                 self.mounted(path, |filesystem, path| {
                     filesystem
-                        .create_with_permissions(path, options.permissions)
+                        .create_with_owner(path, options.permissions, owner, timestamp)
                         .and_then(|file| self.cache.wrap(file).map(File::Mounted))
                 })?
             }
@@ -450,24 +737,102 @@ impl Namespace {
         if options.truncate && !created {
             file.truncate(0)?;
         }
-        Ok(file)
+        Ok((file, created))
     }
     pub fn mkdir(&self, path: &[u8]) -> Result<(), Error> {
         self.mkdir_with_permissions(path, 0o755)
     }
     pub fn mkdir_with_permissions(&self, path: &[u8], permissions: u16) -> Result<(), Error> {
+        self.mkdir_with_owner(path, permissions, None)
+    }
+
+    pub(crate) fn mkdir_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+    ) -> Result<(), Error> {
         self.mounted(path, |filesystem, path| {
-            filesystem.mkdir_with_permissions(path, permissions)
+            filesystem.mkdir_with_owner(path, permissions, owner)
         })
     }
+    pub(crate) fn make_node(
+        &self,
+        path: &[u8],
+        mode: u16,
+        rdev: u32,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<(), Error> {
+        self.mounted(path, |filesystem, path| match mode & 0o170000 {
+            0 | 0o100000 => filesystem
+                .create_with_owner(path, mode & 0o7777, Some(owner), None)
+                .map(drop),
+            0o140000 => filesystem
+                .create_socket(path, mode & 0o7777, owner)
+                .map(drop),
+            0o010000 => filesystem.create_special(path, mode, 0, owner),
+            0o020000 | 0o060000 => filesystem.create_special(path, mode, rdev, owner),
+            _ => Err(Error::InvalidRequest),
+        })
+    }
+
+    pub(crate) fn create_socket(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<File, Error> {
+        self.mounted(path, |filesystem, path| {
+            filesystem
+                .create_socket(path, permissions, owner)
+                .map(File::Mounted)
+        })
+    }
+
+    fn dentry_name(&self, path: &[u8]) -> Result<Option<crate::dentry::Name>, Error> {
+        if path.is_empty() || self.mounts.borrow().contains_key(path) {
+            return Ok(None);
+        }
+        let (parent, name) = path
+            .iter()
+            .rposition(|byte| *byte == b'/')
+            .map_or((b"/".as_slice(), path), |slash| {
+                (&path[..slash], &path[slash + 1..])
+            });
+        let metadata = self.lookup_metadata(parent, false)?;
+        Ok(Some(crate::dentry::Name {
+            parent: (metadata.device, metadata.inode),
+            basename: name.to_vec(),
+        }))
+    }
+
+    pub(crate) fn retain_dentry(
+        &self,
+        path: &[u8],
+    ) -> Result<Option<Rc<crate::dentry::Entry>>, Error> {
+        Ok(self
+            .dentry_name(&normalize(path)?)?
+            .map(|name| self.dentries.retain(name)))
+    }
+
     pub fn unlink(&self, path: &[u8]) -> Result<(), Error> {
         let normalized = normalize(path)?;
         if normalized.is_empty() || self.mounts.borrow().contains_key(&normalized) {
             return Err(Error::Busy);
         }
+        let dentry = if self.dentries.active() {
+            self.dentry_name(&normalized)?
+        } else {
+            None
+        };
         self.mounted(path, |filesystem, path| {
             let metadata = filesystem.metadata(path)?;
             let result = filesystem.unlink(path);
+            if result.is_ok()
+                && let Some(name) = dentry.as_ref()
+            {
+                self.dentries.unlink(name);
+            }
             let published = self.cache.changed(metadata);
             result.and(published)?;
             self.cache.unlink(metadata);
@@ -536,11 +901,22 @@ impl Namespace {
         {
             return Err(Error::Busy);
         }
+        let dentries = if self.dentries.active() {
+            self.dentry_name(&source)?.zip(self.dentry_name(&target)?)
+        } else {
+            None
+        };
         let source = relative(&source, prefix);
         let target = relative(&target, prefix);
         let replaced = filesystem.metadata(target).ok();
         let original = filesystem.metadata(source)?;
         let result = filesystem.rename(source, target);
+        if result.is_ok()
+            && replaced.is_none_or(|entry| entry.inode != original.inode)
+            && let Some((from, to)) = dentries
+        {
+            self.dentries.rename(&from, to);
+        }
         let published = self.cache.changed(original);
         let replacement = replaced.map(|info| self.cache.changed(info)).transpose();
         result.and(published).and(replacement.map(|_| ()))?;
@@ -553,10 +929,22 @@ impl Namespace {
     }
 
     pub fn metadata(&self, path: &[u8]) -> Result<crate::Metadata, Error> {
+        self.lookup_metadata(path, true)
+    }
+
+    pub(crate) fn lookup_metadata(
+        &self,
+        path: &[u8],
+        touch: bool,
+    ) -> Result<crate::Metadata, Error> {
         let path = normalize(path)?;
         let mounts = self.mounts.borrow();
-        if let Some((prefix, filesystem)) = mounted_at(&mounts, &path) {
-            return filesystem
+        if let Some((prefix, entry)) = mount_entry_at(&mounts, &path) {
+            if touch {
+                entry.expiry_mark.set(false);
+            }
+            return entry
+                .filesystem
                 .metadata(relative(&path, prefix))
                 .map(|metadata| self.cache.metadata(metadata));
         }
@@ -616,10 +1004,17 @@ impl Namespace {
         self.mounted(path, |filesystem, path| filesystem.symlink(target, path))
     }
     pub fn read_link(&self, path: &[u8]) -> Result<Vec<u8>, Error> {
+        self.lookup_link(path, true)
+    }
+
+    pub(crate) fn lookup_link(&self, path: &[u8], touch: bool) -> Result<Vec<u8>, Error> {
         let path = normalize(path)?;
         let mounts = self.mounts.borrow();
-        if let Some((prefix, filesystem)) = mounted_at(&mounts, &path) {
-            return filesystem.read_link(relative(&path, prefix));
+        if let Some((prefix, entry)) = mount_entry_at(&mounts, &path) {
+            if touch {
+                entry.expiry_mark.set(false);
+            }
+            return entry.filesystem.read_link(relative(&path, prefix));
         }
         self.archive.read_link(&path)
     }
@@ -645,8 +1040,22 @@ impl Namespace {
                 .and_then(|file| self.cache.wrap(file).map(File::Mounted));
         }
         self.archive
-            .open_path(&path)
+            .open_path(if path.is_empty() { b"/" } else { &path })
             .and_then(|file| self.cache.wrap(Box::new(file)).map(File::Archive))
+    }
+
+    pub(crate) fn create_anonymous(
+        &self,
+        volume: &Tmpfs,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        seals: u32,
+    ) -> Result<File, Error> {
+        let file = volume.create_anonymous(mode, uid, gid)?;
+        self.cache
+            .wrap_with_seals(Box::new(file), Some(seals))
+            .map(File::Mounted)
     }
 
     pub fn open_bytes(&self, path: &[u8]) -> Result<File, Error> {
@@ -658,7 +1067,7 @@ impl Namespace {
                 .and_then(|file| self.cache.wrap(file).map(File::Mounted));
         }
         self.archive
-            .open_bytes(&path)
+            .open_bytes(if path.is_empty() { b"/" } else { &path })
             .and_then(|file| self.cache.wrap(Box::new(file)).map(File::Archive))
     }
 
@@ -686,15 +1095,35 @@ impl Namespace {
     }
 }
 
+impl MountEntry {
+    fn statistics(&self) -> Result<crate::Statistics, Error> {
+        let mut statistics = self.filesystem.statistics()?;
+        if self.no_symlink_follow.get() {
+            statistics.flags |= crate::Statistics::NO_SYMLINK_FOLLOW;
+        }
+        Ok(statistics)
+    }
+}
+
 fn mounted_at<'a>(
     mounts: &'a BTreeMap<Vec<u8>, MountEntry>,
     path: &[u8],
 ) -> Option<(&'a [u8], &'a Mounted)> {
+    mount_entry_at(mounts, path).map(|(prefix, entry)| {
+        entry.expiry_mark.set(false);
+        (prefix, &entry.filesystem)
+    })
+}
+
+fn mount_entry_at<'a>(
+    mounts: &'a BTreeMap<Vec<u8>, MountEntry>,
+    path: &[u8],
+) -> Option<(&'a [u8], &'a MountEntry)> {
     mounts
         .iter()
         .rev()
         .find(|(prefix, _)| beneath(path, prefix))
-        .map(|(prefix, entry)| (prefix.as_slice(), &entry.filesystem))
+        .map(|(prefix, entry)| (prefix.as_slice(), entry))
 }
 
 fn relative<'a>(path: &'a [u8], prefix: &[u8]) -> &'a [u8] {
@@ -721,6 +1150,57 @@ impl ReadAt for File {
 }
 
 impl File {
+    pub(crate) fn xattr(
+        &self,
+        owner: crate::CreateOwner<'_>,
+        operation: crate::Xattr<'_>,
+        changed: Option<crate::Timestamp>,
+    ) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Archive(_) if operation.mutates() => Err(Error::ReadOnly),
+            Self::Archive(_) => Err(Error::Unsupported),
+            Self::Mounted(file) => file.xattr(owner, operation, changed),
+        }
+    }
+
+    pub(crate) fn punch_hole(&self, offset: usize, end: usize) -> Result<(), Error> {
+        match self {
+            Self::Archive(_) => Err(Error::ReadOnly),
+            Self::Mounted(file) => file.punch_hole(offset, end),
+        }
+    }
+
+    pub(crate) fn allocate_range(
+        &self,
+        offset: usize,
+        end: usize,
+        keep_size: bool,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Archive(_) => Err(Error::ReadOnly),
+            Self::Mounted(file) => file.allocate_range(offset, end, keep_size),
+        }
+    }
+
+    pub(crate) fn reopen_regular(&self) -> Result<Self, Error> {
+        match self {
+            Self::Archive(file) => file.reopen_regular().map(Self::Archive),
+            Self::Mounted(file) => file.reopen_regular().map(Self::Mounted),
+        }
+    }
+
+    pub(crate) fn seals(&self) -> Option<u32> {
+        match self {
+            Self::Archive(file) | Self::Mounted(file) => file.seals(),
+        }
+    }
+
+    pub(crate) fn add_seals(&self, seals: u32) -> Result<u32, Error> {
+        match self {
+            Self::Archive(file) | Self::Mounted(file) => file.add_seals(seals),
+        }
+    }
+
     pub fn read_link(&self) -> Result<Vec<u8>, Error> {
         let info = self.metadata()?;
         if crate::FileType::from_mode(info.mode) != crate::FileType::SymbolicLink {
@@ -732,6 +1212,12 @@ impl File {
         let mut bytes = alloc::vec![0; info.size as usize];
         self.read_exact_at(0, &mut bytes)?;
         Ok(bytes)
+    }
+
+    pub(crate) fn seek_data_or_hole(&self, offset: usize, data: bool) -> Option<usize> {
+        match self {
+            Self::Archive(file) | Self::Mounted(file) => file.seek_data_or_hole(offset, data),
+        }
     }
 
     pub fn statistics(&self) -> Result<crate::Statistics, Error> {
@@ -760,9 +1246,16 @@ impl File {
         }
     }
     pub fn append(&self, bytes: &[u8]) -> Result<(usize, usize), Error> {
+        self.append_bounded(bytes, i64::MAX as usize)
+    }
+    pub(crate) fn append_bounded(
+        &self,
+        bytes: &[u8],
+        maximum: usize,
+    ) -> Result<(usize, usize), Error> {
         match self {
             Self::Archive(_) => Err(Error::ReadOnly),
-            Self::Mounted(file) => file.append(bytes),
+            Self::Mounted(file) => file.append_bounded(bytes, maximum),
         }
     }
 
@@ -770,6 +1263,13 @@ impl File {
         match self {
             Self::Archive(_) => Ok(()),
             Self::Mounted(file) => file.fsync(),
+        }
+    }
+
+    pub(crate) fn writeback_range(&self, offset: usize, end: usize) -> Result<(), Error> {
+        match self {
+            Self::Archive(_) => Ok(()),
+            Self::Mounted(file) => file.writeback_range(offset, end),
         }
     }
     pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {

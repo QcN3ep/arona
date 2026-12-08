@@ -215,8 +215,9 @@ struct arona_lwip_device {
   uint8_t netmask[4];
   uint8_t gateway[4];
   uint16_t mtu;
+  uint8_t index;
 };
-_Static_assert(sizeof(struct arona_lwip_device) == 18, "Rust device size");
+_Static_assert(sizeof(struct arona_lwip_device) == 20, "Rust device size");
 
 #define ARONA_DEVICE_UP 1
 #define ARONA_DEVICE_LINK_UP 2
@@ -248,6 +249,7 @@ static err_t arona_lwip_collect_devices(struct tcpip_api_call_data *data) {
         device->flags |= ARONA_DEVICE_BROADCAST;
       }
       device->mtu = netif->mtu;
+      device->index = netif_get_index(netif);
 #if LWIP_IPV4
       const ip4_addr_t *address = netif_ip4_addr(netif);
       if (!ip4_addr_isany(address)) {

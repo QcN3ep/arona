@@ -283,12 +283,21 @@ files:
     li a1, 1000000
     li a2, 0x80000
     invoke 24
-    expect 1000000
+    expect -9
     li a0, 1000000
     li a1, 1
     invoke 25
+    expect -9
+    mv a0, s1
+    li a1, 1000
+    li a2, 0x80000
+    invoke 24
+    expect 1000
+    li a0, 1000
+    li a1, 1
+    invoke 25
     expect 1
-    li a0, 1000000
+    li a0, 1000
     invoke 57
     expect 0
     mv a0, s1

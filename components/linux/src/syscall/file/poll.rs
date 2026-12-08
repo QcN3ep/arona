@@ -9,6 +9,7 @@ use crate::{
     syscall::{
         Outcome,
         abi::{EBADF, EFAULT, EINTR, EINVAL, Errno, SyscallResult},
+        process::STICKY_TIMEOUTS,
         wait::{self, Deadline},
     },
 };
@@ -64,59 +65,52 @@ pub(super) fn start<'a>(
     args: [usize; 6],
     select: bool,
 ) -> Outcome<'a> {
+    let timeout = if select { args[4] } else { args[2] };
+    let deadline = match wait::duration(process, timeout).and_then(Deadline::shared) {
+        Ok(deadline) => deadline,
+        Err(error) => return Outcome::Complete(Err(error)),
+    };
+    let sticky = process.threads[index].personality & STICKY_TIMEOUTS != 0;
+    let timeout = if sticky { 0 } else { timeout };
     if select && args[0] <= 1024 {
-        match small_select(process, index, args) {
+        match small_select(process, index, args, timeout, &deadline) {
             Ok(Some(result)) => return Outcome::Complete(result),
             Err(error) => return Outcome::Complete(Err(error)),
             Ok(None) => {}
         }
     }
-    let setup = (|| {
-        let (entries, output, timeout) = if select {
-            let (entries, output) = select_entries(process, args)?;
-            (entries, output, args[4])
-        } else {
-            let (entries, output) = poll_entries(process, args[0], args[1])?;
-            (entries, output, args[2])
-        };
-        let duration = wait::duration(process, timeout)?;
-        Ok((entries, output, timeout, duration))
-    })();
-    let (mut entries, mut output, timeout, duration) = match setup {
+    let setup = if select {
+        select_entries(process, args)
+    } else {
+        poll_entries(process, args[0], args[1])
+    };
+    let (mut entries, mut output) = match setup {
         Ok(setup) => setup,
         Err(error) => return Outcome::Complete(Err(error)),
     };
-    if crate::process::signal::delivery::next(process, index).is_some() {
+    let (ready, unresolved) = evaluate(&mut entries, &output, process, index);
+    if ready == 0 && crate::process::signal::delivery::next(process, index).is_some() {
+        return Outcome::Complete(interrupted(process, &deadline, timeout));
+    }
+    if !unresolved && (ready > 0 || deadline.deadline() == Some(0)) {
         return Outcome::Complete((|| {
-            if timeout != 0
-                && let Some(remaining) = duration
-            {
-                wait::write_duration(process, timeout, remaining)?;
-            }
-            Err(EINTR)
+            finish(
+                &entries,
+                &mut output,
+                process,
+                ready,
+                timeout,
+                remaining(&deadline, timeout)?,
+            )
         })());
     }
-    let (ready, unresolved) = evaluate(&mut entries, &output, process, index);
-    if !unresolved && (ready > 0 || duration == Some(0)) {
-        return Outcome::Complete(finish(
-            &entries,
-            &mut output,
-            process,
-            ready,
-            timeout,
-            duration,
-        ));
-    }
-    match Deadline::new(process.supervisor, duration) {
-        Ok(deadline) => Outcome::Pending(super::super::Operation::File(Pending::Poll(Poll {
-            stream_wake: stream_poll_wake(process, &entries),
-            entries,
-            output,
-            deadline,
-            timeout,
-        }))),
-        Err(error) => Outcome::Complete(Err(error)),
-    }
+    Outcome::Pending(super::super::Operation::File(Pending::Poll(Poll {
+        stream_wake: stream_poll_wake(process, &entries),
+        entries,
+        output,
+        deadline,
+        timeout,
+    })))
 }
 
 fn stream_poll_wake(process: &Process<'_>, entries: &[Entry<'_>]) -> Option<Rc<PollWake>> {
@@ -143,6 +137,8 @@ fn small_select(
     process: &Process<'_>,
     index: usize,
     args: [usize; 6],
+    timeout: usize,
+    deadline: &Deadline,
 ) -> Result<Option<SyscallResult>, Errno> {
     let length = args[0].div_ceil(64) * 8;
     let addresses: [usize; 3] = args[1..4].try_into().unwrap();
@@ -169,7 +165,7 @@ fn small_select(
             .ok_or(EBADF)?;
         if matches!(
             descriptor.description.as_ref(),
-            OpenFileDescription::Socket { .. }
+            OpenFileDescription::Socket { .. } | OpenFileDescription::Epoll { .. }
         ) {
             unresolved = true;
             continue;
@@ -182,23 +178,18 @@ fn small_select(
             }
         }
     }
-    let duration = wait::duration(process, args[4])?;
-    if crate::process::signal::delivery::next(process, index).is_some() {
-        if args[4] != 0
-            && let Some(duration) = duration
-        {
-            wait::write_duration(process, args[4], duration)?;
-        }
-        return Ok(Some(Err(EINTR)));
+    if unresolved {
+        return Ok(None);
     }
-    if unresolved || count == 0 && duration != Some(0) {
+    if count == 0 && crate::process::signal::delivery::next(process, index).is_some() {
+        return Ok(Some(interrupted(process, deadline, timeout)));
+    }
+    if count == 0 && deadline.deadline() != Some(0) {
         return Ok(None);
     }
     select_sets(process, addresses, &mut ready, length, true)?;
-    if args[4] != 0
-        && let Some(duration) = duration
-    {
-        wait::write_duration(process, args[4], duration)?;
+    if let Some(duration) = remaining(deadline, timeout)? {
+        wait::write_duration(process, timeout, duration)?;
     }
     Ok(Some(Ok(count)))
 }
@@ -260,6 +251,10 @@ fn poll_entries<'a>(
     address: usize,
     count: usize,
 ) -> Result<(Vec<Entry<'a>>, Output), Errno> {
+    let count = count as u32 as usize;
+    if count > process.limits.file_descriptors() {
+        return Err(EINVAL);
+    }
     let length = count.checked_mul(8).ok_or(EINVAL)?;
     let bytes = wait::read_bytes(process, address, length)?;
     let entries = bytes
@@ -392,11 +387,12 @@ pub(super) fn readiness(
             (if ready.readable { INPUT } else { 0 })
                 | (if ready.writable { OUTPUT } else { 0 })
                 | (if ready.hangup { HANGUP } else { 0 })
-                | if state.kind() == crate::file::socketpair::Kind::Stream && state.peer_closed() {
-                    0x2000
+                | (if state.pending_error.get().is_some() {
+                    ERROR
                 } else {
                     0
-                }
+                })
+                | if state.read_hangup() { 0x2000 } else { 0 }
         }
         OpenFileDescription::Pipe { end, .. } => {
             let ready = end.readiness();
@@ -416,15 +412,19 @@ pub(super) fn readiness(
                 0
             }
         }
+        OpenFileDescription::Pidfd { target, .. } => target.readiness(),
         OpenFileDescription::Timerfd { state, .. } => {
-            if state
-                .next
-                .get()
-                .is_some_and(|next| wait::now().is_ok_and(|now| now >= next))
-            {
+            if state.canceled.get() || wait::now().is_ok_and(|now| state.expirations(now) != 0) {
                 INPUT
             } else {
                 0
+            }
+        }
+        OpenFileDescription::Inotify { state, .. } => {
+            if state.events.borrow().is_empty() {
+                0
+            } else {
+                INPUT
             }
         }
         OpenFileDescription::Eventfd { counter, .. } => {
@@ -439,56 +439,73 @@ pub(super) fn readiness(
                 | if terminal.readable() { INPUT } else { 0 }
                 | if terminal.failed() { ERROR | HANGUP } else { 0 }
         }
-        OpenFileDescription::Virtual { .. } => INPUT | OUTPUT,
+        OpenFileDescription::Virtual { .. } | OpenFileDescription::MountObject(_) => INPUT | OUTPUT,
+        OpenFileDescription::BpfMap { .. } => ERROR,
         OpenFileDescription::Rtc { .. } => INPUT,
-        OpenFileDescription::Epoll { .. } => 0,
+        OpenFileDescription::Epoll { .. } | OpenFileDescription::PerfClock { .. } => 0,
+    }
+}
+
+fn interrupted(process: &Process<'_>, deadline: &Deadline, timeout: usize) -> SyscallResult {
+    if let Some(duration) = remaining(deadline, timeout)? {
+        wait::write_duration(process, timeout, duration)?;
+    }
+    Err(EINTR)
+}
+
+fn remaining(deadline: &Deadline, timeout: usize) -> Result<Option<u64>, Errno> {
+    if timeout == 0 {
+        Ok(None)
+    } else {
+        deadline.remaining()
     }
 }
 
 impl Poll<'_> {
-    pub fn deadline(&self) -> Option<u64> {
-        self.deadline.deadline()
+    pub(super) fn deadline(&self) -> Option<u64> {
+        self.deadline.deadline().filter(|end| *end != 0)
     }
 
     pub(super) fn needs_broad_poll(&self) -> bool {
         self.stream_wake.is_none()
     }
 
-    pub fn interrupt(&self, process: &Process<'_>) -> SyscallResult {
-        if self.timeout != 0 {
-            wait::write_duration(process, self.timeout, self.deadline.remaining()?.unwrap())?;
-        }
-        Err(EINTR)
-    }
-
     pub fn waits<'a>(&'a self, items: &mut Vec<WaitItem<'a>>) {
-        self.deadline.waits(items);
         for entry in &self.entries {
             entry.watch.waits(items);
             for watch in &entry.epoll_watches {
                 watch.waits(items);
             }
-            if let Some(OpenFileDescription::Timerfd { state, .. }) = entry.description.as_deref() {
-                items.push(WaitItem::new(&state.event, 1));
+            match entry.description.as_deref() {
+                Some(OpenFileDescription::Timerfd { state, .. }) => {
+                    items.push(WaitItem::new(&state.event, 1));
+                }
+                Some(OpenFileDescription::Pidfd { target, .. }) => items.extend(target.wait()),
+                _ => {}
             }
         }
     }
 
     pub fn poll(&mut self, process: &Process<'_>, index: usize) -> Option<SyscallResult> {
         let (ready, unresolved) = evaluate(&mut self.entries, &self.output, process, index);
-        if ready == 0 {
-            if unresolved {
+        let remaining = if ready == 0 {
+            if crate::process::signal::delivery::next(process, index).is_some() {
+                return Some(interrupted(process, &self.deadline, self.timeout));
+            }
+            // A zero-time probe still resolves an outstanding readiness snapshot.
+            if unresolved && self.deadline.deadline() == Some(0) {
                 return None;
             }
             match self.deadline.expired() {
                 Ok(false) => return None,
                 Err(error) => return Some(Err(error)),
-                Ok(true) => {}
+                Ok(true) => (self.timeout != 0).then_some(0),
             }
-        }
-        let remaining = match self.deadline.remaining() {
-            Ok(remaining) => remaining,
-            Err(error) => return Some(Err(error)),
+        } else {
+            match remaining(&self.deadline, self.timeout) {
+                Ok(remaining) => remaining,
+                Err(error) => return Some(Err(error)),
+            }
         };
         Some(finish(
             &self.entries,
@@ -516,7 +533,7 @@ fn evaluate(
             entry.description.as_ref().map_or(INVALID, |description| {
                 let state = match description.as_ref() {
                     OpenFileDescription::Socket { state, .. } => {
-                        let buffered = if state.readable() { INPUT } else { 0 };
+                        let buffered = buffered_socket_events(state);
                         if let Some(stream) = state.fast_stream.borrow().as_ref() {
                             let r = stream.pair.readiness();
                             (if r.readable { INPUT } else { 0 })
@@ -532,9 +549,9 @@ fn evaluate(
                                     0
                                 }
                         } else if let Some(listener) = state.fast_listener.borrow().as_ref() {
-                            if listener.has_pending() { INPUT } else { 0 }
+                            buffered | if listener.has_pending() { INPUT } else { 0 }
                         } else if let Some(inbox) = state.fast_udp.borrow().as_ref() {
-                            OUTPUT | if inbox.has_pending() { INPUT } else { 0 }
+                            buffered | OUTPUT | if inbox.has_pending() { INPUT } else { 0 }
                         } else {
                             match entry.watch.poll(state) {
                                 Ok(Some(ready)) => socket_readiness(ready) | buffered,
@@ -655,6 +672,16 @@ fn finish(
         wait::write_duration(process, timeout, remaining)?;
     }
     Ok(count)
+}
+
+pub(super) fn buffered_socket_events(socket: &crate::file::socket::Socket<'_>) -> u16 {
+    let input = if socket.readable() { INPUT } else { 0 };
+    let error = if socket.pending_error.get().is_some() {
+        ERROR
+    } else {
+        0
+    };
+    input | error
 }
 
 pub(super) fn socket_readiness(state: net::Readiness) -> u16 {

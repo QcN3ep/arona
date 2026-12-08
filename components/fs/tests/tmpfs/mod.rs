@@ -18,6 +18,26 @@ fn names(entries: &[fs::DirEntry]) -> Vec<&[u8]> {
 }
 
 #[test]
+fn anonymous_regular_files_release_storage_on_close() {
+    let volume = Tmpfs::with_capacity(4096).unwrap();
+    let file = volume.create_anonymous(0o600, 1000, 1001).unwrap();
+    let metadata = file.metadata().unwrap();
+    assert_eq!(metadata.links, 0);
+    assert_eq!((metadata.uid, metadata.gid), (1000, 1001));
+    assert_eq!(metadata.mode, 0o100600);
+    assert!(volume.read_dir(b"/").unwrap().is_empty());
+
+    file.write_at(0, b"anonymous data").unwrap();
+    assert_eq!(read(&file), b"anonymous data");
+    let free_while_open = volume.statistics().unwrap().free_blocks;
+    drop(file);
+    assert_eq!(
+        volume.statistics().unwrap().free_blocks,
+        free_while_open + 1
+    );
+}
+
+#[test]
 fn create_write_read_round_trip() {
     let tmpfs = Tmpfs::new().unwrap();
     let file = tmpfs.create(b"/a").unwrap();
@@ -209,6 +229,40 @@ fn hard_links_share_content_and_count_links() {
     );
     tmpfs.unlink(b"/a").unwrap();
     assert_eq!(tmpfs.metadata(b"/b").unwrap().links, 1);
+}
+
+#[test]
+fn socket_nodes_keep_their_identity_across_renames() {
+    let tmpfs = Tmpfs::new().unwrap();
+    let owner = fs::CreateOwner {
+        uid: 123,
+        gid: 456,
+        groups: &[],
+    };
+    let node = tmpfs.create_socket(b"/server", 0o750, owner).unwrap();
+    assert_eq!((node.mode, node.uid, node.gid), (0o140750, 123, 456));
+    assert_eq!(
+        tmpfs.create_socket(b"/server", 0o777, owner),
+        Err(Error::AlreadyExists)
+    );
+    assert_eq!(tmpfs.metadata(b"/server").unwrap(), node);
+    assert!(matches!(
+        tmpfs.open_bytes(b"/server"),
+        Err(Error::Unavailable)
+    ));
+    tmpfs.rename(b"/server", b"/renamed").unwrap();
+    assert_eq!(tmpfs.metadata(b"/server"), Err(Error::NotFound));
+    assert_eq!(tmpfs.metadata(b"/renamed").unwrap().inode, node.inode);
+    assert_eq!(tmpfs.read_dir(b"/").unwrap()[0].kind, FileType::Socket);
+    tmpfs.unlink(b"/renamed").unwrap();
+    assert_eq!(tmpfs.metadata(b"/renamed"), Err(Error::NotFound));
+    assert_ne!(
+        tmpfs
+            .create_socket(b"/renamed", 0o750, owner)
+            .unwrap()
+            .inode,
+        node.inode
+    );
 }
 
 #[test]

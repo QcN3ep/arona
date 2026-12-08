@@ -363,11 +363,15 @@ impl Volume {
     }
 
     pub fn sync(&mut self) -> Result<(), Error> {
+        self.write_pending(true)
+    }
+
+    pub(super) fn write_pending(&mut self, flush: bool) -> Result<(), Error> {
         self.check()?;
         if self.disk.read_only() {
             return Ok(());
         }
-        if !self.disk.supports_flush() {
+        if flush && !self.disk.supports_flush() {
             return Err(Error::Unsupported);
         }
         let writes: Vec<_> = self
@@ -375,11 +379,15 @@ impl Volume {
             .iter()
             .map(|(&offset, bytes)| (self.start + offset, bytes.as_slice()))
             .collect();
-        if let Err(error) = self
-            .disk
-            .write_many(&writes)
-            .and_then(|()| self.disk.flush())
-        {
+        let result = self.disk.write_many(&writes).and_then(|()| {
+            if flush {
+                self.disk.flush()
+            } else {
+                self.disk
+                    .writeback_image(writes.iter().map(|(offset, bytes)| (*offset, bytes.len())))
+            }
+        });
+        if let Err(error) = result {
             self.failed = true;
             return Err(error);
         }

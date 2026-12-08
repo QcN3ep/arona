@@ -17,6 +17,18 @@ int perf_main(const char *operation) {
     if (*operation == 'x') return 42;
     const long alarm[4] = {0, 0, 1800, 0};
     if (call(103, 0, (long)alarm, 0, 0) != 0) return 1;
+    if (*operation == 'n' || (*operation == 'f' && operation[1] == 'u')) {
+        const long timeout[2] = {0, 100000};
+        int word = 0;
+        for (int i = 0; i < 64; ++i) {
+            if (*operation == 'n') {
+                if (call(101, (long)timeout, 0, 0, 0) != 0) return 1;
+            } else if (call(98, (long)&word, 128, 0, (long)timeout) != -110) {
+                return 2;
+            }
+        }
+        return 42;
+    }
     if (*operation >= 'A' && *operation <= 'Z') return perf_paths(*operation);
     if (*operation == 't') {
         static long stack[8192];

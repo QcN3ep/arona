@@ -2,29 +2,30 @@
 
 //! Process image copying, vfork sharing, and child process registration.
 
-use super::thread::{CHILD_CLEARTID, CHILD_SETTID, DETACHED};
+use super::{
+    clone::{Arguments, CLEAR_SIGHAND, PARENT_SETTID, PIDFD, SETTLS, VM},
+    thread::{CHILD_CLEARTID, CHILD_SETTID, DETACHED},
+};
 use crate::{
     fast_filter::FastFilter,
-    process::{EnterMode, Process, Thread, Vfork},
+    process::{EnterMode, Process, Thread, Vfork, pidfd::Pidfd},
     syscall::{
         Context, Outcome,
-        abi::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP, Errno},
+        abi::{EFAULT, EINVAL, EMFILE, ENOMEM, EOPNOTSUPP, Errno},
     },
 };
 use alloc::{boxed::Box, rc::Rc};
 use core::cell::Cell;
 use runtime::thread::UserEntry;
 
-const VM: usize = 0x100;
 const VFORK: usize = 0x4000;
-const PARENT_SETTID: usize = 0x100000;
-const SIGCHLD: usize = 17;
+pub(super) const CLONE_PARENT: usize = 0x8000;
 
 pub(super) fn fork<'a>(
     process: &mut Process<'a>,
     index: usize,
     context: &Context,
-    args: [usize; 6],
+    args: &Arguments,
 ) -> Outcome<'a> {
     match spawn(process, index, context, args) {
         Ok((_, Some(wait))) => Outcome::Vfork { wait },
@@ -39,10 +40,28 @@ fn spawn<'a>(
     process: &mut Process<'a>,
     index: usize,
     context: &Context,
-    args: [usize; 6],
+    args: &Arguments,
 ) -> Result<(usize, Option<Rc<Vfork>>), Errno> {
-    let [flags, stack, parent_tid, _, child_tid] = super::thread::arguments(process.machine, args);
+    let &Arguments {
+        flags,
+        stack,
+        parent_tid,
+        child_tid,
+        tls,
+        ..
+    } = args;
+    if args.exit_signal > 64 || flags & (PIDFD | DETACHED) == PIDFD | DETACHED {
+        return Err(EINVAL);
+    }
+    if flags & CLONE_PARENT != 0 && process.pid == 1 {
+        return Err(EINVAL);
+    }
     let vfork = validate(flags)?;
+    let parent = if flags & CLONE_PARENT != 0 {
+        process.namespace.parent_and_exit_signal(process.pid)
+    } else {
+        (process.pid, args.exit_signal)
+    };
     if stack != 0 && !stack.is_multiple_of(size_of::<usize>()) {
         // The entry stack must be word-aligned, as in the thread clone path.
         return Err(EINVAL);
@@ -50,6 +69,13 @@ fn spawn<'a>(
     let (group, session) = process.namespace.identity(process.pid)?;
     process.children.try_reserve(1).map_err(|_| ENOMEM)?;
     let pid = process.namespace.allocate().ok_or(ENOMEM)?;
+    let pidfd = if flags & PIDFD != 0 {
+        let fd = process.files.available(0).ok_or(EMFILE)?;
+        let target = Rc::new(Pidfd::new(process.supervisor, pid, false).map_err(super::error)?);
+        Some((fd, target))
+    } else {
+        None
+    };
     let address_space = if vfork {
         process.address_space.fork_shared(process.supervisor)
     } else {
@@ -63,16 +89,29 @@ fn spawn<'a>(
     process
         .machine
         .complete(&mut state, context.info.successor as usize, Ok(0));
-    if stack != 0 {
+    if stack != 0 || flags & SETTLS != 0 {
         // REFERENCE: https://man7.org/linux/man-pages/man2/clone.2.html
         // clone(2) starts the child on the caller-supplied stack top.
-        process.machine.thread_state(&mut state, stack, None);
+        let stack = if stack == 0 {
+            process.machine.stack_pointer(&state)
+        } else {
+            stack
+        };
+        process
+            .machine
+            .thread_state(&mut state, stack, (flags & SETTLS != 0).then_some(tls));
     }
 
     let restricted = address_space
         .create_restricted(entry(process.machine, &state))
         .map_err(super::error)?;
     let fast_filter = FastFilter::new(process.supervisor, &address_space).map_err(|_| ENOMEM)?;
+    if let Some((fd, _)) = &pidfd {
+        process
+            .address_space
+            .write(args.pidfd, &(*fd as u32).to_le_bytes())
+            .map_err(|_| EFAULT)?;
+    }
     if flags & PARENT_SETTID != 0 {
         process
             .address_space
@@ -84,17 +123,33 @@ fn spawn<'a>(
     if flags & CHILD_SETTID != 0 {
         let _ = address_space.write(child_tid, &(pid as u32).to_le_bytes());
     }
-    Ok(publish(
+    let result = publish(
         process,
         index,
         address_space,
         fast_filter,
         restricted,
         state,
+        parent,
         [pid, group, session, flags, child_tid],
-    ))
+    );
+    if let Some((fd, target)) = pidfd {
+        process
+            .namespace
+            .processes
+            .borrow_mut()
+            .get_mut(&pid)
+            .unwrap()
+            .pidfd = Some(Rc::clone(&target));
+        // Publish into the parent after copying the file table into the child.
+        process
+            .files
+            .replace(fd, super::pidfd::descriptor(target, 0));
+    }
+    Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish<'a>(
     process: &mut Process<'a>,
     index: usize,
@@ -102,15 +157,16 @@ fn publish<'a>(
     fast_filter: FastFilter,
     restricted: runtime::Handle<runtime::Restricted>,
     state: runtime::trap::UserState,
+    parent: (usize, u8),
     [pid, group, session, flags, child_tid]: [usize; 5],
 ) -> (usize, Option<Rc<Vfork>>) {
-    let (policy, nice, priority) = (
-        process.threads[index].policy,
-        process.threads[index].nice,
-        process.threads[index].priority,
-    );
+    let scheduling = Rc::new(Cell::new(process.threads[index].scheduling.get()));
     let vfork = flags & VFORK != 0;
-    let signals = Rc::new(core::cell::RefCell::new(process.signals.borrow().fork()));
+    let mut signals = process.signals.borrow().fork();
+    if flags & CLEAR_SIGHAND != 0 {
+        signals.exec();
+    }
+    let signals = Rc::new(core::cell::RefCell::new(signals));
     let thread_signals = Rc::new(core::cell::RefCell::new(
         crate::process::signal::ThreadSignals {
             mask: process.threads[index].signals.borrow().mask,
@@ -122,6 +178,7 @@ fn publish<'a>(
     process.namespace.register(
         pid,
         process.pid,
+        parent,
         group,
         session,
         &signals,
@@ -129,10 +186,34 @@ fn publish<'a>(
         &process.argv,
         runtime::thread::now_ns().unwrap_or(0),
     );
-    process
-        .namespace
-        .register_thread(pid, pid, &cpu_ns, &thread_signals);
+    process.namespace.register_thread(
+        pid,
+        pid,
+        &cpu_ns,
+        &thread_signals,
+        &scheduling,
+        process
+            .namespace
+            .thread_name(process.pid, process.threads[index].tid)
+            .expect("calling thread is registered"),
+    );
     let waiting = vfork.then(|| Vfork::new(process.pid, pid, &process.namespace.woken));
+    let attaches = process
+        .attaches
+        .iter()
+        .filter_map(|(address, attach)| {
+            let end = address.saturating_add(attach.mapped_length);
+            if !address_space.has_system_v(*address..end, attach.id) {
+                return None;
+            }
+            // A vfork child shares the parent's existing attachment count.
+            let counted = !vfork;
+            if counted {
+                process.shm.borrow_mut().attach(attach.id, pid);
+            }
+            Some((*address, crate::shm::Attach { counted, ..*attach }))
+        })
+        .collect();
     let mut child = Process {
         namespace: Rc::clone(&process.namespace),
         pid,
@@ -145,10 +226,11 @@ fn publish<'a>(
         threads: alloc::vec![Thread {
             restricted,
             tid: pid,
-            policy,
-            nice,
-            priority,
+            personality: process.threads[index].personality,
+            no_new_privs: process.threads[index].no_new_privs,
             cpu_ns,
+            perf_clock: core::cell::RefCell::default(),
+            scheduling,
             clear_tid: if flags & CHILD_CLEARTID != 0 {
                 child_tid
             } else {
@@ -186,36 +268,18 @@ fn publish<'a>(
         vdso: Rc::clone(&process.vdso),
         stat_cache: Rc::clone(&process.stat_cache),
         loopback: Rc::clone(&process.loopback),
-        attaches: {
-            // A plain fork gives the child its own attachment record, which Linux
-            // counts in `nattch`. A vfork child shares the address space, so it
-            // inherits the mapping without another count.
-            let counted = waiting.is_none();
-            let now = runtime::thread::now_ns().unwrap_or(0);
-            process
-                .attaches
-                .iter()
-                .map(|(address, attach)| {
-                    if counted {
-                        process.shm.borrow_mut().attach(attach.id, pid, now);
-                    }
-                    (
-                        *address,
-                        crate::shm::Attach {
-                            id: attach.id,
-                            mapped_length: attach.mapped_length,
-                            counted,
-                        },
-                    )
-                })
-                .collect()
-        },
+        loops: Rc::clone(&process.loops),
+        uts: Rc::clone(&process.uts),
+        attaches,
         membarrier: process.membarrier,
         mount: process.mount,
         cpu_ns: 0,
         timers: crate::process::timer::Timers::default(),
         status: crate::ExitStatus { code: 0, signal: 0 },
     };
+    if let Some(record) = child.namespace.processes.borrow_mut().get_mut(&pid) {
+        record.proc_fds = Rc::downgrade(&child.files.proc_fds);
+    }
     child.refresh_record();
     process.children.push(child);
     (pid, waiting)
@@ -233,9 +297,12 @@ fn validate(flags: usize) -> Result<bool, Errno> {
         | CHILD_SETTID
         | CHILD_CLEARTID
         | DETACHED
-        | 0xff
+        | CLONE_PARENT
+        | CLEAR_SIGHAND
+        | PIDFD
+        | SETTLS
         | if vfork { VM | VFORK } else { 0 };
-    if flags & !supported != 0 || !matches!(flags & 255, 0 | SIGCHLD) {
+    if flags & !supported != 0 {
         // TODO: Support the remaining clone flags.
         return Err(EOPNOTSUPP);
     }

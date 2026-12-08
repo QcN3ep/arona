@@ -133,6 +133,7 @@ fn table(
             netmask: device.netmask,
             gateway: device.gateway,
             mtu: device.mtu,
+            index: device.index,
         };
         bytes.extend_from_slice(&info.encode());
     }

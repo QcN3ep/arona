@@ -10,6 +10,8 @@ pub struct ResolveOptions {
     pub missing: bool,
     pub directory: bool,
     pub links: usize,
+    /// Preserve mount expiry marks during an unmount lookup.
+    pub unmount: bool,
 }
 
 impl ResolveOptions {
@@ -20,11 +22,12 @@ impl ResolveOptions {
         Ok(u64::from(self.follow)
             | (u64::from(self.missing) << 1)
             | (u64::from(self.directory) << 2)
+            | (u64::from(self.unmount) << 3)
             | ((self.links as u64) << 8))
     }
 
     pub(crate) fn decode(raw: u64) -> Result<Self, Error> {
-        if raw & !0xff07 != 0 {
+        if raw & !0xff0f != 0 {
             return Err(Error::InvalidRequest);
         }
         let links = ((raw >> 8) & 0xff) as usize;
@@ -36,6 +39,7 @@ impl ResolveOptions {
             missing: raw & 2 != 0,
             directory: raw & 4 != 0,
             links,
+            unmount: raw & 8 != 0,
         })
     }
 }
@@ -107,6 +111,7 @@ impl crate::namespace::Namespace {
                 missing,
                 directory: false,
                 links: 0,
+                unmount: false,
             },
             &[],
         )? {
@@ -157,7 +162,7 @@ impl crate::namespace::Namespace {
         let name = absolute(&state.resolved);
         let info = match state.current_info {
             Some(info) => info,
-            None => self.metadata(&name)?,
+            None => self.lookup_metadata(&name, !options.unmount)?,
         };
         if state.directory && crate::FileType::from_mode(info.mode) != crate::FileType::Directory {
             return Err(Error::NotDirectory);
@@ -199,7 +204,7 @@ impl crate::namespace::Namespace {
                 links: state.links,
             }));
         }
-        let info = match self.metadata(&name) {
+        let info = match self.lookup_metadata(&name, !options.unmount) {
             Err(Error::NotFound)
                 if options.missing && state.pending.is_empty() && !state.directory =>
             {
@@ -213,11 +218,12 @@ impl crate::namespace::Namespace {
         if crate::FileType::from_mode(info.mode) == crate::FileType::SymbolicLink
             && (options.follow || !state.pending.is_empty() || state.directory)
         {
+            self.check_symlink_traversal(&name)?;
             state.links += 1;
             if state.links > 40 {
                 return Err(Error::TooManyLinks);
             }
-            let target = self.read_link(&name)?;
+            let target = self.lookup_link(&name, !options.unmount)?;
             if target.is_empty() {
                 return Err(Error::NotFound);
             }

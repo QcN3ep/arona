@@ -8,23 +8,44 @@ extern void pty_limits(void);
 
 #define AT_FDCWD (-100)
 #define AT_REMOVEDIR 0x200
+#define AT_EACCESS 0x200
+#define AT_EMPTY_PATH 0x1000
+#define W_OK 2
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0x40
 #define O_EXCL 0x80
 #define O_TRUNC 0x200
+#define O_DIRECTORY 0x10000
+#define O_PATH 0x200000
+#define SYNCFS 267
 #define EPERM 1
 #define ENOENT 2
+#define EBADF 9
 #define EACCES 13
 #define ENOTBLK 15
 #define EOPNOTSUPP 95
 #define ENOSPC 28
+#define EAGAIN 11
 #define ENOMEM 12
 #define EBUSY 16
 #define ENODEV 19
 #define EEXIST 17
 #define EINVAL 22
+#define EROFS 30
+#define ERANGE 34
+#define ENODATA 61
+#define MNT_FORCE 1
+#define MNT_DETACH 2
+#define MNT_EXPIRE 4
+#define UMOUNT_NOFOLLOW 8
+#define MS_RDONLY 1
+#define MS_REMOUNT 32
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
 #define HUGE (2 * 1024 * 1024L)
 #define MAP_SHARED 1
 #define MAP_PRIVATE 2
@@ -64,6 +85,29 @@ static void read_exact(long fd, char *bytes, long length) {
 
 static long open_file(const char *path, long flags, long mode) {
     return SC(56, AT_FDCWD, P(path), flags, mode);
+}
+
+static void sync_filesystem(void) {
+    long directory = open_file("/tmp", O_RDONLY | O_DIRECTORY, 0);
+    long file = open_file("/tmp/arona-syncfs", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    long reference = open_file("/tmp", O_PATH, 0);
+    long proc = open_file("/proc", O_RDONLY | O_DIRECTORY, 0);
+    CHECK(directory >= 0 && file >= 0 && reference >= 0 && proc >= 0);
+    write_all(file, "data", 4);
+    CHECK(SC(SYNCFS, -1) == -EBADF);
+    CHECK(SC(SYNCFS, reference) == -EBADF);
+    CHECK(SC(SYNCFS, proc) == 0);
+    CHECK(SC(SYNCFS, directory) == 0);
+    CHECK(SC(35, AT_FDCWD, P("/tmp/arona-syncfs"), 0) == 0);
+    CHECK(SC(SYNCFS, file) == 0);
+    CHECK(SC(62, file, 0, 0) == 0);
+    char bytes[4];
+    read_exact(file, bytes, sizeof(bytes));
+    CHECK(bytes[0] == 'd' && bytes[3] == 'a');
+    CHECK(SC(57, proc) == 0);
+    CHECK(SC(57, reference) == 0);
+    CHECK(SC(57, file) == 0);
+    CHECK(SC(57, directory) == 0);
 }
 
 static void temporary(void) {
@@ -146,6 +190,191 @@ static void mounted_tmpfs(const char *point, const char *file) {
     CHECK(SC(35, AT_FDCWD, P(point), AT_REMOVEDIR) == 0);
 }
 
+static void remount_tmpfs(void) {
+    const char *point = "/tmp/arona-remount";
+    const char *file = "/tmp/arona-remount/file";
+    const char *other = "/tmp/arona-remount/other";
+    const char *alias = "/tmp/arona-remount-alias";
+    CHECK(SC(34, AT_FDCWD, P(point), 0755) == 0);
+    CHECK(SC(36, P(point), AT_FDCWD, P(alias)) == 0);
+    CHECK(SC(40, 0, P(point), P("tmpfs"), MS_RDONLY, 0) == 0);
+    CHECK(open_file(file, O_RDWR | O_CREAT, 0600) == -EROFS);
+    CHECK(SC(40, 0, P(alias), 0, MS_REMOUNT, 0) == 0);
+
+    long writer = open_file(file, O_RDWR | O_CREAT, 0600);
+    CHECK(writer >= 0);
+    write_all(writer, "before", 6);
+    long reader = open_file(file, O_RDONLY, 0);
+    CHECK(reader >= 0);
+    CHECK(SC(40, 0, P(alias), 0, MS_REMOUNT | MS_RDONLY, 0) == -EBUSY);
+    write_all(writer, "!", 1);
+    CHECK(SC(57, writer) == 0);
+    CHECK(SC(40, 0, P(alias), 0, MS_REMOUNT | MS_RDONLY, 0) == 0);
+
+    unsigned long stats[15];
+    CHECK(SC(44, reader, P(stats)) == 0 && (stats[10] & MS_RDONLY) != 0);
+    CHECK(SC(43, P(file), P(stats)) == 0 && (stats[10] & MS_RDONLY) != 0);
+    char content[7];
+    read_exact(reader, content, 7);
+    CHECK(content[0] == 'b' && content[6] == '!');
+    CHECK(open_file(file, O_WRONLY, 0) == -EROFS);
+    CHECK(open_file(other, O_RDWR | O_CREAT, 0600) == -EROFS);
+    CHECK(SC(34, AT_FDCWD, P(other), 0755) == -EROFS);
+    CHECK(SC(35, AT_FDCWD, P(file), 0) == -EROFS);
+    CHECK(SC(38, AT_FDCWD, P(file), AT_FDCWD, P(other)) == -EROFS);
+    CHECK(SC(37, AT_FDCWD, P(file), AT_FDCWD, P(other), 0) == -EROFS);
+    CHECK(SC(36, P(file), AT_FDCWD, P(other)) == -EROFS);
+    CHECK(SC(53, AT_FDCWD, P(file), 0644) == -EROFS);
+    CHECK(SC(48, AT_FDCWD, P(file), W_OK) == -EROFS);
+    CHECK(SC(439, reader, P(""), W_OK, AT_EMPTY_PATH) == -EROFS);
+
+    // Access checks apply discretionary permissions first. Metadata mutations
+    // require a writable mount before checking ownership.
+    CHECK(SC(147, 0, 123, 0) == 0);
+    CHECK(SC(439, AT_FDCWD, P(point), W_OK, AT_EACCESS) == -EROFS);
+    CHECK(SC(439, reader, P(""), W_OK, AT_EACCESS | AT_EMPTY_PATH) == -EACCES);
+    CHECK(SC(54, AT_FDCWD, P(file), 123, -1, 0) == -EROFS);
+    CHECK(SC(55, reader, 123, -1) == -EROFS);
+    const long times[] = {1, 0, 1, 0};
+    CHECK(SC(88, AT_FDCWD, P(file), P(times), 0) == -EROFS);
+    CHECK(SC(88, reader, P(""), P(times), AT_EMPTY_PATH) == -EROFS);
+    CHECK(SC(147, 0, 0, 0) == 0);
+
+    CHECK(SC(40, 0, P(alias), 0, MS_REMOUNT, 0) == 0);
+    CHECK(SC(48, AT_FDCWD, P(file), W_OK) == 0);
+    CHECK(SC(439, reader, P(""), W_OK, AT_EMPTY_PATH) == 0);
+    CHECK(SC(55, reader, 123, -1) == 0);
+    CHECK(SC(88, reader, P(""), P(times), AT_EMPTY_PATH) == 0);
+    CHECK(SC(44, reader, P(stats)) == 0 && (stats[10] & MS_RDONLY) == 0);
+    CHECK(SC(57, reader) == 0);
+    CHECK(SC(38, AT_FDCWD, P(file), AT_FDCWD, P(other)) == 0);
+    writer = open_file(other, O_RDWR, 0);
+    CHECK(writer >= 0 && SC(46, writer, 4096) == 0);
+    long mapping = SC(222, 0, 4096, 3, MAP_SHARED, writer, 0);
+    CHECK(mapping > 0);
+    *(volatile char *)mapping = 'a';
+    CHECK(SC(57, writer) == 0);
+    CHECK(SC(40, 0, P(point), 0, MS_REMOUNT | MS_RDONLY, 0) == -EBUSY);
+    CHECK(SC(215, mapping, 4096) == 0);
+    CHECK(SC(40, 0, P(point), 0, MS_REMOUNT | MS_RDONLY, 0) == 0);
+    reader = open_file(other, O_RDONLY, 0);
+    CHECK(reader >= 0 && SC(63, reader, P(content), 1) == 1 && content[0] == 'a');
+    CHECK(SC(57, reader) == 0);
+    CHECK(SC(39, P(point), 0) == 0);
+    CHECK(SC(35, AT_FDCWD, P(alias), 0) == 0);
+    CHECK(SC(35, AT_FDCWD, P(point), AT_REMOVEDIR) == 0);
+}
+
+static void advisory_locks(void) {
+    const char *path = "/tmp/arona-file-lock";
+    const char *alias = "/tmp/arona-file-lock-link";
+    long owner = open_file(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(owner >= 0);
+    CHECK(SC(37, AT_FDCWD, P(path), AT_FDCWD, P(alias), 0) == 0);
+    long other = open_file(alias, O_RDONLY, 0);
+    CHECK(other >= 0);
+    CHECK(SC(32, owner, LOCK_SH) == 0);
+    CHECK(SC(32, other, LOCK_SH) == 0);
+    CHECK(SC(32, other, LOCK_EX | LOCK_NB) == -11);
+    CHECK(SC(32, owner, LOCK_EX | LOCK_NB) == 0);
+    CHECK(SC(32, other, LOCK_UN) == 0);
+    CHECK(SC(32, other, LOCK_EX | LOCK_NB) == -11);
+
+    long copy = SC(23, owner);
+    CHECK(copy >= 0 && SC(57, owner) == 0);
+    CHECK(SC(32, other, LOCK_EX | LOCK_NB) == -11);
+    long child = SC(220, 17, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(SC(57, copy) == 0);
+        CHECK(SC(32, other, LOCK_SH) == 0);
+        CHECK(SC(32, other, LOCK_UN) == 0);
+        SC(94, 0);
+        for (;;) {}
+    }
+
+    const long delay[] = {0, 50000000};
+    CHECK(SC(101, P(delay), 0) == 0);
+    CHECK(SC(57, copy) == 0);
+    int status = -1;
+    CHECK(SC(260, child, P(&status), 0, 0) == child && status == 0);
+    CHECK(SC(32, other, LOCK_EX | LOCK_NB) == 0);
+    CHECK(SC(57, other) == 0);
+    CHECK(SC(35, AT_FDCWD, P(alias), 0) == 0);
+    CHECK(SC(35, AT_FDCWD, P(path), 0) == 0);
+}
+
+static void process_descriptors(void) {
+    int clone_fd = -1, parent_tid = -1, child_tid = -1;
+    unsigned long args[] = {
+        0x1000 | 0x100000 | 0x1000000, 0, P(&child_tid), P(&parent_tid), 17, 0, 0, 0,
+    };
+    CHECK(SC(435, P(args), sizeof(args) - 1) == -EINVAL);
+    CHECK(SC(435, P(args), sizeof(args)) == -14);
+    CHECK(parent_tid == -1 && child_tid == -1);
+    args[1] = P(&clone_fd);
+    long child = SC(435, P(args), sizeof(args));
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(child_tid == SC(172) && parent_tid == -1 && clone_fd == -1);
+        const long delay[] = {5, 0};
+        CHECK(SC(101, P(delay), 0) == 0);
+        SC(94, 1);
+        for (;;) {}
+    }
+
+    CHECK(parent_tid == child && child_tid == -1);
+    CHECK(clone_fd >= 0 && SC(25, clone_fd, 1) == 1);
+    CHECK(SC(424, clone_fd, 0, 0, 0) == 0 && SC(57, clone_fd) == 0);
+
+    char proc[32] = "/proc/";
+    char digits[20];
+    unsigned count = 0;
+    for (long value = child; value; value /= 10)
+        digits[count++] = (char)('0' + value % 10);
+    for (unsigned i = 0; i < count; i++)
+        proc[6 + i] = digits[count - 1 - i];
+    long directory = open_file(proc, O_RDONLY, 0);
+    CHECK(directory >= 0 && SC(424, directory, 0, 0, 0) == 0);
+    int queued[32] = {10, 0, -1};
+    CHECK(SC(424, directory, 15, P(queued), 0) == -EINVAL);
+    CHECK(SC(434, 0, 0) == -EINVAL);
+    CHECK(SC(434, child, 1) == -EINVAL);
+    long pidfd = SC(434, child, 0x800);
+    CHECK(pidfd >= 0 && SC(25, pidfd, 1) == 1);
+    CHECK((SC(25, pidfd, 3) & 0x800) != 0);
+    long copy = SC(23, pidfd);
+    CHECK(copy >= 0 && SC(57, pidfd) == 0 && SC(25, copy, 1) == 0);
+    CHECK(SC(424, copy, 0, 0, 0) == 0);
+    int info[32] = {-1};
+    for (int selector = 1; selector <= 3; ++selector) {
+        CHECK(SC(95, selector, -1, P(info), 4, 0) == -EINVAL);
+    }
+    CHECK(SC(260, -2147483648L, P(info), 1, 0) == -3);
+    CHECK(info[0] == -1);
+    CHECK(SC(95, 3, copy, P(info), 4, 0) == -11);
+
+    struct { int fd; short events; short ready; } poll = {copy, 1, 0};
+    const long immediately[] = {0, 0};
+    CHECK(SC(73, P(&poll), 1, P(immediately), 0, 8) == 0);
+    struct { unsigned events; unsigned long token; } event = {1, 42};
+    long epoll = SC(20, 0);
+    CHECK(epoll >= 0 && SC(21, epoll, 1, copy, P(&event)) == 0);
+    queued[0] = 15;
+    CHECK(SC(424, directory, 15, P(queued), 0) == 0);
+    CHECK(SC(22, epoll, P(&event), 1, 2000, 0, 8) == 1);
+    CHECK(event.events == 1 && event.token == 42);
+    CHECK(SC(73, P(&poll), 1, P(immediately), 0, 8) == 1 && poll.ready == 1);
+    CHECK(SC(95, 3, copy, P(info), 4, 0) == 0);
+    CHECK(info[4] == child && info[6] == 15);
+    CHECK(SC(424, copy, 0, 0, 0) == -3);
+    CHECK(SC(424, directory, 0, 0, 0) == -3);
+    CHECK(SC(57, directory) == 0);
+    CHECK(SC(73, P(&poll), 1, P(immediately), 0, 8) == 1 && (poll.ready & 17) == 17);
+    CHECK(SC(57, epoll) == 0);
+    CHECK(SC(57, copy) == 0);
+}
+
 static void nested(void) {
     CHECK(SC(34, AT_FDCWD, P("/tmp/arona-nest"), 0755) == 0);
     CHECK(SC(40, P("tmpfs"), P("/tmp/arona-nest"), P("tmpfs"), 0, 0) == 0);
@@ -177,8 +406,6 @@ static void errors(void) {
     CHECK(SC(40, P("/var"), P("/tmp/arona-plain"), P("ext4"), 0, 0) == -ENOTBLK);
     CHECK(SC(40, P("/dev/vdz"), P("/tmp/arona-plain"), P("ext4"), 0, 0) == -ENOENT);
     CHECK(SC(40, P("/dev/vda1"), P("/tmp/arona-plain"), P("vfat"), 0, 0) == -EINVAL);
-    // Read-only and bind-style flags are not implemented for memory mounts.
-    CHECK(SC(40, P("tmpfs"), P("/tmp/arona-plain"), P("tmpfs"), 1, 0) == -EINVAL);
     // MS_NOSUID, MS_NODEV, and MS_NOEXEC are rejected until the namespace
     // enforces them instead of silently accepting a no-op.
     CHECK(SC(40, P("tmpfs"), P("/tmp/arona-plain"), P("tmpfs"), 2, 0) == -EINVAL);
@@ -668,6 +895,34 @@ static void large_mapping(void) {
     CHECK(SC(35, AT_FDCWD, P(point), AT_REMOVEDIR) == 0);
 }
 
+static void expire_mount(void) {
+    const char *point = "/tmp/arona-expire";
+    const char *alias = "/tmp/arona-expire-link";
+    const char *file = "/tmp/arona-expire/file";
+    CHECK(SC(34, AT_FDCWD, P(point), 0755) == 0);
+    CHECK(SC(36, P(point), AT_FDCWD, P(alias)) == 0);
+    CHECK(SC(40, P("none"), P(point), P("tmpfs"), 0, 0) == 0);
+    CHECK(SC(39, P(point), MNT_EXPIRE | MNT_FORCE) == -EINVAL);
+    CHECK(SC(39, P(point), MNT_EXPIRE | MNT_DETACH) == -EINVAL);
+    CHECK(SC(39, P(alias), UMOUNT_NOFOLLOW) == -EINVAL);
+
+    long fd = open_file(file, O_RDWR | O_CREAT, 0600);
+    CHECK(fd >= 0);
+    CHECK(SC(39, P(point), MNT_EXPIRE) == -EBUSY);
+    write_all(fd, "live", 4);
+    CHECK(SC(57, fd) == 0);
+    CHECK(SC(39, P(point), MNT_EXPIRE) == -EAGAIN);
+    CHECK(SC(48, AT_FDCWD, P(file), 0) == 0);
+    CHECK(SC(39, P(point), MNT_EXPIRE | UMOUNT_NOFOLLOW) == -EAGAIN);
+    CHECK(SC(39, P(point), MNT_EXPIRE | UMOUNT_NOFOLLOW) == 0);
+    CHECK(open_file(file, O_RDONLY, 0) == -ENOENT);
+
+    CHECK(SC(40, P("none"), P(point), P("tmpfs"), 0, 0) == 0);
+    CHECK(SC(39, P(alias), 0) == 0);
+    CHECK(SC(35, AT_FDCWD, P(alias), 0) == 0);
+    CHECK(SC(35, AT_FDCWD, P(point), AT_REMOVEDIR) == 0);
+}
+
 static void denied_mount(void) {
     const char *point = "/tmp/arona-denied-root";
     CHECK(SC(34, AT_FDCWD, P(point), 0755) == 0);
@@ -683,11 +938,30 @@ static void mounted_links(void) {
     const char *first = "/tmp/arona-links/first";
     const char *second = "/tmp/arona-links/second";
     const char *third = "/tmp/arona-links/third";
+    const char *symbolic = "/tmp/arona-links/symbolic";
+    const char user[] = "user.test";
+    const char trusted[] = "trusted.test";
+    const char value[] = {'a', 0, 'b'};
+    char attribute[32] = {0};
     CHECK(SC(34, AT_FDCWD, P(point), 0755) == 0);
     CHECK(SC(40, P("tmpfs"), P(point), P("tmpfs"), 0, 0) == 0);
-    long fd = open_file(first, O_RDWR | O_CREAT, 0600);
+    long directory = open_file(point, O_RDONLY | O_DIRECTORY, 0);
+    CHECK(directory >= 0);
+    CHECK(SC(5, P(point), P(user), P(value), sizeof(value), 1) == 0);
+    CHECK(SC(10, directory, P(user), P(attribute), sizeof(attribute)) == sizeof(value));
+    CHECK(attribute[0] == 'a' && attribute[1] == 0 && attribute[2] == 'b');
+    CHECK(SC(16, directory, P(user)) == 0);
+    CHECK(SC(8, P(point), P(user), 0, 0) == -ENODATA);
+    CHECK(SC(57, directory) == 0);
+    CHECK(SC(5, P("/"), P(user), P(value), sizeof(value), 0) == -EROFS);
+    long fd = open_file(first, O_RDWR | O_CREAT, 0644);
     CHECK(fd >= 0);
     write_all(fd, "rename", 6);
+    CHECK(SC(5, P(first), P(user), P(value), sizeof(value), 2) == -ENODATA);
+    CHECK(SC(5, P(first), P(user), P(value), sizeof(value), 1) == 0);
+    CHECK(SC(7, fd, P(user), P("other"), 5, 1) == -EEXIST);
+    CHECK(SC(7, fd, P(trusted), 0, 0, 0) == 0);
+    CHECK(SC(7, fd, P("security.capability"), 0, 0, 0) == -EOPNOTSUPP);
     CHECK(SC(57, fd) == 0);
     // renameat and linkat stay inside the mounted tmpfs, not crossing its parent.
     CHECK(SC(38, AT_FDCWD, P(first), AT_FDCWD, P(second)) == 0);
@@ -698,7 +972,37 @@ static void mounted_links(void) {
     char content[6] = {0};
     read_exact(fd, content, 6);
     CHECK(content[0] == 'r' && content[5] == 'e');
+    CHECK(SC(36, P(second), AT_FDCWD, P(symbolic)) == 0);
+    CHECK(SC(8, P(symbolic), P(user), 0, 0) == sizeof(value));
+    CHECK(SC(9, P(symbolic), P(user), 0, 0) == -ENODATA);
+    CHECK(SC(6, P(symbolic), P(user), P(value), sizeof(value), 0) == -EPERM);
+    CHECK(SC(6, P(symbolic), P(trusted), P(value), sizeof(value), 1) == 0);
+    CHECK(SC(9, P(symbolic), P(trusted), 0, 0) == sizeof(value));
+    CHECK(SC(8, P(symbolic), P(trusted), 0, 0) == 0);
+
+    CHECK(SC(10, fd, P(user), P(attribute), 2) == -ERANGE);
+    CHECK(SC(10, fd, P(user), P(attribute), sizeof(attribute)) == sizeof(value));
+    CHECK(attribute[0] == 'a' && attribute[1] == 0 && attribute[2] == 'b');
+    CHECK(SC(13, fd, 0, 0) == sizeof(user) + sizeof(trusted));
+    CHECK(SC(147, -1, 1000, -1) == 0);
+    CHECK(SC(9, P(symbolic), P(trusted), 0, 0) == -ENODATA);
+    CHECK(SC(15, P(symbolic), P(trusted)) == -EPERM);
+    CHECK(SC(10, fd, P(trusted), 0, 0) == -ENODATA);
+    CHECK(SC(7, fd, P(trusted), 0, 0, 0) == -EPERM);
+    CHECK(SC(7, fd, P(user), 0, 0, 2) == -EACCES);
+    CHECK(SC(13, fd, P(attribute), sizeof(attribute)) == sizeof(user));
+    for (unsigned index = 0; index < sizeof(user); ++index)
+        CHECK(attribute[index] == user[index]);
+    CHECK(SC(147, -1, 0, -1) == 0);
+    CHECK(SC(35, AT_FDCWD, P(second), 0) == 0);
+    CHECK(SC(35, AT_FDCWD, P(third), 0) == 0);
+    CHECK(SC(10, fd, P(user), 0, 0) == sizeof(value));
+    CHECK(SC(16, fd, P(user)) == 0);
+    CHECK(SC(10, fd, P(user), 0, 0) == -ENODATA);
     CHECK(SC(57, fd) == 0);
+    CHECK(SC(40, 0, P(point), 0, MS_REMOUNT | MS_RDONLY, 0) == 0);
+    CHECK(SC(9, P(symbolic), P(trusted), 0, 0) == sizeof(value));
+    CHECK(SC(15, P(symbolic), P(trusted)) == -EROFS);
     CHECK(SC(39, P(point), 0) == 0);
     CHECK(SC(35, AT_FDCWD, P(point), AT_REMOVEDIR) == 0);
 }
@@ -711,11 +1015,16 @@ int fs_main(int argc, char **argv) {
     }
     pty_limits();
     temporary();
+    sync_filesystem();
     hugepages();
     huge_release_accounting();
     mounted_tmpfs("/tmp/arona-mnt", "/tmp/arona-mnt/file");
     mounted_tmpfs("/var/arona-mnt", "/var/arona-mnt/file");
     mounted_links();
+    remount_tmpfs();
+    expire_mount();
+    advisory_locks();
+    process_descriptors();
     nested();
     errors();
     memory_budget();

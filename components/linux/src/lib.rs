@@ -22,6 +22,7 @@ pub mod service;
 mod shm;
 mod stack;
 mod syscall;
+mod uts;
 mod vdso;
 mod vfs;
 

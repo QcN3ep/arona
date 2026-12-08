@@ -260,7 +260,30 @@ static void dual_stack(int kind) {
     close_fd(server);
 }
 
+static void interface_indices(void) {
+    enum { SIOCGIFNAME = 0x8910, SIOCGIFINDEX = 0x8933 };
+    struct ifreq {
+        char name[16];
+        int index;
+        unsigned char rest[20];
+    } request = {"lo", 0, {0}};
+    long fd = open_socket(2);
+    CHECK(SC(29, fd, SIOCGIFINDEX, P(&request)) == 0 && request.index > 0);
+    int index = request.index;
+    request.name[0] = 'x';
+    CHECK(SC(29, fd, SIOCGIFINDEX, P(&request)) == -19);
+    CHECK(request.index == index && request.name[0] == 'x');
+    CHECK(SC(29, fd, SIOCGIFNAME, P(&request)) == 0);
+    CHECK(request.name[0] == 'l' && request.name[1] == 'o' && request.name[2] == 0);
+    request.index = 0;
+    CHECK(SC(29, fd, SIOCGIFNAME, P(&request)) == -19);
+    CHECK(request.name[0] == 'l' && request.name[1] == 'o');
+    CHECK(SC(29, fd, SIOCGIFINDEX, 0) == -14);
+    close_fd(fd);
+}
+
 void socket_ipv6(void) {
+    interface_indices();
     dual_stack(1);
     dual_stack(2);
     addresses();

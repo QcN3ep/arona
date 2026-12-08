@@ -14,21 +14,50 @@ extern long test_syscall(long number, const long arguments[6]);
 #define SYS_EXIT_GROUP 94
 #define SYS_BRK 214
 #define SYS_MUNMAP 215
+#define SYS_MREMAP 216
 #define SYS_CLONE 220
 #define SYS_MMAP 222
 #define SYS_MPROTECT 226
 #define SYS_MSYNC 227
+#define SYS_MLOCK 228
+#define SYS_MUNLOCK 229
+#define SYS_MLOCKALL 230
+#define SYS_MUNLOCKALL 231
+#define SYS_MINCORE 232
 #define SYS_MADVISE 233
+#define SYS_PRLIMIT64 261
+#define SYS_MLOCK2 284
 #define SYS_WAIT4 260
 
+#define EPERM 1
+#define EAGAIN 11
+#define ENOMEM 12
 #define EFAULT 14
+#define EINVAL 22
+#define EOPNOTSUPP 95
 #define PROT_NONE 0
 #define PROT_READ_WRITE 3
 #define MAP_PRIVATE 2
 #define MAP_SHARED 1
+#define MAP_SHARED_VALIDATE 3
+#define MAP_SYNC 0x80000
 #define MAP_ANONYMOUS 0x20
+#define MAP_LOCKED 0x2000
 #define MAP_NORESERVE 0x4000
+#define MLOCK_ONFAULT 1
+#define MCL_CURRENT 1
+#define MCL_FUTURE 2
+#define MCL_ONFAULT 4
+#define RLIMIT_MEMLOCK 8
+#define MADV_NORMAL 0
+#define MADV_RANDOM 1
+#define MADV_SEQUENTIAL 2
+#define MADV_WILLNEED 3
 #define MADV_DONTNEED 4
+#define MADV_DONTFORK 10
+#define MADV_DOFORK 11
+#define MADV_WIPEONFORK 18
+#define MADV_KEEPONFORK 19
 #define SIGCHLD 17
 #define MS_INVALIDATE 2
 #define MS_SYNC 4
@@ -234,6 +263,59 @@ static void batch_fork_scenarios(void) {
     }
 }
 
+static void fork_advice_scenarios(void) {
+    long shared = SC(SYS_MMAP, 0, PAGE, PROT_READ_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(shared > 0);
+    long base = SC(SYS_MMAP, 0, 3 * PAGE, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base > 0);
+    volatile unsigned char *shared_byte = (volatile unsigned char *)shared;
+    volatile unsigned char *bytes = (volatile unsigned char *)base;
+    *shared_byte = 0x44;
+    bytes[0] = 0x11;
+    bytes[PAGE] = 0x22;
+    bytes[2 * PAGE] = 0x33;
+    CHECK(SC(SYS_MADVISE, shared, PAGE, MADV_WIPEONFORK) == -EINVAL);
+    CHECK(SC(SYS_MADVISE, base + 2 * PAGE, 0, MADV_DONTFORK) == 0);
+    CHECK(SC(SYS_MADVISE, base, PAGE, MADV_DONTFORK) == 0);
+    CHECK(SC(SYS_MADVISE, base + PAGE, PAGE, MADV_WIPEONFORK) == 0);
+    CHECK(SC(SYS_MADVISE, base, 3 * PAGE, MADV_NORMAL) == 0);
+
+    long child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(SC(SYS_MPROTECT, base, PAGE, PROT_READ_WRITE) == -ENOMEM);
+        CHECK(bytes[PAGE] == 0 && bytes[2 * PAGE] == 0x33 && *shared_byte == 0x44);
+        bytes[PAGE] = 0x55;
+        long grandchild = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+        CHECK(grandchild >= 0);
+        if (grandchild == 0) {
+            CHECK(bytes[PAGE] == 0 && bytes[2 * PAGE] == 0x33);
+            SC(SYS_EXIT_GROUP, 0);
+            for (;;) {}
+        }
+        int status = -1;
+        CHECK(SC(SYS_WAIT4, grandchild, P(&status), 0, 0) == grandchild && status == 0);
+        CHECK(bytes[PAGE] == 0x55);
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    int status = -1;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && status == 0);
+    CHECK(bytes[0] == 0x11 && bytes[PAGE] == 0x22 && bytes[2 * PAGE] == 0x33);
+    CHECK(SC(SYS_MADVISE, base, PAGE, MADV_DOFORK) == 0);
+    CHECK(SC(SYS_MADVISE, base + PAGE, PAGE, MADV_KEEPONFORK) == 0);
+    child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(bytes[0] == 0x11 && bytes[PAGE] == 0x22 && bytes[2 * PAGE] == 0x33);
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && status == 0);
+    CHECK(SC(SYS_MUNMAP, base, 3 * PAGE) == 0);
+    CHECK(SC(SYS_MUNMAP, shared, PAGE) == 0);
+}
+
 static void file_paging_scenarios(const char *prefix) {
     char path[96];
     unsigned index = 0;
@@ -297,6 +379,9 @@ static void file_paging_scenarios(const char *prefix) {
     CHECK(bytes[length + 16] == 0 && bytes[length + PAGE - 1] == 0);
     CHECK(SC(SYS_MSYNC, base, length + PAGE, MS_INVALIDATE) == 0);
     CHECK(resident_pages() == before + 3);
+    CHECK(SC(SYS_MADVISE, window + PAGE, PAGE, MADV_DONTNEED) == 0);
+    CHECK(around[PAGE] == 0 && around[2 * PAGE] == 0x62);
+    CHECK(SC(SYS_MSYNC, base, length + PAGE, MS_INVALIDATE) == 0);
     CHECK(SC(46, fd, PAGE) == 0 && resident_pages() == before);
     child = SC(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
     CHECK(child >= 0);
@@ -308,21 +393,36 @@ static void file_paging_scenarios(const char *prefix) {
     status = -1;
     CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && (status & 0x7f) == 7);
     CHECK(SC(46, fd, length + 17) == 0 && resident_pages() == before);
+    CHECK(SC(SYS_MADVISE, window, 16 * PAGE, MADV_WILLNEED) == 0);
+    CHECK(resident_pages() == before);
+    CHECK(SC(SYS_MADVISE, window, 16 * PAGE, MADV_RANDOM) == 0);
     CHECK(around[PAGE] == 0);
+    CHECK(resident_pages() == before + 1);
+    CHECK(SC(SYS_MADVISE, window, 16 * PAGE, MADV_SEQUENTIAL) == 0);
+    CHECK(around[2 * PAGE] == 0 && resident_pages() == before + 15);
+    CHECK(SC(SYS_MADVISE, window, 16 * PAGE, MADV_NORMAL) == 0);
+    CHECK(around[0] == (window == (unsigned long)base ? seed : 0));
+    CHECK(resident_pages() == before + 16);
     CHECK(SC(SYS_MUNMAP, base, length + PAGE) == 0 && resident_pages() == before);
 
     // Shared writes survive synchronization and a later demand fault, including after close.
-    base = SC(SYS_MMAP, 0, length, PROT_READ_WRITE, MAP_SHARED, fd, 0);
+    CHECK(SC(SYS_MMAP, 0, length, PROT_READ_WRITE, MAP_SHARED_VALIDATE | MAP_SYNC, fd, 0) == -EOPNOTSUPP);
+    CHECK(resident_pages() == before);
+    base = SC(SYS_MMAP, 0, length, PROT_READ_WRITE, MAP_SHARED_VALIDATE, fd, 0);
     CHECK(base > 0 && resident_pages() == before);
     CHECK(SC(46, fd, length - PAGE) == 0 && SC(46, fd, length + 17) == 0);
     CHECK(resident_pages() == before);
     bytes = (volatile unsigned char *)base;
     bytes[0] = 0x77;
+    CHECK(SC(SYS_MADVISE, base, length, MADV_DONTNEED) == 0);
+    CHECK(bytes[0] == 0x77);
     CHECK(SC(SYS_MSYNC, base, length, MS_SYNC | MS_INVALIDATE) == 0);
     CHECK(resident_pages() == before);
     byte = 0;
     CHECK(SC(67, fd, P(&byte), 1, 0) == 1 && byte == 0x77);
     CHECK(SC(SYS_CLOSE, fd) == 0);
+    CHECK(SC(SYS_MMAP, 0, 0, PROT_READ_WRITE, MAP_SHARED, fd, 0) == -9);
+    CHECK(SC(SYS_MMAP, 0, 0, PROT_READ_WRITE, MAP_SHARED, fd, 1) == -22);
     CHECK(bytes[0] == 0x77);
     CHECK(SC(SYS_MUNMAP, base, length) == 0 && resident_pages() == before);
     CHECK(SC(35, -100, P(path), 0) == 0);
@@ -373,13 +473,73 @@ static void shared_robust_exit_scenarios(void) {
     CHECK(SC(SYS_MUNMAP, page, PAGE) == 0);
 }
 
+static void memory_lock_scenarios(void) {
+    unsigned char resident[4] = {0};
+    const long flags = MAP_SHARED | MAP_ANONYMOUS;
+    long memory = SC(SYS_MMAP, 0, 4 * PAGE, PROT_READ_WRITE, flags, -1, 0);
+    CHECK(memory > 0);
+    CHECK(SC(SYS_MINCORE, memory, 4 * PAGE, P(resident)) == 0);
+    CHECK(!resident[0] && !resident[1] && !resident[2] && !resident[3]);
+    CHECK(SC(SYS_MLOCK2, memory + 1, 2 * PAGE, MLOCK_ONFAULT) == 0);
+    CHECK(SC(SYS_MINCORE, memory, 4 * PAGE, P(resident)) == 0);
+    CHECK(!resident[0] && !resident[1] && !resident[2] && !resident[3]);
+    CHECK(SC(SYS_MADVISE, memory, PAGE, MADV_DONTNEED) == -EINVAL);
+    CHECK(SC(SYS_MLOCK, memory + PAGE, PAGE) == 0);
+    CHECK(SC(SYS_MINCORE, memory, 4 * PAGE, P(resident)) == 0);
+    CHECK(!resident[0] && resident[1] && !resident[2] && !resident[3]);
+
+    volatile unsigned char *bytes = (volatile unsigned char *)memory;
+    long child = SC(SYS_CLONE, SIGCHLD, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(SC(SYS_MADVISE, memory, PAGE, MADV_DONTNEED) == 0);
+        bytes[0] = 0x42;
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    int status = -1;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && status == 0);
+    CHECK(SC(SYS_MINCORE, memory, 4 * PAGE, P(resident)) == 0);
+    CHECK(resident[0] && resident[1] && !resident[2] && !resident[3]);
+    CHECK(bytes[0] == 0x42);
+    CHECK(SC(SYS_MUNLOCK, memory, 3 * PAGE) == 0);
+
+    unsigned long previous[2];
+    unsigned long limit[2] = { PAGE, PAGE };
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_MEMLOCK, P(limit), P(previous)) == 0);
+    CHECK(SC(147, 0, 123, 0) == 0);
+    CHECK(SC(SYS_MLOCK2, memory, 2 * PAGE, MLOCK_ONFAULT) == -ENOMEM);
+    CHECK(SC(SYS_MLOCK, memory, PAGE) == 0);
+    CHECK(SC(SYS_MLOCK2, memory, PAGE, MLOCK_ONFAULT) == 0);
+    CHECK(SC(SYS_MLOCK, memory + PAGE, PAGE) == -ENOMEM);
+    CHECK(SC(SYS_MUNLOCK, memory, PAGE) == 0);
+    CHECK(SC(SYS_MLOCKALL, MCL_CURRENT | MCL_ONFAULT) == -ENOMEM);
+    CHECK(SC(SYS_MLOCKALL, MCL_FUTURE) == 0);
+    CHECK(SC(SYS_MMAP, 0, 2 * PAGE, PROT_READ_WRITE, flags, -1, 0) == -EAGAIN);
+    long future = SC(SYS_MMAP, 0, PAGE, PROT_READ_WRITE, flags, -1, 0);
+    CHECK(future > 0 && SC(SYS_MINCORE, future, PAGE, P(resident)) == 0 && resident[0]);
+    CHECK(SC(SYS_MADVISE, future, PAGE, MADV_DONTNEED) == -EINVAL);
+    CHECK(SC(SYS_MREMAP, future, PAGE, 2 * PAGE, 1) == -EAGAIN);
+    CHECK(SC(SYS_MUNLOCKALL, 0) == 0);
+
+    CHECK(SC(147, 0, 0, 0) == 0);
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_MEMLOCK, P(previous), 0) == 0);
+    CHECK(SC(SYS_MUNMAP, future, PAGE) == 0);
+    CHECK(SC(SYS_MUNMAP, memory, 4 * PAGE) == 0);
+    memory = SC(SYS_MMAP, 0, PAGE, PROT_READ_WRITE, flags | MAP_LOCKED, -1, 0);
+    CHECK(memory > 0 && SC(SYS_MINCORE, memory, PAGE, P(resident)) == 0 && resident[0]);
+    CHECK(SC(SYS_MUNMAP, memory, PAGE) == 0);
+}
+
 void vma_scenarios(void) {
     shared_robust_exit_scenarios();
+    memory_lock_scenarios();
     noreserve_scenarios();
     discard_unique_scenarios();
     anonymous_residency_scenarios();
     heap_residency_scenarios();
     batch_fork_scenarios();
+    fork_advice_scenarios();
     file_paging_scenarios("/dev/shm/arona-file-paging");
     file_paging_scenarios("/var/arona-file-paging");
     // Reserve 512 MiB of PROT_NONE space and materialize only the accessed slices,

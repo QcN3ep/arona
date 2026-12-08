@@ -52,8 +52,23 @@ impl FileData for Bytes {
             .div_ceil(BLOCK_SIZE)
             * BLOCK_SIZE
     }
+    fn has_writable_grants(&self) -> Result<bool, Error> {
+        for block in self.0.borrow().blocks.values() {
+            if block.has_writable_grant()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn blocks(&self) -> u64 {
-        (self.0.borrow().len().div_ceil(BLOCK_SIZE) * BLOCK_SIZE) as u64 / 512
+        let content = self.0.borrow();
+        let pages = if content.explicit_allocation {
+            content.allocated_pages()
+        } else {
+            content.len().div_ceil(BLOCK_SIZE)
+        };
+        (pages * BLOCK_SIZE / 512) as u64
     }
 
     fn write(
@@ -88,6 +103,30 @@ impl FileData for Bytes {
         let mut content = self.0.borrow_mut();
         content.reserved = content.reserved.max(after);
         Ok(())
+    }
+
+    fn allocate_range(
+        &mut self,
+        context: &mut Context<'_>,
+        offset: usize,
+        end: usize,
+        keep_size: bool,
+    ) -> Result<(), Error> {
+        let before = self.data_size();
+        let after = end.div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+        let charge = after.saturating_sub(before);
+        context.reserve(charge)?;
+        let mut content = self.0.borrow_mut();
+        if let Err(error) = content.allocate(offset, end, keep_size) {
+            context.release(charge);
+            return Err(error);
+        }
+        content.reserved = content.reserved.max(after);
+        Ok(())
+    }
+
+    fn punch_hole(&mut self, offset: usize, end: usize) -> Result<(), Error> {
+        self.0.borrow_mut().punch_hole(offset, end)
     }
 
     fn truncate(&mut self, context: &mut Context<'_>, size: u64) -> Result<(), Error> {
@@ -169,6 +208,18 @@ impl Tmpfs {
     pub fn mkdir_with_permissions(&self, path: &[u8], permissions: u16) -> Result<(), Error> {
         self.inner.mkdir_with_permissions(path, permissions)
     }
+    /// Creates a socket node and returns its stable inode identity.
+    pub fn create_socket(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<Metadata, Error> {
+        self.inner
+            .create_socket(path, permissions, owner)?
+            .metadata()
+    }
+
     pub fn unlink(&self, path: &[u8]) -> Result<(), Error> {
         self.inner.unlink(path)
     }
@@ -199,6 +250,13 @@ impl Tmpfs {
             inner: self.inner.open_node(path, false, true)?,
         })
     }
+    /// Creates a regular inode held by its open session without a directory entry.
+    pub fn create_anonymous(&self, permissions: u16, uid: u32, gid: u32) -> Result<File, Error> {
+        Ok(File {
+            inner: self.inner.create_anonymous(permissions, uid, gid)?,
+        })
+    }
+
     pub fn create(&self, path: &[u8]) -> Result<File, Error> {
         self.create_with_permissions(path, 0o644)
     }
@@ -254,6 +312,24 @@ impl ReadAt for File {
 }
 
 impl Backend for Tmpfs {
+    fn inode_mount(&self) -> Option<u64> {
+        Some(self.inner.mount_id())
+    }
+
+    fn open_inode(&self, inode: u64) -> Result<Box<dyn BackendFile>, Error> {
+        Ok(Box::new(File {
+            inner: self.inner.open_inode(inode)?,
+        }))
+    }
+    fn create_special(
+        &self,
+        path: &[u8],
+        mode: u16,
+        rdev: u32,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<(), Error> {
+        self.inner.create_special(path, mode, rdev, owner)
+    }
     fn open_path(&self, path: &[u8]) -> Result<Box<dyn crate::backend::File>, Error> {
         Tmpfs::open_path(self, path).map(|file| Box::new(file) as Box<dyn crate::backend::File>)
     }
@@ -262,8 +338,39 @@ impl Backend for Tmpfs {
         Tmpfs::statistics(self)
     }
 
+    fn busy(&self) -> bool {
+        self.inner.busy()
+    }
+
     fn unmount(&self) -> Result<(), Error> {
         Tmpfs::unmount(self)
+    }
+
+    fn reconfigure_tmpfs(
+        &self,
+        capacity: Option<usize>,
+        read_only: Option<bool>,
+        prepare: &mut dyn FnMut() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.inner.reconfigure(
+            capacity.map(|capacity| {
+                if capacity == 0 {
+                    DEFAULT_CAPACITY
+                } else {
+                    capacity
+                }
+            }),
+            read_only,
+            prepare,
+        )
+    }
+
+    fn remount_read_only(
+        &self,
+        read_only: bool,
+        prepare: &mut dyn FnMut() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.inner.remount_read_only(read_only, prepare)
     }
 
     fn open_bytes(&self, path: &[u8]) -> Result<Box<dyn crate::backend::File>, Error> {
@@ -282,6 +389,29 @@ impl Backend for Tmpfs {
     ) -> Result<Box<dyn crate::backend::File>, Error> {
         Tmpfs::create_with_permissions(self, path, permissions)
             .map(|file| Box::new(file) as Box<dyn crate::backend::File>)
+    }
+
+    fn create_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<crate::Timestamp>,
+    ) -> Result<Box<dyn crate::backend::File>, Error> {
+        Ok(Box::new(File {
+            inner: self
+                .inner
+                .create_file_with_owner(path, permissions, owner, timestamp)?,
+        }))
+    }
+
+    fn create_socket(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<Box<dyn crate::backend::File>, Error> {
+        self.inner.create_socket(path, permissions, owner)
     }
 
     fn metadata(&self, path: &[u8]) -> Result<Metadata, Error> {
@@ -304,6 +434,15 @@ impl Backend for Tmpfs {
         Tmpfs::mkdir_with_permissions(self, path, permissions)
     }
 
+    fn mkdir_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+    ) -> Result<(), Error> {
+        self.inner.mkdir_with_owner(path, permissions, owner)
+    }
+
     fn unlink(&self, path: &[u8]) -> Result<(), Error> {
         Tmpfs::unlink(self, path)
     }
@@ -318,6 +457,14 @@ impl Backend for Tmpfs {
 }
 
 impl crate::backend::File for File {
+    fn punch_hole(&self, offset: usize, end: usize) -> Result<(), Error> {
+        self.inner.punch_hole(offset, end)
+    }
+
+    fn allocate_range(&self, offset: usize, end: usize, keep_size: bool) -> Result<(), Error> {
+        self.inner.allocate_range(offset, end, keep_size)
+    }
+
     fn prepare_write(&self, offset: usize, length: usize) -> Result<(), Error> {
         self.inner.prepare_write(offset, length)
     }
@@ -350,6 +497,15 @@ impl crate::backend::File for File {
 
     fn set_attributes(&self, attributes: Attributes) -> Result<(), Error> {
         File::set_attributes(self, attributes)
+    }
+
+    fn xattr(
+        &self,
+        owner: crate::CreateOwner<'_>,
+        operation: crate::Xattr<'_>,
+        changed: Option<crate::Timestamp>,
+    ) -> Result<Vec<u8>, Error> {
+        self.inner.xattr(owner, operation, changed)
     }
 
     fn append(&self, bytes: &[u8]) -> Result<(usize, usize), Error> {

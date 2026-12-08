@@ -8,6 +8,7 @@ pub(crate) fn metadata(path: &[u8]) -> Option<fs::Metadata> {
     let (mode, inode) = match path {
         b"/dev/null" => (0o020666, 3),
         b"/dev/zero" => (0o020666, 5),
+        b"/dev/full" => (0o020666, 7),
         b"/dev/random" => (0o020666, 8),
         b"/dev/urandom" => (0o020666, 9),
         b"/dev/tty" => (0o020666, 0x0500),

@@ -66,7 +66,8 @@ static void check_trunc_and_create(void) {
     CHECK(fd >= 0 && misc_close(fd) == 0);
     CHECK_ERR(misc_open("/var/misc-wo", O_RDONLY, 0), EACCES);
 
-    fd = misc_open("/var/misc-create-zero", O_CREAT | O_RDWR, 0);
+    CHECK_ERR(misc_open("/var/misc-create-zero", O_CREAT | O_RDWR, 0), EACCES);
+    fd = misc_open("/var/misc-create-owned/zero", O_CREAT | O_RDWR, 0);
     CHECK(fd >= 0);
     CHECK(misc_write(fd, "ok", 2) == 2);
     CHECK(SC(SYS_LSEEK, fd, 0, 0) == 0);
@@ -123,6 +124,6 @@ int open_access_main(void) {
 
     CHECK(SC(SYS_SETRESUID, 0, 0, 0) == 0);
     CHECK(SC(SYS_SETRESGID, 0, 0, 0) == 0);
-    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P("/var/misc-create-zero"), 0) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P("/var/misc-create-owned/zero"), 0) == 0);
     return 42;
 }

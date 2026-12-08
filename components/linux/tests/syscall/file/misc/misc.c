@@ -14,6 +14,7 @@ extern int sendfile_main(void);
 extern int rlimit_main(void);
 extern int console_main(void);
 extern int basic_compat_main(void);
+extern int text_busy_hold_main(void);
 extern int futex_wake_op_main(void);
 extern int open_flags_main(void);
 extern int epoll_main(void);
@@ -98,6 +99,7 @@ int misc_main(const char *mode) {
     if (same(mode, "rlimit")) return rlimit_main();
     if (same(mode, "console")) return console_main();
     if (same(mode, "basic-compat")) return basic_compat_main();
+    if (same(mode, "text-busy-hold")) return text_busy_hold_main();
     if (same(mode, "futex-wake-op")) return futex_wake_op_main();
     if (same(mode, "open-flags")) return open_flags_main();
     if (same(mode, "epoll")) return epoll_main();

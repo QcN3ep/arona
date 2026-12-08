@@ -39,6 +39,9 @@ pub(super) fn acquire(
     let writable = mode & 1 != 0;
     let persistent = mode & 2 != 0;
     if writable {
+        if !persistent && file.seals().is_some() {
+            return Err(Error::Sealed);
+        }
         file.check_writable()?;
     }
     let size = file.len();

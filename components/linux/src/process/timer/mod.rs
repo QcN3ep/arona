@@ -2,6 +2,8 @@
 
 //! Per-process interval timers and their signal generation.
 
+pub(crate) mod posix;
+
 use super::{
     Process,
     signal::{self, Info},
@@ -54,6 +56,7 @@ struct CpuTimer {
 /// The three Linux interval timers owned by one process.
 #[derive(Default)]
 pub(crate) struct Timers {
+    pub posix: posix::Table,
     real: RealTimer,
     virt: CpuTimer,
     prof: CpuTimer,
@@ -78,6 +81,7 @@ impl Timers {
         .into_iter()
         .flatten()
         .map(|a| a.end)
+        .chain(self.posix.deadline())
         .min()
     }
 
@@ -226,8 +230,9 @@ fn poll_cpu(
 
 /// Account elapsed CPU time, expire CPU timers, and queue their signals.
 pub(crate) fn poll(process: &mut Process<'_>) -> Result<bool, Error> {
+    let posix = posix::poll(process)?;
     if !process.timers.is_active() {
-        return Ok(false);
+        return Ok(posix);
     }
     let now = runtime::thread::now_ns()?;
     let (cpu, runnable) = if process.timers.needs_cpu() {
@@ -257,5 +262,5 @@ pub(crate) fn poll(process: &mut Process<'_>) -> Result<bool, Error> {
             );
         }
     }
-    Ok(expiries.real || expiries.virt || expiries.prof)
+    Ok(posix || expiries.real || expiries.virt || expiries.prof)
 }

@@ -36,6 +36,7 @@ pub(super) fn dispatch<'a>(
     let result = match number {
         abi::KILL => send(process, number, args),
         abi::TKILL | abi::TGKILL => send(process, number, args),
+        abi::RT_SIGQUEUEINFO | abi::RT_TGSIGQUEUEINFO => queue(process, number, args),
         abi::RT_SIGACTION => action(process, args),
         abi::RT_SIGPROCMASK => mask(process, index, args),
         abi::RT_SIGPENDING => pending(process, index, args),
@@ -64,9 +65,14 @@ fn send(process: &Process<'_>, call: usize, args: [usize; 6]) -> SyscallResult {
     };
     if call != abi::KILL {
         let tid = if group { args[1] } else { args[0] } as u32 as usize;
+        if tid == 0 || tid > i32::MAX as usize || group && args[0] as i32 <= 0 {
+            return Err(EINVAL);
+        }
+        let target = process.namespace.process_id(tid).ok_or(ESRCH)?;
+        signal_access(process, target, info.number)?;
         return process
             .namespace
-            .signal_thread(tid, group.then_some(args[0] as u32 as usize), info)
+            .signal_thread(tid, group.then_some(args[0] as u32 as usize), info, false)
             .map(|()| 0);
     }
     let selector = args[0] as i32;
@@ -95,10 +101,102 @@ fn send(process: &Process<'_>, call: usize, args: [usize; 6]) -> SyscallResult {
     if pids.is_empty() {
         return Err(ESRCH);
     }
+    let mut sent = false;
+    let mut denied = false;
     for pid in pids {
-        process.namespace.signal_process(pid, info)?;
+        match signal_access(process, pid, info.number)
+            .and_then(|()| process.namespace.signal_process(pid, info))
+        {
+            Ok(()) => sent = true,
+            Err(EPERM) => denied = true,
+            Err(ESRCH) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if sent {
+        Ok(0)
+    } else if denied {
+        Err(EPERM)
+    } else {
+        Err(ESRCH)
+    }
+}
+
+pub(super) fn signal_access(process: &Process<'_>, pid: usize, number: u8) -> Result<(), Errno> {
+    let records = process.namespace.processes.borrow();
+    let record = records.get(&pid).ok_or(ESRCH)?;
+    let ids = &process.credentials;
+    if ids.euid == 0
+        || [ids.uid, ids.euid]
+            .iter()
+            .any(|&uid| uid == record.uid || uid == record.suid)
+        || (number == signal::CONT
+            && records
+                .get(&process.pid)
+                .is_some_and(|sender| sender.session == record.session))
+    {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
+}
+
+fn queue(process: &Process<'_>, call: usize, arguments: [usize; 6]) -> SyscallResult {
+    let directed = call == abi::RT_TGSIGQUEUEINFO;
+    let (group, tid, number, address) = if directed {
+        (
+            Some(arguments[0] as i32),
+            arguments[1] as i32,
+            arguments[2] as u32,
+            arguments[3],
+        )
+    } else {
+        (None, arguments[0] as i32, arguments[1] as u32, arguments[2])
+    };
+    if number > 64 {
+        return Err(EINVAL);
+    }
+    let (_, info) = queued_info(process, number as u8, address)?;
+    if directed && (tid <= 0 || group.is_some_and(|pid| pid <= 0)) {
+        return Err(EINVAL);
+    }
+    let target = process.namespace.process_id(tid as usize).ok_or(ESRCH)?;
+    if (info.code >= 0 || info.code == -6) && target != process.pid {
+        return Err(EPERM);
+    }
+    signal_access(process, target, info.number)?;
+    if directed {
+        process
+            .namespace
+            .signal_thread(tid as usize, group.map(|pid| pid as usize), info, true)?;
+    } else {
+        process.namespace.queue_signal(target, info)?;
     }
     Ok(0)
+}
+
+pub(super) fn queued_info(
+    process: &Process<'_>,
+    number: u8,
+    address: usize,
+) -> Result<(i32, Info), Errno> {
+    let mut bytes = [0; 128];
+    process
+        .address_space
+        .read(address, &mut bytes)
+        .map_err(|_| EFAULT)?;
+    let signo = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+    Ok((
+        signo,
+        Info {
+            number,
+            code: i32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            sender: u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize,
+            uid: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+            address: word(&bytes, 16),
+            value: word(&bytes, 24) as u64,
+        },
+    ))
 }
 
 fn action(process: &Process<'_>, args: [usize; 6]) -> SyscallResult {

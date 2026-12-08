@@ -141,7 +141,15 @@ scan_found:
     li.d $a1, 0
     li.d $a2, 8
     invoke 116
-    expect -14
+    expect -22
+    li.d $a0, 4
+    li.d $a2, 0
+    invoke 116
+    expect -22
+    li.d $a0, 4
+    move $a1, $sp
+    invoke 116
+    expect 0
     li.d $a0, 11
     invoke 116
     expect -22

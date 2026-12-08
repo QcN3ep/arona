@@ -17,6 +17,7 @@ use runtime::{Call, Handle};
 
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_EMPTY_PATH: u32 = 0x1000;
+const FAT_SUPER_MAGIC: u64 = 0x4d44;
 
 /// Target node whose permissions or ownership are updated.
 enum Target<'a> {
@@ -40,16 +41,20 @@ pub(in crate::syscall) struct SetAttributes<'a> {
     operation: Operation,
     phase: Phase,
     identity: AccessIdentity,
+    notify: Option<fs::Metadata>,
 }
 
 enum Phase {
     Metadata(fs::client::PendingMetadata),
+    Mount(fs::client::PendingStatistics, fs::Metadata),
     Clock {
         request: devmgr::device::Pending<devmgr::rtc::Timestamp>,
         attributes: fs::Attributes,
     },
     Update(fs::client::Pending<()>),
     UpdatePath(fs::client::PendingOp),
+    Observed(fs::client::PendingObservedAttributes),
+    ObservedDescriptor(fs::client::Pending<Option<(fs::client::NamedEntry, bool)>>),
 }
 
 // REFERENCE: https://man7.org/linux/man-pages/man2/chmod.2.html
@@ -204,9 +209,9 @@ fn descriptor<'a>(
         return Err(EBADF);
     }
     match description.as_ref() {
-        OpenFileDescription::Regular { .. } | OpenFileDescription::Directory { .. } => {
-            Ok(Target::Descriptor(description))
-        }
+        OpenFileDescription::Regular { .. }
+        | OpenFileDescription::Directory { .. }
+        | OpenFileDescription::Pipe { node: Some(_), .. } => Ok(Target::Descriptor(description)),
         OpenFileDescription::VirtualFile { .. }
         | OpenFileDescription::VirtualDirectory { .. }
         | OpenFileDescription::MqueueFile { .. } => Err(EROFS),
@@ -226,6 +231,7 @@ fn start<'a>(
         operation,
         phase,
         identity: process.credentials.effective(),
+        notify: None,
     })))
 }
 
@@ -255,7 +261,11 @@ fn anchor_directory<'a, 'b>(
 fn metadata(target: &Target<'_>) -> Result<fs::client::PendingMetadata, Errno> {
     match target {
         Target::Descriptor(description) => match description.as_ref() {
-            OpenFileDescription::Regular { file, .. } => file.start_metadata(),
+            OpenFileDescription::Regular { file, .. }
+            | OpenFileDescription::Pipe {
+                node: Some(crate::file::pipe::NamedNode { file, .. }),
+                ..
+            } => file.start_metadata(),
             OpenFileDescription::Directory { session, .. } => session.start_metadata(),
             _ => unreachable!(),
         },
@@ -286,13 +296,34 @@ fn apply_mode(
     if identity.uid != 0 && identity.uid != info.uid {
         return Err(EPERM);
     }
-    if identity.uid != 0 && !identity.in_group(info.gid) && info.mode & 0o170000 != 0o040000 {
+    if identity.uid != 0 && !identity.in_group(info.gid) {
         permissions &= !0o2000;
     }
     Ok(fs::Attributes {
         permissions,
         ..info.attributes()
     })
+}
+
+// REFERENCE: https://github.com/torvalds/linux/blob/v6.12/fs/fat/file.c
+fn fat_permissions(current: u32, requested: u32) -> Result<u32, Errno> {
+    if requested & !0o777 != 0 {
+        return Err(EPERM);
+    }
+    let current_permissions = current & 0o777;
+    let directory = current & 0o170000 == 0o040000;
+    let mask = if directory { 0o755 } else { 0o644 };
+    let requested = requested & mask;
+    let write = requested & 0o222;
+    // The FAT backend exposes fixed read and execute bits. A regular file can
+    // also store a read-only bit, while vfat directories keep their write bits.
+    if requested & 0o555 != current_permissions & 0o555
+        || directory && write != current_permissions & 0o222
+        || !directory && write != 0 && write != mask & 0o222
+    {
+        return Ok(current_permissions);
+    }
+    Ok(requested)
 }
 
 fn apply_owner(
@@ -335,6 +366,7 @@ fn begin_update(
     target: &Target<'_>,
     attributes: fs::Attributes,
     files: &fs::Client<'_>,
+    notify: Option<fs::Metadata>,
 ) -> Result<Phase, Errno> {
     if let Target::Path {
         directory,
@@ -342,9 +374,38 @@ fn begin_update(
         follow,
     } = target
     {
+        if let Some(info) = notify {
+            return files
+                .start_observed_attributes_at(
+                    anchor_directory(directory),
+                    name,
+                    attributes,
+                    *follow,
+                    (info.device, info.inode),
+                )
+                .map(Phase::Observed)
+                .map_err(filesystem_error);
+        }
         return files
             .start_set_attributes_at(anchor_directory(directory), name, attributes, *follow)
             .map(Phase::UpdatePath)
+            .map_err(filesystem_error);
+    }
+    if notify.is_some()
+        && let Target::Descriptor(description) = target
+    {
+        let session = match description.as_ref() {
+            OpenFileDescription::Regular { file, .. }
+            | OpenFileDescription::Pipe {
+                node: Some(crate::file::pipe::NamedNode { file, .. }),
+                ..
+            } => file.channel(),
+            OpenFileDescription::Directory { session, .. } => session.channel(),
+            _ => unreachable!(),
+        };
+        return session
+            .start_observed_attributes(attributes)
+            .map(Phase::ObservedDescriptor)
             .map_err(filesystem_error);
     }
     start_update(target, attributes).map(Phase::Update)
@@ -356,7 +417,11 @@ fn start_update(
 ) -> Result<fs::client::Pending<()>, Errno> {
     match target {
         Target::Descriptor(description) => match description.as_ref() {
-            OpenFileDescription::Regular { file, .. } => file.start_set_attributes(attributes),
+            OpenFileDescription::Regular { file, .. }
+            | OpenFileDescription::Pipe {
+                node: Some(crate::file::pipe::NamedNode { file, .. }),
+                ..
+            } => file.start_set_attributes(attributes),
             OpenFileDescription::Directory { session, .. } => {
                 session.start_set_attributes(attributes)
             }
@@ -371,14 +436,18 @@ impl SetAttributes<'_> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.phase {
             Phase::Metadata(request) => request.call(),
+            Phase::Mount(request, _) => Some(request.call()),
             Phase::Clock { request, .. } => Some(request.call()),
             Phase::Update(request) => Some(request.call()),
             Phase::UpdatePath(request) => Some(request.call()),
+            Phase::Observed(request) => Some(request.call()),
+            Phase::ObservedDescriptor(request) => Some(request.call()),
         }
     }
 
     pub fn poll(
         &mut self,
+        process: &Process<'_>,
         services: &Services<'_>,
         files: &fs::Client<'_>,
     ) -> Option<SyscallResult> {
@@ -388,10 +457,66 @@ impl SetAttributes<'_> {
                     Ok(info) => info,
                     Err(error) => return Some(Err(filesystem_error(error))),
                 };
-                let attributes = match apply(info, self.operation, &self.identity) {
+                let request = match &self.target {
+                    Target::Path {
+                        directory,
+                        name,
+                        follow,
+                    } => files
+                        .start_statistics_following_at(anchor_directory(directory), name, *follow)
+                        .map_err(filesystem_error),
+                    Target::Descriptor(description) => {
+                        super::statistics::native_descriptor(description)
+                            .and_then(|request| request.ok_or(EINVAL))
+                    }
+                };
+                match request {
+                    Ok(request) => self.phase = Phase::Mount(request, info),
+                    Err(error) => return Some(Err(error)),
+                }
+                None
+            }
+            Phase::Mount(request, info) => {
+                let statistics = match completion(request.try_complete())?.map_err(filesystem_error)
+                {
+                    Ok(statistics) => statistics,
+                    Err(error) => return Some(Err(error)),
+                };
+                if let Err(error) = super::statistics::writable(statistics) {
+                    return Some(Err(error));
+                }
+                let attributes = match apply(*info, self.operation, &self.identity) {
                     Ok(attributes) => attributes,
                     Err(error) => return Some(Err(error)),
                 };
+                if matches!(
+                    self.operation,
+                    Operation::Owner {
+                        uid: u32::MAX,
+                        gid: u32::MAX
+                    }
+                ) {
+                    return Some(Ok(0));
+                }
+                if process.namespace.inotify.active() {
+                    self.notify = Some(*info);
+                }
+                if statistics.kind == FAT_SUPER_MAGIC
+                    && matches!(self.operation, Operation::Mode(_))
+                {
+                    match start_fat_mode_update(
+                        &self.target,
+                        info.mode,
+                        attributes,
+                        files,
+                        self.notify,
+                    ) {
+                        Ok(Some(request)) => self.phase = request,
+                        Ok(None) => return Some(Ok(0)),
+                        Err(error) => return Some(Err(error)),
+                    }
+                    return None;
+                }
                 if let Some(clock) = services.clock.as_ref() {
                     let Ok(request) = clock.start_now() else {
                         return Some(Err(EIO));
@@ -402,11 +527,10 @@ impl SetAttributes<'_> {
                     };
                     return None;
                 }
-                let request = match begin_update(&self.target, attributes, files) {
-                    Ok(request) => request,
+                match begin_update(&self.target, attributes, files, self.notify) {
+                    Ok(request) => self.phase = request,
                     Err(error) => return Some(Err(error)),
-                };
-                self.phase = request;
+                }
                 None
             }
             Phase::Clock {
@@ -425,7 +549,7 @@ impl SetAttributes<'_> {
                     seconds: timestamp.seconds,
                     nanoseconds: timestamp.nanoseconds,
                 };
-                let request = match begin_update(&self.target, updated, files) {
+                let request = match begin_update(&self.target, updated, files, self.notify) {
                     Ok(request) => request,
                     Err(error) => return Some(Err(error)),
                 };
@@ -442,6 +566,51 @@ impl SetAttributes<'_> {
                     .map(|()| 0)
                     .map_err(filesystem_error),
             ),
+            Phase::ObservedDescriptor(request) => Some(
+                completion(request.try_complete())?
+                    .map(|entry| {
+                        if let Some(info) = self.notify {
+                            super::inotify::attributes(process, info, entry);
+                        }
+                        0
+                    })
+                    .map_err(filesystem_error),
+            ),
+            Phase::Observed(request) => Some(
+                completion(request.try_complete())?
+                    .map(|entry| {
+                        if let Some(info) = self.notify {
+                            super::inotify::attributes(
+                                process,
+                                info,
+                                entry.map(|entry| (entry, false)),
+                            );
+                        }
+                        0
+                    })
+                    .map_err(|error| {
+                        if error == fs::Error::Retry {
+                            abi::EAGAIN
+                        } else {
+                            filesystem_error(error)
+                        }
+                    }),
+            ),
         }
     }
+}
+
+fn start_fat_mode_update(
+    target: &Target<'_>,
+    current: u32,
+    mut attributes: fs::Attributes,
+    files: &fs::Client<'_>,
+    notify: Option<fs::Metadata>,
+) -> Result<Option<Phase>, Errno> {
+    attributes.permissions = fat_permissions(current, attributes.permissions)?;
+    if attributes.permissions == current & 0o777 {
+        return Ok(None);
+    }
+    // FAT shares the ctime and mtime field. A mode update preserves it.
+    begin_update(target, attributes, files, notify).map(Some)
 }

@@ -13,7 +13,10 @@ use crate::{
     },
 };
 use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
-use runtime::{Call, Handle};
+use runtime::{
+    Channel, Handle,
+    ipc::{PEER_CLOSED, READABLE, WRITABLE, WaitItem},
+};
 
 pub(crate) struct Resolved<'a> {
     pub lookup: Lookup<'a>,
@@ -31,6 +34,9 @@ pub(crate) struct Walk<'a> {
     path: Vec<u8>,
     pending: VecDeque<Vec<u8>>,
     follow: bool,
+    pub retain_proc_fd: bool,
+    pub unmount: bool,
+    pub caller_tid: Option<usize>,
     missing: bool,
     directory: bool,
     links: usize,
@@ -45,6 +51,7 @@ pub(crate) struct Walk<'a> {
 
 enum Phase<'a> {
     Local,
+    Check(Rc<Handle<Channel>>),
     Remote(fs::client::PendingResolve),
     Operation(fs::client::PendingResolvedOperation<'a>),
     Permit(fs::client::PendingMetadata),
@@ -98,6 +105,9 @@ impl<'a> Walk<'a> {
             path,
             pending,
             follow,
+            retain_proc_fd: false,
+            unmount: false,
+            caller_tid: None,
             missing,
             directory,
             links: 0,
@@ -111,12 +121,13 @@ impl<'a> Walk<'a> {
         })
     }
 
-    pub fn call(&self) -> Option<&Handle<Call>> {
+    pub fn wait(&self) -> Option<WaitItem<'_>> {
         match &self.phase {
             Phase::Local => None,
-            Phase::Remote(request) => Some(request.call()),
-            Phase::Operation(request) => Some(request.call()),
-            Phase::Permit(request) => request.call(),
+            Phase::Check(channel) => Some(WaitItem::new(channel, WRITABLE | PEER_CLOSED)),
+            Phase::Remote(request) => request.wait_item(),
+            Phase::Operation(request) => request.wait_item(),
+            Phase::Permit(request) => request.call().map(|call| WaitItem::new(call, READABLE)),
         }
     }
 
@@ -142,6 +153,9 @@ impl<'a> Walk<'a> {
         files: &fs::Client<'a>,
         services: &Services<'_>,
     ) -> Result<Option<Resolved<'a>>, Errno> {
+        if let Phase::Check(_) = self.phase {
+            return self.advance_checks(process, files, services);
+        }
         if let Phase::Permit(request) = &mut self.phase {
             let Some(result) = completion(request.try_complete()) else {
                 return Ok(None);
@@ -195,8 +209,7 @@ impl<'a> Walk<'a> {
         }
         let query = build_query(candidate, &mut self.pending)?;
         self.attempted = Some(query.clone());
-        self.start_remote(files, None, &query)?;
-        Ok(None)
+        self.start_remote(files, query)
     }
 
     fn start_anchored_remote(
@@ -208,29 +221,7 @@ impl<'a> Walk<'a> {
         } else {
             build_query(self.pending.pop_front().unwrap(), &mut self.pending)?
         };
-        let session = match self.anchor.as_deref() {
-            Some(OpenFileDescription::Directory { session, .. }) => Some(session),
-            _ => None,
-        };
-        let options = fs::ResolveOptions {
-            follow: self.follow,
-            missing: self.missing,
-            directory: self.directory,
-            links: self.links,
-        };
-        self.phase = match self.operation {
-            Some(action) => Phase::Operation(
-                files
-                    .start_resolved_operation(session, &query, options, action)
-                    .map_err(filesystem_error)?,
-            ),
-            None => Phase::Remote(
-                files
-                    .start_resolve_at(session, &query, options)
-                    .map_err(filesystem_error)?,
-            ),
-        };
-        Ok(None)
+        self.start_remote(files, query)
     }
 
     fn complete_remote(
@@ -277,28 +268,29 @@ impl<'a> Walk<'a> {
     fn start_remote(
         &mut self,
         files: &fs::Client<'a>,
-        session: Option<&fs::Directory<'a>>,
-        query: &[u8],
-    ) -> Result<(), Errno> {
+        query: Vec<u8>,
+    ) -> Result<Option<Resolved<'a>>, Errno> {
+        let session = match self.anchor.as_deref() {
+            Some(OpenFileDescription::Directory { session, .. }) => Some(session),
+            _ => None,
+        };
         let options = fs::ResolveOptions {
             follow: self.follow,
             missing: self.missing,
             directory: self.directory,
             links: self.links,
+            unmount: self.unmount,
         };
-        self.phase = match self.operation {
-            Some(action) => Phase::Operation(
-                files
-                    .start_resolved_operation(session, query, options, action)
-                    .map_err(filesystem_error)?,
-            ),
-            None => Phase::Remote(
-                files
-                    .start_resolve_at(session, query, options)
-                    .map_err(filesystem_error)?,
-            ),
+        let request = match self.operation {
+            Some(action) => files
+                .start_resolved_operation(session, &query, options, action)
+                .map(Phase::Operation),
+            None => files
+                .start_resolve_at(session, &query, options)
+                .map(Phase::Remote),
         };
-        Ok(())
+        self.phase = request.map_err(filesystem_error)?;
+        Ok(None)
     }
 
     fn eval_local(
@@ -312,8 +304,15 @@ impl<'a> Walk<'a> {
         if let Ok(info) = result
             && info.mode & 0o170000 == 0o120000
             && (self.follow || self.directory || !self.pending.is_empty())
+            && !(self.retain_proc_fd
+                && self.pending.is_empty()
+                && super::procfs::fd_path(&candidate).is_some_and(|(_, fd)| fd.is_some()))
         {
-            let target = local::link(process, &candidate).ok_or(ENOENT)?;
+            let target = if candidate == b"/proc/thread-self" {
+                alloc::format!("{}", self.caller_tid.unwrap_or(process.pid)).into_bytes()
+            } else {
+                local::link(process, &candidate).ok_or(ENOENT)?
+            };
             self.path = parent_of(&candidate);
             self.expand(target)?;
             return Ok(None);
@@ -411,10 +410,16 @@ impl<'a> Walk<'a> {
                 permit_directory(&info, &identity)?;
                 continue;
             }
-            let request = files
-                .start_metadata_at(None, &next, true)
-                .map_err(filesystem_error)?;
-            self.phase = Phase::Permit(request);
+            self.phase = match files.start_metadata_at(None, &next, true) {
+                Ok(request) => Phase::Permit(request),
+                Err(fs::Error::Runtime(runtime::Error::Kernel(
+                    runtime::KernelError::WouldBlock,
+                ))) => {
+                    self.checks.push_front(next);
+                    Phase::Check(files.shared_channel())
+                }
+                Err(error) => return Err(filesystem_error(error)),
+            };
             return Ok(None);
         }
     }

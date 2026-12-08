@@ -3,6 +3,7 @@
 .section .text
 .global _start
 _start:
+    move $a0, $sp
     bl block_main
     li.d $a7, 94
     syscall 0

@@ -9,6 +9,9 @@ static void nofile(void) {
     struct rlimit limit;
     CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, 0, P(&limit)) == 0);
     CHECK(limit.current == 1024 && limit.maximum == 4096);
+    long descriptor = misc_open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(descriptor >= 0 && descriptor < 63);
+    CHECK(SC(SYS_DUP3, descriptor, 64, O_CLOEXEC) == 64);
 
     // Lowering the soft limit is reported and takes effect immediately.
     struct rlimit update = {64, 4096};
@@ -16,6 +19,26 @@ static void nofile(void) {
     CHECK(limit.current == 1024 && limit.maximum == 4096);
     CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, 0, P(&limit)) == 0);
     CHECK(limit.current == 64 && limit.maximum == 4096);
+    struct pollfd entries[65] = {0};
+    for (unsigned index = 0; index < 65; ++index) {
+        entries[index] = (struct pollfd){-1, 0, 4};
+    }
+    struct timespec immediate = {0, 0};
+    CHECK_ERR(SC(SYS_PPOLL, P(entries), 65, P(&immediate), 0, 0), EINVAL);
+    CHECK(entries[0].revents == 4 && entries[64].revents == 4);
+    CHECK(SC(SYS_PPOLL, P(entries), 64, P(&immediate), 0, 0) == 0);
+    CHECK(entries[0].revents == 0 && entries[63].revents == 0 && entries[64].revents == 4);
+    CHECK_ERR(SC(SYS_DUP3, descriptor, 64, 0), EBADF);
+    CHECK(SC(SYS_FCNTL, 64, 1, 0) == 1);
+    CHECK_ERR(SC(SYS_FCNTL, descriptor, 0, 64), EINVAL);
+    CHECK_ERR(SC(SYS_FCNTL, descriptor, 1030, 64), EINVAL);
+    CHECK(SC(SYS_FCNTL, descriptor, 1030, 63) == 63);
+    CHECK_ERR(SC(SYS_FCNTL, descriptor, 0, 63), EMFILE);
+    CHECK(SC(SYS_DUP3, descriptor, 63, 0) == 63);
+    CHECK(SC(SYS_FCNTL, 63, 1, 0) == 0);
+    CHECK(misc_close(63) == 0);
+    CHECK(misc_close(64) == 0);
+    CHECK(misc_close(descriptor) == 0);
 
     // Count the descriptors that the program already holds below the limit.
     long base = 0;
@@ -25,9 +48,6 @@ static void nofile(void) {
         }
     }
     CHECK(base >= 1 && base <= 3);
-    long descriptor = misc_open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    CHECK(descriptor >= 0);
-    CHECK(misc_close(descriptor) == 0);
     long descriptors[64];
     long count = 0;
     for (;;) {
@@ -56,9 +76,26 @@ static void nofile(void) {
     CHECK(misc_close(descriptor) == 0);
 
     // Validation and identity checks.
+    long maximum_fd = misc_open("/proc/sys/fs/nr_open", O_RDONLY, 0);
+    CHECK(maximum_fd >= 0);
+    char text[24];
+    long length = misc_read(maximum_fd, text, sizeof(text));
+    CHECK(length > 1 && text[length - 1] == '\n');
+    unsigned long maximum = 0;
+    for (long index = 0; index < length - 1; ++index) {
+        CHECK(text[index] >= '0' && text[index] <= '9');
+        maximum = maximum * 10 + (unsigned long)(text[index] - '0');
+    }
+    CHECK(misc_close(maximum_fd) == 0);
+    struct rlimit ceiling = {update.current, maximum};
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, P(&ceiling), 0) == 0);
+    ++ceiling.maximum;
+    CHECK_ERR(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, P(&ceiling), 0), EPERM);
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, P(&update), P(&limit)) == 0);
+    CHECK(limit.current == update.current && limit.maximum == maximum);
     struct rlimit inverted = {2, 1};
     CHECK_ERR(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, P(&inverted), 0), EINVAL);
-    CHECK_ERR(SC(SYS_PRLIMIT64, 0, 10, 0, P(&limit)), EINVAL);
+    CHECK_ERR(SC(SYS_PRLIMIT64, 0, 16, 0, P(&limit)), EINVAL);
     CHECK_ERR(SC(SYS_PRLIMIT64, 99999, RLIMIT_NOFILE, 0, P(&limit)), ESRCH);
     CHECK_ERR(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, 8, 0), EFAULT);
     CHECK_ERR(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, 0, 8), EFAULT);
@@ -68,6 +105,19 @@ static void nofile(void) {
     CHECK(SC(SYS_SETRESUID, 0, 123, 0) == 0);
     CHECK_ERR(SC(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, P(&raise), 0), EPERM);
     CHECK(SC(SYS_SETRESUID, 0, 0, 0) == 0);
+}
+
+static void file_locks(void) {
+    // Linux retains RLIMIT_LOCKS for compatibility and no longer enforces it.
+    struct rlimit saved, zero = {0, INFINITY_}, current;
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_LOCKS, P(&zero), P(&saved)) == 0);
+    CHECK(saved.current == INFINITY_ && saved.maximum == INFINITY_);
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_LOCKS, 0, P(&current)) == 0);
+    CHECK(current.current == 0 && current.maximum == INFINITY_);
+    long fd = misc_open(path, O_RDWR, 0);
+    CHECK(fd >= 0 && SC(SYS_FLOCK, fd, 2 | 4) == 0);
+    CHECK(misc_close(fd) == 0);
+    CHECK(SC(SYS_PRLIMIT64, 0, RLIMIT_LOCKS, P(&saved), 0) == 0);
 }
 
 static void file_size(void) {
@@ -86,7 +136,23 @@ static void file_size(void) {
     CHECK(misc_write(descriptor, block, sizeof(block)) == 4096);
     CHECK_ERR(misc_write(descriptor, block, 16), EFBIG);
     CHECK_ERR(SC(SYS_FTRUNCATE, descriptor, 8192), EFBIG);
+    CHECK_ERR(SC(SYS_TRUNCATE, P(path), 8192), EFBIG);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 2) == 4096);
+    CHECK(SC(SYS_TRUNCATE, P(path), 10) == 0);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 1) == 4096);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 2) == 10);
+    CHECK_ERR(SC(SYS_TRUNCATE, P("/var"), 0), EISDIR);
     CHECK(SC(SYS_FTRUNCATE, descriptor, 4096) == 0);
+    CHECK(misc_close(descriptor) == 0);
+
+    descriptor = misc_open(path, O_WRONLY | O_APPEND, 0);
+    CHECK(descriptor >= 0);
+    CHECK_ERR(misc_write(descriptor, block, 1), EFBIG);
+    CHECK(SC(SYS_FTRUNCATE, descriptor, 4093) == 0);
+    CHECK(misc_write(descriptor, block, 16) == 3);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 1) == 4096);
+    CHECK_ERR(misc_write(descriptor, block, 1), EFBIG);
+    CHECK(SC(SYS_LSEEK, descriptor, 0, 2) == 4096);
     CHECK(misc_close(descriptor) == 0);
 
     update.current = INFINITY_;
@@ -245,6 +311,7 @@ static void rusage_checks(void) {
 
 int rlimit_main(void) {
     nofile();
+    file_locks();
     file_size();
     address_space();
     stack_and_cpu();

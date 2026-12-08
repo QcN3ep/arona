@@ -12,7 +12,7 @@ use crate::{
     process::Process,
     syscall::{
         Outcome,
-        abi::{EBADF, EFAULT, EINVAL, EMFILE, EPERM, Errno, SyscallResult},
+        abi::{EBADF, EFAULT, EINTR, EINVAL, EMFILE, EPERM, Errno, SyscallResult},
         wait::{self, Deadline},
     },
 };
@@ -76,8 +76,12 @@ impl Watched<'_> {
         if let Some(watch) = &self.watch {
             watch.waits(items);
         }
-        if let OpenFileDescription::Timerfd { state, .. } = self.description.as_ref() {
-            items.push(WaitItem::new(&state.event, 1));
+        match self.description.as_ref() {
+            OpenFileDescription::Timerfd { state, .. } => {
+                items.push(WaitItem::new(&state.event, 1));
+            }
+            OpenFileDescription::Pidfd { target, .. } => items.extend(target.wait()),
+            _ => {}
         }
     }
 }
@@ -175,14 +179,11 @@ pub(super) fn wait<'a>(process: &Process<'a>, args: [usize; 6], timespec: bool) 
         // HACK: An infinite wait polls every 50 ms because pipes and eventfd do
         // not yet produce a wakeup source for this wait.
         let infinite = duration.is_none();
-        let deadline = Deadline::new(
-            process.supervisor,
-            if infinite {
-                Some(POLL_PERIOD)
-            } else {
-                duration
-            },
-        )?;
+        let deadline = if infinite {
+            Deadline::new(process.supervisor, Some(POLL_PERIOD))?
+        } else {
+            Deadline::shared(duration)?
+        };
         Ok(Pending::Epoll(Wait {
             description,
             address: args[1],
@@ -219,7 +220,9 @@ fn supports_epoll(description: &OpenFileDescription<'_>) -> bool {
             | OpenFileDescription::Terminal { .. }
             | OpenFileDescription::Signalfd { .. }
             | OpenFileDescription::Timerfd { .. }
+            | OpenFileDescription::Pidfd { .. }
             | OpenFileDescription::Eventfd { .. }
+            | OpenFileDescription::Inotify { .. }
             | OpenFileDescription::Epoll { .. }
             | OpenFileDescription::MessageQueue { .. }
             | OpenFileDescription::Rtc { .. }
@@ -263,7 +266,7 @@ pub(super) fn sync_watches<'a>(
                         watch: Some(watch),
                     });
                 }
-                OpenFileDescription::Timerfd { .. } => {
+                OpenFileDescription::Timerfd { .. } | OpenFileDescription::Pidfd { .. } => {
                     watched.push(Watched {
                         owner: Rc::downgrade(&ep),
                         owner_ptr: ep_ptr,
@@ -340,11 +343,7 @@ fn evaluate<'a>(
 ) -> (u32, u64, u64) {
     match entry.description.as_ref() {
         OpenFileDescription::Socket { state, .. } => {
-            let mut buffered = if state.readable() {
-                EPOLLIN | EPOLLRDNORM
-            } else {
-                0
-            };
+            let mut buffered = u32::from(poll::buffered_socket_events(state));
             if state.kind == net::SocketKind::Tcp && state.read_eof.get() {
                 buffered |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
             }
@@ -372,15 +371,17 @@ fn evaluate<'a>(
                 return (out, r_epoch, w_epoch);
             }
             if let Some(listener) = state.fast_listener.borrow().as_ref() {
-                let out = if listener.has_pending() {
-                    EPOLLIN | EPOLLRDNORM
-                } else {
-                    0
-                };
+                let out = buffered
+                    | if listener.has_pending() {
+                        EPOLLIN | EPOLLRDNORM
+                    } else {
+                        0
+                    };
                 return (out, listener.accept_epoch(), 0);
             }
             if let Some(inbox) = state.fast_udp.borrow().as_ref() {
-                let out = EPOLLOUT
+                let out = buffered
+                    | EPOLLOUT
                     | EPOLLWRNORM
                     | if inbox.has_pending() {
                         EPOLLIN | EPOLLRDNORM
@@ -446,11 +447,21 @@ fn evaluate<'a>(
             read_epoch.get(),
             write_epoch.get(),
         ),
+        OpenFileDescription::Inotify { state, .. } => (
+            u32::from(poll::readiness(&entry.description, process, index)),
+            state.epoch.get(),
+            0,
+        ),
+        OpenFileDescription::Pidfd { target, .. } => {
+            (u32::from(target.readiness()), target.epoch(), 0)
+        }
         OpenFileDescription::Timerfd { state, .. } => {
-            let count = wait::now()
-                .map(|now| super::timerfd::expirations(state, now))
-                .unwrap_or(0);
-            let current = if count > 0 { EPOLLIN | EPOLLRDNORM } else { 0 };
+            let count = wait::now().map(|now| state.expirations(now)).unwrap_or(0);
+            let current = if count > 0 || state.canceled.get() {
+                EPOLLIN | EPOLLRDNORM
+            } else {
+                0
+            };
             (current, state.epoch.get().wrapping_add(count), 0)
         }
         OpenFileDescription::Signalfd { .. } => {
@@ -513,7 +524,7 @@ fn is_triggered(
 }
 
 impl Wait<'_> {
-    pub fn deadline(&self) -> Option<u64> {
+    pub(super) fn deadline(&self) -> Option<u64> {
         self.deadline.deadline()
     }
 
@@ -571,7 +582,13 @@ impl Wait<'_> {
             }
         }
         if candidates.is_empty() {
-            if unresolved {
+            if self.deadline.deadline() != Some(0)
+                && crate::process::signal::delivery::next(process, index).is_some()
+            {
+                return Some(Err(EINTR));
+            }
+            // A zero-time probe still resolves an outstanding readiness snapshot.
+            if unresolved && (self.infinite || self.deadline.deadline() == Some(0)) {
                 return None;
             }
             return match self.deadline.expired() {

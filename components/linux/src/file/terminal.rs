@@ -624,15 +624,13 @@ impl Terminal {
         }
     }
 
-    pub fn output_pending(&self) -> bool {
+    pub fn output_pending(&self, attributes: bool) -> bool {
         match &self.backend {
             Backend::Console { .. } => false,
-            Backend::Pty {
-                side: Side::Slave, ..
-            } => !self.state.borrow().master.is_empty(),
-            Backend::Pty {
-                side: Side::Master, ..
-            } => false,
+            // Attribute ioctls on the master operate on the slave's line discipline.
+            Backend::Pty { side, .. } => {
+                (attributes || *side == Side::Slave) && !self.state.borrow().master.is_empty()
+            }
         }
     }
     pub fn inject(&self, byte: u8) -> Result<(), devmgr::Error> {

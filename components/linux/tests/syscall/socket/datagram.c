@@ -84,6 +84,142 @@ static void receive_faults(long fd, long sender, struct address *target) {
     CHECK(SC(207, fd, P(data), 1, 0x40, 0, 0) == -11);
 }
 
+static int socket_error(long fd) {
+    int error = -1;
+    unsigned length = sizeof(error);
+    CHECK(SC(209, fd, 1, 4, P(&error), P(&length)) == 0);
+    CHECK(length == sizeof(error));
+    return error;
+}
+
+static void check_error_readiness(long fd, int pending) {
+    struct pollfd entry = {fd, 0, 0};
+    struct timespec timeout = {0, 0};
+    CHECK(SC(73, P(&entry), 1, P(&timeout), 0, 8) == pending);
+    CHECK(entry.revents == (pending ? 8 : 0));
+}
+
+static void receive_batch(long fd, long sender, struct address *target) {
+    char first[2] = {0}, second[2] = {0};
+    struct address source = {0};
+    struct iovec buffers[] = {{first, sizeof(first)}, {second, sizeof(second)}};
+    struct message_entry messages[] = {
+        {{&source, sizeof(source), 0, &buffers[0], 1, 0, 0, 0, 0}, 99},
+        {{0, 0, 0, &buffers[1], 1, 0, 0, 0, 0}, 99},
+    };
+    CHECK(SC(243, fd, P(messages), 2, 0x40, 0) == -11);
+    CHECK(socket_error(fd) == 0);
+    CHECK(messages[0].length == 99 && messages[1].length == 99);
+    long flags = SC(25, fd, 3);
+    CHECK(flags >= 0);
+    CHECK(SC(25, fd, 4, flags | 0x800) == 0);
+    CHECK(SC(243, fd, P(messages), 2, 0, 0) == -11);
+    CHECK(SC(25, fd, 4, flags) == 0);
+
+    CHECK(SC(206, sender, P("one"), 3, 0, P(target), sizeof(*target)) == 3);
+    CHECK(SC(206, sender, 0, 0, 0, P(target), sizeof(*target)) == 0);
+    struct timespec timeout = {1, 0};
+    CHECK(SC(243, fd, P(messages), 2, 0x20, P(&timeout)) == 2);
+    CHECK(messages[0].length == 3 && messages[0].header.flags == 0x20);
+    CHECK(messages[1].length == 0 && messages[1].header.flags == 0);
+    CHECK(first[0] == 'o' && first[1] == 'n' && second[0] == 0);
+    CHECK(source.family == 2 && messages[0].header.name_length == sizeof(source));
+    CHECK(timeout.seconds == 0 && timeout.nanoseconds > 0);
+
+    CHECK(SC(206, sender, P("X"), 1, 0, P(target), sizeof(*target)) == 1);
+    CHECK(SC(206, sender, P("Y"), 1, 0, P(target), sizeof(*target)) == 1);
+    buffers[1].base = 0;
+    CHECK(SC(243, fd, P(messages), 2, 0, P(&timeout)) == 1);
+    CHECK(messages[0].length == 1 && first[0] == 'X' && messages[1].length == 0);
+    check_error_readiness(fd, 1);
+    CHECK(socket_error(fd) == 14);
+    check_error_readiness(fd, 0);
+    CHECK(socket_error(fd) == 0);
+    CHECK(SC(207, fd, P(second), 1, 0, 0, 0) == 1 && second[0] == 'Y');
+}
+
+static void send_batch(long fd, long sender, struct address *target) {
+    struct iovec buffers[] = {{"one", 1}, {&"one"[1], 2}, {0, 1}};
+    struct message_entry messages[] = {
+        {{target, sizeof(*target), 0, buffers, 2, 0, 0, 0, 0}, 99},
+        {{target, sizeof(*target), 0, 0, 0, 0, 0, 0, 0}, 99},
+        {{target, sizeof(*target), 0, &buffers[2], 1, 0, 0, 0, 0}, 99},
+        {{target, sizeof(*target), 0, buffers, 2, 0, 0, 0, 0}, 99},
+    };
+    CHECK(SC(269, sender, 0, 0, 0) == 0);
+    CHECK(SC(269, sender, 1, 1, 0) == -14);
+    CHECK(SC(269, sender, P(&messages[2]), 1, 0) == -14);
+    CHECK(SC(269, sender, P(messages), 4, 0) == 2);
+    CHECK(messages[0].length == 3 && messages[1].length == 0);
+    CHECK(messages[2].length == 99 && messages[3].length == 99);
+
+    char data[4] = {0};
+    CHECK(SC(207, fd, P(data), sizeof(data), 0, 0, 0) == 3);
+    CHECK(data[0] == 'o' && data[1] == 'n' && data[2] == 'e');
+    CHECK(SC(207, fd, P(data), sizeof(data), 0, 0, 0) == 0);
+    CHECK(SC(207, fd, P(data), sizeof(data), 0x40, 0, 0) == -11);
+}
+
+static void receive_local_batch(void) {
+    int pair[2];
+    CHECK(SC(199, 1, 2, 0, P(pair)) == 0);
+    char bytes[2] = {0};
+    struct iovec buffers[] = {{&bytes[0], 1}, {&bytes[1], 1}};
+    struct message_entry messages[] = {
+        {{0, 0, 0, &buffers[0], 1, 0, 0, 0, 0}, 99},
+        {{0, 0, 0, &buffers[1], 1, 0, 0, 0, 0}, 99},
+    };
+    struct timespec invalid = {0, 1000000000};
+    CHECK(SC(243, pair[0], P(messages), 2, 0, P(&invalid)) == -22);
+
+    CHECK(SC(64, pair[1], P("A"), 1) == 1);
+    CHECK(SC(243, pair[0], P(messages), 2, 0x10000, 0) == 1);
+    CHECK(bytes[0] == 'A' && messages[0].length == 1 && messages[1].length == 99);
+    CHECK(socket_error(pair[0]) == 0);
+
+    CHECK(SC(64, pair[1], P("B"), 1) == 1);
+    long child = SC(220, 17, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (!child) {
+        struct timespec delay = {0, 20000000};
+        CHECK(SC(101, P(&delay), 0) == 0);
+        CHECK(SC(64, pair[1], P("C"), 1) == 1);
+        SC(94, 0);
+        for (;;) {}
+    }
+    struct timespec timeout = {1, 0};
+    CHECK(SC(243, pair[0], P(messages), 2, 0, P(&timeout)) == 2);
+    CHECK(bytes[0] == 'B' && bytes[1] == 'C' && messages[1].length == 1);
+    int status = -1;
+    CHECK(SC(260, child, P(&status), 0, 0) == child && status == 0);
+
+    CHECK(SC(64, pair[1], P("D"), 1) == 1);
+    timeout = (struct timespec){0, 20000000};
+    CHECK(SC(243, pair[0], P(messages), 2, 0, P(&timeout)) == 1);
+    CHECK(bytes[0] == 'D' && timeout.seconds == 0 && timeout.nanoseconds == 0);
+    CHECK(socket_error(pair[0]) == 0);
+    timeout = (struct timespec){0, 20000000};
+    struct timespec before, after;
+    CHECK(SC(113, 1, P(&before)) == 0);
+    CHECK(SC(243, pair[0], P(messages), 2, 0, P(&timeout)) == 0);
+    CHECK(SC(113, 1, P(&after)) == 0);
+    CHECK((after.seconds - before.seconds) * 1000000000
+        + after.nanoseconds - before.nanoseconds >= 20000000);
+    CHECK(socket_error(pair[0]) == 0);
+
+    CHECK(SC(64, pair[1], P("E"), 1) == 1);
+    CHECK(SC(64, pair[1], P("F"), 1) == 1);
+    buffers[1].base = 0;
+    CHECK(SC(243, pair[0], P(messages), 2, 0, 0) == 1 && bytes[0] == 'E');
+    check_error_readiness(pair[0], 1);
+    CHECK(SC(243, pair[0], 0, 0, 0, 0) == -14);
+    check_error_readiness(pair[0], 0);
+    CHECK(socket_error(pair[0]) == 0);
+    CHECK(SC(207, pair[0], P(bytes), 1, 0, 0, 0) == 1 && bytes[0] == 'F');
+    close_fd(pair[0]);
+    close_fd(pair[1]);
+}
+
 static void datagram_processes(long receiver, long sender, struct address target, struct address source) {
     long child = SC(220, 17, 0, 0, 0, 0);
     CHECK(child >= 0);
@@ -140,6 +276,9 @@ void datagram_main(void) {
     CHECK(SC(206, sender, 0, 0, 0, 0, 0) == -89);
     CHECK(SC(206, sender, P(bytes), sizeof(bytes), 0, P(&target), sizeof(target)) == -90);
     receive_faults(receiver, sender, &target);
+    receive_batch(receiver, sender, &target);
+    send_batch(receiver, sender, &target);
+    receive_local_batch();
     datagram_processes(receiver, sender, target, source);
     close_fd(receiver);
 }

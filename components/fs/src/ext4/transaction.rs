@@ -14,7 +14,7 @@ impl Volume {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        if self.disk.read_only() || self.journal.is_none() {
+        if self.disk.read_only() || !self.indirect && self.journal.is_none() {
             return Err(Error::ReadOnly);
         }
         if !self.disk.supports_flush() {
@@ -48,9 +48,7 @@ impl Volume {
         if self
             .journal
             .as_ref()
-            .unwrap()
-            .check_capacity(self.pending.len())
-            .is_err()
+            .is_some_and(|journal| journal.check_capacity(self.pending.len()).is_err())
         {
             let changed = undo
                 .keys()
@@ -74,22 +72,55 @@ impl Volume {
             self.pending.extend(changed);
             self.seals.extend(seals);
         }
+        if self.journal.is_none() && self.pending.len() >= 1024 {
+            self.commit_pending()?;
+        }
         Ok(value)
     }
 
+    pub(super) fn submit_writeback(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        if self.closed {
+            return Err(Error::Unavailable);
+        }
+        self.commit_pending_inner(true)
+    }
+
     fn commit_pending(&mut self) -> Result<(), Error> {
+        self.commit_pending_inner(false)
+    }
+
+    fn commit_pending_inner(&mut self, writeback: bool) -> Result<(), Error> {
         if self.pending.is_empty() {
             return Ok(());
         }
         self.begin_update()?;
         self.seal_pending()?;
         let pending = core::mem::take(&mut self.pending);
-        if let Err(error) = self
-            .journal
-            .as_mut()
-            .unwrap()
-            .commit(&self.disk, self.start, &pending)
-        {
+        let result = if let Some(journal) = self.journal.as_mut() {
+            journal.commit(&self.disk, self.start, &pending)
+        } else {
+            let address = |number| self.start + u64::from(number) * self.block_size as u64;
+            pending
+                .iter()
+                .try_for_each(|(&number, bytes)| {
+                    self.disk.write(address(number), &bytes[..self.block_size])
+                })
+                .and_then(|()| {
+                    if writeback {
+                        self.disk.writeback_image(
+                            pending
+                                .keys()
+                                .map(|&number| (address(number), self.block_size)),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })
+        };
+        if let Err(error) = result {
             self.failure = Some(error);
             self.clear_cache();
             return Err(error);
@@ -234,20 +265,13 @@ impl Volume {
         number: u32,
         operation: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let group = (number - 1) / self.inodes_per_group;
-        let offset = ((number - 1) % self.inodes_per_group) as usize * self.inode_size;
-        let table = self.groups[group as usize].inode_table;
+        let (block, offset) = self.inode_location(number);
         let size = self.inode_size;
-        let block_size = self.block_size;
         self.inode_cache.remove(&number);
         self.extent_cache.remove(&number);
-        self.mark_seal(
-            table + (offset / block_size) as u32,
-            offset % block_size,
-            super::seal::Seal::Inode(number),
-        );
-        self.edit(table + (offset / block_size) as u32, |bytes| {
-            let inode = &mut bytes[offset % block_size..offset % block_size + size];
+        self.mark_seal(block, offset, super::seal::Seal::Inode(number));
+        self.edit(block, |bytes| {
+            let inode = &mut bytes[offset..offset + size];
             operation(inode)?;
             Ok(())
         })

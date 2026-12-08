@@ -208,6 +208,10 @@ files_path:
     li.d $a1, 1
     invoke 17
     expect -34
+    move $a0, $sp
+    li.d $a1, 0
+    invoke 17
+    expect -34
     li.d $a0, 0
     li.d $a1, 512
     invoke 17

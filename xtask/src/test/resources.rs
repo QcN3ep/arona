@@ -83,7 +83,8 @@ impl Resources {
                 resources.drive("readonly", &directory.join("readonly.raw"), ",readonly=on");
             }
             "linux" | "logger" => {
-                build.fixture("volume", directory)?;
+                let fixture = if suite == "linux" { "linux" } else { "volume" };
+                build.fixture(fixture, directory)?;
                 resources.drive("disk", &directory.join("volume.ext4"), "");
                 if suite == "logger" {
                     resources.device("virtio-rng-pci,disable-legacy=on");

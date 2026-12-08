@@ -2,7 +2,13 @@
 
 //! Bounded executable image and read-only ELF segment frame cache.
 
-use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+    vec::Vec,
+};
+use core::cell::RefCell;
+use runtime::{Event, Handle, Rights, Task, ipc::WaitItem};
 
 use super::frames::SpanFrames;
 
@@ -36,9 +42,63 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct ExecutableCache {
     entries: Vec<Entry>,
+    reading: Vec<(ImageKey, Weak<ReadFlight>)>,
+}
+
+pub(crate) enum ReadReservation {
+    Leader(Rc<ReadFlight>),
+    Follower(ReadFollower),
+}
+
+#[derive(Default)]
+pub(crate) struct ReadFlight {
+    followers: RefCell<Vec<Weak<Handle<Event>>>>,
+}
+
+pub(crate) struct ReadFollower {
+    leader: Weak<ReadFlight>,
+    event: Rc<Handle<Event>>,
+}
+
+impl ReadFollower {
+    pub fn ready(&self) -> bool {
+        self.leader.strong_count() == 0
+    }
+
+    pub fn wait(&self) -> WaitItem<'_> {
+        WaitItem::new(&self.event, 1)
+    }
+}
+
+impl Drop for ReadFlight {
+    fn drop(&mut self) {
+        for event in self.followers.get_mut().iter().filter_map(Weak::upgrade) {
+            let _ = event.signal(1);
+        }
+    }
 }
 
 impl ExecutableCache {
+    pub fn reserve_read(&mut self, task: &Handle<Task>, key: ImageKey) -> Option<ReadReservation> {
+        self.reading
+            .retain(|(_, flight)| flight.strong_count() != 0);
+        if let Some((_, leader)) = self.reading.iter().find(|(image, _)| *image == key) {
+            let flight = leader.upgrade()?;
+            // A port consumes an event signal when it delivers the packet.
+            let event = Rc::new(task.event(Rights::WAIT | Rights::SIGNAL).ok()?);
+            let mut followers = flight.followers.borrow_mut();
+            followers.retain(|event| event.strong_count() != 0);
+            followers.push(Rc::downgrade(&event));
+            return Some(ReadReservation::Follower(ReadFollower {
+                event,
+                leader: leader.clone(),
+            }));
+        }
+        let flight = Rc::new(ReadFlight::default());
+        self.reading.push((key, Rc::downgrade(&flight)));
+        Some(ReadReservation::Leader(flight))
+    }
+
     pub fn get_bytes(&mut self, key: ImageKey) -> Option<Rc<[u8]>> {
         let index = self.entries.iter().position(|entry| entry.key == key)?;
         let entry = self.entries.remove(index);
@@ -49,8 +109,11 @@ impl ExecutableCache {
 
     pub fn insert_bytes(&mut self, key: ImageKey, bytes: Rc<[u8]>) {
         if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            self.entries.remove(index);
-        } else if self.entries.len() >= MAX_CACHED_IMAGES {
+            let entry = self.entries.remove(index);
+            self.entries.push(entry);
+            return;
+        }
+        if self.entries.len() >= MAX_CACHED_IMAGES {
             self.entries.remove(0);
         }
         self.entries.push(Entry {

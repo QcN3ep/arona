@@ -6,13 +6,6 @@ static const char path[] = "/var/misc-chmod";
 static const char link_path[] = "/var/misc-chmod-link";
 static const char dir_path[] = "/var/misc-chmod-dir";
 static const char tmp_path[] = "/tmp/misc-chmod-tmp";
-static const char owned_path[] = "/var/misc-chmod-owned";
-static const char owned_dir_path[] = "/var/misc-chmod-dir-owned";
-
-static void remove_path(const char *name, long flags) {
-    long result = SC(SYS_UNLINKAT, AT_FDCWD, P(name), flags);
-    CHECK(result == 0 || result == -ENOENT);
-}
 
 static void check_mode(const char *target, long flags, unsigned short expected) {
     struct statx info;
@@ -86,27 +79,50 @@ static void test_basic_and_flags(void) {
     CHECK(misc_close(fd) == 0);
 }
 
-static void test_credentials(void) {
+static void check_created(const char *target, unsigned short mode) {
+    struct statx info;
+    CHECK(misc_statx(target, 0, &info) == 0);
+    CHECK(info.uid == 123);
+    CHECK(info.gid == 777);
+    CHECK((info.mode & 07777) == mode);
+}
+
+static void test_credentials(const char *parent, const char *file, const char *directory) {
+    CHECK(SC(SYS_MKDIRAT, AT_FDCWD, P(parent), 0755) == 0);
+    CHECK(SC(SYS_FCHOWNAT, AT_FDCWD, P(parent), 0, 777, 0) == 0);
+    CHECK(SC(SYS_FCHMODAT, AT_FDCWD, P(parent), 02777) == 0);
+
     CHECK(SC(SYS_SETRESGID, 0, 456, 0) == 0);
     CHECK(SC(SYS_SETRESUID, 0, 123, 0) == 0);
+    long saved_umask = SC(SYS_UMASK, 0022);
 
-    // Owner outside the file group strips S_ISGID on a regular file, not on a directory.
-    CHECK(SC(SYS_FCHMODAT2, AT_FDCWD, P(owned_path), 02755, 0) == 0);
-    check_mode(owned_path, 0, 00755);
-    CHECK(SC(SYS_FCHMODAT2, AT_FDCWD, P(owned_dir_path), 02755, 0) == 0);
-    check_mode(owned_dir_path, 0, 02755);
+    long fd = misc_open(file, O_CREAT | O_EXCL | O_RDWR, 02777);
+    CHECK(fd >= 0);
+    CHECK(misc_close(fd) == 0);
+    CHECK(SC(SYS_MKDIRAT, AT_FDCWD, P(directory), 0777) == 0);
+    check_created(file, 00755);
+    check_created(directory, 02755);
 
-    // Non-owner is rejected with EPERM and the mode remains intact.
+    // An owner outside the inode group cannot set S_ISGID on either inode type.
+    CHECK(SC(SYS_FCHMODAT2, AT_FDCWD, P(file), 02755, 0) == 0);
+    check_created(file, 00755);
+    CHECK(SC(SYS_FCHMODAT2, AT_FDCWD, P(directory), 02755, 0) == 0);
+    check_created(directory, 00755);
+
+    // Opening an existing inode with O_CREAT leaves its attributes intact.
+    fd = misc_open(tmp_path, O_RDONLY | O_CREAT, 0777);
+    CHECK(fd >= 0);
     CHECK_ERR(SC(SYS_FCHMODAT, AT_FDCWD, P(tmp_path), 0777), EPERM);
+    CHECK_ERR(SC(SYS_FCHMOD, fd, 0777), EPERM);
     check_mode(tmp_path, 0, 0644);
-    long tmp_fd = misc_open(tmp_path, O_RDONLY, 0);
-    CHECK(tmp_fd >= 0);
-    CHECK_ERR(SC(SYS_FCHMOD, tmp_fd, 0777), EPERM);
-    check_mode(tmp_path, 0, 0644);
-    CHECK(misc_close(tmp_fd) == 0);
+    CHECK(misc_close(fd) == 0);
 
+    CHECK(SC(SYS_UMASK, saved_umask) == 0022);
     CHECK(SC(SYS_SETRESUID, 0, 0, 0) == 0);
     CHECK(SC(SYS_SETRESGID, 0, 0, 0) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(file), 0) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(directory), 0x200) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(parent), 0x200) == 0);
 }
 
 static void test_errors(void) {
@@ -143,20 +159,16 @@ static void test_errors(void) {
 }
 
 int chmod_main(void) {
-    remove_path(link_path, 0);
-    remove_path(dir_path, 0x200);
-    remove_path(path, 0);
-    remove_path(tmp_path, 0);
-
     test_basic_and_flags();
-    test_credentials();
+    test_credentials("/var/misc-chmod-owned", "/var/misc-chmod-owned/file",
+                     "/var/misc-chmod-owned/dir");
+    test_credentials("/tmp/misc-chmod-owned", "/tmp/misc-chmod-owned/file",
+                     "/tmp/misc-chmod-owned/dir");
     test_errors();
 
-    remove_path(link_path, 0);
-    remove_path(dir_path, 0x200);
-    remove_path(path, 0);
-    remove_path(tmp_path, 0);
-    remove_path(owned_path, 0);
-    remove_path(owned_dir_path, 0x200);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(link_path), 0) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(dir_path), 0x200) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(path), 0) == 0);
+    CHECK(SC(SYS_UNLINKAT, AT_FDCWD, P(tmp_path), 0) == 0);
     return 42;
 }

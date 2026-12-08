@@ -9,6 +9,8 @@ use alloc::{
 };
 use core::cell::{Cell, RefCell};
 
+use crate::syscall::abi::{EMFILE, EOVERFLOW, Errno};
+
 pub(crate) const NAME_MAX: usize = 255;
 pub(crate) const DEFAULT_MAXMSG: usize = 10;
 pub(crate) const DEFAULT_MSGSIZE: usize = 8192;
@@ -19,6 +21,13 @@ pub(crate) struct Queues {
     entries: RefCell<BTreeMap<Vec<u8>, Rc<Queue>>>,
     notifications: RefCell<BTreeMap<usize, Vec<Weak<Queue>>>>,
     next_inode: Cell<u64>,
+    charges: Rc<RefCell<BTreeMap<u32, u64>>>,
+}
+
+struct Charge {
+    charges: Rc<RefCell<BTreeMap<u32, u64>>>,
+    uid: u32,
+    bytes: u64,
 }
 
 impl Queues {
@@ -27,13 +36,64 @@ impl Queues {
             entries: RefCell::new(BTreeMap::new()),
             notifications: RefCell::new(BTreeMap::new()),
             next_inode: Cell::new(0x6d71_0010),
+            charges: Rc::default(),
         }
     }
 
-    pub fn next_inode(&self) -> u64 {
+    fn next_inode(&self) -> u64 {
         let inode = self.next_inode.get();
         self.next_inode.set(inode.saturating_add(1));
         inode
+    }
+
+    pub fn create(
+        &self,
+        name: Vec<u8>,
+        (maxmsg, msgsize): (usize, usize),
+        (uid, gid): (u32, u32),
+        mode: u32,
+        real_uid: u32,
+        limit: u64,
+    ) -> Result<Rc<Queue>, Errno> {
+        let charge = self.charge(real_uid, maxmsg as u64, msgsize as u64, limit)?;
+        Ok(Rc::new(Queue {
+            name,
+            inode: self.next_inode(),
+            maxmsg,
+            msgsize,
+            uid,
+            gid,
+            mode,
+            messages: RefCell::new(VecDeque::new()),
+            notify: RefCell::new(None),
+            receivers: Cell::new(0),
+            read_epoch: Cell::new(0),
+            write_epoch: Cell::new(0),
+            _charge: charge,
+        }))
+    }
+
+    fn charge(&self, uid: u32, maxmsg: u64, msgsize: u64, limit: u64) -> Result<Charge, Errno> {
+        // REFERENCE: https://github.com/torvalds/linux/blob/v6.12/ipc/mqueue.c
+        // On 64-bit Linux, msg_msg and posix_msg_tree_node each occupy 48 bytes.
+        let priorities = maxmsg.min(u64::from(PRIORITY_MAX));
+        let bytes = msgsize
+            .checked_add(48)
+            .and_then(|per_message| per_message.checked_mul(maxmsg))
+            .and_then(|all_messages| all_messages.checked_add(priorities * 48))
+            .ok_or(EOVERFLOW)?;
+        let mut charges = self.charges.borrow_mut();
+        let used = charges.get(&uid).copied().unwrap_or(0);
+        let total = used
+            .checked_add(bytes)
+            .filter(|&total| total < i64::MAX as u64 && total <= limit)
+            .ok_or(EMFILE)?;
+        charges.insert(uid, total);
+        Ok(Charge {
+            charges: Rc::clone(&self.charges),
+            uid,
+            bytes,
+        })
     }
 
     pub fn get(&self, name: &[u8]) -> Option<Rc<Queue>> {
@@ -80,6 +140,17 @@ impl Queues {
     }
 }
 
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let mut charges = self.charges.borrow_mut();
+        let used = charges.get_mut(&self.uid).unwrap();
+        *used -= self.bytes;
+        if *used == 0 {
+            charges.remove(&self.uid);
+        }
+    }
+}
+
 pub(crate) struct Queue {
     name: Vec<u8>,
     inode: u64,
@@ -93,6 +164,7 @@ pub(crate) struct Queue {
     receivers: Cell<usize>,
     read_epoch: Cell<u64>,
     write_epoch: Cell<u64>,
+    _charge: Charge,
 }
 
 pub(crate) struct Message {
@@ -109,31 +181,6 @@ pub(crate) struct Notify {
 }
 
 impl Queue {
-    pub fn new(
-        name: Vec<u8>,
-        inode: u64,
-        maxmsg: usize,
-        msgsize: usize,
-        uid: u32,
-        gid: u32,
-        mode: u32,
-    ) -> Self {
-        Self {
-            name,
-            inode,
-            maxmsg,
-            msgsize,
-            uid,
-            gid,
-            mode,
-            messages: RefCell::new(VecDeque::new()),
-            notify: RefCell::new(None),
-            receivers: Cell::new(0),
-            read_epoch: Cell::new(0),
-            write_epoch: Cell::new(0),
-        }
-    }
-
     pub fn name(&self) -> &[u8] {
         &self.name
     }

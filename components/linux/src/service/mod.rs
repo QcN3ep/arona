@@ -33,7 +33,6 @@ use loading::Loading;
 
 const KEY_CONTROL: u64 = 1;
 const KEY_SAMPLER: u64 = 3;
-const KEY_DEADLINE: u64 = 4;
 const SLICE_NS: u64 = 5_000_000;
 
 pub const REQUIRED_RIGHTS: Rights = runtime::process::REQUIRED_RIGHTS
@@ -67,9 +66,7 @@ struct Guests<'a> {
     next_loading: u64,
     events: Events,
     deadlines: BTreeMap<usize, u64>,
-    deadline: Handle<runtime::Timer>,
-    _deadline_event: Handle<runtime::Event>,
-    armed_deadline: Option<u64>,
+    by_deadline: BTreeSet<(u64, usize)>,
     control_ready: bool,
     sampler_ready: bool,
     broad_pids: BTreeSet<usize>,
@@ -83,8 +80,8 @@ struct LoopContext<'a, 'b> {
     event_port: &'b Rc<Handle<Port>>,
     files: &'b fs::Client<'a>,
     machine: Machine,
-    services: &'a Services<'a>,
-    shared: &'b Shared,
+    services: &'b Services<'a>,
+    shared: &'b Shared<'a>,
 }
 
 struct Service<'a> {
@@ -93,7 +90,7 @@ struct Service<'a> {
     services: Services<'a>,
     sampler: Option<load::Sampler>,
     event_port: Rc<Handle<Port>>,
-    shared: Shared,
+    shared: Shared<'a>,
 }
 
 pub fn run(task: &Handle<Task>, control: Handle<Channel>) -> Result<(), Error> {
@@ -137,13 +134,20 @@ fn initialize<'a>(task: &'a Handle<Task>, control: &Handle<Channel>) -> Result<S
     let vdso = Rc::new(crate::vdso::Vdso::new(task, machine)?);
     services.realtime.attach_vdso(Rc::clone(&vdso));
     let shared = Shared {
-        namespace: Rc::new(PidNamespace::new()),
-        shm: Rc::new(RefCell::new(crate::shm::Table::new())),
+        namespace: Rc::new(PidNamespace::with_port(
+            Rc::clone(&event_port),
+            services.realtime.clone(),
+        )),
+        shm: Rc::new(RefCell::new(crate::shm::Table::new(
+            services.realtime.clone(),
+        ))),
         mappings: Rc::default(),
         executables: Rc::default(),
         vdso,
         stat_cache: Rc::new(RefCell::new(crate::vfs::StatCache::new())),
         loopback: Rc::new(RefCell::new(crate::file::loopback::Table::default())),
+        loops: Rc::default(),
+        uts: Rc::default(),
     };
     reply.send(&mut Message::new(0, &[])?)?;
     Ok(Service {
@@ -164,7 +168,7 @@ struct SchedulerState {
 }
 
 fn serve<'a>(ctx: &LoopContext<'a, '_>, sampler: &mut Option<load::Sampler>) -> Result<(), Error> {
-    let mut guests = Guests::new(ctx)?;
+    let mut guests = Guests::new(ctx);
     let mut state = SchedulerState {
         last: None,
         slice_deadline: 0,
@@ -286,7 +290,7 @@ fn step_restricted<'a>(
                         sched.rotate = true;
                         sched.slice_deadline = next_slice()?;
                     }
-                    guests.check_deadlines(ctx.shared);
+                    guests.expire_deadlines(ctx.shared)?;
                     guests.drain_woken(ctx.shared, ctx.files, ctx.services, ctx.task, false)?;
                     Ok(true)
                 }
@@ -316,7 +320,7 @@ fn finish_step<'a>(
     if !ctx.shared.namespace.ptys_empty() {
         ctx.shared.namespace.poll_terminals();
     }
-    guests.check_deadlines(ctx.shared);
+    guests.expire_deadlines(ctx.shared)?;
     let exited = guests.finish_if_exited(pid, ctx.task)?;
     guests.drain_woken(ctx.shared, ctx.files, ctx.services, ctx.task, false)?;
     Ok(exited)
@@ -329,7 +333,7 @@ fn poll_events<'a>(
     allow_block: bool,
 ) -> Result<bool, Error> {
     drain_port(ctx.event_port, guests, ctx.shared)?;
-    guests.check_deadlines(ctx.shared);
+    guests.expire_deadlines(ctx.shared)?;
     if core::mem::take(&mut guests.sampler_ready)
         && let Some(sampler) = sampler
     {
@@ -345,7 +349,6 @@ fn poll_events<'a>(
             ControlOutcome::Idle => {}
         }
     }
-    guests.arm_deadline()?;
     if allow_block && !progress && !guests.has_any_runnable() {
         wait_events(ctx.event_port, guests, ctx.shared)?;
     }
@@ -401,7 +404,7 @@ fn bootstrap(
         )?);
     }
     if flags & 4 != 0 {
-        services.net = Some(
+        services.net = Some(Rc::new(
             net::Client::from_channel(
                 task,
                 startup
@@ -411,7 +414,7 @@ fn bootstrap(
                     .map_err(|_| Error::InvalidRequest)?,
             )
             .map_err(|_| Error::InvalidRequest)?,
-        );
+        ));
     }
     let kernel_log = if flags & 8 != 0 {
         Some(
@@ -504,7 +507,11 @@ fn drain_control<'a>(
     }
 }
 
-fn drain_port(port: &Handle<Port>, guests: &mut Guests<'_>, shared: &Shared) -> Result<(), Error> {
+fn drain_port(
+    port: &Handle<Port>,
+    guests: &mut Guests<'_>,
+    shared: &Shared<'_>,
+) -> Result<(), Error> {
     let mut packets = [PortPacket { key: 0, signals: 0 }; 16];
     loop {
         match port.wait(&mut packets, WaitMode::Poll) {
@@ -515,12 +522,11 @@ fn drain_port(port: &Handle<Port>, guests: &mut Guests<'_>, shared: &Shared) -> 
     }
 }
 
-fn record_packets(packets: &[PortPacket], guests: &mut Guests<'_>, shared: &Shared) {
+fn record_packets(packets: &[PortPacket], guests: &mut Guests<'_>, shared: &Shared<'_>) {
     for packet in packets {
         match packet.key {
             KEY_CONTROL => guests.control_ready = true,
             KEY_SAMPLER => guests.sampler_ready = true,
-            KEY_DEADLINE => guests.expire_deadlines(shared),
             _ => match guests.events.ready(packet.key) {
                 Some(Owner::Process(pid)) => shared.namespace.wake(pid),
                 Some(Owner::Loading(id)) => {
@@ -535,7 +541,7 @@ fn record_packets(packets: &[PortPacket], guests: &mut Guests<'_>, shared: &Shar
     }
 }
 
-fn poll_terminals(guests: &mut Guests<'_>, shared: &Shared) -> Result<bool, Error> {
+fn poll_terminals(guests: &mut Guests<'_>, shared: &Shared<'_>) -> Result<bool, Error> {
     let mut progress = shared.namespace.poll_terminals();
     while let Some(id) = guests.terminal_ready.pop_first() {
         let Some(terminal) = guests.terminals.get(&id).and_then(Weak::upgrade) else {
@@ -606,11 +612,8 @@ fn poll_loading<'a>(guests: &mut Guests<'a>, ctx: &LoopContext<'a, '_>) -> Resul
 }
 
 impl<'a> Guests<'a> {
-    fn new(ctx: &LoopContext<'a, '_>) -> Result<Self, Error> {
-        let event = ctx.task.event(Rights::WAIT | Rights::SIGNAL)?;
-        let deadline = ctx.task.timer(&event, 1, Rights::WRITE)?;
-        ctx.event_port.bind(&event, KEY_DEADLINE, 1, false)?;
-        Ok(Self {
+    fn new(ctx: &LoopContext<'a, '_>) -> Self {
+        Self {
             loading: Vec::new(),
             running: BTreeMap::new(),
             terminals: BTreeMap::new(),
@@ -619,15 +622,13 @@ impl<'a> Guests<'a> {
             next_loading: 1,
             events: Events::new(Rc::clone(ctx.event_port)),
             deadlines: BTreeMap::new(),
-            deadline,
-            _deadline_event: event,
-            armed_deadline: None,
+            by_deadline: BTreeSet::new(),
             control_ready: true,
             sampler_ready: false,
             broad_pids: BTreeSet::new(),
             runnable_pids: BTreeSet::new(),
             min_deadline: None,
-        })
+        }
     }
 
     fn refresh_runnable(&mut self, pid: usize) {
@@ -656,7 +657,7 @@ impl<'a> Guests<'a> {
                     pid,
                     tid: thread.tid,
                     index: 0,
-                    policy: thread.policy,
+                    policy: thread.scheduling.get().policy,
                     has_other_runnable: false,
                 });
             }
@@ -680,7 +681,7 @@ impl<'a> Guests<'a> {
                     continue;
                 }
                 runnable_count += 1;
-                let prio = thread.priority;
+                let prio = thread.scheduling.get().priority;
                 if best_prio.is_some_and(|best| prio < best) {
                     continue;
                 }
@@ -694,7 +695,7 @@ impl<'a> Guests<'a> {
                     pid,
                     tid: thread.tid,
                     index,
-                    policy: thread.policy,
+                    policy: thread.scheduling.get().policy,
                     has_other_runnable: false,
                 };
                 let key = (pid, thread.tid);
@@ -750,63 +751,57 @@ impl<'a> Guests<'a> {
             let mut items = Vec::new();
             running.process.waits(&mut items);
             self.events.sync(Owner::Process(pid), &items)?;
-            match running.process.deadline() {
-                Some(deadline) => {
-                    let deadline = if running.process.has_finite_cpu_limit() {
-                        self.deadlines
-                            .get(&pid)
-                            .map_or(deadline, |old| (*old).min(deadline))
-                    } else {
-                        deadline
-                    };
-                    self.deadlines.insert(pid, deadline);
-                }
-                None => {
-                    self.deadlines.remove(&pid);
-                }
-            }
-            self.refresh_min_deadline();
-        }
-        Ok(())
-    }
-
-    fn refresh_min_deadline(&mut self) {
-        self.min_deadline = self.deadlines.values().copied().min();
-    }
-
-    fn arm_deadline(&mut self) -> Result<(), Error> {
-        let deadline = self.min_deadline;
-        if deadline != self.armed_deadline {
-            match deadline {
-                Some(deadline) => self.deadline.arm(deadline)?,
-                None => self.deadline.cancel()?,
-            }
-            self.armed_deadline = deadline;
-        }
-        Ok(())
-    }
-
-    fn expire_deadlines(&mut self, shared: &Shared) {
-        self.armed_deadline = None;
-        self.check_deadlines(shared);
-    }
-
-    fn check_deadlines(&mut self, shared: &Shared) {
-        let Some(earliest) = self.min_deadline else {
-            return;
-        };
-        let now = runtime::thread::now_ns().unwrap_or(u64::MAX);
-        if now >= earliest {
-            self.deadlines.retain(|pid, deadline| {
-                if *deadline <= now {
-                    shared.namespace.wake(*pid);
-                    false
+            let deadline = running.process.deadline().map(|end| {
+                if running.process.has_finite_cpu_limit() {
+                    self.deadlines.get(&pid).map_or(end, |old| (*old).min(end))
                 } else {
-                    true
+                    end
                 }
             });
-            self.refresh_min_deadline();
+            self.update_deadline(pid, deadline);
         }
+        Ok(())
+    }
+
+    fn update_deadline(&mut self, pid: usize, deadline: Option<u64>) {
+        let previous = self.deadlines.get(&pid).copied();
+        if previous == deadline {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.by_deadline.remove(&(previous, pid));
+        }
+        if let Some(deadline) = deadline {
+            self.deadlines.insert(pid, deadline);
+            self.by_deadline.insert((deadline, pid));
+        } else {
+            self.deadlines.remove(&pid);
+        }
+        self.min_deadline = self.first_deadline();
+    }
+
+    fn first_deadline(&self) -> Option<u64> {
+        // Native port waits reserve zero for polling and all ones for an infinite wait.
+        self.by_deadline
+            .first()
+            .map(|&(deadline, _)| deadline.clamp(1, u64::MAX - 1))
+    }
+
+    fn expire_deadlines(&mut self, shared: &Shared<'_>) -> Result<(), Error> {
+        if self.by_deadline.is_empty() {
+            return Ok(());
+        }
+        let now = runtime::thread::now_ns()?;
+        while let Some(&(deadline, pid)) = self.by_deadline.first() {
+            if deadline > now {
+                break;
+            }
+            self.by_deadline.pop_first();
+            self.deadlines.remove(&pid);
+            shared.namespace.wake(pid);
+        }
+        self.min_deadline = self.first_deadline();
+        Ok(())
     }
 
     fn adopt_children(&mut self, pid: usize) -> Result<(), Error> {
@@ -832,8 +827,7 @@ impl<'a> Guests<'a> {
         {
             return Ok(false);
         }
-        self.deadlines.remove(&pid);
-        self.refresh_min_deadline();
+        self.update_deadline(pid, None);
         self.events.remove(Owner::Process(pid))?;
         self.broad_pids.remove(&pid);
         self.runnable_pids.remove(&pid);
@@ -878,8 +872,7 @@ impl<'a> Guests<'a> {
         supervisor: &Handle<Task>,
     ) -> Result<bool, Error> {
         let Some(running) = self.running.get_mut(&pid) else {
-            self.deadlines.remove(&pid);
-            self.refresh_min_deadline();
+            self.update_deadline(pid, None);
             self.events.remove(Owner::Process(pid))?;
             self.broad_pids.remove(&pid);
             self.runnable_pids.remove(&pid);
@@ -898,7 +891,7 @@ impl<'a> Guests<'a> {
 
     fn drain_woken(
         &mut self,
-        shared: &Shared,
+        shared: &Shared<'_>,
         files: &fs::Client<'a>,
         services: &Services<'a>,
         supervisor: &Handle<Task>,
@@ -929,11 +922,17 @@ impl<'a> Guests<'a> {
 fn wait_events(
     event_port: &Handle<Port>,
     guests: &mut Guests<'_>,
-    shared: &Shared,
+    shared: &Shared<'_>,
 ) -> Result<(), Error> {
     let mut packets = [PortPacket { key: 0, signals: 0 }; 16];
-    let count = event_port.wait(&mut packets, WaitMode::Forever)?;
-    record_packets(&packets[..count], guests, shared);
+    let mode = guests
+        .first_deadline()
+        .map_or(WaitMode::Forever, WaitMode::Until);
+    match event_port.wait(&mut packets, mode) {
+        Ok(count) => record_packets(&packets[..count], guests, shared),
+        Err(runtime::Error::Kernel(runtime::KernelError::TimedOut)) => {}
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }
 

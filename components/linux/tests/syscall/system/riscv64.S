@@ -146,6 +146,7 @@ system_basics:
     li a2, 8
     invoke 278
     expect -22
+    jal ra, uts_selftest
     jal ra, timer_selftest
     # sysinfo reports real memory, process, and uptime data.
     mv a0, sp

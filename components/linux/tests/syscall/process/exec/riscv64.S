@@ -13,6 +13,84 @@
 .global exec_process
 exec_process:
     addi sp, sp, -128
+    li a0, 39
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect 0
+    li a0, 39
+    li a1, 1
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect -22
+    li a0, 38
+    li a1, 1
+    li a2, 1
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect -22
+    li a0, 38
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect -22
+    li a0, 38
+    li a1, 1
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect 0
+    li a0, 38
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect -22
+    li a0, 39
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect 1
+    li a0, 17
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 220
+    bltz a0, exec_failure
+    beqz a0, .Lno_new_privs_child
+    mv s0, a0
+    addi a1, sp, 112
+    li a2, 0
+    li a3, 0
+    invoke 260
+    bne a0, s0, exec_failure
+    lw t0, 112(sp)
+    bnez t0, exec_failure
+    j .Lno_new_privs_done
+.Lno_new_privs_child:
+    li a0, 39
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect 1
+    li a0, 0
+    invoke 94
+    j exec_failure
+.Lno_new_privs_done:
     li a0, 0
     li a1, 0
     li a2, 0
@@ -118,6 +196,13 @@ exec_process:
 .global exec_replaced
 exec_replaced:
     addi sp, sp, -32
+    li a0, 39
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    invoke 167
+    expect 1
     invoke 172
     mv s0, a0
     li a0, 3

@@ -115,6 +115,7 @@ pub(super) fn ioctl(
             }
             let time = read_rtc_time(process, address)?;
             set(services, time)?;
+            process.namespace.wake_wall_clock_waiters();
             Ok(0)
         }
         RTC_AIE_ON | RTC_AIE_OFF | RTC_UIE_ON | RTC_UIE_OFF | RTC_PIE_ON | RTC_PIE_OFF
@@ -139,8 +140,7 @@ fn set(services: &crate::Services<'_>, time: Timestamp) -> Result<(), Errno> {
         .saturating_add(IOCTL_TIMEOUT_NS);
     clock.set(time, deadline).map_err(call_error)?;
     let monotonic = runtime::thread::now_ns().map_err(|_| EIO)?;
-    services.set_realtime(time, monotonic);
-    Ok(())
+    services.set_realtime(time, monotonic).map_err(|_| EIO)
 }
 
 fn call_error(error: devmgr::Error) -> Errno {

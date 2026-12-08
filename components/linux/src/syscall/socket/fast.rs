@@ -71,6 +71,13 @@ impl<'a> Operation<'a> {
         self.deadline.waits(items);
     }
 
+    pub(super) fn send_length(&self) -> Option<usize> {
+        match &self.action {
+            FastAction::StreamSend(send) => Some(send.length()),
+            _ => None,
+        }
+    }
+
     pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
         let res = match &self.action {
             FastAction::StreamSend(send) => send.result(EINTR),
@@ -832,7 +839,7 @@ fn dispatch_udp_send<'a>(
     } else {
         65487
     };
-    if args[2] > maximum {
+    if number == SENDTO && args[2] > maximum {
         return Some(Err(EMSGSIZE));
     }
     if number == SENDTO && args[2] > 0 && args[3] & !(super::DONTWAIT | super::NOSIGNAL) == 0 {

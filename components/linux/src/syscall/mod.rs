@@ -20,6 +20,8 @@ mod shm;
 mod signal;
 pub(crate) mod socket;
 mod system;
+mod sysv_msg;
+mod sysv_sem;
 mod wait;
 
 use alloc::boxed::Box;
@@ -72,6 +74,8 @@ enum Operation<'a> {
     Memory(memory::Pending<'a>),
     System(system::Pending),
     Mqueue(mqueue::Pending<'a>),
+    SysvMessage(sysv_msg::Pending),
+    SysvSemaphore(sysv_sem::Pending),
 }
 
 impl<'a> Operation<'a> {
@@ -81,6 +85,8 @@ impl<'a> Operation<'a> {
             Self::Socket(operation) => operation.needs_broad_poll(),
             Self::Signal(_) | Self::Mqueue(_) => true,
             Self::WaitChild(_)
+            | Self::SysvMessage(_)
+            | Self::SysvSemaphore(_)
             | Self::Futex(_)
             | Self::Exec(_)
             | Self::Memory(_)
@@ -90,14 +96,10 @@ impl<'a> Operation<'a> {
 
     fn waits<'b>(&'b self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'b>>) {
         match self {
-            Self::Exec(operation) => {
-                if let Some(call) = operation.call() {
-                    items.push(runtime::ipc::WaitItem::new(call, runtime::ipc::READABLE));
-                }
-            }
-            Self::WaitChild(_) => {}
+            Self::Exec(operation) => operation.waits(items),
+            Self::WaitChild(_) | Self::SysvMessage(_) | Self::Futex(_) => {}
+            Self::SysvSemaphore(operation) => operation.waits(items),
             Self::Signal(operation) => operation.waits(items),
-            Self::Futex(operation) => operation.waits(items),
             Self::File(operation) => operation.waits(items),
             Self::Socket(operation) => operation.waits(items),
             Self::System(operation) => operation.waits(items),
@@ -109,17 +111,18 @@ impl<'a> Operation<'a> {
             }
         }
     }
-    /// Earliest deadline among the operations that wait for another service.
+    /// Monotonic deadline at which the service must poll this operation.
     fn deadline(&self) -> Option<u64> {
         match self {
+            Self::System(operation) => operation.deadline(),
+            Self::Futex(operation) => operation.deadline(),
             Self::Memory(operation) => operation.deadline(),
-            Self::Futex(futex) => futex.deadline(),
             Self::Signal(signal) => signal.deadline(),
             Self::File(file) => file.deadline(),
             Self::Socket(socket) => socket.deadline(),
-            Self::System(system) => system.deadline(),
             Self::Mqueue(mqueue) => mqueue.deadline(),
-            Self::WaitChild(_) | Self::Exec(_) => None,
+            Self::SysvSemaphore(operation) => operation.deadline(),
+            Self::WaitChild(_) | Self::Exec(_) | Self::SysvMessage(_) => None,
         }
     }
 
@@ -134,11 +137,13 @@ impl<'a> Operation<'a> {
             Self::Exec(_) => unreachable!(),
             Self::WaitChild(operation) => operation.poll(process),
             Self::Signal(operation) => operation.poll(process, index),
-            Self::Futex(operation) => operation.poll(process),
+            Self::Futex(operation) => operation.poll(services),
             Self::File(operation) => operation.poll(process, index, files, services),
-            Self::Socket(operation) => operation.poll(process),
+            Self::Socket(operation) => operation.poll(process, files, services),
             Self::System(operation) => operation.poll(process, services),
             Self::Mqueue(operation) => operation.poll(process),
+            Self::SysvMessage(operation) => operation.poll(process, services),
+            Self::SysvSemaphore(operation) => operation.poll(process),
             Self::Memory(operation) => operation.poll(process),
         }
     }
@@ -150,7 +155,7 @@ pub(crate) fn dispatch<'a>(
     info: TrapInfo,
     state: UserState,
     files: &fs::Client<'a>,
-    services: &'a crate::Services<'a>,
+    services: &crate::Services<'a>,
 ) -> Result<bool, Error> {
     let mut context = Context::from_restricted(process.machine, info, state);
     context.dirty_full_regs = false;
@@ -163,7 +168,7 @@ fn decode<'a>(
     index: usize,
     context: &mut Context,
     files: &fs::Client<'a>,
-    services: &'a crate::Services<'a>,
+    services: &crate::Services<'a>,
 ) -> Result<Outcome<'a>, Error> {
     let (number, arguments) = context.machine.syscall(&context.state);
     if !matches!(number, abi::FUTEX | abi::RT_SIGRETURN) {
@@ -181,6 +186,12 @@ fn decode<'a>(
     if let Some(outcome) = mqueue::dispatch(process, services, number, arguments) {
         return Ok(outcome);
     }
+    if let Some(outcome) = sysv_msg::dispatch(process, index, services, number, arguments) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sysv_sem::dispatch(process, index, number, arguments) {
+        return Ok(outcome);
+    }
     if let Some(outcome) = file::dispatch(process, index, files, services, number, arguments) {
         return Ok(outcome);
     }
@@ -194,10 +205,18 @@ fn decode<'a>(
         abi::EXECVE => process::exec::start(process, files, arguments),
         abi::EXIT => process::exit(process, index, arguments[0])?,
         abi::EXIT_GROUP => process::exit_group(process, arguments[0])?,
-        abi::BRK => Outcome::Complete(Ok(process
-            .address_space
-            .brk(arguments[0], process.limits.address_space())?)),
+        abi::BRK => Outcome::Complete(Ok(process.address_space.brk(
+            arguments[0],
+            process.limits.address_space(),
+            memory::lock::limit(process),
+        )?)),
         abi::MMAP => memory::mmap(process, arguments),
+        abi::MLOCK
+        | abi::MLOCK2
+        | abi::MUNLOCK
+        | abi::MLOCKALL
+        | abi::MUNLOCKALL
+        | abi::MINCORE => Outcome::Complete(memory::lock::dispatch(process, number, arguments)),
         abi::MADVISE => Outcome::Complete(memory::madvise(&process.address_space, arguments)),
         abi::MUNMAP => {
             let result = memory::munmap(&process.address_space, arguments[0], arguments[1]);
@@ -208,7 +227,7 @@ fn decode<'a>(
             Outcome::Complete(result)
         }
         abi::MREMAP => {
-            let result = memory::mremap(&process.address_space, arguments);
+            let result = memory::mremap(process, arguments);
             if let Ok(destination) = result {
                 if destination != arguments[0]
                     && let Some(mut attach) = process.attaches.remove(&arguments[0])
@@ -331,6 +350,11 @@ pub(crate) fn poll<'a>(
         process.threads[index].pending = Some(pending);
         return Ok(progress);
     };
+    if let Operation::Socket(socket) = &pending.operation
+        && socket.sigpipe()
+    {
+        queue_sigpipe(process, index)?;
+    }
     (*pending.context).complete(process, index, result)?;
     Ok(true)
 }
@@ -387,22 +411,24 @@ impl Context {
         result: SyscallResult,
     ) -> Result<(), Error> {
         let (number, arguments) = self.machine.syscall(&self.state);
-        let suppress_sigpipe = (number == abi::SENDTO && arguments[3] & 0x4000 != 0)
+        let suppress_sigpipe = (matches!(number, abi::SENDTO | abi::SENDMMSG)
+            && arguments[3] & 0x4000 != 0)
             || (number == abi::SENDMSG && arguments[2] & 0x4000 != 0);
-        if matches!(result, Err(error) if error == abi::EPIPE) && !suppress_sigpipe {
-            process.threads[index]
-                .signals
-                .borrow_mut()
-                .pending
-                .push(crate::process::signal::Info {
-                    number: 13,
-                    code: 0,
-                    sender: process.pid,
-                    uid: process.credentials.uid,
-                    address: 0,
-                    value: 0,
-                })
-                .map_err(|_| Error::NoMemory)?;
+        if matches!(result, Err(error) if error == abi::EPIPE)
+            && !suppress_sigpipe
+            && !process
+                .files
+                .get(arguments[0] as i32 as usize)
+                .is_some_and(|descriptor| socket::unix_datagram(&descriptor.description))
+        {
+            queue_sigpipe(process, index)?;
+        }
+        if matches!(
+            number,
+            abi::PPOLL | abi::PSELECT6 | abi::EPOLL_PWAIT | abi::EPOLL_PWAIT2
+        ) && result != Err(abi::EINTR)
+        {
+            crate::process::signal::delivery::restore_mask(process, index);
         }
         self.machine
             .complete(&mut self.state, self.info.successor as usize, result);
@@ -410,15 +436,39 @@ impl Context {
     }
 }
 
+fn queue_sigpipe(process: &Process<'_>, index: usize) -> Result<(), Error> {
+    process.threads[index]
+        .signals
+        .borrow_mut()
+        .pending
+        .push(crate::process::signal::Info {
+            number: 13,
+            code: 0,
+            sender: process.pid,
+            uid: process.credentials.uid,
+            address: 0,
+            value: 0,
+        })
+        .map_err(|_| Error::NoMemory)
+}
+
 impl Operation<'_> {
     fn interrupt(&mut self, process: &Process<'_>) -> Option<(bool, SyscallResult)> {
         let result = match self {
-            Self::WaitChild(_) | Self::Futex(_) => return Some((true, Err(abi::EINTR))),
+            Self::WaitChild(wait) => {
+                // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/exit.c?h=v6.12
+                // A ready child status takes precedence over a pending signal.
+                let result = wait.poll(process);
+                return Some(result.map_or((true, Err(abi::EINTR)), |result| (false, result)));
+            }
+            Self::Futex(_) => return Some((true, Err(abi::EINTR))),
             Self::Exec(_) | Self::Signal(_) => return Some((false, Err(abi::EINTR))),
             Self::File(file) => return file.interrupt(process),
-            Self::Socket(socket) => return socket.interrupt(),
+            Self::Socket(socket) => return socket.interrupt(process),
             Self::System(system) => system.interrupt(process)?,
-            Self::Mqueue(_) => return Some((false, Err(abi::EINTR))),
+            Self::Mqueue(_) | Self::SysvMessage(_) | Self::SysvSemaphore(_) => {
+                return Some((false, Err(abi::EINTR)));
+            }
             Self::Memory(_) => return None,
         };
         Some((false, result))

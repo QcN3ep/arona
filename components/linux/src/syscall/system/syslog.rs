@@ -52,15 +52,12 @@ fn call(process: &Process<'_>, services: &Services<'_>, args: [usize; 6]) -> Sys
         ACTION_CLEAR => services.log.clear().map(|()| 0),
         ACTION_READ | ACTION_READ_ALL | ACTION_READ_CLEAR => {
             let length = args[2] as i32;
-            if length < 0 {
+            if args[1] == 0 || length < 0 {
                 return Err(EINVAL);
             }
             let length = length as usize;
             if length == 0 {
                 return Ok(0);
-            }
-            if args[1] == 0 {
-                return Err(EFAULT);
             }
             match action {
                 ACTION_READ => {

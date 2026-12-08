@@ -6,8 +6,9 @@ use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use runtime::{Call, Handle, memory::PermissionsExt};
 
 use super::{
-    HUGE_PAGE_SIZE, MAP_PRIVATE, MapRequest, O_WRONLY, VmaKind, allocate_huge,
-    check_huge_file_mapping, huge_block_address, mapping_error, mmap_error, validate_huge_request,
+    HUGE_PAGE_SIZE, MAP_LOCKED, MAP_PRIVATE, MAP_TYPE, MapRequest, O_WRONLY, VmaKind,
+    allocate_huge, check_huge_file_mapping, huge_block_address, mapping_error, mmap_error,
+    validate_huge_request,
 };
 use crate::{
     elf::PAGE_SIZE,
@@ -15,7 +16,7 @@ use crate::{
     memory::{HugeBlock, Origin, Reservation},
     process::Process,
     syscall::{
-        abi::{EACCES, EINVAL, EIO, ENOMEM, Errno, SyscallResult},
+        abi::{EACCES, EBUSY, EINVAL, EIO, ENOMEM, EPERM, Errno, SyscallResult},
         file::{completion, filesystem_error},
     },
 };
@@ -136,7 +137,7 @@ impl<'a> FileMapping<'a> {
                 return self.fail(error);
             }
         } else if self.description.flags() & 3 == O_WRONLY
-            || (self.arguments.flags & 3 != MAP_PRIVATE
+            || (self.arguments.flags & MAP_TYPE != MAP_PRIVATE
                 && self.description.flags() & 3 == super::O_RDONLY
                 && self.arguments.permissions.writable())
         {
@@ -150,12 +151,37 @@ impl<'a> FileMapping<'a> {
         if let Some(huge) = &mut self.huge {
             huge.size = size as u64;
         }
-        let shared = self.arguments.flags & 3 != MAP_PRIVATE;
+        let shared = self.arguments.flags & MAP_TYPE != MAP_PRIVATE;
+        let mut writable = shared && self.description.flags() & 3 != super::O_RDONLY;
+        let mut memfd_mapping = None;
+        if writable
+            && let OpenFileDescription::Regular {
+                memfd: Some(memfd), ..
+            } = self.description.as_ref()
+        {
+            if memfd.sealing.get() {
+                return self.fail(EBUSY);
+            }
+            if memfd.seals.get() & fs::SEAL_WRITE != 0 {
+                if self.arguments.permissions.writable() {
+                    return self.fail(EPERM);
+                }
+                writable = false;
+            } else {
+                memfd_mapping = Some(memfd.map_writable());
+            }
+        }
+        let lifetime = match self.description.as_ref() {
+            OpenFileDescription::Regular { _lifetime, .. } => _lifetime.clone(),
+            _ => None,
+        };
         self.file = Some(Rc::new(crate::memory::files::File {
             source,
             observed: core::cell::Cell::new((size, generation)),
             shared,
-            writable: shared && self.description.flags() & 3 != super::O_RDONLY,
+            writable,
+            _memfd_mapping: memfd_mapping,
+            _inotify_lifetime: lifetime,
         }));
         process.address_space.registry().track(self.file.as_ref()?);
         self.request = Stage::Prepare;
@@ -175,7 +201,7 @@ impl<'a> FileMapping<'a> {
             return self.fail(EINVAL);
         }
         let permissions = self.arguments.permissions;
-        let private = self.arguments.flags & 3 == MAP_PRIVATE;
+        let private = self.arguments.flags & MAP_TYPE == MAP_PRIVATE;
         let readonly_desc = self.description.flags() & 3 == super::O_RDONLY;
         let Some(huge) = self.huge.as_mut() else {
             return self.fail(EINVAL);
@@ -335,7 +361,7 @@ impl<'a> FileMapping<'a> {
         };
         process
             .address_space
-            .install_huge(&huge.blocks, replace)
+            .install_huge(&huge.blocks, replace, self.arguments.readable)
             .map_err(|error| mmap_error(error, exact, replace))?;
         if let Some(view) = view {
             process.address_space.record_file(
@@ -365,6 +391,11 @@ impl<'a> FileMapping<'a> {
             Ok(None) => return self.fail(EIO),
             Err(error) => return self.fail(error),
         };
+        let lock = match super::lock::mapping_lock(process, self.arguments.flags & MAP_LOCKED != 0)
+        {
+            Ok(lock) => lock,
+            Err(error) => return self.fail(error),
+        };
         let hint =
             (self.arguments.address != 0).then_some(self.arguments.address & !(PAGE_SIZE - 1));
         Some(
@@ -375,10 +406,11 @@ impl<'a> FileMapping<'a> {
                     self.arguments.exact,
                     self.arguments.replace,
                     self.length,
-                    self.arguments.permissions,
+                    (self.arguments.permissions, self.arguments.readable),
                     self.arguments.offset as u64,
                     self.origin.clone(),
                     view,
+                    lock,
                 )
                 .map_err(|error| mmap_error(error, self.arguments.exact, self.arguments.replace)),
         )

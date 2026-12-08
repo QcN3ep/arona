@@ -224,7 +224,9 @@ pub(super) fn build_guest(
         objects.push(object);
     }
     for (source, name) in [
+        ("memory.c", "memory-primitives"),
         ("syscall/system/timer.c", "system-timer"),
+        ("syscall/system/uts.c", "system-uts"),
         ("syscall/file/proc.c", "syscall-file-proc"),
         ("memory/vma.c", "memory-vma"),
         ("syscall/process/scheduler/realtime.c", "scheduler-realtime"),
@@ -328,11 +330,16 @@ pub(super) fn compile_guest(
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let source_directory = root.join("components/linux/tests").join(directory_name);
     let mut objects = Vec::new();
-    for (index, name) in sources.iter().enumerate() {
+    for (index, source) in sources
+        .iter()
+        .map(|name| source_directory.join(name))
+        .chain([root.join("components/linux/tests/memory.c")])
+        .enumerate()
+    {
         let object = directory.join(format!("{executable_name}-{index}.o"));
         let mut compile = Command::new("clang");
         compile.arg(format!("--target={triple}"));
-        if name.ends_with(".S") {
+        if source.extension().is_some_and(|extension| extension == "S") {
             compile.args(["-c", "-x", "assembler"]);
         } else {
             compile.args([
@@ -352,10 +359,7 @@ pub(super) fn compile_guest(
         } else {
             compile.args(["-mno-lsx", "-mno-lasx"]);
         }
-        compile
-            .arg(source_directory.join(name))
-            .arg("-o")
-            .arg(&object);
+        compile.arg(source).arg("-o").arg(&object);
         execute(compile)?;
         objects.push(object);
     }

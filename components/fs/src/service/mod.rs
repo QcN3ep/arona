@@ -2,14 +2,18 @@
 
 //! Mount management, file sessions, and request dispatch.
 
+mod detached;
+mod image;
 mod path;
+mod text;
 mod window;
+mod xattr;
 
 use crate::{
     Error, Metadata, ReadAt,
     archive::Archive,
     block::Disk,
-    namespace::{Directory, File, MountOwner, Namespace},
+    namespace::{Directory, File, MountOwner, MountSource, Namespace, OpenInode},
     protocol,
     records::RecordPool,
 };
@@ -38,6 +42,7 @@ struct ClientSession {
 }
 
 struct MountChannel {
+    client: Option<u64>,
     channel: Handle<Channel>,
     id: u64,
 }
@@ -49,9 +54,20 @@ struct FileSession {
 }
 
 enum Node {
-    File(File, bool),
+    File(File, FileAccess),
     Path(File),
     Directory(Rc<Directory>),
+}
+
+struct FileAccess {
+    writable: bool,
+    inode: text::Inode,
+    lease: core::cell::RefCell<Option<text::Lease>>,
+}
+
+struct TrackedEntry {
+    opened: crate::dentry::Name,
+    entry: Rc<crate::dentry::Entry>,
 }
 
 struct ServiceState {
@@ -59,10 +75,15 @@ struct ServiceState {
     next_key: u64,
     clients: BTreeMap<u64, ClientSession>,
     mounts: BTreeMap<u64, MountChannel>,
+    detached: BTreeMap<u64, detached::Detached>,
     next_mount: u64,
     files: BTreeMap<u64, FileSession>,
     sessions: BTreeMap<(u64, u64), Rc<Node>>,
+    session_entries: BTreeMap<(u64, u64), TrackedEntry>,
     directories: BTreeMap<u64, Rc<Directory>>,
+    anonymous: crate::tmpfs::Tmpfs,
+    text_access: text::TextAccess,
+    images: Vec<image::Claim>,
 }
 
 impl ServiceState {
@@ -74,10 +95,15 @@ impl ServiceState {
             next_key: 1,
             clients: BTreeMap::new(),
             mounts: BTreeMap::new(),
+            detached: BTreeMap::new(),
             next_mount: 0,
             files: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            session_entries: BTreeMap::new(),
             directories: BTreeMap::new(),
+            anonymous: crate::tmpfs::Tmpfs::new()?,
+            text_access: text::TextAccess::default(),
+            images: Vec::new(),
         })
     }
 
@@ -90,7 +116,7 @@ impl ServiceState {
         Ok(tag | id)
     }
 
-    fn add_client(&mut self, channel: Handle<Channel>) -> Result<(), Error> {
+    fn add_client(&mut self, channel: Handle<Channel>) -> Result<u64, Error> {
         let key = self.alloc_key(TAG_CLIENT)?;
         self.port
             .bind(&channel, key, READABLE | PEER_CLOSED, false)?;
@@ -102,16 +128,23 @@ impl ServiceState {
                 foreign_mounts: Vec::new(),
             },
         );
-        Ok(())
+        Ok(key)
     }
 
-    fn add_mount(&mut self, channel: Handle<Channel>) -> Result<(), Error> {
+    fn add_mount(&mut self, channel: Handle<Channel>, client: Option<u64>) -> Result<(), Error> {
         let key = self.alloc_key(TAG_MOUNT)?;
         self.port
             .bind(&channel, key, READABLE | PEER_CLOSED, false)?;
         let id = self.next_mount;
         self.next_mount += 1;
-        self.mounts.insert(key, MountChannel { channel, id });
+        self.mounts.insert(
+            key,
+            MountChannel {
+                client,
+                channel,
+                id,
+            },
+        );
         Ok(())
     }
 
@@ -133,9 +166,8 @@ impl ServiceState {
             self.directories.remove(&directory.id);
         }
         let identity = match node.as_ref() {
-            Node::File(file, _) | Node::Path(file) => {
-                file.metadata().ok().map(|m| (m.device, m.inode))
-            }
+            Node::File(_, access) => Some(access.inode),
+            Node::Path(file) => file.metadata().ok().map(|m| (m.device, m.inode)),
             Node::Directory(_) => None,
         };
         drop(node);
@@ -153,6 +185,28 @@ impl ServiceState {
         Ok(())
     }
 
+    fn file_node(&self, file: File, writable: bool, truncate: bool) -> Result<Node, Error> {
+        let info = file.metadata()?;
+        let inode = (info.device, info.inode);
+        let lease = if writable || truncate {
+            Some(self.text_access.acquire(inode, true)?)
+        } else {
+            None
+        };
+        if truncate {
+            file.truncate(0)?;
+        }
+        let lease = if writable { lease } else { None };
+        Ok(Node::File(
+            file,
+            FileAccess {
+                writable,
+                inode,
+                lease: core::cell::RefCell::new(lease),
+            },
+        ))
+    }
+
     fn add_session(&mut self, owner: u64, id: u64, node: Node) -> Result<(), Error> {
         if id == 0 || self.sessions.contains_key(&(owner, id)) {
             return Err(Error::InvalidRequest);
@@ -165,6 +219,7 @@ impl ServiceState {
     }
 
     fn close_session(&mut self, owner: u64, id: u64, namespace: &Namespace) -> Result<(), Error> {
+        self.session_entries.remove(&(owner, id));
         if let Some(node) = self.sessions.remove(&(owner, id)) {
             self.release_node(node, namespace)?;
         }
@@ -185,11 +240,28 @@ impl ServiceState {
         Ok(())
     }
 
+    fn check_mount_writers(&self, device: u64) -> Result<(), Error> {
+        let nodes = self
+            .sessions
+            .values()
+            .chain(self.files.values().map(|session| &session.node));
+        for node in nodes {
+            if let Node::File(_, access) = node.as_ref()
+                && access.writable
+                && access.inode.0 == device
+            {
+                return Err(Error::Busy);
+            }
+        }
+        Ok(())
+    }
+
     fn reclaim_closed(
         &mut self,
         task: &'static Handle<runtime::Task>,
         namespace: &Namespace,
     ) -> Result<(), Error> {
+        detached::reclaim_closed(self);
         // A client may close a file session just before sending an unmount request.
         let mut closed = Vec::new();
         for (&key, session) in &self.files {
@@ -272,6 +344,9 @@ pub(crate) fn serve(
             match packet.key & !KEY_MASK {
                 TAG_FILE => drain_file(task, namespace, &mut state, packet.key)?,
                 TAG_CLIENT => drain_client(task, namespace, &mut state, packet.key)?,
+                TAG_MOUNT if state.detached.contains_key(&packet.key) => {
+                    detached::drain(namespace, &mut state, packet.key)?;
+                }
                 TAG_MOUNT => drain_mount(task, namespace, &mut state, packet.key)?,
                 _ => {}
             }
@@ -318,15 +393,29 @@ fn drain_mount(
             return Ok(());
         };
         let id = mount.id;
+        let client = mount.client;
         match mount.channel.receive(WaitMode::Poll) {
             Ok(mut request) => {
                 if let Some(reply) = request.take_reply() {
-                    if request.tag == protocol::UNMOUNT_MEMORY {
+                    if matches!(
+                        request.tag,
+                        protocol::UNMOUNT_MEMORY
+                            | protocol::EXPIRE_MOUNT
+                            | protocol::REMOUNT_MEMORY
+                            | protocol::RECONFIGURE_MOUNT
+                    ) {
                         state.reclaim_closed(task, namespace)?;
+                        // File closes travel on a different channel from the mount request.
+                        let clients: Vec<_> = state.clients.keys().copied().collect();
+                        for client in clients {
+                            drain_client(task, namespace, state, client)?;
+                        }
                     }
                     protocol::respond(
                         reply,
-                        namespace.observe_error(mount_admin(task, namespace, id, request)),
+                        namespace.observe_error(mount_admin(
+                            task, namespace, state, id, client, request,
+                        )),
                     )?;
                 }
             }
@@ -334,6 +423,7 @@ fn drain_mount(
             Err(runtime::Error::Kernel(KernelError::EndOfStream)) => {
                 let _ = state.port.unbind(key);
                 if let Some(mount) = state.mounts.remove(&key) {
+                    detached::release_owner(state, mount.id);
                     namespace.release_user_mounts(mount.id);
                 }
                 return Ok(());
@@ -356,11 +446,14 @@ fn drain_file(
         match session.channel.receive(WaitMode::Poll) {
             Ok(mut request) => {
                 if let Some(reply) = request.take_reply() {
-                    let response = if let Node::Directory(directory) = session.node.as_ref() {
+                    // An exported inode channel does not carry authority to assert a Unix identity.
+                    let response = if request.tag == protocol::XATTR {
+                        Err(Error::Unsupported)
+                    } else if let Node::Directory(directory) = session.node.as_ref() {
                         let directory = Rc::clone(directory);
                         path::directory(task, namespace, &directory, &session.pool, request)
                     } else {
-                        node_request(task, &session.node, &session.pool, request)
+                        node_request(task, namespace, &session.node, &session.pool, request)
                     };
                     protocol::respond(reply, namespace.observe_error(response))?;
                 }
@@ -399,11 +492,18 @@ fn drain_client(
                 if let Some(reply) = request.take_reply() {
                     let opens = matches!(
                         request.tag,
-                        protocol::OPEN | protocol::CREATE | protocol::OPEN_DIRECTORY
+                        protocol::OPEN
+                            | protocol::CREATE
+                            | protocol::OPEN_DIRECTORY
+                            | protocol::CREATE_ANONYMOUS
+                            | protocol::REOPEN_FILE
+                            | protocol::OPEN_INODE
                     ) || request.tag == protocol::RELATIVE
                         && request.words().first().is_some_and(|op| {
-                            matches!(*op & 0xff, protocol::OPEN | protocol::OPEN_DIRECTORY)
-                                || *op & 0xff == protocol::RESOLVE && *op >> 32 == 1
+                            matches!(
+                                *op & 0xff,
+                                protocol::OPEN | protocol::OPEN_DIRECTORY | protocol::CREATE_SOCKET
+                            ) || *op & 0xff == protocol::RESOLVE && *op >> 32 == 1
                         });
                     let response = if opens && (id == 0 || state.sessions.contains_key(&(key, id)))
                     {
@@ -446,11 +546,19 @@ fn admin(
         (protocol::CONNECT, []) if request.handles().len() == 1 => {
             state.add_client(take_channel(&mut request, Rights::READ | Rights::WAIT)?)?;
         }
-        (protocol::CONNECT_MOUNT, []) if request.handles().len() == 1 => {
-            state.add_mount(take_channel(
-                &mut request,
-                Rights::READ_WRITE | Rights::WAIT,
-            )?)?;
+        (protocol::CONNECT_MOUNT, []) if matches!(request.handles().len(), 1 | 2) => {
+            let mount = take_channel(&mut request, Rights::READ_WRITE | Rights::WAIT)?;
+            let client = if request.handles().is_empty() {
+                None
+            } else {
+                Some(state.add_client(take_channel(&mut request, Rights::READ | Rights::WAIT)?)?)
+            };
+            if let Err(error) = state.add_mount(mount, client) {
+                if let Some(key) = client {
+                    state.remove_client(key, namespace)?;
+                }
+                return Err(error);
+            }
         }
         (protocol::MOUNT, [length, start, size, inline @ ..]) => {
             let path = decode_path(&mut request, *length, inline, 1)?;
@@ -466,6 +574,7 @@ fn admin(
                 &path,
                 MountOwner::Service,
                 usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?,
+                MountSource::default(),
             )?;
         }
         (protocol::TMPFS, [length, capacity, inline @ ..]) => {
@@ -485,47 +594,106 @@ fn admin(
 fn mount_admin(
     task: &'static Handle<runtime::Task>,
     namespace: &Namespace,
+    state: &mut ServiceState,
     channel: u64,
+    client: Option<u64>,
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
+    if request.tag == protocol::PREPARE_TMPFS {
+        return detached::prepare(task, state, channel, request);
+    }
+    if matches!(request.tag, protocol::MOUNT_IMAGE | protocol::PREPARE_IMAGE) {
+        detached::reclaim_closed(state);
+        return image::mount(
+            task,
+            namespace,
+            state,
+            channel,
+            client.ok_or(Error::InvalidRequest)?,
+            request,
+        );
+    }
     let words = request.words().to_vec();
     match (request.tag, words.as_slice()) {
         (protocol::MOUNT_HUGEPAGES, [length, capacity, inline @ ..]) => {
-            let path = decode_path(&mut request, *length, inline, 0)?;
+            let (path, source) = decode_mount_target(&mut request, *length, inline, 0)?;
             namespace.mount_hugepages(
                 task,
                 &path,
                 MountOwner::User(channel),
                 usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?,
+                source,
             )?;
         }
-        (protocol::MOUNT_TMPFS, [length, capacity, inline @ ..]) => {
-            let path = decode_path(&mut request, *length, inline, 0)?;
+        (
+            protocol::MOUNT_TMPFS | protocol::MOUNT_TMPFS_READ_ONLY,
+            [length, capacity, inline @ ..],
+        ) => {
+            let (path, source) = decode_mount_target(&mut request, *length, inline, 0)?;
             namespace.mount_tmpfs_user(
                 &path,
                 channel,
                 usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?,
+                request.tag == protocol::MOUNT_TMPFS_READ_ONLY,
+                source,
+            )?;
+        }
+        (protocol::RECONFIGURE_MOUNT, [device, inode, capacity, flags @ 0..=5])
+            if request.handles().is_empty() =>
+        {
+            let capacity = usize::try_from(*capacity).map_err(|_| Error::InvalidRequest)?;
+            namespace.reconfigure_mount(
+                (*device, *inode),
+                channel,
+                (flags & 1 != 0).then_some(capacity),
+                (flags & 6 != 0).then_some(flags & 4 != 0),
+                |device| state.check_mount_writers(device),
+            )?;
+        }
+        (protocol::REMOUNT_MEMORY, [length, flags @ 0..=3, inline @ ..]) => {
+            let path = decode_path(&mut request, *length, inline, 0)?;
+            namespace.remount_user_memory(
+                &path,
+                channel,
+                flags & 1 != 0,
+                flags & 2 != 0,
+                |device| state.check_mount_writers(device),
             )?;
         }
         (protocol::MOUNT_BLOCK, [length, start, size, kind, inline @ ..])
             if request.handles().len() == 2 =>
         {
-            let path = decode_path(&mut request, *length, inline, 1)?;
+            let (path, source) = decode_mount_target(&mut request, *length, inline, 1)?;
             let device_channel = take_channel(&mut request, protocol::CHANNEL_RIGHTS)?;
             let session = devmgr::block::Session::from_channel(device_channel)?;
-            let disk = Rc::new(Disk::new(task, session)?);
+            let (kind, read_only) = protocol::decode_block_mount_options(*kind)?;
+            let mut disk = Disk::new(task, session)?;
+            if read_only {
+                disk.restrict_writes();
+            }
             namespace.mount_block(
                 &path,
-                disk,
-                *start,
-                *size,
+                Rc::new(disk),
+                *start..start.checked_add(*size).ok_or(Error::InvalidData)?,
                 MountOwner::User(channel),
-                protocol::decode_block_fs_type(*kind)?,
+                kind,
+                source,
             )?;
         }
-        (protocol::UNMOUNT_MEMORY, [length, inline @ ..]) => {
+        (protocol::UNMOUNT_MEMORY | protocol::EXPIRE_MOUNT, [length, inline @ ..]) => {
+            let (report, inline) = match inline {
+                [u64::MAX] => (true, &[][..]),
+                _ => (false, inline),
+            };
             let path = decode_path(&mut request, *length, inline, 0)?;
-            namespace.unmount_user_memory(&path, channel)?;
+            let device = namespace.unmount_user_memory(
+                &path,
+                channel,
+                request.tag == protocol::EXPIRE_MOUNT,
+            )?;
+            if report {
+                return Ok(Message::new(protocol::SUCCESS, &[device])?);
+            }
         }
         _ => return Err(Error::InvalidRequest),
     }
@@ -572,9 +740,57 @@ fn client_request(
     }
     if matches!(
         request.tag,
-        protocol::OPEN | protocol::CREATE | protocol::OPEN_DIRECTORY
+        protocol::OPEN
+            | protocol::CREATE
+            | protocol::OPEN_DIRECTORY
+            | protocol::CREATE_ANONYMOUS
+            | protocol::REOPEN_FILE
+            | protocol::OPEN_INODE
     ) {
-        let node = open(namespace, request)?;
+        let node = if request.tag == protocol::OPEN_INODE {
+            open_inode(namespace, state, &request)?
+        } else if request.tag == protocol::REOPEN_FILE {
+            let [source, mode @ 0..=7] = *request.words() else {
+                return Err(Error::InvalidRequest);
+            };
+            if !request.handles().is_empty() || mode & 1 != 0 && mode != 1 {
+                return Err(Error::InvalidRequest);
+            }
+            let source = state
+                .sessions
+                .get(&(client_key, source))
+                .ok_or(Error::NotFound)?;
+            let file = match source.as_ref() {
+                Node::File(file, _) | Node::Path(file) => file.reopen_regular()?,
+                Node::Directory(_) => return Err(Error::IsDirectory),
+            };
+            if mode & 6 != 0 {
+                file.check_writable()?;
+            }
+            if mode & 1 != 0 {
+                Node::Path(file)
+            } else {
+                state.file_node(file, mode & 2 != 0, mode & 4 != 0)?
+            }
+        } else if request.tag == protocol::CREATE_ANONYMOUS {
+            let [mode, uid, gid, seals] = *request.words() else {
+                return Err(Error::InvalidRequest);
+            };
+            if !request.handles().is_empty() {
+                return Err(Error::InvalidRequest);
+            }
+            let mode = u16::try_from(mode).map_err(|_| Error::InvalidRequest)?;
+            let uid = u32::try_from(uid).map_err(|_| Error::InvalidRequest)?;
+            let gid = u32::try_from(gid).map_err(|_| Error::InvalidRequest)?;
+            let seals = u32::try_from(seals).map_err(|_| Error::InvalidRequest)?;
+            if seals & !crate::SUPPORTED_SEALS != 0 {
+                return Err(Error::InvalidRequest);
+            }
+            let file = namespace.create_anonymous(&state.anonymous, mode, uid, gid, seals)?;
+            state.file_node(file, true, false)?
+        } else {
+            open(namespace, state, request)?
+        };
         let response = session_response(
             &state
                 .clients
@@ -588,6 +804,47 @@ fn client_request(
         return Ok(response);
     }
     directory(task, namespace, request)
+}
+
+fn open_inode(
+    namespace: &Namespace,
+    state: &ServiceState,
+    request: &ReceivedMessage,
+) -> Result<Node, Error> {
+    let [mount, inode, mode @ 0..=15] = *request.words() else {
+        return Err(Error::InvalidRequest);
+    };
+    if !request.handles().is_empty() || mode & 1 != 0 && mode & 6 != 0 {
+        return Err(Error::InvalidRequest);
+    }
+    let node = match namespace.open_inode(mount, inode)? {
+        OpenInode::File(file) => {
+            if mode & 1 == 0
+                && crate::FileType::from_mode(file.metadata()?.mode)
+                    == crate::FileType::SymbolicLink
+            {
+                return Err(Error::TooManyLinks);
+            }
+            if mode & 8 != 0 {
+                return Err(Error::NotDirectory);
+            }
+            if mode & 1 != 0 {
+                Node::Path(file)
+            } else {
+                if mode & 6 != 0 {
+                    file.check_writable()?;
+                }
+                state.file_node(file, mode & 2 != 0, mode & 4 != 0)?
+            }
+        }
+        OpenInode::Directory(directory) => {
+            if mode & 6 != 0 {
+                return Err(Error::IsDirectory);
+            }
+            Node::Directory(directory)
+        }
+    };
+    Ok(node)
 }
 
 fn set_foreign_mounts(
@@ -716,11 +973,17 @@ fn list(
 
 fn node_request(
     task: &'static Handle<runtime::Task>,
+    namespace: &Namespace,
     node: &Node,
     pool: &RecordPool,
     request: ReceivedMessage,
 ) -> Result<Message, Error> {
-    if let Node::File(file, writable) = node
+    if let Node::Path(file) = node
+        && request.tag == protocol::MAPPING_INFO
+    {
+        return file_request(task, file, pool, false, request);
+    }
+    if let Node::File(file, access) = node
         && matches!(
             request.tag,
             protocol::WINDOW
@@ -733,13 +996,14 @@ fn node_request(
                 | protocol::HUGEPAGE_INFO
         )
     {
-        return file_request(task, file, pool, *writable, request);
+        return file_request(task, file, pool, access.writable, request);
     }
-    node_request_common(task, node, pool, request)
+    node_request_common(task, namespace, node, pool, request)
 }
 
 fn node_request_common(
     task: &'static Handle<runtime::Task>,
+    namespace: &Namespace,
     node: &Node,
     pool: &RecordPool,
     mut request: ReceivedMessage,
@@ -747,7 +1011,11 @@ fn node_request_common(
     if matches!(node, Node::Path(_))
         && !matches!(
             request.tag,
-            protocol::METADATA | protocol::STATFS | protocol::READ_LINK | protocol::SET_ATTRIBUTES
+            protocol::METADATA
+                | protocol::STATFS
+                | protocol::READ_LINK
+                | protocol::SET_ATTRIBUTES
+                | protocol::XATTR
         )
     {
         return Err(Error::InvalidRequest);
@@ -760,6 +1028,40 @@ fn node_request_common(
             };
             let mut output = take_frames(&mut request, Rights::WRITE)?;
             list(directory.read_dir_all()?, start, &mut output)
+        }
+        (protocol::SEEK_DATA_OR_HOLE, [offset, data @ 0..=1]) if request.handles().is_empty() => {
+            let Node::File(file, _) = node else {
+                return Err(Error::InvalidRequest);
+            };
+            let offset = usize::try_from(*offset).map_err(|_| Error::InvalidRequest)?;
+            let position = file
+                .seek_data_or_hole(offset, *data != 0)
+                .map(|offset| offset as u64);
+            Ok(Message::new(protocol::SUCCESS, position.as_slice())?)
+        }
+        (protocol::WRITEBACK_RANGE, [offset, end]) if request.handles().is_empty() => {
+            let Node::File(file, _) = node else {
+                return Err(Error::InvalidRequest);
+            };
+            if offset >= end || *end > i64::MAX as u64 + 1 {
+                return Err(Error::InvalidRequest);
+            }
+            file.writeback_range(*offset as usize, *end as usize)?;
+            Ok(Message::new(protocol::SUCCESS, &[])?)
+        }
+        (protocol::SYNCFS, []) if request.handles().is_empty() => {
+            let result = match node {
+                Node::File(file, _) | Node::Path(file) => {
+                    let written = namespace.writeback_device(file.metadata()?.device);
+                    written.and(file.fsync())
+                }
+                Node::Directory(directory) => {
+                    let written = namespace.writeback_device(directory.metadata()?.device);
+                    written.and(directory.fsync())
+                }
+            };
+            result?;
+            Ok(Message::new(protocol::SUCCESS, &[])?)
         }
         (protocol::FSYNC, []) if request.handles().is_empty() => {
             match node {
@@ -777,10 +1079,11 @@ fn node_request_common(
         }
         (protocol::STATFS, []) if request.handles().len() == 1 => {
             let mut output = take_frames(&mut request, Rights::WRITE)?;
-            let statistics = match node {
+            let mut statistics = match node {
                 Node::File(file, _) | Node::Path(file) => file.statistics()?,
                 Node::Directory(directory) => directory.statistics()?,
             };
+            namespace.apply_mount_statistics(&mut statistics);
             output.write(0, &statistics.encode())?;
             Ok(Message::new(protocol::SUCCESS, &[])?)
         }
@@ -794,6 +1097,14 @@ fn node_request_common(
             Ok(Message::new(protocol::SUCCESS, &[bytes.len() as u64])?)
         }
         (protocol::SET_ATTRIBUTES, _) => set_node_attributes(node, request),
+        (protocol::XATTR, [code, limit, length]) => {
+            xattr::Request::read([*code, *limit, *length], &mut request)?.apply(
+                |owner, operation, changed| match node {
+                    Node::File(file, _) | Node::Path(file) => file.xattr(owner, operation, changed),
+                    Node::Directory(directory) => directory.xattr(owner, operation, changed),
+                },
+            )
+        }
         (protocol::LIST, [start]) if request.handles().len() == 1 => {
             let start = *start;
             let Node::Directory(directory) = node else {
@@ -803,7 +1114,7 @@ fn node_request_common(
             list(directory.read_dir()?, start, &mut output)
         }
         _ => match node {
-            Node::File(file, writable) => file_request(task, file, pool, *writable, request),
+            Node::File(file, access) => file_request(task, file, pool, access.writable, request),
             Node::Path(file) => file_request(task, file, pool, false, request),
             Node::Directory(_) => Err(Error::IsDirectory),
         },
@@ -811,13 +1122,23 @@ fn node_request_common(
 }
 
 fn set_node_attributes(node: &Node, mut request: ReceivedMessage) -> Result<Message, Error> {
+    let observed = matches!(request.words(), [_, _, _, _, _, _, 1]);
+    apply_node_attributes(node, &mut request, observed)?;
+    Ok(Message::new(protocol::SUCCESS, &[])?)
+}
+
+fn apply_node_attributes(
+    node: &Node,
+    request: &mut ReceivedMessage,
+    observed: bool,
+) -> Result<(), Error> {
     let mut bytes = [0u8; crate::Attributes::SIZE];
-    if request.words().len() == 6 && request.handles().is_empty() {
+    if request.words().len() == 6 + usize::from(observed) && request.handles().is_empty() {
         for (chunk, &word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(request.words()) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
     } else if request.words().is_empty() && request.handles().len() == 1 {
-        let input = take_frames(&mut request, Rights::READ)?;
+        let input = take_frames(request, Rights::READ)?;
         input.read(0, &mut bytes)?;
     } else {
         return Err(Error::InvalidRequest);
@@ -827,7 +1148,7 @@ fn set_node_attributes(node: &Node, mut request: ReceivedMessage) -> Result<Mess
         Node::File(file, _) | Node::Path(file) => file.set_attributes(attributes)?,
         Node::Directory(directory) => directory.set_attributes(attributes)?,
     }
-    Ok(Message::new(protocol::SUCCESS, &[])?)
+    Ok(())
 }
 
 fn file_request(
@@ -840,7 +1161,12 @@ fn file_request(
     if !authority
         && (matches!(
             request.tag,
-            protocol::WRITE | protocol::APPEND | protocol::TRUNCATE
+            protocol::WRITE
+                | protocol::APPEND
+                | protocol::TRUNCATE
+                | protocol::ADD_SEALS
+                | protocol::ALLOCATE_RANGE
+                | protocol::TOUCH_WRITE
         ) || request.tag == protocol::WINDOW
             && request.words().get(2).is_some_and(|mode| mode & 1 != 0)
             || request.tag == protocol::MAP_PAGE && request.words().get(1) == Some(&1))
@@ -861,9 +1187,17 @@ fn file_operation(
     mut request: ReceivedMessage,
 ) -> Result<Message, Error> {
     match (request.tag, request.words()) {
-        (protocol::WRITE | protocol::APPEND, [offset, length]) if request.handles().len() == 1 => {
+        (protocol::WRITE | protocol::APPEND, [offset, length, tail @ ..])
+            if request.handles().len() == 1
+                && (tail.is_empty() || request.tag == protocol::APPEND && tail.len() == 1) =>
+        {
             let offset = usize::try_from(*offset).map_err(|_| Error::InvalidRequest)?;
             let length = usize::try_from(*length).map_err(|_| Error::InvalidRequest)?;
+            let maximum = tail
+                .first()
+                .copied()
+                .unwrap_or(i64::MAX as u64)
+                .min(i64::MAX as u64) as usize;
             if request.tag == protocol::APPEND && offset != 0 {
                 return Err(Error::InvalidRequest);
             }
@@ -878,7 +1212,7 @@ fn file_operation(
             let mut bytes = vec![0; length];
             input.read(0, &mut bytes)?;
             if request.tag == protocol::APPEND {
-                let (offset, count) = file.append(&bytes)?;
+                let (offset, count) = file.append_bounded(&bytes, maximum)?;
                 return Ok(Message::new(
                     protocol::SUCCESS,
                     &[count as u64, file.len() as u64, offset as u64],
@@ -888,6 +1222,39 @@ fn file_operation(
             Ok(Message::new(
                 protocol::SUCCESS,
                 &[count as u64, file.len() as u64],
+            )?)
+        }
+        (protocol::TOUCH_WRITE, [seconds, nanoseconds]) if request.handles().is_empty() => {
+            let time = crate::Timestamp {
+                seconds: *seconds as i64,
+                nanoseconds: u32::try_from(*nanoseconds).map_err(|_| Error::InvalidRequest)?,
+            };
+            let mut attributes = file.metadata()?.attributes();
+            attributes.modified = time;
+            attributes.changed = time;
+            file.set_attributes(attributes)?;
+            Ok(Message::new(protocol::SUCCESS, &[])?)
+        }
+        (protocol::ALLOCATE_RANGE, [offset, end, mode @ (0 | 1 | 3)])
+            if request.handles().is_empty() =>
+        {
+            let offset = usize::try_from(*offset).map_err(|_| Error::InvalidRequest)?;
+            let end = usize::try_from(*end).map_err(|_| Error::InvalidRequest)?;
+            if offset >= end || end > i64::MAX as usize {
+                return Err(Error::InvalidRequest);
+            }
+            if *mode == 3 {
+                file.punch_hole(offset, end)?;
+            } else {
+                file.allocate_range(offset, end, *mode == 1)?;
+            }
+            Ok(Message::new(protocol::SUCCESS, &[])?)
+        }
+        (protocol::ADD_SEALS, [seals]) if request.handles().is_empty() => {
+            let seals = u32::try_from(*seals).map_err(|_| Error::InvalidRequest)?;
+            Ok(Message::new(
+                protocol::SUCCESS,
+                &[u64::from(file.add_seals(seals)?)],
             )?)
         }
         (protocol::TRUNCATE, [size]) if request.handles().is_empty() => {
@@ -952,18 +1319,53 @@ fn file_operation(
     }
 }
 
-fn open(namespace: &Namespace, mut request: ReceivedMessage) -> Result<Node, Error> {
+fn open(
+    namespace: &Namespace,
+    state: &ServiceState,
+    mut request: ReceivedMessage,
+) -> Result<Node, Error> {
     let words = request.words().to_vec();
     let [length, inline @ ..] = words.as_slice() else {
         return Err(Error::InvalidRequest);
     };
     let path = decode_path(&mut request, *length, inline, 0)?;
     Ok(match request.tag {
-        protocol::CREATE => Node::File(namespace.create(&path)?, true),
+        protocol::CREATE => state.file_node(namespace.create(&path)?, true, false)?,
         protocol::OPEN_DIRECTORY => Node::Directory(Rc::new(namespace.open_directory(&path)?)),
-        protocol::OPEN => Node::File(namespace.open_bytes(&path)?, true),
+        protocol::OPEN => {
+            let file = namespace.open_bytes(&path)?;
+            let writable = file.check_writable().is_ok();
+            state.file_node(file, writable, false)?
+        }
         _ => return Err(Error::InvalidRequest),
     })
+}
+
+fn dentry_response(
+    task: &Handle<runtime::Task>,
+    name: crate::dentry::Name,
+    unlinked: bool,
+) -> Result<Message, Error> {
+    let len = name.basename.len();
+    let mut words = vec![
+        name.parent.0,
+        name.parent.1,
+        len as u64 | (u64::from(unlinked) << 32),
+    ];
+    if len <= (ipc::MESSAGE_WORDS - 3) * 8 {
+        for chunk in name.basename.chunks(8) {
+            let mut bytes = [0; 8];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            words.push(u64::from_le_bytes(bytes));
+        }
+        Ok(Message::new(protocol::SUCCESS, &words)?)
+    } else {
+        let mut frame = task.allocate(1, Rights::WRITE | Rights::READ | Rights::TRANSFER)?;
+        frame.write(0, &name.basename)?;
+        let mut response = Message::new(protocol::SUCCESS, &words)?;
+        protocol::transfer(&mut response, frame, Rights::READ)?;
+        Ok(response)
+    }
 }
 
 fn session_request(
@@ -980,6 +1382,59 @@ fn session_request(
             .get(&(owner, id))
             .ok_or(Error::InvalidRequest)?,
     );
+    if request.tag == protocol::SET_ATTRIBUTES && matches!(request.words(), [_, _, _, _, _, _, 1]) {
+        apply_node_attributes(&node, &mut request, true)?;
+        if let Some(entry) = state.session_entries.get(&(owner, id)) {
+            let (name, unlinked) = entry.entry.current();
+            return dentry_response(task, name, unlinked);
+        }
+        return Ok(Message::new(protocol::SUCCESS, &[])?);
+    }
+    if request.tag == protocol::SESSION_DENTRY {
+        let [original @ 0..=1] = *request.words() else {
+            return Err(Error::InvalidRequest);
+        };
+        if !request.handles().is_empty() {
+            return Err(Error::InvalidRequest);
+        }
+        let Some(entry) = state.session_entries.get(&(owner, id)) else {
+            return Ok(Message::new(protocol::SUCCESS, &[])?);
+        };
+        let (name, unlinked) = if original == 1 {
+            (entry.opened.clone(), false)
+        } else {
+            entry.entry.current()
+        };
+        return dentry_response(task, name, unlinked);
+    }
+    if request.tag == protocol::EXEC_METADATA {
+        if !request.words().is_empty() || !request.handles().is_empty() {
+            return Err(Error::InvalidRequest);
+        }
+        let Node::File(file, access) = node.as_ref() else {
+            return Err(Error::InvalidRequest);
+        };
+        if access.writable {
+            return Err(Error::TextBusy);
+        }
+        let metadata = file.metadata()?;
+        let mut lease = access.lease.borrow_mut();
+        if lease.is_none() {
+            *lease = Some(state.text_access.acquire(access.inode, false)?);
+        }
+        return Ok(Message::new(
+            protocol::SUCCESS,
+            &[
+                metadata.size,
+                file.content_revision(),
+                metadata.device,
+                metadata.inode,
+                u64::from(metadata.mode),
+                u64::from(metadata.uid),
+                u64::from(metadata.gid),
+            ],
+        )?);
+    }
     if request.tag == protocol::EXPORT {
         if !request.words().is_empty() || request.handles().len() != 1 {
             return Err(Error::InvalidRequest);
@@ -1002,6 +1457,7 @@ fn session_request(
         ),
         _ => node_request(
             task,
+            namespace,
             &node,
             &state.clients.get(&owner).ok_or(Error::InvalidRequest)?.pool,
             request,
@@ -1037,6 +1493,51 @@ pub(super) fn decode_path(
     Ok(path)
 }
 
+fn decode_mount_target(
+    request: &mut ReceivedMessage,
+    lengths: u64,
+    inline: &[u64],
+    remaining_handles: usize,
+) -> Result<(Vec<u8>, MountSource), Error> {
+    let path_len = lengths as u32 as usize;
+    let source_len = ((lengths & !protocol::MOUNT_NO_SYMLINK_FOLLOW) >> 32) as usize;
+    let no_symlink_follow = lengths & protocol::MOUNT_NO_SYMLINK_FOLLOW != 0;
+    if source_len == 0 {
+        return Ok((
+            decode_path(request, path_len as u64, inline, remaining_handles)?,
+            MountSource {
+                name: Vec::new(),
+                no_symlink_follow,
+            },
+        ));
+    }
+    if !(1..=4096).contains(&path_len)
+        || source_len >= 4096
+        || !inline.is_empty()
+        || request.handles().len() != remaining_handles + 1
+    {
+        return Err(Error::InvalidRequest);
+    }
+    let frames = take_frames(request, Rights::READ)?;
+    if (path_len + source_len) as u64 > frames.frames()?.saturating_mul(PAGE_SIZE as u64) {
+        return Err(Error::InvalidRequest);
+    }
+    let mut path = vec![0; path_len];
+    let mut source = vec![0; source_len];
+    frames.read(0, &mut path)?;
+    frames.read(path_len, &mut source)?;
+    if source.contains(&0) {
+        return Err(Error::InvalidRequest);
+    }
+    Ok((
+        path,
+        MountSource {
+            name: source,
+            no_symlink_follow,
+        },
+    ))
+}
+
 fn take_frames(request: &mut ReceivedMessage, rights: Rights) -> Result<Handle<Memory>, Error> {
     let frames = request
         .take_handle(0)
@@ -1065,10 +1566,18 @@ fn session_response(pool: &RecordPool, node: &Node, path: Option<usize>) -> Resu
     if let Node::File(file, _) | Node::Path(file) = node {
         let size = file.len() as u64;
         let revision = file.content_revision();
+        let (device, inode) = match node {
+            Node::File(_, access) => access.inode,
+            _ => {
+                let info = file.metadata()?;
+                (info.device, info.inode)
+            }
+        };
         if let Ok(status) = file.mapping_state(pool)
             && let Ok(completion) = file.completion_state(
                 pool,
-                matches!(node, Node::File(_, true)) && file.check_writable().is_ok(),
+                matches!(node, Node::File(_, access) if access.writable)
+                    && file.check_writable().is_ok(),
             )
         {
             let mut response = Message::new(
@@ -1076,8 +1585,9 @@ fn session_response(pool: &RecordPool, node: &Node, path: Option<usize>) -> Resu
                 &session_words(
                     &[
                         size,
-                        0,
                         revision,
+                        device,
+                        inode,
                         1 | ((status.offset as u64) << 8),
                         1 | ((completion.offset as u64) << 8),
                     ],
@@ -1090,15 +1600,16 @@ fn session_response(pool: &RecordPool, node: &Node, path: Option<usize>) -> Resu
         }
         return Ok(Message::new(
             protocol::SUCCESS,
-            &session_words(&[size, 0, revision], path),
+            &session_words(&[size, revision, device, inode, 0, 0], path),
         )?);
     }
     let Node::Directory(directory) = node else {
         unreachable!()
     };
+    let info = directory.metadata()?;
     Ok(Message::new(
         protocol::SUCCESS,
-        &session_words(&[0, directory.id], path),
+        &session_words(&[u64::MAX, directory.id, info.device, info.inode], path),
     )?)
 }
 

@@ -24,11 +24,14 @@ pub struct Content {
     pub(crate) blocks: BTreeMap<usize, Block>,
     length: usize,
     pub(crate) reserved: usize,
+    pub(crate) explicit_allocation: bool,
+    allocation_end: usize,
 }
 
 pub(crate) struct Block {
     pages: [Option<Page>; PAGES],
     pub dirty: u16,
+    data: u16,
     pub writable: u16,
     pub used: Cell<u64>,
 }
@@ -46,6 +49,7 @@ enum Storage {
 
 struct Backing {
     mapped: Cell<bool>,
+    writable_grant: Cell<bool>,
     frames: Handle<Memory>,
     mapping: RefCell<MappedPages>,
     writers: Cell<usize>,
@@ -77,6 +81,13 @@ impl Backing {
         }
         self.writers.set(self.writers.get() + 1);
         Ok(WriteGuard(Rc::clone(self)))
+    }
+
+    fn reclaim_writable_grant(&self) -> Result<(), Error> {
+        if self.writable_grant.get() && !self.in_use()? {
+            self.writable_grant.set(false);
+        }
+        Ok(())
     }
 
     fn in_use(&self) -> Result<bool, Error> {
@@ -169,6 +180,7 @@ impl Page {
                     mapping: RefCell::new(mapping),
                     writers: Cell::new(0),
                     mapped: Cell::new(false),
+                    writable_grant: Cell::new(false),
                 }),
                 index: 0,
             };
@@ -176,6 +188,7 @@ impl Page {
         let Storage::Frames { backing, index } = &self.storage else {
             unreachable!()
         };
+        backing.reclaim_writable_grant()?;
         crate::FrameSlice::new(backing.frames.try_clone(FRAME_RIGHTS)?, *index as u64, 1)
     }
 }
@@ -185,6 +198,7 @@ impl Default for Block {
         Self {
             pages: [const { None }; PAGES],
             dirty: 0,
+            data: 0,
             writable: 0,
             used: Cell::new(0),
         }
@@ -192,6 +206,14 @@ impl Default for Block {
 }
 
 impl Block {
+    pub fn data_run(&self, first: usize, pages: usize) -> usize {
+        ((self.data >> first).trailing_ones() as usize).min(pages)
+    }
+
+    pub fn mark_data(&mut self, first: usize, pages: usize) {
+        self.data |= (((1u32 << pages) - 1) << first) as u16;
+    }
+
     pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), Error> {
         let mut done = 0;
         while done < output.len() {
@@ -207,10 +229,10 @@ impl Block {
         Ok(())
     }
 
-    pub fn writeback_ranges(&self) -> Vec<core::ops::Range<usize>> {
+    pub fn writeback_ranges(&self, first: usize, end: usize) -> Vec<core::ops::Range<usize>> {
         let pending = self.dirty | self.writable;
         let mut ranges: Vec<core::ops::Range<usize>> = Vec::new();
-        for index in 0..PAGES {
+        for index in first..end {
             if pending & (1 << index) == 0 || self.pages[index].is_none() {
                 continue;
             }
@@ -242,12 +264,38 @@ impl Block {
         Ok(true)
     }
 
+    pub fn has_writable_grant(&self) -> Result<bool, Error> {
+        // Frame accounting cannot distinguish the rights of external references.
+        // Retain the write restriction until all references to this backing close.
+        for page in self.pages.iter().flatten() {
+            if let Storage::Frames { backing, .. } = &page.storage
+                && backing.writable_grant.get()
+                && backing.in_use()?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn grant_writable(&mut self, first: usize, pages: u64) {
+        if let Some(Page {
+            storage: Storage::Frames { backing, .. },
+            ..
+        }) = &self.pages[first]
+        {
+            backing.writable_grant.set(true);
+        }
+        self.writable |= (((1u32 << pages) - 1) << first) as u16;
+    }
+
     pub fn reclaim(&mut self) {
         for page in self.pages.iter_mut().flatten() {
             if let Storage::Frames { backing, .. } = &page.storage
                 && backing.in_use().is_ok_and(|used| !used)
             {
                 backing.mapped.set(false);
+                backing.writable_grant.set(false);
             }
             page.retired
                 .retain(|backing| backing.in_use().unwrap_or(true));
@@ -326,6 +374,7 @@ impl Block {
                 mapping: RefCell::new(mapping),
                 writers: Cell::new(0),
                 mapped: Cell::new(false),
+                writable_grant: Cell::new(false),
             });
             for (index, page) in self.pages.iter_mut().enumerate() {
                 let retired = page.as_ref().map_or_else(Vec::new, Page::retained);
@@ -350,6 +399,7 @@ impl Block {
             if persistent {
                 backing.mapped.set(true);
             }
+            backing.reclaim_writable_grant()?;
             return crate::FrameSlice::new(
                 backing.frames.try_clone(FRAME_RIGHTS)?,
                 *index as u64,
@@ -448,6 +498,133 @@ impl Content {
         Ok(())
     }
 
+    pub(crate) fn seek_data_or_hole(&self, offset: usize, data: bool) -> Option<usize> {
+        if offset >= self.length {
+            return None;
+        }
+        let base = offset & !(BLOCK_SIZE - 1);
+        let mut cursor = offset;
+        for (&base, block) in self.blocks.range(base..self.length) {
+            if !data && cursor < base {
+                return Some(cursor);
+            }
+            let first = (cursor.saturating_sub(base)) / PAGE_SIZE;
+            let candidates = if data { block.data } else { !block.data };
+            let index = first + (candidates >> first).trailing_zeros() as usize;
+            if index < PAGES {
+                let found = cursor.max(base + index * PAGE_SIZE);
+                return if data {
+                    (found < self.length).then_some(found)
+                } else {
+                    Some(found.min(self.length))
+                };
+            }
+            cursor = base + BLOCK_SIZE;
+        }
+        (!data).then_some(cursor.min(self.length))
+    }
+
+    pub(crate) fn allocate(
+        &mut self,
+        offset: usize,
+        end: usize,
+        keep_size: bool,
+    ) -> Result<(), Error> {
+        let resize = self.prepare_resize(if keep_size {
+            self.length
+        } else {
+            self.length.max(end)
+        })?;
+        let mut added = Vec::new();
+        for position in (offset & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE) {
+            let base = position & !(BLOCK_SIZE - 1);
+            let index = position % BLOCK_SIZE / PAGE_SIZE;
+            if self
+                .blocks
+                .get(&base)
+                .is_none_or(|block| block.pages[index].is_none())
+            {
+                added.try_reserve(1).map_err(|_| Error::NoSpace)?;
+                added.push((base, index, Page::zeroed()?));
+            }
+        }
+        for (base, index, page) in added {
+            self.blocks.entry(base).or_default().pages[index] = Some(page);
+        }
+        self.apply_resize(resize);
+        self.allocation_end = self.allocation_end.max(end);
+        self.explicit_allocation = true;
+        Ok(())
+    }
+
+    pub(crate) fn allocated_pages(&self) -> usize {
+        // Writable window grants may reserve backing beyond EOF. Count only
+        // pages visible in the file or explicitly allocated with KEEP_SIZE.
+        let end = self.length.max(self.allocation_end);
+        self.blocks
+            .range(..end)
+            .map(|(&base, block)| {
+                let pages = (end - base).div_ceil(PAGE_SIZE);
+                block
+                    .pages
+                    .iter()
+                    .take(pages)
+                    .filter(|page| page.is_some())
+                    .count()
+            })
+            .sum()
+    }
+
+    pub(crate) fn punch_hole(&mut self, offset: usize, end: usize) -> Result<(), Error> {
+        let base = offset & !(BLOCK_SIZE - 1);
+        let mut guards = Vec::new();
+        for (&base, block) in self.blocks.range(base..end) {
+            for (index, page) in block.pages.iter().enumerate() {
+                let start = base + index * PAGE_SIZE;
+                let last = start + PAGE_SIZE;
+                if start < end
+                    && last > offset
+                    && (start < offset || last > end)
+                    && let Some(guard) = page.as_ref().map(Page::guard).transpose()?.flatten()
+                {
+                    guards.try_reserve(1).map_err(|_| Error::NoSpace)?;
+                    guards.push(guard);
+                }
+            }
+        }
+        for (&base, block) in self.blocks.range_mut(base..end) {
+            for (index, page) in block.pages.iter_mut().enumerate() {
+                let start = base + index * PAGE_SIZE;
+                let first = offset.max(start);
+                let last = end.min(start + PAGE_SIZE);
+                if first >= last {
+                    continue;
+                }
+                if first == start && last == start + PAGE_SIZE {
+                    *page = None;
+                    block.dirty &= !(1 << index);
+                    block.data &= !(1 << index);
+                    block.writable &= !(1 << index);
+                } else if let Some(page) = page {
+                    let begin = first - start;
+                    let count = last - first;
+                    match &mut page.storage {
+                        Storage::Bytes(bytes) => bytes[begin..begin + count].fill(0),
+                        Storage::Frames { backing, index } => backing
+                            .mapping
+                            .borrow()
+                            .zero(*index * PAGE_SIZE + begin, count)
+                            .expect("retained writable file page"),
+                    }
+                }
+            }
+        }
+        self.blocks
+            .retain(|_, block| block.pages.iter().any(Option::is_some));
+        self.explicit_allocation = true;
+        Ok(())
+    }
+
     pub(crate) fn prepare_write(&self, offset: usize, length: usize) -> Result<Write, Error> {
         let end = offset.checked_add(length).ok_or(Error::FileTooLarge)?;
         let resize = self.prepare_resize(self.length.max(end))?;
@@ -511,6 +688,7 @@ impl Content {
                     .expect("validated file page"),
             }
             block.dirty |= 1 << (position % BLOCK_SIZE / PAGE_SIZE);
+            block.mark_data(position % BLOCK_SIZE / PAGE_SIZE, 1);
             done += count;
         }
     }
@@ -570,6 +748,7 @@ impl Content {
             }
         }
         if resize.trim {
+            self.allocation_end = self.allocation_end.min(resize.size);
             let first = resize.size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
             for (&base, block) in self.blocks.range_mut((first & !(BLOCK_SIZE - 1))..) {
                 for (index, page) in block.pages.iter_mut().enumerate() {
@@ -580,6 +759,7 @@ impl Content {
                             discarded.push(page);
                         }
                         block.dirty &= !(1 << index);
+                        block.data &= !(1 << index);
                         block.writable &= !(1 << index);
                     }
                 }

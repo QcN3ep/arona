@@ -14,7 +14,7 @@ use runtime::{
 };
 
 use super::{
-    HUGE_FRAMES, PAGE_SIZE, SharedTasks,
+    HUGE_FRAMES, LockMode, PAGE_SIZE, SharedTasks,
     frames::{FRAME_RIGHTS, Span, SpanFrames},
     space::{FaultGrowth, SpaceState, Vma, VmaKind},
 };
@@ -23,6 +23,8 @@ pub(crate) struct File {
     pub source: Rc<fs::client::MappingSource>,
     pub shared: bool,
     pub writable: bool,
+    pub _memfd_mapping: Option<crate::file::MemfdMapping>,
+    pub _inotify_lifetime: Option<Rc<crate::file::inotify::Lifetime>>,
     pub observed: Cell<(usize, u64)>,
 }
 
@@ -133,7 +135,12 @@ fn synchronize_vma(
         } else if vma.kind == VmaKind::BeyondEof
             || (view.file.shared && generation != view.generation)
         {
-            if vma.huge {
+            let keep_resident = match vma.lock {
+                LockMode::None => false,
+                LockMode::Eager => vma.permissions != Permissions::NoAccess,
+                LockMode::OnFault => state.borrow().find_span(address).is_some(),
+            };
+            if vma.huge || keep_resident {
                 refresh_unit(
                     tasks,
                     state,
@@ -156,12 +163,16 @@ fn synchronize_vma(
             start: range.start,
             end: range.end,
             permissions: vma.permissions,
+            readable: vma.readable,
             kind,
             origin: vma.origin.clone(),
             file_offset,
             file: Some(next_view.clone()),
             huge: vma.huge,
             fault_growth: FaultGrowth::default(),
+            advice: vma.advice,
+            lock: vma.lock,
+            shared_pages: vma.shared_pages.clone(),
         });
     }
     Ok(())

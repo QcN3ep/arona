@@ -38,6 +38,7 @@ pub(super) struct Volume {
     pub(super) dirty: bool,
     pub(super) closed: bool,
     pub(super) journal: Option<Journal>,
+    pub(super) indirect: bool,
     pub blocks: u32,
     reserved_blocks: u32,
     pub(super) allocation_hint: u32,
@@ -84,17 +85,25 @@ struct Superblock {
 }
 
 impl Superblock {
-    fn parse(sb: &[u8], length: u64) -> Result<Self, Error> {
+    fn parse(sb: &[u8], length: u64, indirect: bool) -> Result<Self, Error> {
         let log_block_size = word(sb, 24);
+        let compatible = word(sb, 92);
+        let incompatible = word(sb, 96);
+        let readonly = word(sb, 100);
+        let features_supported = if indirect {
+            compatible & !0x3c == 0 && incompatible & !4 == 2 && readonly & !3 == 0
+        } else {
+            compatible & !0x3c == 0
+                && incompatible & !0x2c6 == 0
+                && incompatible & 0x42 == 0x42
+                && readonly & !0x46b == 0
+        };
         if log_block_size > 2
             || half(sb, 56) != 0xef53
             || word(sb, 20) != u32::from(log_block_size == 0)
             || word(sb, 28) != log_block_size
             || word(sb, 76) != 1
-            || word(sb, 92) & !0x3c != 0
-            || word(sb, 96) & !0x2c6 != 0
-            || word(sb, 96) & 0x42 != 0x42
-            || word(sb, 100) & !0x46b != 0
+            || !features_supported
             || half(sb, 58) & !1 != 0
             || word(sb, 336) != 0
             || !matches!(half(sb, 88), 128 | 256)
@@ -149,7 +158,7 @@ impl Superblock {
 impl Volume {
     // TODO: Extend ext4 disk feature support beyond block sizes 1024, 2048, and 4096.
     // REFERENCE: https://www.kernel.org/doc/html/v6.12/filesystems/ext4/super.html
-    pub fn mount(disk: Rc<Disk>, start: u64, length: u64) -> Result<Self, Error> {
+    pub fn mount(disk: Rc<Disk>, start: u64, length: u64, indirect: bool) -> Result<Self, Error> {
         if !start.is_multiple_of(512)
             || length < MAX_BLOCK_SIZE as u64
             || start
@@ -161,7 +170,7 @@ impl Volume {
         let mut block = [0; MAX_BLOCK_SIZE];
         disk.read(start, &mut block)?;
         let sb = &block[SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE];
-        let superblock = Superblock::parse(sb, length)?;
+        let superblock = Superblock::parse(sb, length, indirect)?;
         if !start.is_multiple_of(superblock.block_size as u64) {
             return Err(Error::InvalidData);
         }
@@ -197,6 +206,7 @@ impl Volume {
             dirty: false,
             closed: false,
             journal: None,
+            indirect,
             blocks: superblock.blocks,
             reserved_blocks: word(sb, 8),
             allocation_hint: 0,
@@ -300,7 +310,7 @@ impl Volume {
             files: u64::from(self.inodes),
             free_files,
             name_length: 255,
-            flags: u64::from(self.disk.read_only() || self.journal.is_none()),
+            flags: u64::from(self.disk.read_only() || !self.indirect && self.journal.is_none()),
         })
     }
 
@@ -391,6 +401,15 @@ impl Volume {
         Ok(bitmap[bit as usize / 8] & (1 << (bit % 8)) != 0)
     }
 
+    pub(super) fn inode_location(&self, number: u32) -> (u32, usize) {
+        let group = (number - 1) / self.inodes_per_group;
+        let offset = ((number - 1) % self.inodes_per_group) as usize * self.inode_size;
+        (
+            self.groups[group as usize].inode_table + (offset / self.block_size) as u32,
+            offset % self.block_size,
+        )
+    }
+
     pub fn inode(&mut self, number: u32) -> Result<Inode, Error> {
         if number == 0 || number > self.inodes {
             return Err(Error::InvalidData);
@@ -410,20 +429,13 @@ impl Volume {
         if bitmap[bit as usize / 8] & (1 << (bit % 8)) == 0 {
             return Err(Error::InvalidData);
         }
-        let offset = bit as usize * self.inode_size;
-        let bytes = self
-            .block(self.groups[group as usize].inode_table + (offset / self.block_size) as u32)?;
-        let bytes = &bytes[offset % self.block_size..offset % self.block_size + self.inode_size];
-        if !self.seals.contains_key(&(
-            self.groups[group as usize].inode_table + (offset / self.block_size) as u32,
-            offset % self.block_size,
-        )) {
+        let (block, offset) = self.inode_location(number);
+        let bytes = self.block(block)?;
+        let bytes = &bytes[offset..offset + self.inode_size];
+        if !self.seals.contains_key(&(block, offset)) {
             self.checksum.verify_inode(number, bytes)?;
         }
-        let mut inode = Inode::parse(number, bytes)?;
-        if inode.flags & 0x40000 != 0 {
-            inode.sectors *= self.block_size as u64 / 512;
-        }
+        let inode = Inode::parse(number, bytes, self.indirect, self.block_size)?;
         if self.inode_cache.len() >= 256 {
             self.inode_cache.pop_first();
         }

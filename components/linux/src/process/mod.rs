@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+mod credentials;
 pub(crate) mod futex;
 pub(crate) mod image;
 pub(crate) mod mqueue;
 pub(crate) mod namespace;
+pub(crate) mod pidfd;
 pub(crate) mod signal;
+pub(crate) mod sysv_ipc;
+pub(crate) mod sysv_msg;
+pub(crate) mod sysv_sem;
 pub(crate) mod terminal;
 pub(crate) mod timer;
+
+pub(crate) use credentials::{AccessIdentity, Credentials};
 
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
@@ -40,14 +47,15 @@ pub(crate) enum EnterMode {
 
 pub(crate) struct Thread<'a> {
     pub tid: usize,
+    pub personality: u32,
+    pub no_new_privs: bool,
     pub clear_tid: usize,
     /// User address of this thread's `struct robust_list_head`, or zero.
     pub robust_list: usize,
     pub restricted: Handle<Restricted>,
-    pub policy: i32,
-    pub nice: i8,
-    pub priority: u8,
     pub cpu_ns: Rc<Cell<u64>>,
+    pub perf_clock: RefCell<Option<Rc<crate::file::perf_clock::Clock>>>,
+    pub scheduling: Rc<Cell<scheduling::Scheduling>>,
     pub pending: Option<Pending<'a>>,
     pub signals: Rc<RefCell<ThreadSignals>>,
     pub held: Option<syscall::Context>,
@@ -77,6 +85,14 @@ impl Thread<'_> {
             state.floating = Some(self.restricted.read_floating()?);
         }
         Ok(())
+    }
+}
+
+impl Thread<'_> {
+    pub fn perf_clock(&self) -> Rc<crate::file::perf_clock::Clock> {
+        Rc::clone(self.perf_clock.borrow_mut().get_or_insert_with(|| {
+            Rc::new(crate::file::perf_clock::Clock::new(Rc::clone(&self.cpu_ns)))
+        }))
     }
 }
 
@@ -116,7 +132,7 @@ impl Vfork {
 }
 
 /// Process-independent state shared by every guest of the Linux service.
-pub(crate) struct Shared {
+pub(crate) struct Shared<'a> {
     pub namespace: Rc<PidNamespace>,
     pub shm: Rc<RefCell<crate::shm::Table>>,
     pub mappings: Rc<crate::memory::files::Registry>,
@@ -124,10 +140,13 @@ pub(crate) struct Shared {
     pub vdso: Rc<crate::vdso::Vdso>,
     pub stat_cache: Rc<RefCell<crate::vfs::StatCache>>,
     pub loopback: Rc<RefCell<crate::file::loopback::Table>>,
+    pub loops: Rc<crate::file::loop_device::Devices<'a>>,
+    pub uts: Rc<RefCell<crate::uts::Names>>,
 }
 
 /// Options that are not part of the image or argument environment of a new process.
 pub(crate) struct StartOptions<'a> {
+    pub name: [u8; namespace::TASK_COMM_LEN],
     pub keys: (
         Option<crate::memory::cache::ImageKey>,
         Option<crate::memory::cache::ImageKey>,
@@ -174,6 +193,8 @@ pub(crate) struct Process<'a> {
     pub vdso: Rc<crate::vdso::Vdso>,
     pub stat_cache: Rc<RefCell<crate::vfs::StatCache>>,
     pub loopback: Rc<RefCell<crate::file::loopback::Table>>,
+    pub loops: Rc<crate::file::loop_device::Devices<'a>>,
+    pub uts: Rc<RefCell<crate::uts::Names>>,
     pub attaches: BTreeMap<usize, crate::shm::Attach>,
     pub membarrier: Membarrier,
 }
@@ -183,72 +204,6 @@ pub(crate) struct Process<'a> {
 pub(crate) struct Membarrier {
     pub private_expedited: bool,
     pub global_expedited: bool,
-}
-
-/// Real, effective, and saved user and group identities inherited by child processes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Credentials {
-    pub uid: u32,
-    pub euid: u32,
-    pub suid: u32,
-    pub gid: u32,
-    pub egid: u32,
-    pub sgid: u32,
-    pub groups: Rc<[u32]>,
-}
-
-impl Default for Credentials {
-    fn default() -> Self {
-        Self {
-            uid: 0,
-            euid: 0,
-            suid: 0,
-            gid: 0,
-            egid: 0,
-            sgid: 0,
-            groups: Rc::from([]),
-        }
-    }
-}
-
-/// User, primary group, and supplementary groups evaluated for one access check.
-#[derive(Clone)]
-pub(crate) struct AccessIdentity {
-    pub uid: u32,
-    pub gid: u32,
-    pub groups: Rc<[u32]>,
-}
-
-impl AccessIdentity {
-    pub fn root() -> Self {
-        Self {
-            uid: 0,
-            gid: 0,
-            groups: Rc::from([]),
-        }
-    }
-
-    pub fn in_group(&self, gid: u32) -> bool {
-        self.gid == gid || self.groups.contains(&gid)
-    }
-}
-
-impl Credentials {
-    pub fn effective(&self) -> AccessIdentity {
-        AccessIdentity {
-            uid: self.euid,
-            gid: self.egid,
-            groups: Rc::clone(&self.groups),
-        }
-    }
-
-    pub fn real(&self) -> AccessIdentity {
-        AccessIdentity {
-            uid: self.uid,
-            gid: self.gid,
-            groups: Rc::clone(&self.groups),
-        }
-    }
 }
 
 impl Drop for Process<'_> {
@@ -264,7 +219,7 @@ impl<'a> Process<'a> {
         arguments: &Arguments,
         terminal: Rc<crate::file::terminal::Terminal>,
         options: StartOptions<'_>,
-        shared: &Shared,
+        shared: &Shared<'a>,
     ) -> Result<Self, Error> {
         let namespace = Rc::clone(&shared.namespace);
         let pid = namespace.allocate().ok_or(Error::NoMemory)?;
@@ -301,6 +256,7 @@ impl<'a> Process<'a> {
         namespace.register(
             pid,
             0,
+            (0, 17),
             pid,
             pid,
             &signals,
@@ -308,7 +264,18 @@ impl<'a> Process<'a> {
             &arguments.argv,
             start_ns,
         );
-        namespace.register_thread(pid, pid, &cpu_ns, &thread_signals);
+        if let Some(record) = namespace.processes.borrow_mut().get_mut(&pid) {
+            record.proc_fds = Rc::downgrade(&files.proc_fds);
+        }
+        let scheduling = Rc::new(Cell::new(scheduling::Scheduling::default()));
+        namespace.register_thread(
+            pid,
+            pid,
+            &cpu_ns,
+            &thread_signals,
+            &scheduling,
+            options.name,
+        );
         if terminal.has_input() {
             namespace
                 .attach_terminal(pid, &terminal)
@@ -327,13 +294,14 @@ impl<'a> Process<'a> {
             fast_filter,
             threads: alloc::vec![Thread {
                 tid: pid,
+                personality: 0,
+                no_new_privs: false,
                 clear_tid: 0,
                 robust_list: 0,
                 restricted,
-                policy: SCHED_OTHER,
-                nice: 0,
-                priority: 0,
                 cpu_ns,
+                perf_clock: RefCell::default(),
+                scheduling,
                 pending: None,
                 signals: thread_signals,
                 held: None,
@@ -362,6 +330,8 @@ impl<'a> Process<'a> {
             vdso: Rc::clone(&shared.vdso),
             stat_cache: Rc::clone(&shared.stat_cache),
             loopback: Rc::clone(&shared.loopback),
+            loops: Rc::clone(&shared.loops),
+            uts: Rc::clone(&shared.uts),
             attaches: BTreeMap::new(),
             membarrier: Membarrier::default(),
             status: ExitStatus { code: 0, signal: 0 },
@@ -380,7 +350,7 @@ impl<'a> Process<'a> {
         info: TrapInfo,
         state: UserState,
         files: &fs::Client<'a>,
-        services: &'a crate::Services<'a>,
+        services: &crate::Services<'a>,
     ) -> Result<(), Error> {
         if self.threads[index].exited {
             return Ok(());
@@ -479,10 +449,11 @@ impl<'a> Process<'a> {
             index += 1;
         }
         self.reap_exited_threads()?;
-        if self.timers.needs_cpu() {
+        if self.timers.needs_cpu() || self.timers.posix.needs_cpu() {
             progress |= timer::poll(self)?;
         }
         if self.threads.is_empty() {
+            self.detach_shared_memory();
             self.release_vfork();
         } else {
             self.refresh_record();
@@ -493,6 +464,9 @@ impl<'a> Process<'a> {
     fn reap_thread(&mut self, index: usize) -> Result<(), Error> {
         let cpu_ns = self.threads[index].cpu_ns.get();
         let status = self.threads[index].exit_status;
+        if let Some(clock) = self.threads[index].perf_clock.borrow().as_ref() {
+            clock.retire(cpu_ns, None);
+        }
         self.cpu_ns = self.cpu_ns.saturating_add(cpu_ns);
         if let Some(record) = self.namespace.processes.borrow_mut().get_mut(&self.pid) {
             record.usage.cpu_ns = self.cpu_ns;
@@ -504,7 +478,8 @@ impl<'a> Process<'a> {
         } else {
             ExitStatus::decode(status)
         };
-        self.namespace.remove_thread(self.threads[index].tid);
+        self.namespace
+            .remove_thread(self.threads[index].tid, cpu_ns);
         let removed = self.threads.swap_remove(index);
         if !self.threads.is_empty()
             && self.restricted_pool.len() < 16
@@ -575,12 +550,11 @@ impl<'a> Process<'a> {
                 (!self.address_space.has_system_v(*address..end, attach.id)).then_some(*address)
             })
             .collect();
-        let now = runtime::thread::now_ns().unwrap_or(0);
         for address in stale {
             if let Some(attach) = self.attaches.remove(&address)
                 && attach.counted
             {
-                self.shm.borrow_mut().detach(attach.id, self.pid, now);
+                self.shm.borrow_mut().detach(attach.id, self.pid);
             }
         }
     }
@@ -593,10 +567,9 @@ impl<'a> Process<'a> {
         let attaches = core::mem::take(&mut self.attaches);
         let shm = Rc::clone(&self.shm);
         let mut table = shm.borrow_mut();
-        let now = runtime::thread::now_ns().unwrap_or(0);
         for attach in attaches.into_values() {
             if attach.counted {
-                table.detach(attach.id, self.pid, now);
+                table.detach(attach.id, self.pid);
             }
         }
     }
@@ -823,28 +796,22 @@ impl<'a> Process<'a> {
         let resident = self.resident_bytes();
         let vsize = self.address_space.mapped() as u64;
         self.max_rss = self.max_rss.max(resident);
-        let state = if self.signals.borrow().stopped {
-            b'T'
-        } else if self.runnable() {
-            b'R'
-        } else {
-            b'S'
-        };
-        let threads = self.threads.len();
-        let max_rss = self.max_rss;
-        let mut records = self.namespace.processes.borrow_mut();
-        if let Some(record) = records.get_mut(&self.pid)
-            && (record.state != state
-                || record.threads != threads
-                || record.vsize != vsize
-                || record.rss != resident
-                || record.usage.max_rss != max_rss)
-        {
-            record.state = state;
-            record.threads = threads;
+        let stopped = self.signals.borrow().stopped;
+        if let Some(record) = self.namespace.processes.borrow_mut().get_mut(&self.pid) {
+            for thread in &self.threads {
+                if let Some(task) = record.tasks.get_mut(&thread.tid) {
+                    task.state = if stopped {
+                        b'T'
+                    } else if thread.pending.is_some() || thread.held.is_some() {
+                        b'S'
+                    } else {
+                        b'R'
+                    };
+                }
+            }
             record.vsize = vsize;
             record.rss = resident;
-            record.usage.max_rss = max_rss;
+            record.usage.max_rss = self.max_rss;
         }
     }
 }

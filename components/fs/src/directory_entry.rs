@@ -22,6 +22,10 @@ impl DirEntry {
             FileType::Regular => 1,
             FileType::Directory => 2,
             FileType::SymbolicLink => 3,
+            FileType::Socket => 4,
+            FileType::CharacterDevice => 5,
+            FileType::BlockDevice => 6,
+            FileType::Fifo => 7,
         };
         output[9..Self::HEADER_SIZE].copy_from_slice(&(self.name.len() as u16).to_le_bytes());
         output[Self::HEADER_SIZE..length].copy_from_slice(&self.name);
@@ -37,6 +41,10 @@ impl DirEntry {
             1 => FileType::Regular,
             2 => FileType::Directory,
             3 => FileType::SymbolicLink,
+            4 => FileType::Socket,
+            5 => FileType::CharacterDevice,
+            6 => FileType::BlockDevice,
+            7 => FileType::Fifo,
             _ => return Err(Error::InvalidData),
         };
         let size = usize::from(u16::from_le_bytes([bytes[9], bytes[10]]));

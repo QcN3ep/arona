@@ -132,8 +132,24 @@ fn decode(date: u16, time: u16, fraction: u8) -> Timestamp {
     }
 }
 
+const FIRST_SECOND: i64 = 315_532_800;
+const LAST_SECOND: i64 = 4_354_819_199;
+
+pub(super) fn initialize_times(raw: &mut [u8; 32], time: Option<Timestamp>) -> Result<(), Error> {
+    let mut time = time.unwrap_or_default();
+    time.seconds = time.seconds.clamp(FIRST_SECOND, LAST_SECOND);
+    let (date, clock) = encode(time)?;
+    raw[13] = ((time.seconds % 2) as u32 * 100 + time.nanoseconds / 10_000_000) as u8;
+    raw[14..16].copy_from_slice(&clock.to_le_bytes());
+    raw[16..18].copy_from_slice(&date.to_le_bytes());
+    raw[18..20].copy_from_slice(&date.to_le_bytes());
+    raw[22..24].copy_from_slice(&clock.to_le_bytes());
+    raw[24..26].copy_from_slice(&date.to_le_bytes());
+    Ok(())
+}
+
 fn encode(stamp: Timestamp) -> Result<(u16, u16), Error> {
-    if stamp.seconds < 315532800 || stamp.seconds >= 4354819200 {
+    if !(FIRST_SECOND..=LAST_SECOND).contains(&stamp.seconds) {
         return Err(Error::InvalidRequest);
     }
     let mut days = stamp.seconds / 86400;

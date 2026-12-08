@@ -270,11 +270,20 @@ impl DataCache {
         length: usize,
         writable: bool,
     ) -> Result<usize, Error> {
+        Ok(self
+            .first_missing(offset, length, writable)?
+            .unwrap_or(offset))
+    }
+
+    pub fn first_missing(
+        &self,
+        offset: usize,
+        length: usize,
+        writable: bool,
+    ) -> Result<Option<usize>, Error> {
         Ok(match self.state()? {
-            Some(state) => self
-                .missing(offset, length, writable, state)
-                .unwrap_or(offset),
-            None => offset,
+            Some(state) => self.missing(offset, length, writable, state),
+            None => Some(offset),
         })
     }
 

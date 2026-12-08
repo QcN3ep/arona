@@ -94,7 +94,9 @@ impl Volume {
             nodes += count;
         }
         let allocated: u64 = extents.iter().map(|extent| u64::from(extent.length)).sum();
-        let old_nodes = (inode.sectors / (self.block_size as u64 / 512)).saturating_sub(allocated);
+        let old_nodes = ((inode.sectors - inode.attribute_sectors(self.block_size))
+            / (self.block_size as u64 / 512))
+            .saturating_sub(allocated);
         let missing = blocks
             .iter()
             .filter(|logical| {

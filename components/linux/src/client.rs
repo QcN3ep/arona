@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
 use runtime::{
     Channel, Handle, Rights, Task,
     ipc::{Message, PendingCall, WaitMode},
@@ -19,14 +19,16 @@ pub struct Program<'a> {
     pub mount: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RealtimeClock {
-    offset_ns: core::cell::Cell<Option<i128>>,
-    vdso: core::cell::RefCell<Option<alloc::rc::Rc<crate::vdso::Vdso>>>,
+    offset_ns: Rc<core::cell::Cell<Option<i128>>>,
+    tai_seconds: Rc<core::cell::Cell<i32>>,
+    timers: Rc<core::cell::RefCell<Vec<alloc::rc::Weak<crate::file::TimerState>>>>,
+    vdso: Rc<core::cell::RefCell<Option<Rc<crate::vdso::Vdso>>>>,
 }
 
 impl RealtimeClock {
-    pub(crate) fn attach_vdso(&self, vdso: alloc::rc::Rc<crate::vdso::Vdso>) {
+    pub(crate) fn attach_vdso(&self, vdso: Rc<crate::vdso::Vdso>) {
         vdso.update_realtime(self.offset_ns.get());
         *self.vdso.borrow_mut() = Some(vdso);
     }
@@ -40,7 +42,7 @@ pub struct Services<'a> {
     pub generator: Option<Handle<runtime::Entropy>>,
     pub clock: Option<devmgr::rtc::Session>,
     pub entropy: Option<devmgr::rng::Session<'a>>,
-    pub net: Option<net::Client<'a>>,
+    pub net: Option<Rc<net::Client<'a>>>,
     pub log: crate::Log,
     pub mounts: Option<fs::MountControl<'a>>,
     /// Device service control channel used to open block device sessions.
@@ -154,7 +156,7 @@ impl Services<'_> {
                 .ok_or(runtime::Error::Protocol)?;
             let timestamp = clock.now(deadline)?;
             let monotonic = runtime::thread::now_ns()?;
-            self.set_realtime(timestamp, monotonic);
+            self.set_realtime(timestamp, monotonic)?;
         }
         if let Some(control) = self.devices.take() {
             self.blocks = Some(BlockDevices::discover(task, control, self.reserved)?);
@@ -162,24 +164,73 @@ impl Services<'_> {
         Ok(())
     }
 
-    pub(crate) fn set_realtime(&self, timestamp: devmgr::rtc::Timestamp, monotonic_ns: u64) {
+    pub(crate) fn set_realtime(
+        &self,
+        timestamp: devmgr::rtc::Timestamp,
+        monotonic_ns: u64,
+    ) -> Result<(), runtime::Error> {
         let wall_ns =
             i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanoseconds);
         let offset = wall_ns - i128::from(monotonic_ns);
-        self.realtime.offset_ns.set(Some(offset));
+        let old = self.realtime.offset_ns.replace(Some(offset)).unwrap_or(0);
         if let Some(vdso) = self.realtime.vdso.borrow().as_ref() {
             vdso.update_realtime(Some(offset));
         }
+        let mut result = Ok(());
+        self.realtime.timers.borrow_mut().retain(|weak| {
+            let Some(timer) = weak.upgrade() else {
+                return false;
+            };
+            result = result.and(timer.adjust(monotonic_ns, offset - old));
+            true
+        });
+        result
     }
 
     pub(crate) fn realtime(
         &self,
     ) -> Result<(devmgr::rtc::Timestamp, u64), crate::syscall::abi::Errno> {
-        let offset = self
-            .realtime
-            .offset_ns
-            .get()
-            .ok_or(crate::syscall::abi::EOPNOTSUPP)?;
+        self.realtime.now()
+    }
+}
+
+impl RealtimeClock {
+    pub(crate) fn watch_timer(&self, timer: &Rc<crate::file::TimerState>) {
+        let mut timers = self.timers.borrow_mut();
+        timers.retain(|weak| weak.strong_count() != 0);
+        timers.push(Rc::downgrade(timer));
+    }
+
+    pub(crate) fn offset(&self) -> Result<i128, crate::syscall::abi::Errno> {
+        self.offset_ns.get().ok_or(crate::syscall::abi::EOPNOTSUPP)
+    }
+
+    /// IPC timestamps use epoch seconds and remain zero when no wall clock is available.
+    pub(crate) fn seconds(&self) -> i64 {
+        self.now().map_or(0, |(timestamp, _)| timestamp.seconds)
+    }
+
+    pub(crate) fn tai_seconds(&self) -> i32 {
+        self.tai_seconds.get()
+    }
+
+    pub(crate) fn set_tai_seconds(&self, seconds: i32) {
+        self.tai_seconds.set(seconds);
+    }
+
+    pub(crate) fn tai_offset(&self) -> Result<i128, crate::syscall::abi::Errno> {
+        Ok(self.offset()? + i128::from(self.tai_seconds()) * 1_000_000_000)
+    }
+
+    pub(crate) fn tai_now(&self) -> Result<devmgr::rtc::Timestamp, crate::syscall::abi::Errno> {
+        Self::sample(self.tai_offset()?).map(|(timestamp, _)| timestamp)
+    }
+
+    fn now(&self) -> Result<(devmgr::rtc::Timestamp, u64), crate::syscall::abi::Errno> {
+        Self::sample(self.offset()?)
+    }
+
+    fn sample(offset: i128) -> Result<(devmgr::rtc::Timestamp, u64), crate::syscall::abi::Errno> {
         let monotonic = runtime::thread::now_ns().map_err(|_| crate::syscall::abi::EIO)?;
         let total = i128::from(monotonic) + offset;
         let seconds =
@@ -255,7 +306,10 @@ impl<'a> Control<'a> {
             transfer(&mut request, entropy.into_channel(), CHANNEL_RIGHTS)?;
         }
         if let Some(net) = services.net {
-            transfer(&mut request, net.into_channel(), CHANNEL_RIGHTS)?;
+            let channel = Rc::into_inner(net)
+                .ok_or(Error::InvalidRequest)?
+                .into_channel();
+            transfer(&mut request, channel, CHANNEL_RIGHTS)?;
         }
         if let Some(kernel_log) = services.log.take_kernel() {
             transfer(&mut request, kernel_log, Rights::READ | Rights::TRANSFER)?;

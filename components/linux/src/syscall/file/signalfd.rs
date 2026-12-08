@@ -141,7 +141,12 @@ fn encode(info: crate::process::signal::Info) -> [u8; SIZE] {
     let mut bytes = [0; SIZE];
     bytes[..4].copy_from_slice(&u32::from(info.number).to_le_bytes());
     bytes[8..12].copy_from_slice(&info.code.to_le_bytes());
-    if info.number == 17 && info.code > 0 {
+    if info.code == crate::process::signal::TIMER {
+        bytes[24..28].copy_from_slice(&(info.sender as u32).to_le_bytes());
+        bytes[32..36].copy_from_slice(&info.uid.to_le_bytes());
+        bytes[44..48].copy_from_slice(&(info.value as u32).to_le_bytes());
+        bytes[48..56].copy_from_slice(&info.value.to_le_bytes());
+    } else if info.number == 17 && info.code > 0 {
         bytes[12..16].copy_from_slice(&(info.sender as u32).to_le_bytes());
         bytes[16..20].copy_from_slice(&info.uid.to_le_bytes());
         bytes[40..44].copy_from_slice(&(info.value as u32).to_le_bytes());

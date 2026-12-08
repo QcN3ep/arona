@@ -3,11 +3,13 @@
 //! Linux IP sockets over the native network service and local Unix socket pairs.
 
 pub(crate) mod address;
+mod batch;
 mod fast;
 mod local;
 mod message;
 mod operation;
 mod options;
+mod pathname;
 
 use super::{
     Outcome,
@@ -34,15 +36,21 @@ const MAX_STREAM: usize = 65536;
 
 pub(super) fn dispatch<'a>(
     process: &mut Process<'a>,
-    services: &'a crate::Services<'a>,
+    services: &crate::Services<'a>,
     number: usize,
     args: [usize; 6],
 ) -> Option<Outcome<'a>> {
-    if number == SOCKET {
-        return Some(outcome(create(process, services, args)));
-    }
-    if number == SOCKETPAIR {
-        return Some(Outcome::Complete(local::create(process, args)));
+    if matches!(number, SOCKET | SOCKETPAIR) {
+        let flags = args[1] as u32;
+        if flags & !(O_NONBLOCK | O_CLOEXEC | 0xf) != 0 || flags & 0xf > 10 {
+            return Some(Outcome::Complete(Err(EINVAL)));
+        }
+        return Some(match (number, args[0] as i32) {
+            (SOCKETPAIR, 1) => Outcome::Complete(local::create(process, args)),
+            (SOCKETPAIR, _) => Outcome::Complete(ip_socket(args).and(Err(EOPNOTSUPP))),
+            (_, 1) => Outcome::Complete(local::create_socket(process, args)),
+            _ => outcome(create(process, services, args)),
+        });
     }
     if !matches!(
         number,
@@ -59,30 +67,44 @@ pub(super) fn dispatch<'a>(
             | SHUTDOWN
             | SENDMSG
             | RECVMSG
+            | RECVMMSG
+            | SENDMMSG
     ) {
         return None;
     }
     Some(outcome((|| {
         let description = description(process, args[0])?;
-        if matches!(description.as_ref(), OpenFileDescription::SocketPair { .. }) {
-            return local::dispatch(process, description, number, args);
+        if matches!(number, RECVMMSG | SENDMMSG) {
+            return batch::start(process, description, number, args);
         }
-        if let Some(result) = fast::dispatch(process, Rc::clone(&description), number, args) {
-            return result;
-        }
-        if matches!(number, GETSOCKOPT | SETSOCKOPT) {
-            return options::dispatch(process, description, args, number == SETSOCKOPT);
-        }
-        let action = action(process, &description, number, args)?;
-        let nonblocking = (matches!(number, SENDTO | RECVFROM) && args[3] & DONTWAIT != 0)
-            || (matches!(number, SENDMSG | RECVMSG) && args[2] & DONTWAIT != 0);
-        Ok(Pending::Operation(Box::new(Operation::new(
-            description,
-            action,
-            nonblocking,
-            process,
-        )?)))
+        single(process, description, number, args)
     })()))
+}
+
+fn single<'a>(
+    process: &mut Process<'a>,
+    description: Rc<OpenFileDescription<'a>>,
+    number: usize,
+    args: [usize; 6],
+) -> Result<Pending<'a>, Errno> {
+    if matches!(description.as_ref(), OpenFileDescription::SocketPair { .. }) {
+        return local::dispatch(process, description, number, args);
+    }
+    if let Some(result) = fast::dispatch(process, Rc::clone(&description), number, args) {
+        return result;
+    }
+    if matches!(number, GETSOCKOPT | SETSOCKOPT) {
+        return options::dispatch(process, description, args, number == SETSOCKOPT);
+    }
+    let action = action(process, &description, number, args)?;
+    let nonblocking = (matches!(number, SENDTO | RECVFROM) && args[3] & DONTWAIT != 0)
+        || (matches!(number, SENDMSG | RECVMSG) && args[2] & DONTWAIT != 0);
+    Ok(Pending::Operation(Box::new(Operation::new(
+        description,
+        action,
+        nonblocking,
+        process,
+    )?)))
 }
 
 fn action(
@@ -180,23 +202,14 @@ fn connect(
 
 fn create<'a>(
     process: &mut Process<'a>,
-    services: &'a crate::Services<'a>,
+    services: &crate::Services<'a>,
     args: [usize; 6],
 ) -> Result<Pending<'a>, Errno> {
-    let family = match args[0] as i32 {
-        2 => net::AddressFamily::Ipv4,
-        10 => net::AddressFamily::Ipv6,
-        _ => return Err(EAFNOSUPPORT),
-    };
+    let (family, kind) = ip_socket(args)?;
     let flags = args[1] as u32;
-    let kind = match (flags & !(O_NONBLOCK | O_CLOEXEC), args[2] as i32) {
-        (1, 0 | 6) => net::SocketKind::Tcp,
-        (2, 0 | 17) => net::SocketKind::Udp,
-        _ => return Err(EPROTONOSUPPORT),
-    };
     let client = services.net.as_ref().ok_or(ENETUNREACH)?;
     if kind == net::SocketKind::Tcp {
-        let state = Socket::new_lazy(family, kind, client, process.credentials.euid);
+        let state = Socket::new_lazy(family, kind, Rc::clone(client), process.credentials.euid);
         let fd = insert_socket(process, state, flags)?;
         return Ok(Pending::Ready(fd));
     }
@@ -205,8 +218,22 @@ fn create<'a>(
         .map_err(error)?;
     Ok(Pending::Create {
         native: Some(native),
-        flags,
+        flags: args[1] as u32,
     })
+}
+
+fn ip_socket(args: [usize; 6]) -> Result<(net::AddressFamily, net::SocketKind), Errno> {
+    let family = match args[0] as i32 {
+        2 => net::AddressFamily::Ipv4,
+        10 => net::AddressFamily::Ipv6,
+        _ => return Err(EAFNOSUPPORT),
+    };
+    let kind = match (args[1] & 0xf, args[2] as i32) {
+        (1, 0 | 6) => net::SocketKind::Tcp,
+        (2, 0 | 17) => net::SocketKind::Udp,
+        _ => return Err(EPROTONOSUPPORT),
+    };
+    Ok((family, kind))
 }
 
 pub(super) fn io<'a>(
@@ -244,9 +271,10 @@ pub(super) fn io<'a>(
     .unwrap_or_else(|error| Outcome::Complete(Err(error)))
 }
 
-/// A stream send driven by another syscall, such as `sendfile`.
-pub(super) struct Stream<'a> {
-    operation: Box<Operation<'a>>,
+/// A socket send driven by another syscall, such as `sendfile`.
+pub(super) enum Stream<'a> {
+    Network(Box<Operation<'a>>),
+    Local(Box<local::Operation<'a>>),
 }
 
 impl<'a> Stream<'a> {
@@ -255,32 +283,43 @@ impl<'a> Stream<'a> {
         description: Rc<OpenFileDescription<'a>>,
         bytes: alloc::vec::Vec<u8>,
     ) -> Result<Self, Errno> {
+        if matches!(description.as_ref(), OpenFileDescription::SocketPair { .. }) {
+            return local::Operation::send_bytes(process, description, bytes)
+                .map(|operation| Self::Local(Box::new(operation)));
+        }
         let action = Action::Send {
             send: message::Send::snapshot(bytes),
             peer: None,
         };
-        Ok(Self {
-            operation: Box::new(Operation::new(description, action, false, process)?),
-        })
+        Operation::new(description, action, false, process)
+            .map(|operation| Self::Network(Box::new(operation)))
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
-        self.operation.deadline()
+        match self {
+            Self::Network(operation) => operation.deadline(),
+            Self::Local(operation) => operation.deadline(),
+        }
     }
 
-    pub(super) fn call(&self) -> Option<&runtime::Handle<runtime::Call>> {
-        None
+    pub(super) fn local_interrupt(&self) -> Option<(bool, SyscallResult)> {
+        match self {
+            Self::Local(operation) => operation.interrupt(),
+            Self::Network(_) => None,
+        }
     }
 
     pub(super) fn waits<'b>(&'b self, items: &mut alloc::vec::Vec<runtime::ipc::WaitItem<'b>>) {
-        self.operation.waits(items);
+        match self {
+            Self::Network(operation) => operation.waits(items),
+            Self::Local(operation) => operation.waits(items),
+        }
     }
 
     pub(super) fn poll(&mut self, process: &mut Process<'a>) -> Option<SyscallResult> {
-        match self.operation.poll(process) {
-            Ok(Some(count)) => Some(Ok(count)),
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
+        match self {
+            Self::Network(operation) => operation.poll(process).transpose(),
+            Self::Local(operation) => operation.poll(process),
         }
     }
 }
@@ -305,8 +344,16 @@ fn peer_output(
     }
 }
 
+pub(super) fn unix_datagram(description: &OpenFileDescription<'_>) -> bool {
+    matches!(description, OpenFileDescription::SocketPair { state, .. }
+        if state.kind() == crate::file::socketpair::Kind::Datagram)
+}
+
 fn description<'a>(process: &Process<'a>, fd: usize) -> Result<Rc<OpenFileDescription<'a>>, Errno> {
     let descriptor = process.files.get(fd as i32 as usize).ok_or(EBADF)?;
+    if descriptor.description.path_only() {
+        return Err(EBADF);
+    }
     if !matches!(
         descriptor.description.as_ref(),
         OpenFileDescription::Socket { .. } | OpenFileDescription::SocketPair { .. }
@@ -314,6 +361,16 @@ fn description<'a>(process: &Process<'a>, fd: usize) -> Result<Rc<OpenFileDescri
         return Err(ENOTSOCK);
     }
     Ok(Rc::clone(&descriptor.description))
+}
+
+fn pending_error<'a>(
+    description: &'a OpenFileDescription<'_>,
+) -> &'a core::cell::Cell<Option<Errno>> {
+    match description {
+        OpenFileDescription::Socket { state, .. } => &state.pending_error,
+        OpenFileDescription::SocketPair { state, .. } => &state.pending_error,
+        _ => unreachable!(),
+    }
 }
 
 fn outcome(result: Result<Pending<'_>, Errno>) -> Outcome<'_> {

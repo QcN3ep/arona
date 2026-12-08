@@ -209,6 +209,10 @@ files_path:
     li a1, 1
     invoke 17
     expect -34
+    mv a0, sp
+    li a1, 0
+    invoke 17
+    expect -34
     li a0, 0
     li a1, 512
     invoke 17

@@ -7,16 +7,24 @@ mod session;
 pub use session::FileConnection;
 mod path;
 mod window;
+mod xattr;
 pub use data::{PendingRead, PendingWrite};
+pub use xattr::{PendingXattr, XattrRequest};
 mod pending;
 mod request;
-mod response;
+pub(crate) mod response;
 mod scratch;
+mod submission;
+pub use submission::PathRequest;
 
-pub use path::{OpenedNode, PendingNode, PendingResolve, ResolveState};
+pub use path::{
+    CreateOptions, NamedEntry, OpenedNode, PendingNode, PendingObservedAttributes, PendingRename,
+    PendingResolve, PendingSocket, PendingUnlink, Rename, ResolveState, Unlink,
+};
 pub use pending::{
-    Pending, PendingAppend, PendingBytes, PendingDirectory, PendingDirectoryPage,
-    PendingHugepageInfo, PendingMapping, PendingMetadata, PendingOp, PendingOpen, PendingPageMap,
+    ExecutableMetadata, Pending, PendingAppend, PendingBytes, PendingDirectory,
+    PendingDirectoryPage, PendingExecutableMetadata, PendingHugepageInfo, PendingMapping,
+    PendingMetadata, PendingOp, PendingOpen, PendingPageMap, PendingPrefetch, PendingReopen,
     PendingSize, PendingStatistics, PendingTruncate, PendingVolume,
 };
 pub use scratch::{ScratchBuffer, ScratchHold, ScratchPool};
@@ -52,6 +60,9 @@ pub struct File<'a> {
     channel: Rc<FileConnection>,
     length: Arc<AtomicUsize>,
     revision: u64,
+    inode_identity: Option<(u64, u64)>,
+    serial_writes: bool,
+    creation: Option<NamedEntry>,
     data: RefCell<Option<Rc<window::DataCache>>>,
     scratch: Rc<ScratchPool>,
 }
@@ -60,6 +71,13 @@ pub struct Directory<'a> {
     file: File<'a>,
     id: u64,
     owner: Arc<()>,
+}
+
+impl File<'_> {
+    /// Take the entry created by this open request, if creation was observed.
+    pub fn take_creation(&mut self) -> Option<NamedEntry> {
+        self.creation.take()
+    }
 }
 
 impl<'a> Client<'a> {
@@ -107,6 +125,11 @@ impl<'a> Client<'a> {
 
     pub fn channel(&self) -> &Handle<Channel> {
         &self.channel
+    }
+
+    /// Retains the connection for asynchronous readiness subscriptions.
+    pub fn shared_channel(&self) -> Rc<Handle<Channel>> {
+        Rc::clone(&self.channel)
     }
 
     pub fn into_channel(self) -> Result<Handle<Channel>, Error> {
@@ -247,6 +270,9 @@ impl File<'_> {
         writable: bool,
         copy: impl FnMut(&runtime::memory::MappedPages, usize, usize) -> usize,
     ) -> Result<Option<usize>, Error> {
+        if writable && self.serial_writes {
+            return Ok(None);
+        }
         match self.data.borrow().as_ref() {
             Some(cache) => cache.copy_mapped(offset, length, writable, copy),
             None => Ok(None),
@@ -268,6 +294,15 @@ impl File<'_> {
         f: impl FnOnce(&Handle<runtime::Memory>, u64, usize, usize, bool, usize, u64) -> R,
     ) -> Option<R> {
         self.data().with_cached_window(offset, writable, f)
+    }
+
+    /// The device and inode captured when the service opened this session.
+    pub fn inode_identity(&self) -> Option<(u64, u64)> {
+        self.inode_identity
+    }
+
+    pub fn identity(&self) -> Rc<FileConnection> {
+        Rc::clone(&self.channel)
     }
 
     pub fn channel(&self) -> &FileConnection {
@@ -306,7 +341,7 @@ impl File<'_> {
         if input.is_empty() {
             return Ok((self.size(deadline)?, 0));
         }
-        let (mut request, buffer) = self.write_message(protocol::APPEND, 0, input)?;
+        let (mut request, buffer) = self.write_message(protocol::APPEND, 0, input, None)?;
         let response = call(&self.channel, &mut request, deadline)?;
         buffer.recycle();
         response::complete_append((&self.length, input.len()), response)
@@ -330,6 +365,9 @@ impl File<'_> {
             channel: Rc::new(FileConnection::restricted(channel)),
             length: Arc::new(AtomicUsize::new(0)),
             revision: 0,
+            inode_identity: None,
+            serial_writes: false,
+            creation: None,
             data: RefCell::new(None),
             scratch: ScratchPool::new(),
         };
@@ -363,6 +401,11 @@ impl File<'_> {
     }
 
     pub fn write_at(&self, offset: usize, input: &[u8], deadline: u64) -> Result<usize, Error> {
+        if self.serial_writes {
+            return self
+                .start_write_at(offset, input)?
+                .wait(WaitMode::Until(deadline));
+        }
         let length = input.len();
         if length == 0 {
             return Ok(0);
@@ -394,7 +437,7 @@ impl File<'_> {
                 }
             }
         }
-        let (mut request, buffer) = self.write_message(protocol::WRITE, offset, input)?;
+        let (mut request, buffer) = self.write_message(protocol::WRITE, offset, input, None)?;
         let response = call(&self.channel, &mut request, deadline)?;
         buffer.recycle();
         response::complete_write((&self.length, length), response)
@@ -473,6 +516,35 @@ impl crate::ReadAt for File<'_> {
 }
 
 impl Directory<'_> {
+    /// Shares the retained directory session and its anchor identity.
+    pub fn retain(&self) -> Self {
+        Self {
+            file: File {
+                task: self.file.task,
+                channel: Rc::clone(&self.file.channel),
+                length: Arc::clone(&self.file.length),
+                revision: self.file.revision,
+                inode_identity: self.file.inode_identity,
+                serial_writes: self.file.serial_writes,
+                creation: None,
+                data: RefCell::new(self.file.data.borrow().clone()),
+                scratch: Rc::clone(&self.file.scratch),
+            },
+            id: self.id,
+            owner: Arc::clone(&self.owner),
+        }
+    }
+
+    /// Retains this directory session independently of the open description.
+    pub fn identity(&self) -> Rc<FileConnection> {
+        self.file.identity()
+    }
+
+    /// The device and inode captured when the service opened this directory.
+    pub fn inode_identity(&self) -> (u64, u64) {
+        self.file.inode_identity.unwrap()
+    }
+
     pub fn channel(&self) -> &FileConnection {
         self.file.channel()
     }

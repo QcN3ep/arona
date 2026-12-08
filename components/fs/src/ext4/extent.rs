@@ -15,6 +15,9 @@ pub(super) struct Extent {
 impl Volume {
     // REFERENCE: https://www.kernel.org/doc/html/v6.12/filesystems/ext4/ifork.html
     pub fn extent_blocks(&mut self, inode: &Inode) -> Result<Vec<u32>, Error> {
+        if self.indirect {
+            return self.indirect_map(inode).map(|(_, nodes)| nodes);
+        }
         let mut result = Vec::new();
         let mut pending = alloc::vec![(inode.root.to_vec(), half(&inode.root, 6))];
         let mut visited = BTreeSet::new();
@@ -48,6 +51,15 @@ impl Volume {
             && root == &inode.root
         {
             return Ok(extents.clone());
+        }
+        if self.indirect {
+            let (extents, _) = self.indirect_map(inode)?;
+            if self.extent_cache.len() >= 256 {
+                self.extent_cache.pop_first();
+            }
+            self.extent_cache
+                .insert(inode.number, (inode.root, extents.clone()));
+            return Ok(extents);
         }
         let root = &inode.root;
         let mut result = Vec::new();

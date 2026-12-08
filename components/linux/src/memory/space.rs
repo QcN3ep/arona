@@ -4,13 +4,14 @@
 
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use core::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
-use runtime::memory::Permissions;
+use runtime::{Handle, Memory, memory::Permissions};
 
 use super::{Origin, files, frames::Span};
+use crate::file::ReadAdvice;
 
 pub(super) const FILE_FAULT_PAGES: usize = 16;
 const MAX_FAULT_PAGES: usize = 128;
@@ -91,20 +92,57 @@ impl FaultGrowth {
     }
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) struct VmaAdvice {
+    pub read: ReadAdvice,
+    pub omit_on_fork: bool,
+    pub wipe_on_fork: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MappingAdvice {
+    Read(ReadAdvice),
+    Omit(bool),
+    Wipe(bool),
+}
+
+impl VmaAdvice {
+    pub fn with(mut self, change: MappingAdvice) -> Self {
+        match change {
+            MappingAdvice::Read(pattern) => self.read = pattern,
+            MappingAdvice::Omit(value) => self.omit_on_fork = value,
+            MappingAdvice::Wipe(value) => self.wipe_on_fork = value,
+        }
+        self
+    }
+}
+
+pub(super) type SharedPages = Rc<RefCell<BTreeMap<usize, Rc<Handle<Memory>>>>>;
+
 #[derive(Clone)]
 pub(super) struct Vma {
     pub start: usize,
     pub end: usize,
     pub permissions: Permissions,
+    // Linux PROT_WRITE does not imply PROT_READ in the VMA metadata.
+    pub readable: bool,
     pub kind: VmaKind,
     pub origin: Option<Rc<Origin>>,
     pub file_offset: u64,
     pub file: Option<files::View>,
     pub huge: bool,
     pub fault_growth: FaultGrowth,
+    pub advice: VmaAdvice,
+    pub lock: super::LockMode,
+    pub shared_pages: Option<SharedPages>,
 }
 
 impl Vma {
+    pub fn shared(&self) -> bool {
+        self.file.as_ref().is_some_and(|view| view.file.shared)
+            || matches!(self.kind, VmaKind::Shared { .. } | VmaKind::SystemV { .. })
+    }
+
     pub fn has_file_offset(&self) -> bool {
         self.file.is_some() || matches!(self.origin.as_deref(), Some(Origin::File(_)))
     }
@@ -123,6 +161,7 @@ pub(crate) struct SpaceState {
     pub(super) stack_payload: usize,
     pub(super) mapped_bytes: usize,
     pub(super) resident_bytes: usize,
+    pub(super) future_lock: super::LockMode,
     pub(super) free_cursor: Cell<Option<usize>>,
 }
 
@@ -343,6 +382,7 @@ impl SpaceState {
             start: address,
             end: vma.end,
             permissions: vma.permissions,
+            readable: vma.readable,
             kind: vma.kind.shift(delta),
             origin: vma.origin.clone(),
             file_offset: if has_offset {
@@ -353,6 +393,9 @@ impl SpaceState {
             file: vma.file.clone(),
             huge: vma.huge,
             fault_growth: FaultGrowth::default(),
+            advice: vma.advice,
+            lock: vma.lock,
+            shared_pages: vma.shared_pages.clone(),
         };
         vma.end = address;
         vma.fault_growth = FaultGrowth::default();
@@ -496,6 +539,9 @@ fn can_merge(left: &Vma, right: &Vma) -> bool {
     if left.huge
         || right.huge
         || left.permissions != right.permissions
+        || left.readable != right.readable
+        || left.advice != right.advice
+        || left.lock != right.lock
         || !same_origin(left.origin.as_ref(), right.origin.as_ref())
         || !same_file_view(left.file.as_ref(), right.file.as_ref())
     {

@@ -20,19 +20,50 @@ const SEEK_SET: usize = 0;
 const SEEK_CUR: usize = 1;
 const SEEK_END: usize = 2;
 
-pub(crate) struct BlockDevice {
-    disk: fs::block::Disk,
+pub(crate) struct BlockDevice<'a> {
+    backing: Backing<'a>,
     inode: u64,
     rdev: u64,
 }
 
-impl BlockDevice {
+enum Backing<'a> {
+    Disk(fs::block::Disk),
+    Loop(super::loop_device::Open<'a>),
+}
+
+impl BlockDevice<'_> {
     pub fn capacity(&self) -> u64 {
-        self.disk.capacity()
+        match &self.backing {
+            Backing::Disk(disk) => disk.capacity(),
+            Backing::Loop(device) => device.capacity(),
+        }
+    }
+
+    pub fn write_length(&self, start: u64, requested: usize) -> Result<usize, Errno> {
+        if requested == 0 {
+            return Ok(0);
+        }
+        let available = self.capacity().saturating_sub(start);
+        match &self.backing {
+            Backing::Loop(_) if available == 0 => Err(crate::syscall::abi::ENOSPC),
+            Backing::Loop(_) => Ok(available.min(requested as u64) as usize),
+            Backing::Disk(_) if requested as u64 > available => Err(EINVAL),
+            Backing::Disk(_) => Ok(requested),
+        }
     }
 
     pub fn block_size(&self) -> u64 {
-        self.disk.block_size()
+        match &self.backing {
+            Backing::Disk(disk) => disk.block_size(),
+            Backing::Loop(device) => device.block_size(),
+        }
+    }
+
+    fn read_only(&self) -> bool {
+        match &self.backing {
+            Backing::Disk(disk) => disk.read_only(),
+            Backing::Loop(device) => device.read_only(),
+        }
     }
 
     pub fn inode(&self) -> u64 {
@@ -47,22 +78,25 @@ impl BlockDevice {
         if output.is_empty() {
             return Ok(0);
         }
-        if offset >= self.disk.capacity() {
+        let disk = match &self.backing {
+            Backing::Disk(disk) => disk,
+            Backing::Loop(device) => return device.read(offset, output),
+        };
+        if offset >= disk.capacity() {
             return Ok(0);
         }
         let count = usize::try_from(
-            (self.disk.capacity() - offset).min(u64::try_from(output.len()).map_err(|_| EINVAL)?),
+            (disk.capacity() - offset).min(u64::try_from(output.len()).map_err(|_| EINVAL)?),
         )
         .map_err(|_| EINVAL)?;
         let mut done = 0;
         while done < count {
             let position = offset + done as u64;
-            let aligned = position & !(self.disk.block_size() - 1);
+            let aligned = position & !(disk.block_size() - 1);
             let inside = usize::try_from(position - aligned).map_err(|_| EINVAL)?;
             let mut bytes = [0; fs::block::MAX_BLOCK_SIZE];
-            let block_size = self.disk.block_size() as usize;
-            self.disk
-                .read(aligned, &mut bytes[..block_size])
+            let block_size = disk.block_size() as usize;
+            disk.read(aligned, &mut bytes[..block_size])
                 .map_err(io_error)?;
             let number = (block_size - inside).min(count - done);
             output[done..done + number].copy_from_slice(&bytes[inside..inside + number]);
@@ -75,31 +109,33 @@ impl BlockDevice {
         if input.is_empty() {
             return Ok(0);
         }
-        if self.disk.read_only() {
+        let disk = match &self.backing {
+            Backing::Disk(disk) => disk,
+            Backing::Loop(device) => return device.write(offset, input),
+        };
+        if disk.read_only() {
             return Err(EROFS);
         }
         let end = offset
             .checked_add(u64::try_from(input.len()).map_err(|_| EINVAL)?)
             .ok_or(EINVAL)?;
-        if offset >= self.disk.capacity() || end > self.disk.capacity() {
+        if offset >= disk.capacity() || end > disk.capacity() {
             return Err(EINVAL);
         }
         let mut done = 0;
         while done < input.len() {
             let position = offset + done as u64;
-            let aligned = position & !(self.disk.block_size() - 1);
+            let aligned = position & !(disk.block_size() - 1);
             let inside = usize::try_from(position - aligned).map_err(|_| EINVAL)?;
-            let number = (self.disk.block_size() as usize - inside).min(input.len() - done);
+            let number = (disk.block_size() as usize - inside).min(input.len() - done);
             let mut bytes = [0; 4096];
-            let block_size = self.disk.block_size() as usize;
+            let block_size = disk.block_size() as usize;
             if inside != 0 || number != block_size {
-                self.disk
-                    .read(aligned, &mut bytes[..block_size])
+                disk.read(aligned, &mut bytes[..block_size])
                     .map_err(io_error)?;
             }
             bytes[inside..inside + number].copy_from_slice(&input[done..done + number]);
-            self.disk
-                .write(aligned, &bytes[..block_size])
+            disk.write(aligned, &bytes[..block_size])
                 .map_err(io_error)?;
             done += number;
         }
@@ -110,21 +146,34 @@ impl BlockDevice {
         let base = match whence {
             SEEK_SET => 0,
             SEEK_CUR => i128::from(current),
-            SEEK_END => i128::from(self.disk.capacity()),
+            SEEK_END => i128::from(self.capacity()),
             _ => return Err(EINVAL),
         };
         let position = base + i128::from(displacement);
-        if !(0..=i128::from(self.disk.capacity())).contains(&position) {
+        if !(0..=i128::from(self.capacity())).contains(&position) {
             return Err(EINVAL);
         }
         u64::try_from(position).map_err(|_| EINVAL)
     }
 
-    pub fn flush(&self) -> Result<(), Errno> {
-        if !self.disk.supports_flush() {
-            return Ok(());
+    pub fn start_writeback_range(
+        &self,
+        offset: u64,
+        end: u64,
+    ) -> Result<Option<fs::client::Pending<()>>, Errno> {
+        match &self.backing {
+            // Physical block I/O goes directly to the device and finishes inline.
+            Backing::Disk(_) => Ok(None),
+            Backing::Loop(device) => device.start_writeback_range(offset, end),
         }
-        self.disk.flush().map_err(io_error)
+    }
+
+    pub fn flush(&self) -> Result<(), Errno> {
+        match &self.backing {
+            Backing::Disk(disk) if disk.supports_flush() => disk.flush().map_err(io_error),
+            Backing::Disk(_) => Ok(()),
+            Backing::Loop(device) => device.flush(),
+        }
     }
 }
 
@@ -143,12 +192,21 @@ pub(crate) fn disk_name(mut disk: usize) -> Vec<u8> {
     name
 }
 
+pub(crate) fn disk_rdev(minor: u64) -> u64 {
+    u64::from(VIRTIO_BLOCK_MAJOR) << 8 | minor & 0xff | (minor & !0xff) << 12
+}
+
 pub(crate) fn open_mount_session(
     task: &runtime::Handle<runtime::Task>,
     blocks: &crate::client::BlockDevices,
-    path: &[u8],
+    major: u32,
+    minor: u32,
 ) -> Result<(devmgr::block::Session, u64, u64), Errno> {
-    let (disk, partition) = parse(path).ok_or(crate::syscall::abi::ENOTBLK)?;
+    if major != VIRTIO_BLOCK_MAJOR {
+        return Err(ENXIO);
+    }
+    let disk = (minor / 16) as usize;
+    let partition = minor % 16;
     let id = *blocks.disks().get(disk).ok_or(ENOENT)?;
     let session = devmgr::block::Session::open_partition(task, blocks.control(), id, partition)
         .map_err(open_error)?;
@@ -162,8 +220,58 @@ pub(crate) fn open<'a>(
     path: &[u8],
     flags: u32,
 ) -> Option<Result<super::Descriptor<'a>, Errno>> {
+    if let Some(minor) = super::loop_device::number(path) {
+        return Some((|| {
+            let info = crate::vfs::local::metadata(process, services, path)?;
+            let mut descriptor = open_loop(process, minor, flags)?;
+            descriptor.node = Some(info);
+            Ok(descriptor)
+        })());
+    }
     let (disk, partition) = parse(path)?;
     Some(open_at(process, services, disk, partition, flags))
+}
+
+pub(crate) fn open_device<'a>(
+    process: &Process<'a>,
+    services: &Services<'_>,
+    major: u32,
+    minor: u32,
+    flags: u32,
+) -> Result<super::Descriptor<'a>, Errno> {
+    if major == super::loop_device::MAJOR {
+        return open_loop(process, minor, flags);
+    }
+    if major != VIRTIO_BLOCK_MAJOR {
+        return Err(ENXIO);
+    }
+    open_at(
+        process,
+        services,
+        (minor / 16) as usize,
+        minor % 16,
+        flags & !(O_CREAT | O_EXCL | O_TRUNC),
+    )
+    .map_err(|error| if error == ENOENT { ENXIO } else { error })
+}
+
+fn open_loop<'a>(
+    process: &Process<'a>,
+    minor: u32,
+    flags: u32,
+) -> Result<super::Descriptor<'a>, Errno> {
+    if flags & O_DIRECTORY != 0 {
+        return Err(ENOTDIR);
+    }
+    Ok(super::Descriptor::block(
+        Rc::new(BlockDevice {
+            backing: Backing::Loop(process.loops.open(minor, flags & O_EXCL != 0)?),
+            inode: super::loop_device::inode(minor),
+            rdev: super::loop_device::rdev(minor),
+        }),
+        flags & (3 | 0x800 | super::O_ASYNC),
+        flags & O_CLOEXEC != 0,
+    ))
 }
 
 fn open_at<'a>(
@@ -176,7 +284,7 @@ fn open_at<'a>(
     if flags & O_DIRECTORY != 0 {
         return Err(ENOTDIR);
     }
-    if flags & (O_CREAT | O_EXCL | O_TRUNC) != 0 {
+    if flags & O_EXCL != 0 {
         return Err(EINVAL);
     }
     let blocks = services.blocks.as_ref().ok_or(ENXIO)?;
@@ -192,10 +300,12 @@ fn open_at<'a>(
         .and_then(|disk| disk.checked_mul(16))
         .and_then(|minor| minor.checked_add(partition))
         .ok_or(EINVAL)?;
-    let rdev = u64::from(VIRTIO_BLOCK_MAJOR) << 8 | u64::from(minor & 0xff);
+    let rdev = disk_rdev(u64::from(minor));
     Ok(super::Descriptor::block(
         Rc::new(BlockDevice {
-            disk: fs::block::Disk::new(process.supervisor, session).map_err(io_error)?,
+            backing: Backing::Disk(
+                fs::block::Disk::new(process.supervisor, session).map_err(io_error)?,
+            ),
             inode: 0x1000 + u64::try_from(disk).unwrap_or(0) * 16 + u64::from(partition),
             rdev,
         }),
@@ -250,12 +360,18 @@ fn parse(path: &[u8]) -> Option<(usize, u32)> {
     (partition != 0).then_some((disk, partition))
 }
 
-pub(crate) fn ioctl(
-    device: &BlockDevice,
+pub(crate) fn ioctl<'a>(
+    device: &BlockDevice<'a>,
+    flags: u32,
     command: usize,
     address: usize,
-    process: &Process<'_>,
+    process: &Process<'a>,
 ) -> Result<usize, Errno> {
+    if let Backing::Loop(loop_device) = &device.backing
+        && let Some(result) = loop_device.ioctl(process, flags, command, address)
+    {
+        return result;
+    }
     // REFERENCE: https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/fs.h
     match command {
         // BLKGETSIZE64
@@ -272,7 +388,7 @@ pub(crate) fn ioctl(
         0x125e => write(
             process,
             address,
-            &i32::from(device.disk.read_only()).to_le_bytes(),
+            &i32::from(device.read_only()).to_le_bytes(),
         ),
         _ => Err(crate::syscall::abi::ENOTTY),
     }

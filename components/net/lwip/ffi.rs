@@ -16,9 +16,10 @@ pub(super) struct Device {
     netmask: [u8; 4],
     gateway: [u8; 4],
     mtu: u16,
+    index: u8,
 }
 
-const _: () = assert!(size_of::<Device>() == 18);
+const _: () = assert!(size_of::<Device>() == 20);
 const _: () = assert!(align_of::<Device>() == 2);
 
 impl Device {
@@ -31,6 +32,7 @@ impl Device {
             netmask: [0; 4],
             gateway: [0; 4],
             mtu: 0,
+            index: 0,
         }
     }
 
@@ -42,6 +44,7 @@ impl Device {
             netmask: Ipv4Addr::from(self.netmask),
             gateway: Ipv4Addr::from(self.gateway),
             mtu: self.mtu,
+            index: self.index,
         }
     }
 }

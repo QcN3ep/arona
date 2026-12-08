@@ -90,7 +90,19 @@ impl Fat32 {
     }
 
     pub fn create_with_permissions(&self, path: &[u8], permissions: u16) -> Result<File, Error> {
-        let node = self.volume.borrow_mut().create(path, false, permissions)?;
+        self.create_file(path, permissions, None)
+    }
+
+    fn create_file(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        timestamp: Option<crate::Timestamp>,
+    ) -> Result<File, Error> {
+        let node = self
+            .volume
+            .borrow_mut()
+            .create(path, false, permissions, timestamp)?;
         Ok(File {
             volume: Rc::clone(&self.volume),
             node,
@@ -104,7 +116,7 @@ impl Fat32 {
     pub fn mkdir_with_permissions(&self, path: &[u8], permissions: u16) -> Result<(), Error> {
         self.volume
             .borrow_mut()
-            .create(path, true, permissions)
+            .create(path, true, permissions, None)
             .map(|_| ())
     }
 
@@ -294,6 +306,10 @@ impl crate::backend::Backend for Fat32 {
         Fat32::statistics(self)
     }
 
+    fn busy(&self) -> bool {
+        Fat32::busy(self)
+    }
+
     fn unmount(&self) -> Result<(), Error> {
         Fat32::unmount(self)
     }
@@ -313,6 +329,17 @@ impl crate::backend::Backend for Fat32 {
         permissions: u16,
     ) -> Result<Box<dyn crate::backend::File>, Error> {
         Fat32::create_with_permissions(self, path, permissions)
+            .map(|file| Box::new(file) as Box<dyn crate::backend::File>)
+    }
+
+    fn create_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        _owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<crate::Timestamp>,
+    ) -> Result<Box<dyn crate::backend::File>, Error> {
+        self.create_file(path, permissions, timestamp)
             .map(|file| Box::new(file) as Box<dyn crate::backend::File>)
     }
 
@@ -387,6 +414,10 @@ impl crate::backend::File for File {
 
     fn fsync(&self) -> Result<(), Error> {
         File::fsync(self)
+    }
+
+    fn submit_writeback(&self) -> Result<(), Error> {
+        self.volume.borrow_mut().write_pending(false)
     }
 
     fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {

@@ -37,7 +37,8 @@ pub(crate) struct Cached {
     content: Rc<RefCell<Content>>,
     shared: bool,
     metadata: Cell<Metadata>,
-    metadata_unit: usize,
+    metadata_unit: Cell<usize>,
+    seals: Cell<Option<u32>>,
     state: RefCell<State>,
     next_revision: Rc<Cell<u64>>,
     files: Weak<Files>,
@@ -144,6 +145,14 @@ impl Cache {
         &self,
         file: Box<dyn backend::File>,
     ) -> Result<Box<dyn backend::File>, Error> {
+        self.wrap_with_seals(file, None)
+    }
+
+    pub(crate) fn wrap_with_seals(
+        &self,
+        file: Box<dyn backend::File>,
+        seals: Option<u32>,
+    ) -> Result<Box<dyn backend::File>, Error> {
         self.reclaim()?;
         let metadata = file.metadata()?;
         if crate::FileType::from_mode(metadata.mode) != crate::FileType::Regular {
@@ -174,7 +183,8 @@ impl Cache {
             content,
             shared: shared.is_some(),
             metadata: Cell::new(metadata),
-            metadata_unit,
+            metadata_unit: Cell::new(metadata_unit),
+            seals: Cell::new(seals),
             state: RefCell::new(State {
                 revision: next_revision(&self.next_revision),
                 reserved: length,
@@ -295,9 +305,9 @@ impl Cache {
     pub(crate) fn metadata(&self, mut metadata: Metadata) -> Metadata {
         if let Some(file) = self.files.borrow().get(&(metadata.device, metadata.inode)) {
             metadata.size = file.length() as u64;
-            if file.metadata_unit != 0 {
-                metadata.blocks = metadata.size.div_ceil(file.metadata_unit as u64)
-                    * (file.metadata_unit / 512) as u64;
+            if file.metadata_unit.get() != 0 {
+                metadata.blocks = metadata.size.div_ceil(file.metadata_unit.get() as u64)
+                    * (file.metadata_unit.get() / 512) as u64;
             }
         }
         metadata
@@ -347,6 +357,26 @@ impl Cache {
             self.files.borrow_mut().remove(&key);
         }
         Ok(())
+    }
+
+    pub(crate) fn seal_device_completion(&self, device: u64) -> Result<(), Error> {
+        for ((id, _), file) in self.files.borrow().iter() {
+            if *id == device {
+                file.seal_completion()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn writeback_device(&self, device: u64) -> Result<(), Error> {
+        let mut result = Ok(());
+        for ((id, _), file) in self.files.borrow().iter() {
+            if *id == device {
+                let written = file.writeback().and_then(|()| file.publish(false));
+                result = result.and(written);
+            }
+        }
+        result
     }
 
     pub(crate) fn sync(&self) -> Result<(), Error> {
@@ -440,12 +470,11 @@ impl Cached {
         state.reserved = state.reserved.max(length);
         let epoch = state.window_epoch;
         let length = state.complete(length, epoch, truncated)?;
-        state.publish_status(length, self.metadata.get(), self.metadata_unit);
+        state.publish_status(length, self.metadata.get(), self.metadata_unit.get());
         Ok(())
     }
 
-    fn invalidate_windows(&self) -> Result<(), Error> {
-        let mut state = self.state.borrow_mut();
+    fn retire_completion(&self, state: &mut State) -> Result<usize, Error> {
         let epoch = state
             .window_epoch
             .checked_add(1)
@@ -453,13 +482,26 @@ impl Cached {
         let length = state.complete(self.content.borrow().len(), epoch, false)?;
         state.window_epoch = epoch;
         self.content.borrow_mut().commit_length(length);
+        Ok(length)
+    }
+
+    fn seal_completion(&self) -> Result<(), Error> {
+        let mut state = self.state.borrow_mut();
+        let length = self.retire_completion(&mut state)?;
+        state.publish_status(length, self.metadata.get(), self.metadata_unit.get());
+        Ok(())
+    }
+
+    fn invalidate_windows(&self) -> Result<(), Error> {
+        let mut state = self.state.borrow_mut();
+        let length = self.retire_completion(&mut state)?;
         // Retire byte windows before changing the authoritative contents or permissions.
         for block in self.content.borrow_mut().blocks.values_mut() {
             if block.contiguous() && !block.mapped() {
                 block.split()?;
             }
         }
-        state.publish_status(length, self.metadata.get(), self.metadata_unit);
+        state.publish_status(length, self.metadata.get(), self.metadata_unit.get());
         Ok(())
     }
 
@@ -492,11 +534,15 @@ impl Cached {
     }
 
     fn writeback_block(&self, offset: usize) -> Result<(), Error> {
+        self.writeback_pages(offset, 0, BLOCK_SIZE / PAGE_SIZE)
+    }
+
+    fn writeback_pages(&self, offset: usize, first: usize, end: usize) -> Result<(), Error> {
         self.observe_length();
         if !self.shared {
             let content = self.content.borrow();
             let block = &content.blocks[&offset];
-            for range in block.writeback_ranges() {
+            for range in block.writeback_ranges(first, end) {
                 if offset + range.start >= self.length() {
                     continue;
                 }
@@ -515,12 +561,13 @@ impl Cached {
                 }
             }
         }
+        let mask = ((1_u32 << end) - (1_u32 << first)) as u16;
         self.content
             .borrow_mut()
             .blocks
             .get_mut(&offset)
             .unwrap()
-            .dirty = 0;
+            .dirty &= !mask;
         Ok(())
     }
 
@@ -535,6 +582,36 @@ impl Cached {
         Ok(())
     }
 
+    fn writeback_range(&self, offset: usize, end: usize) -> Result<(), Error> {
+        if self.shared {
+            return Ok(());
+        }
+        self.observe_length();
+        let end = end.min(self.length());
+        if offset >= end {
+            return Ok(());
+        }
+        let base = offset & !(BLOCK_SIZE - 1);
+        let blocks: Vec<_> = self
+            .content
+            .borrow()
+            .blocks
+            .range(base..end)
+            .map(|(&base, _)| base)
+            .collect();
+        for base in blocks {
+            let first = offset.saturating_sub(base) / PAGE_SIZE;
+            let end = (end - base).min(BLOCK_SIZE).div_ceil(PAGE_SIZE);
+            if let Err(error) = self.writeback_pages(base, first, end) {
+                let _ = self.refresh_metadata();
+                return Err(error);
+            }
+        }
+        let result = self.file.submit_writeback();
+        let published = self.publish(false);
+        result.and(published)
+    }
+
     fn flush(&self) -> Result<(), Error> {
         self.writeback()?;
         let result = self.file.fsync();
@@ -546,6 +623,19 @@ impl Cached {
         if bytes.is_empty() {
             return Ok(0);
         }
+        let seals = self.seals.get().unwrap_or(0);
+        if seals & crate::SEAL_WRITE != 0 {
+            return Err(Error::Sealed);
+        }
+        let bytes = if seals & crate::SEAL_GROW != 0 {
+            let length = self.length().saturating_sub(offset).min(bytes.len());
+            if length == 0 {
+                return Err(Error::Sealed);
+            }
+            &bytes[..length]
+        } else {
+            bytes
+        };
         offset
             .checked_add(bytes.len())
             .filter(|end| *end <= i64::MAX as usize)
@@ -611,6 +701,20 @@ impl ReadAt for Rc<Cached> {
 }
 
 impl backend::File for Rc<Cached> {
+    fn seek_data_or_hole(&self, offset: usize, data: bool) -> Option<usize> {
+        let length = self.length();
+        if self.shared {
+            self.observe_length();
+            self.content.borrow().seek_data_or_hole(offset, data)
+        } else {
+            (offset < length).then_some(if data { offset } else { length })
+        }
+    }
+
+    fn reopen_regular(&self) -> Result<Box<dyn backend::File>, Error> {
+        Ok(Box::new(Rc::clone(self)))
+    }
+
     fn statistics(&self) -> Result<Statistics, Error> {
         self.file.statistics()
     }
@@ -628,9 +732,9 @@ impl backend::File for Rc<Cached> {
         self.refresh_metadata()?;
         let mut metadata = self.metadata.get();
         metadata.size = self.length() as u64;
-        if self.metadata_unit != 0 {
-            metadata.blocks = metadata.size.div_ceil(self.metadata_unit as u64)
-                * (self.metadata_unit / 512) as u64;
+        if self.metadata_unit.get() != 0 {
+            metadata.blocks = metadata.size.div_ceil(self.metadata_unit.get() as u64)
+                * (self.metadata_unit.get() / 512) as u64;
         }
         Ok(metadata)
     }
@@ -644,18 +748,40 @@ impl backend::File for Rc<Cached> {
         let published = self.publish(false);
         result.and(published)
     }
+    fn xattr(
+        &self,
+        owner: crate::CreateOwner<'_>,
+        operation: crate::Xattr<'_>,
+        changed: Option<crate::Timestamp>,
+    ) -> Result<Vec<u8>, Error> {
+        let result = self.file.xattr(owner, operation, changed)?;
+        if operation.mutates() {
+            self.observe_length();
+            self.publish(false)?;
+        }
+        Ok(result)
+    }
+
     fn append(&self, bytes: &[u8]) -> Result<(usize, usize), Error> {
+        self.append_bounded(bytes, i64::MAX as usize)
+    }
+    fn append_bounded(&self, bytes: &[u8], maximum: usize) -> Result<(usize, usize), Error> {
         if self.file.hugepage_size() != 0 {
-            let result = self.file.append(bytes)?;
+            let result = self.file.append_bounded(bytes, maximum)?;
             self.publish(false)?;
             return Ok(result);
         }
         self.invalidate_windows()?;
         let offset = self.length();
+        let bytes = backend::append_prefix(offset, bytes, maximum)?;
         self.write(offset, bytes).map(|count| (offset, count))
     }
     fn fsync(&self) -> Result<(), Error> {
         self.flush()
+    }
+
+    fn writeback_range(&self, offset: usize, end: usize) -> Result<(), Error> {
+        Cached::writeback_range(self, offset, end)
     }
     fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<usize, Error> {
         if self.file.hugepage_size() != 0 {
@@ -665,7 +791,58 @@ impl backend::File for Rc<Cached> {
         }
         self.write(offset, bytes)
     }
+    fn seals(&self) -> Option<u32> {
+        self.seals.get()
+    }
+    fn add_seals(&self, seals: u32) -> Result<u32, Error> {
+        let current = self.seals.get().ok_or(Error::InvalidRequest)?;
+        if seals & !crate::SUPPORTED_SEALS != 0 {
+            return Err(Error::InvalidRequest);
+        }
+        if current & crate::SEAL_SEAL != 0 {
+            return Err(Error::Sealed);
+        }
+        let seals = current | seals;
+        self.seals.set(Some(seals));
+        Ok(seals)
+    }
+    fn allocate_range(&self, offset: usize, end: usize, keep_size: bool) -> Result<(), Error> {
+        self.observe_length();
+        if self.seals.get().unwrap_or(0) & crate::SEAL_GROW != 0 && end > self.length() {
+            return Err(Error::Sealed);
+        }
+        self.invalidate_windows()?;
+        let resize = if !self.shared && !keep_size {
+            let content = self.content.borrow();
+            Some(content.prepare_resize(content.len().max(end))?)
+        } else {
+            None
+        };
+        self.writeback()?;
+        self.file.allocate_range(offset, end, keep_size)?;
+        if let Some(resize) = resize {
+            self.content.borrow_mut().apply_resize(resize);
+        }
+        self.metadata_unit.set(0);
+        self.publish(false)
+    }
+    fn punch_hole(&self, offset: usize, end: usize) -> Result<(), Error> {
+        if self.seals.get().unwrap_or(0) & crate::SEAL_WRITE != 0 {
+            return Err(Error::Sealed);
+        }
+        self.invalidate_windows()?;
+        self.file.punch_hole(offset, end)?;
+        self.metadata_unit.set(0);
+        self.publish(true)
+    }
     fn truncate(&self, size: usize) -> Result<(), Error> {
+        let seals = self.seals.get().unwrap_or(0);
+        let length = self.length();
+        if size < length && seals & crate::SEAL_SHRINK != 0
+            || size > length && seals & crate::SEAL_GROW != 0
+        {
+            return Err(Error::Sealed);
+        }
         self.invalidate_windows()?;
         self.writeback()?;
         let resize = self.content.borrow().prepare_truncate(size)?;
@@ -707,7 +884,7 @@ impl backend::File for Rc<Cached> {
         state.publish_status(
             self.content.borrow().len(),
             self.metadata.get(),
-            self.metadata_unit,
+            self.metadata_unit.get(),
         );
         pool.record(&mut state.status, 0)?.0.grant()
     }
@@ -732,7 +909,7 @@ impl backend::File for Rc<Cached> {
             state.window_epoch = epoch;
             state.growth_shared = true;
             self.content.borrow_mut().commit_length(length);
-            state.publish_status(length, self.metadata.get(), self.metadata_unit);
+            state.publish_status(length, self.metadata.get(), self.metadata_unit.get());
         }
         self.observe_length();
         let mut state = self.state.borrow_mut();
@@ -752,6 +929,12 @@ impl backend::File for Rc<Cached> {
         writable: bool,
         persistent: bool,
     ) -> Result<crate::FrameSlice, Error> {
+        if let Some(seals) = self.seals.get()
+            && writable
+            && (!persistent || seals & crate::SEAL_WRITE != 0)
+        {
+            return Err(Error::Sealed);
+        }
         let base = offset & !(BLOCK_SIZE - 1);
         let first = (offset - base) / PAGE_SIZE;
         if pages == 0
@@ -780,6 +963,24 @@ impl backend::File for Rc<Cached> {
                 existing * 2
             };
             end = end.max(growth.min(BLOCK_SIZE / PAGE_SIZE));
+        }
+        if self.shared {
+            if persistent && writable {
+                // A writable tmpfs mmap fault instantiates the requested page.
+                // Read-only mappings and byte windows can prefetch backing
+                // without populating a hole.
+                begin = first;
+                end = first + 1;
+            } else if !persistent && writable {
+                // A writable byte window only reports EOF on completion.
+                // Use an exact write request to fill holes inside the file.
+                let run = self.content.borrow().blocks[&base].data_run(first, end - first);
+                if run == 0 {
+                    return Err(Error::Unsupported);
+                }
+                begin = first;
+                end = first + run;
+            }
         }
         let map = |begin, count| {
             self.content
@@ -810,8 +1011,16 @@ impl backend::File for Rc<Cached> {
                 .blocks
                 .get_mut(&base)
                 .unwrap()
-                .writable |= (((1u32 << slice.pages) - 1) << begin) as u16;
+                .grant_writable(begin, slice.pages);
             self.state.borrow_mut().writable_mapped = true;
+        }
+        if self.shared && persistent && writable {
+            self.content
+                .borrow_mut()
+                .blocks
+                .get_mut(&base)
+                .unwrap()
+                .mark_data(begin, 1);
         }
         slice.base = base + begin * PAGE_SIZE;
         Ok(slice)

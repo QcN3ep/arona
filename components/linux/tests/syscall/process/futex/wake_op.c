@@ -200,9 +200,54 @@ static void test_errors(void) {
     CHECK(SC(SYS_MUNMAP, page, 4096) == 0);
 }
 
+static void test_wait_vector(void) {
+    struct wait_entry {
+        unsigned long value, address;
+        unsigned flags, reserved;
+    };
+    long page = SC(SYS_MMAP, 0, 4096, PROT_READ_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(page > 0);
+    struct shared_futexes *state = (struct shared_futexes *)page;
+    struct wait_entry entries[] = {
+        {0, P(&state->word1), 2, 0},
+        {1, P(&state->word2), 2, 0},
+    };
+    CHECK_ERR(SC(SYS_FUTEX_WAITV, P(entries), 2, 0, 0, 1), EAGAIN);
+    entries[1].value = 1UL << 32;
+    CHECK_ERR(SC(SYS_FUTEX_WAITV, P(entries), 2, 0, 0, 1), EINVAL);
+    entries[1].value = 0;
+    entries[1].address = 0;
+    CHECK_ERR(SC(SYS_FUTEX_WAITV, P(entries), 2, 0, 0, 1), EFAULT);
+    CHECK(SC(SYS_FUTEX, P(&state->word1), FUTEX_WAKE, 1) == 0);
+    entries[1].address = P(&state->word2);
+    struct timespec end = {0, 0};
+    CHECK_ERR(SC(SYS_FUTEX_WAITV, P(entries), 2, 0, P(&end), 1), 110);
+    CHECK(SC(SYS_FUTEX, P(&state->word2), FUTEX_WAKE, 1) == 0);
+
+    long child = SC(SYS_CLONE, SIGCHLD, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(SC(SYS_CLOCK_GETTIME, 1, P(&end)) == 0);
+        end.seconds += 5;
+        state->ready1 = 1;
+        CHECK(SC(SYS_FUTEX_WAITV, P(entries), 2, 0, P(&end), 1) == 1);
+        SC(SYS_EXIT_GROUP, 0);
+        for (;;) {}
+    }
+    wait_until_ready(&state->ready1);
+    // Requeue the second entry, then wake both keys in one operation.
+    CHECK(SC(SYS_FUTEX, P(&state->word2), 3, 0, 1, P(&state->ready2)) == 1);
+    CHECK(SC(SYS_FUTEX, P(&state->ready2), FUTEX_WAKE_OP, 1, 1, P(&state->word1),
+             FUTEX_OP(FUTEX_OP_SET, 0, FUTEX_OP_CMP_EQ, 0)) == 1);
+    int status = -1;
+    CHECK(SC(SYS_WAIT4, child, P(&status), 0, 0) == child && status == 0);
+    CHECK(SC(SYS_MUNMAP, page, 4096) == 0);
+}
+
 int futex_wake_op_main(void) {
     test_operations_and_comparisons();
     test_wakeup_semantics();
     test_errors();
+    test_wait_vector();
     return 42;
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Unix socket pair creation and local stream or datagram I/O.
+//! Unix socket creation and local socket I/O.
 
 use super::{DONTWAIT, NOSIGNAL, Output, check_flags, message, peer_output};
 use crate::{
@@ -15,9 +15,17 @@ use crate::{
         wait::{self, Deadline},
     },
 };
-use alloc::{boxed::Box, rc::Rc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    rc::{Rc, Weak},
+    vec::Vec,
+};
 use core::cell::Cell;
 use runtime::ipc::WaitItem;
+
+const EOR: usize = 0x80;
+const WAITALL: usize = 0x100;
+const MORE: usize = 0x8000;
 
 pub(crate) struct Operation<'a> {
     description: Rc<OpenFileDescription<'a>>,
@@ -29,6 +37,7 @@ pub(crate) struct Operation<'a> {
 
 enum LocalAction {
     Send(message::Send),
+    SendDatagram(message::Send, Weak<SocketPair>),
     Receive(Receive),
 }
 
@@ -39,35 +48,25 @@ struct Receive {
     flags: usize,
 }
 
-/// Handle `socketpair(2)` for an `AF_UNIX` stream or datagram pair.
+/// Handle `socketpair(2)` for an `AF_UNIX` pair.
 pub(super) fn create(process: &mut Process<'_>, args: [usize; 6]) -> SyscallResult {
-    if args[0] as i32 != 1 {
-        return Err(EAFNOSUPPORT);
-    }
     let raw = args[1] as u32;
-    let allowed = O_NONBLOCK | O_CLOEXEC;
-    if raw & !(allowed | 3) != 0 {
-        return Err(EINVAL);
-    }
-    let kind = match raw & !allowed {
+    let kind = match raw & 0xf {
         1 => Kind::Stream,
-        2 => Kind::Datagram,
+        // Linux exposes Unix raw sockets as datagram sockets.
+        2 | 3 => Kind::Datagram,
+        5 => Kind::SeqPacket,
         _ => return Err(EPROTONOSUPPORT),
     };
-    if args[2] != 0 {
+    if !matches!(args[2] as i32, 0 | 1) {
         return Err(EPROTONOSUPPORT);
     }
     let (first, second) = SocketPair::pair(kind).map_err(|()| ENOMEM)?;
-    let descriptor = |state: SocketPair| Descriptor {
-        node: None,
-        description: Rc::new(OpenFileDescription::SocketPair {
-            state,
-            flags: Cell::new(2 | raw & O_NONBLOCK),
-        }),
-        close_on_exec: raw & O_CLOEXEC != 0,
-    };
-    let first = process.files.insert(descriptor(first), 0).ok_or(EMFILE)?;
-    let Some(second) = process.files.insert(descriptor(second), 0) else {
+    let first = process
+        .files
+        .insert(descriptor(Rc::new(first), raw), 0)
+        .ok_or(EMFILE)?;
+    let Some(second) = process.files.insert(descriptor(Rc::new(second), raw), 0) else {
         process.files.close(first);
         return Err(EMFILE);
     };
@@ -82,14 +81,67 @@ pub(super) fn create(process: &mut Process<'_>, args: [usize; 6]) -> SyscallResu
     Ok(0)
 }
 
+pub(super) fn create_socket(process: &mut Process<'_>, args: [usize; 6]) -> SyscallResult {
+    let flags = args[1] as u32;
+    let kind = match flags & 0xf {
+        1 => Kind::Stream,
+        2 | 3 => Kind::Datagram,
+        5 => Kind::SeqPacket,
+        _ => return Err(EPROTONOSUPPORT),
+    };
+    if !matches!(args[2] as i32, 0 | 1) {
+        return Err(EPROTONOSUPPORT);
+    }
+    let state = SocketPair::unbound(kind).map_err(|()| ENOMEM)?;
+    process
+        .files
+        .insert(descriptor(Rc::new(state), flags), 0)
+        .ok_or(EMFILE)
+}
+
+pub(super) fn descriptor<'a>(state: Rc<SocketPair>, flags: u32) -> Descriptor<'a> {
+    Descriptor {
+        node: None,
+        description: Rc::new(OpenFileDescription::SocketPair {
+            state,
+            flags: Cell::new(2 | flags & O_NONBLOCK),
+        }),
+        close_on_exec: flags & O_CLOEXEC != 0,
+    }
+}
+
 pub(super) fn dispatch<'a>(
     process: &Process<'a>,
     description: Rc<OpenFileDescription<'a>>,
     number: usize,
     args: [usize; 6],
 ) -> Result<super::Pending<'a>, Errno> {
+    let state = SocketPair::state(&description);
+    if !state.connected() {
+        if state.kind() == Kind::Datagram && matches!(number, LISTEN | ACCEPT | ACCEPT4 | CONNECT) {
+            return Err(EOPNOTSUPP);
+        }
+        match number {
+            LISTEN => {
+                return state
+                    .listen((args[1] as i32).clamp(0, 4096) as usize)
+                    .then_some(super::Pending::Done)
+                    .ok_or(EINVAL);
+            }
+            BIND | CONNECT | ACCEPT | ACCEPT4 => {
+                return super::pathname::start(process, description, number, args);
+            }
+            RECVFROM | RECVMSG if state.kind() != Kind::Datagram => {
+                return Err(unconnected_receive(state.kind()));
+            }
+            GETPEERNAME => return Err(ENOTCONN),
+            _ => {}
+        }
+    }
     match number {
-        BIND | LISTEN | ACCEPT | ACCEPT4 => Err(EOPNOTSUPP),
+        BIND => super::pathname::start(process, description, number, args),
+        LISTEN | ACCEPT | ACCEPT4 if state.kind() == Kind::SeqPacket => Err(EINVAL),
+        LISTEN | ACCEPT | ACCEPT4 => Err(EOPNOTSUPP),
         CONNECT => Err(EISCONN),
         GETSOCKNAME | GETPEERNAME => endpoint(process, &description, number == GETPEERNAME, args),
         SENDTO => sendto(process, description, args),
@@ -99,6 +151,14 @@ pub(super) fn dispatch<'a>(
         SHUTDOWN => shutdown(&description, args),
         SETSOCKOPT | GETSOCKOPT => options(process, &description, args, number == SETSOCKOPT),
         _ => Err(EOPNOTSUPP),
+    }
+}
+
+fn unconnected_receive(kind: Kind) -> Errno {
+    if kind == Kind::SeqPacket {
+        ENOTCONN
+    } else {
+        EINVAL
     }
 }
 
@@ -112,7 +172,11 @@ pub(super) fn io<'a>(
     if offset.is_some() {
         return Err(ESPIPE);
     }
-    let kind = SocketPair::state(&description).kind();
+    let pair = SocketPair::state(&description);
+    if !write && !pair.connected() && pair.kind() != Kind::Datagram {
+        return Err(unconnected_receive(pair.kind()));
+    }
+    let kind = pair.kind();
     let action = if write {
         send(process, &description, buffer, 0, 0)?
     } else {
@@ -135,16 +199,20 @@ fn sendto<'a>(
     description: Rc<OpenFileDescription<'a>>,
     args: [usize; 6],
 ) -> Result<super::Pending<'a>, Errno> {
-    let action = send(
-        process,
-        &description,
-        Buffer::Slice {
-            address: args[1],
-            length: args[2],
-        },
-        args[4],
-        args[3],
-    )?;
+    let buffer = Buffer::Slice {
+        address: args[1],
+        length: args[2],
+    };
+    if args[4] != 0 && SocketPair::state(&description).kind() == Kind::Datagram {
+        return super::pathname::send_datagram(
+            process,
+            description,
+            buffer,
+            (args[4], args[5]),
+            args[3],
+        );
+    }
+    let action = send(process, &description, buffer, args[4], args[3])?;
     Ok(super::Pending::Local(Box::new(Operation::new(
         description,
         action,
@@ -183,8 +251,20 @@ fn sendmsg<'a>(
     args: [usize; 6],
 ) -> Result<super::Pending<'a>, Errno> {
     let header = message::header(process, args[1])?;
+    let kind = SocketPair::state(&description).kind();
     if header.name != 0 {
-        return Err(EISCONN);
+        if kind == Kind::Datagram {
+            return super::pathname::send_datagram(
+                process,
+                description,
+                header.buffer,
+                (header.name, header.length),
+                args[2],
+            );
+        }
+        if kind != Kind::SeqPacket {
+            return Err(EISCONN);
+        }
     }
     let action = send(process, &description, header.buffer, 0, args[2])?;
     Ok(super::Pending::Local(Box::new(Operation::new(
@@ -226,26 +306,54 @@ fn send(
     peer: usize,
     flags: usize,
 ) -> Result<LocalAction, Errno> {
-    check_flags(flags, DONTWAIT | NOSIGNAL)?;
-    if peer != 0 {
+    let pair = SocketPair::state(description);
+    let seqpacket = pair.kind() == Kind::SeqPacket;
+    // MSG_EOR and MSG_MORE have no effect on Unix sequenced packet records.
+    let ignored = if seqpacket { EOR | MORE } else { 0 };
+    check_flags(flags, DONTWAIT | NOSIGNAL | ignored)?;
+    if !pair.connected() {
+        return Err(if peer != 0 && !seqpacket {
+            EOPNOTSUPP
+        } else {
+            ENOTCONN
+        });
+    }
+    if peer != 0 && !seqpacket {
         return Err(EISCONN);
     }
-    let pair = SocketPair::state(description);
     let buffers = buffer.import(process)?;
     match pair.kind() {
-        Kind::Datagram => {
-            let total = buffers.total_length();
-            if total > pair.send_capacity() {
-                return Err(EMSGSIZE);
-            }
-            let bytes = buffers.gather(process, total)?;
-            if bytes.len() != total {
-                return Err(EFAULT);
-            }
-            Ok(LocalAction::Send(message::Send::snapshot(bytes)))
-        }
+        Kind::Datagram | Kind::SeqPacket => Ok(LocalAction::Send(message::Send::snapshot(
+            gather_record(process, pair, buffers)?,
+        ))),
         Kind::Stream => Ok(LocalAction::Send(message::Send::stream(process, buffers)?)),
     }
+}
+
+fn gather_record(
+    process: &Process<'_>,
+    socket: &SocketPair,
+    buffers: IoVectors,
+) -> Result<Vec<u8>, Errno> {
+    let total = buffers.total_length();
+    if total > socket.max_message() {
+        return Err(EMSGSIZE);
+    }
+    let bytes = buffers.gather(process, total)?;
+    if bytes.len() != total {
+        return Err(EFAULT);
+    }
+    Ok(bytes)
+}
+
+pub(super) fn prepare_datagram(
+    process: &Process<'_>,
+    socket: &SocketPair,
+    buffer: Buffer,
+    flags: usize,
+) -> Result<Vec<u8>, Errno> {
+    check_flags(flags, DONTWAIT | NOSIGNAL)?;
+    gather_record(process, socket, buffer.import(process)?)
 }
 
 fn shutdown<'a>(
@@ -258,19 +366,22 @@ fn shutdown<'a>(
         2 => net::Shutdown::Both,
         _ => return Err(EINVAL),
     };
-    SocketPair::state(description).shutdown(direction);
+    let pair = SocketPair::state(description);
+    if pair.connected() || pair.kind() == Kind::Datagram {
+        pair.shutdown(direction);
+    }
     Ok(super::Pending::Done)
 }
 
 fn endpoint<'a>(
     process: &Process<'_>,
-    _description: &OpenFileDescription<'a>,
-    _peer: bool,
+    description: &OpenFileDescription<'a>,
+    peer: bool,
     args: [usize; 6],
 ) -> Result<super::Pending<'a>, Errno> {
     let output = Output::new(process, args[1], args[2])?;
-    // An unnamed Unix socket has only its address family.
-    output.bytes(process, &[1, 0])?;
+    let address = SocketPair::state(description).address(peer);
+    output.unix_address(process, address.as_deref())?;
     Ok(super::Pending::Done)
 }
 
@@ -314,8 +425,16 @@ fn options<'a>(
         (1, 3) => match pair.kind() {
             Kind::Stream => 1,
             Kind::Datagram => 2,
+            Kind::SeqPacket => 5,
         },
-        (1, 4) => 0,
+        (1, 4) => {
+            let output = Output::new(process, args[3], args[4])?;
+            let error = pair.pending_error.take().map_or(0, Errno::number);
+            return Ok(super::Pending::Value(output, error));
+        }
+        (1, 38) => 0,
+        (1, 30) => usize::from(pair.listening()),
+        (1, 39) => 1,
         (1, 7) => pair.send_capacity(),
         (1, 8) => pair.capacity(),
         _ => return Err(ENOPROTOOPT),
@@ -327,6 +446,37 @@ fn options<'a>(
 }
 
 impl<'a> Operation<'a> {
+    pub(super) fn send_bytes(
+        process: &Process<'a>,
+        description: Rc<OpenFileDescription<'a>>,
+        bytes: Vec<u8>,
+    ) -> Result<Self, Errno> {
+        if !SocketPair::state(&description).connected() {
+            return Err(ENOTCONN);
+        }
+        Self::new(
+            description,
+            LocalAction::Send(message::Send::snapshot(bytes)),
+            false,
+            process,
+        )
+    }
+
+    pub(super) fn send_datagram(
+        process: &Process<'_>,
+        description: Rc<OpenFileDescription<'a>>,
+        bytes: Vec<u8>,
+        target: Weak<SocketPair>,
+        flags: usize,
+    ) -> Result<Self, Errno> {
+        Self::new(
+            description,
+            LocalAction::SendDatagram(message::Send::snapshot(bytes), target),
+            flags & DONTWAIT != 0,
+            process,
+        )
+    }
+
     fn new(
         description: Rc<OpenFileDescription<'a>>,
         action: LocalAction,
@@ -339,7 +489,7 @@ impl<'a> Operation<'a> {
         } else {
             match action {
                 LocalAction::Receive(_) => pair.receive_timeout.get(),
-                LocalAction::Send(_) => pair.send_timeout.get(),
+                LocalAction::Send(_) | LocalAction::SendDatagram(..) => pair.send_timeout.get(),
             }
         };
         Ok(Self {
@@ -373,6 +523,12 @@ impl<'a> Operation<'a> {
         self.stream_wake.is_none()
     }
 
+    pub(super) fn send_length(&self) -> Option<usize> {
+        match &self.action {
+            LocalAction::Send(send) | LocalAction::SendDatagram(send, _) => Some(send.length()),
+            LocalAction::Receive(_) => None,
+        }
+    }
     pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
         Some((self.deadline.deadline().is_none(), self.failure(EINTR)))
     }
@@ -383,7 +539,7 @@ impl<'a> Operation<'a> {
 
     fn failure(&self, error: Errno) -> SyscallResult {
         match &self.action {
-            LocalAction::Send(send) => send.result(error),
+            LocalAction::Send(send) | LocalAction::SendDatagram(send, _) => send.result(error),
             _ => Err(error),
         }
     }
@@ -394,9 +550,15 @@ impl<'a> Operation<'a> {
         loop {
             let attempt = match &mut self.action {
                 LocalAction::Send(send) => {
-                    if pair.write_broken() {
+                    let kind = pair.kind();
+                    let error = (kind == Kind::SeqPacket)
+                        .then(|| pair.pending_error.take())
+                        .flatten();
+                    if let Some(error) = error {
+                        Some(Err(error))
+                    } else if pair.write_broken() {
                         Some(Err(EPIPE))
-                    } else if pair.kind() == Kind::Stream {
+                    } else if kind == Kind::Stream {
                         let count = pair.send_stream(&send.bytes[send.offset..]);
                         if count == 0 && send.offset != send.bytes.len() {
                             None
@@ -409,19 +571,13 @@ impl<'a> Operation<'a> {
                             }
                         }
                     } else {
-                        let length = send.bytes.len();
-                        if length > pair.send_capacity() {
-                            Some(Err(EMSGSIZE))
-                        } else {
-                            match pair.send_message(&mut send.bytes) {
-                                Ok(()) => Some(Ok(length)),
-                                Err(SendError::WouldBlock) => None,
-                                Err(SendError::TooLarge) => Some(Err(EMSGSIZE)),
-                                Err(SendError::NoMemory) => Some(Err(ENOMEM)),
-                            }
-                        }
+                        enqueue(send, |bytes| pair.send_message(bytes))
                     }
                 }
+                LocalAction::SendDatagram(send, target) => match target.upgrade() {
+                    Some(target) => enqueue(send, |bytes| pair.send_datagram(&target, bytes)),
+                    None => Some(Err(ECONNREFUSED)),
+                },
                 LocalAction::Receive(receive) => receive.attempt(process, pair),
             };
             if let Some(result) = attempt {
@@ -439,6 +595,21 @@ impl<'a> Operation<'a> {
     }
 }
 
+fn enqueue(
+    send: &mut message::Send,
+    submit: impl FnOnce(&mut Vec<u8>) -> Result<(), SendError>,
+) -> Option<SyscallResult> {
+    let length = send.bytes.len();
+    match submit(&mut send.bytes) {
+        Ok(()) => Some(Ok(length)),
+        Err(SendError::WouldBlock) => None,
+        Err(SendError::TooLarge) => Some(Err(EMSGSIZE)),
+        Err(SendError::NoMemory) => Some(Err(ENOMEM)),
+        Err(SendError::Shutdown) => Some(Err(EPIPE)),
+        Err(SendError::Denied) => Some(Err(EPERM)),
+    }
+}
+
 impl Receive {
     fn new(
         process: &Process<'_>,
@@ -451,10 +622,10 @@ impl Receive {
             flags,
             DONTWAIT
                 | message::PEEK
-                | if kind == Kind::Datagram {
-                    message::TRUNC
-                } else {
-                    0
+                | match kind {
+                    Kind::Stream => 0,
+                    Kind::Datagram => message::TRUNC,
+                    Kind::SeqPacket => message::TRUNC | WAITALL,
                 },
         )?;
         Ok(Self {
@@ -466,16 +637,19 @@ impl Receive {
     }
 
     fn attempt(&self, process: &Process<'_>, pair: &SocketPair) -> Option<SyscallResult> {
-        if pair.read_closed() {
-            return Some(self.output(process, false).map(|()| 0));
+        if let Some(error) = pair.pending_error.take() {
+            return Some(Err(error));
+        }
+        let kind = pair.kind();
+        if pair.read_closed() && kind != Kind::SeqPacket {
+            return Some(self.output(process, false, None).map(|()| 0));
         }
         if !pair.has_data() {
-            if pair.peer_closed() {
-                return Some(self.output(process, false).map(|()| 0));
+            if pair.peer_closed() || pair.read_closed() {
+                return Some(self.output(process, false, None).map(|()| 0));
             }
             return None;
         }
-        let kind = pair.kind();
         let available = pair.available();
         let length = self.buffers.total_length();
         let count = length.min(available);
@@ -484,18 +658,19 @@ impl Receive {
             Ok(copied) => copied,
             Err(error) => return Some(Err(error)),
         };
-        if kind == Kind::Datagram && copied != count {
+        if kind != Kind::Stream && copied != count {
             return Some(Err(EFAULT));
         }
-        let truncated = kind == Kind::Datagram && length < available;
-        if let Err(error) = self.output(process, truncated) {
+        let truncated = kind != Kind::Stream && length < available;
+        let address = pair.sender_address();
+        if let Err(error) = self.output(process, truncated, address.as_deref()) {
             return Some(Err(error));
         }
         if self.flags & message::PEEK == 0 {
             pair.consume(copied);
         }
         Some(Ok(
-            if kind == Kind::Datagram && self.flags & message::TRUNC != 0 {
+            if kind != Kind::Stream && self.flags & message::TRUNC != 0 {
                 available
             } else {
                 copied
@@ -503,9 +678,18 @@ impl Receive {
         ))
     }
 
-    fn output(&self, process: &Process<'_>, truncated: bool) -> Result<(), Errno> {
+    fn output(
+        &self,
+        process: &Process<'_>,
+        truncated: bool,
+        address: Option<&[u8]>,
+    ) -> Result<(), Errno> {
         if let Some(peer) = &self.peer {
-            peer.bytes(process, &[])?;
+            if address.is_some() {
+                peer.unix_address(process, address)?;
+            } else {
+                peer.bytes(process, &[])?;
+            }
         }
         if let Some(header) = self.header {
             if self.peer.is_none() {

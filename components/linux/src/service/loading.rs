@@ -11,13 +11,14 @@ use crate::{
 use alloc::{rc::Rc, vec::Vec};
 use runtime::{
     Handle, Reply, Task,
-    ipc::{READABLE, ReceivedMessage, WaitItem},
+    ipc::{ReceivedMessage, WaitItem},
 };
 
 pub(super) struct Loading<'a> {
     pub id: u64,
     pub reply: Handle<Reply>,
     arguments: Arguments,
+    name: [u8; crate::process::namespace::TASK_COMM_LEN],
     terminal: Rc<Terminal>,
     executable: Chain<'a>,
     interpreters: usize,
@@ -83,6 +84,7 @@ impl<'a> Loading<'a> {
             Ok((arguments, terminal, stage, mount)) => Ok(Self {
                 id: 0,
                 reply,
+                name: crate::process::namespace::executable_name(&arguments.path),
                 arguments,
                 terminal,
                 executable: stage,
@@ -99,11 +101,11 @@ impl<'a> Loading<'a> {
         files: &fs::Client<'a>,
         machine: Machine,
         services: &Services<'_>,
-        shared: &Shared,
+        shared: &Shared<'a>,
     ) -> Result<Option<Process<'a>>, Error> {
         if let Some(loaded) =
             self.executable
-                .poll(files, machine, services, &shared.executables, None)?
+                .poll(task, files, machine, services, &shared.executables, None)?
         {
             if loaded.main.bytes.starts_with(b"#!") {
                 if self.interpreters >= MAX_INTERPRETERS {
@@ -138,20 +140,24 @@ impl<'a> Loading<'a> {
                 &self.arguments,
                 Rc::clone(&self.terminal),
                 crate::process::StartOptions {
+                    name: self.name,
                     keys,
                     random: loaded.main.random.as_ref(),
                     mount: self.mount,
                 },
                 shared,
             )
-            .map(Some);
+            .map(|mut process| {
+                process
+                    .address_space
+                    .retain_executable(loaded.main.executable);
+                Some(process)
+            });
         }
         Ok(None)
     }
 
     pub fn waits<'b>(&'b self, items: &mut Vec<WaitItem<'b>>) {
-        if let Some(call) = self.executable.call() {
-            items.push(WaitItem::new(call, READABLE));
-        }
+        items.extend(self.executable.wait());
     }
 }

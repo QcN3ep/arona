@@ -22,6 +22,8 @@ pub(in crate::syscall) enum Pending<'a> {
     Operation(Box<Operation<'a>>),
     Local(Box<local::Operation<'a>>),
     Fast(Box<super::fast::Operation<'a>>),
+    Batch(Box<super::batch::Messages<'a>>),
+    Pathname(Box<super::pathname::Operation<'a>>),
     Value(Output, usize),
     Bytes(Output, Vec<u8>),
     Ready(usize),
@@ -80,21 +82,42 @@ impl<'a> Pending<'a> {
         }
     }
 
+    pub fn sigpipe(&self) -> bool {
+        matches!(self, Self::Batch(batch) if batch.sigpipe())
+    }
+
+    pub(super) fn send_length(&self) -> Option<usize> {
+        match self {
+            Self::Operation(operation) => match &operation.action {
+                Action::Send { send, .. } => Some(send.length()),
+                _ => None,
+            },
+            Self::Local(operation) => operation.send_length(),
+            Self::Fast(operation) => operation.send_length(),
+            _ => None,
+        }
+    }
+
     pub fn needs_broad_poll(&self) -> bool {
         match self {
             Self::Local(operation) => operation.needs_broad_poll(),
             _ => true,
         }
     }
-
     pub fn take_progress(&mut self) -> bool {
         match self {
             Self::Operation(operation) => core::mem::take(&mut operation.progress),
+            Self::Batch(batch) => batch.take_progress(),
             _ => false,
         }
     }
 
-    pub fn poll(&mut self, process: &mut Process<'a>) -> Option<SyscallResult> {
+    pub fn poll(
+        &mut self,
+        process: &mut Process<'a>,
+        files: &fs::Client<'a>,
+        services: &crate::Services<'a>,
+    ) -> Option<SyscallResult> {
         match self {
             Self::Value(output, value) => Some(output.value(process, *value)),
             Self::Bytes(output, bytes) => Some(output.bytes(process, bytes)),
@@ -112,6 +135,8 @@ impl<'a> Pending<'a> {
                 result
             }
             Self::Fast(operation) => operation.poll(process),
+            Self::Batch(batch) => batch.poll(process, files, services),
+            Self::Pathname(operation) => operation.poll(process, files, services),
             Self::Create { native, flags } => match native.as_mut().unwrap().try_complete() {
                 Err(net::Error::WouldBlock) if native.as_ref().unwrap().has_pending() => None,
                 Ok(net::Completion::Done) => Some(install(
@@ -127,11 +152,21 @@ impl<'a> Pending<'a> {
         }
     }
 
-    pub fn interrupt(&self) -> Option<(bool, SyscallResult)> {
+    pub fn interrupt(&self, process: &Process<'_>) -> Option<(bool, SyscallResult)> {
+        if let Self::Batch(batch) = self {
+            return batch.interrupt(process);
+        }
+        self.single_interrupt()
+    }
+
+    pub(super) fn single_interrupt(&self) -> Option<(bool, SyscallResult)> {
         if let Self::Local(operation) = self {
             return operation.interrupt();
         }
         if let Self::Fast(operation) = self {
+            return operation.interrupt();
+        }
+        if let Self::Pathname(operation) = self {
             return operation.interrupt();
         }
         let Self::Operation(operation) = self else {
@@ -165,6 +200,8 @@ impl<'a> Pending<'a> {
                 }
             }
             Self::Local(operation) => operation.waits(items),
+            Self::Batch(batch) => batch.waits(items),
+            Self::Pathname(operation) => operation.waits(items),
             Self::Operation(operation) => operation.waits(items),
             Self::Fast(operation) => operation.waits(items),
             _ => {}
@@ -290,10 +327,24 @@ impl<'a> Operation<'a> {
 
     fn poll_inner(&mut self, process: &mut Process<'a>) -> Result<Option<usize>, Errno> {
         loop {
-            if let Action::Receive(receive) = &self.action
-                && let Some(count) = receive.buffered(process, Socket::state(&self.description))?
+            let socket = Socket::state(&self.description);
+            if self.lease.is_none()
+                && let Action::Receive(receive) = &self.action
             {
-                return Ok(Some(count));
+                if let Some(error) = socket.pending_error.take() {
+                    return Err(error);
+                }
+                if let Some(count) = receive.buffered(process, socket)? {
+                    return Ok(Some(count));
+                }
+            }
+            if let Action::GetOption {
+                name: None, output, ..
+            } = &self.action
+                && self.lease.is_none()
+                && let Some(error) = socket.pending_error.take()
+            {
+                return output.value(process, error.number()).map(Some);
             }
             if self.lease.is_none() {
                 if self.waiting && self.deadline.expired()? {

@@ -5,7 +5,7 @@
 mod devfs;
 pub(crate) mod directory;
 pub(crate) mod mount;
-mod network;
+pub(crate) mod network;
 pub(crate) mod procfs;
 mod stat_cache;
 mod walk;
@@ -23,6 +23,7 @@ use alloc::{rc::Rc, vec::Vec};
 
 pub(crate) use walk::{Resolved, Walk};
 
+#[derive(Clone)]
 pub(crate) struct Lookup<'a> {
     pub name: Vec<u8>,
     pub anchor: Option<Rc<OpenFileDescription<'a>>>,

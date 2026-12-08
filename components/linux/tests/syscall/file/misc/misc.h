@@ -63,13 +63,17 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define SYS_EPOLL_CTL 21
 #define SYS_EPOLL_PWAIT 22
 #define SYS_DUP 23
+#define SYS_DUP3 24
 #define SYS_FCNTL 25
 #define SYS_IOCTL 29
+#define SYS_FLOCK 32
+#define SYS_MKNODAT 33
 #define SYS_MKDIRAT 34
 #define SYS_UNLINKAT 35
 #define SYS_SYMLINKAT 36
 #define SYS_FTRUNCATE 46
 #define SYS_FSTATFS 44
+#define SYS_TRUNCATE 45
 #define SYS_FACCESSAT 48
 #define SYS_CHDIR 49
 #define SYS_FCHDIR 50
@@ -89,11 +93,14 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define SYS_PREAD64 67
 #define SYS_PWRITE64 68
 #define SYS_SENDFILE 71
+#define SYS_SPLICE 76
+#define SYS_TEE 77
 #define SYS_PPOLL 73
 #define SYS_SIGNALFD4 74
 #define SYS_FSTAT 80
 #define SYS_SYNC 81
 #define SYS_FSYNC 82
+#define SYS_SYNC_FILE_RANGE 84
 #define SYS_TIMERFD_CREATE 85
 #define SYS_TIMERFD_SETTIME 86
 #define SYS_UTIMENSAT 88
@@ -124,6 +131,7 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define SYS_GETSOCKNAME 204
 #define SYS_SETSOCKOPT 208
 #define SYS_SHUTDOWN 210
+#define SYS_READAHEAD 213
 #define SYS_CLONE 220
 #define SYS_MMAP 222
 #define SYS_MPROTECT 226
@@ -131,10 +139,13 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define SYS_BRK 214
 #define SYS_WAIT4 260
 #define SYS_PRLIMIT64 261
+#define SYS_PREADV2 286
+#define SYS_PWRITEV2 287
 #define SYS_EXECVE 221
 #define SYS_STATX 291
 #define SYS_FACCESSAT2 439
 #define SYS_EPOLL_PWAIT2 441
+#define SYS_FUTEX_WAITV 449
 #define SYS_FCHMODAT2 452
 
 
@@ -195,6 +206,7 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define RLIMIT_STACK 3
 #define RLIMIT_NOFILE 7
 #define RLIMIT_AS 9
+#define RLIMIT_LOCKS 10
 
 #define TIOCGWINSZ 0x5413
 #define TCGETS 0x5401
@@ -214,6 +226,7 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define ESRCH 3
 #define EINTR 4
 #define EIO 5
+#define ENXIO 6
 #define EBADF 9
 #define EAGAIN 11
 #define ENOMEM 12
@@ -223,6 +236,7 @@ struct epoll_event { unsigned int events; unsigned long data; };
 #define ENOTDIR 20
 #define EISDIR 21
 #define EINVAL 22
+#define ENOSPC 28
 #define EMFILE 24
 #define EFBIG 27
 #define ESPIPE 29

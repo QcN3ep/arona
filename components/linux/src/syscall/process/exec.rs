@@ -9,21 +9,29 @@ use crate::{
     process::{
         Process, Thread,
         image::{Chain, Executable, MAX_INTERPRETERS, parse_script, script_arguments},
+        namespace::{TASK_COMM_LEN, executable_name},
     },
     protocol::Arguments,
     syscall::{
         Operation, Outcome,
-        abi::{EFAULT, EIO, ELOOP, ENOEXEC, ENOMEM, Errno},
+        abi::{EAGAIN, EFAULT, EIO, ELOOP, ENOEXEC, ENOMEM, Errno},
         file::{filesystem_error, path::Lookup},
     },
 };
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
-use runtime::{Call, Handle, thread::UserEntry};
+use runtime::{
+    Channel, Handle,
+    ipc::{PEER_CLOSED, WRITABLE, WaitItem},
+    thread::UserEntry,
+};
 
 pub(in crate::syscall) struct Pending<'a> {
+    lookup: Lookup<'a>,
+    blocked: Option<Rc<Handle<Channel>>>,
     executable: Option<Chain<'a>>,
     walk: Option<crate::vfs::Walk<'a>>,
     arguments: Arguments,
+    name: [u8; TASK_COMM_LEN],
     depth: usize,
     _anchor: Option<Rc<crate::file::OpenFileDescription<'a>>>,
 }
@@ -49,6 +57,8 @@ pub(in crate::syscall) fn start<'a>(
             envp,
         };
         Ok(Pending {
+            lookup: lookup.clone(),
+            blocked: None,
             executable: None,
             walk: Some(crate::vfs::Walk::new(
                 lookup,
@@ -56,6 +66,7 @@ pub(in crate::syscall) fn start<'a>(
                 false,
                 (process.credentials.euid != 0).then(|| process.credentials.effective()),
             )?),
+            name: executable_name(&arguments.path),
             arguments,
             depth: 0,
             _anchor: None,
@@ -156,7 +167,7 @@ impl<'a> Pending<'a> {
         }
         let lookup = Lookup::from_name(process, crate::syscall::AT_FDCWD, interpreter.to_vec())?;
         let walk = crate::vfs::Walk::new(
-            lookup,
+            lookup.clone(),
             true,
             false,
             (process.credentials.euid != 0).then(|| process.credentials.effective()),
@@ -165,15 +176,19 @@ impl<'a> Pending<'a> {
         script_arguments(&mut self.arguments, interpreter, argument);
         self.executable = None;
         self.walk = Some(walk);
+        self.lookup = lookup;
         self._anchor = None;
         Ok(())
     }
 
-    pub fn call(&self) -> Option<&Handle<Call>> {
-        self.walk
-            .as_ref()
-            .and_then(crate::vfs::Walk::call)
-            .or_else(|| self.executable.as_ref().and_then(Chain::call))
+    pub fn waits<'b>(&'b self, items: &mut Vec<WaitItem<'b>>) {
+        if let Some(channel) = self.blocked.as_deref() {
+            items.push(WaitItem::new(channel, WRITABLE | PEER_CLOSED));
+        } else if let Some(wait) = self.walk.as_ref().and_then(crate::vfs::Walk::wait) {
+            items.push(wait);
+        } else if let Some(wait) = self.executable.as_ref().and_then(Chain::wait) {
+            items.push(wait);
+        }
     }
 
     pub fn poll(
@@ -183,6 +198,38 @@ impl<'a> Pending<'a> {
         files: &fs::Client<'a>,
         services: &Services<'_>,
     ) -> Option<Result<(), Errno>> {
+        self.blocked = None;
+        let result = self.prepare(process, files, services)?;
+        let loaded = match result {
+            Ok(loaded) => loaded,
+            Err(EAGAIN) => {
+                // Only image lookup and reads have run. Retry from the captured directory
+                // after the file service has room for another request.
+                self.executable = None;
+                self._anchor = None;
+                self.walk = match crate::vfs::Walk::new(
+                    self.lookup.clone(),
+                    true,
+                    false,
+                    (process.credentials.euid != 0).then(|| process.credentials.effective()),
+                ) {
+                    Ok(walk) => Some(walk),
+                    Err(error) => return Some(Err(error)),
+                };
+                self.blocked = Some(files.shared_channel());
+                return None;
+            }
+            Err(error) => return Some(Err(error)),
+        };
+        self.install(process, index, files, services, loaded)
+    }
+
+    fn prepare(
+        &mut self,
+        process: &Process<'a>,
+        files: &fs::Client<'a>,
+        services: &Services<'_>,
+    ) -> Option<Result<crate::process::image::Images, Errno>> {
         if let Some(walk) = self.walk.as_mut() {
             let resolved = match walk.poll(process, files, services)? {
                 Ok(resolved) => resolved,
@@ -201,17 +248,27 @@ impl<'a> Pending<'a> {
             self.walk = None;
             self.executable = Some(Chain::new(executable));
         }
-        let loaded = match self.executable.as_mut().unwrap().poll(
+        match self.executable.as_mut().unwrap().poll(
+            process.supervisor,
             files,
             process.machine,
             services,
             &process.executables,
             Some(process),
         ) {
-            Ok(Some(loaded)) => loaded,
-            Ok(None) => return None,
-            Err(err) => return Some(Err(error(err))),
-        };
+            Ok(loaded) => loaded.map(Ok),
+            Err(err) => Some(Err(error(err))),
+        }
+    }
+
+    fn install(
+        &mut self,
+        process: &mut Process<'a>,
+        index: usize,
+        files: &fs::Client<'a>,
+        services: &Services<'_>,
+        loaded: crate::process::image::Images,
+    ) -> Option<Result<(), Errno>> {
         if loaded.main.bytes.starts_with(b"#!") {
             return match parse_script(&loaded.main.bytes).map_err(error).and_then(
                 |(interpreter, argument)| {
@@ -247,7 +304,12 @@ impl<'a> Pending<'a> {
                 keys,
                 &self.arguments,
                 loaded.main.random.as_ref(),
-            )
+                self.name,
+            )?;
+            process
+                .address_space
+                .retain_executable(loaded.main.executable);
+            Ok(())
         })())
     }
 }
@@ -262,6 +324,7 @@ fn replace(
     ),
     arguments: &Arguments,
     random: Option<&[u8; 16]>,
+    name: [u8; TASK_COMM_LEN],
 ) -> Result<(), Errno> {
     let entry = images.entry();
     let (space, stack) = AddressSpace::load(
@@ -280,11 +343,9 @@ fn replace(
     )
     .map_err(error)?;
     // execve keeps the scheduling policy and nice value of the replaced thread.
-    let (policy, nice, priority) = (
-        process.threads[index].policy,
-        process.threads[index].nice,
-        process.threads[index].priority,
-    );
+    let scheduling = Rc::new(core::cell::Cell::new(
+        process.threads[index].scheduling.get(),
+    ));
     let initial_state = process.machine.initial(entry, stack);
     let restricted = space
         .create_restricted(UserEntry {
@@ -295,6 +356,8 @@ fn replace(
         })
         .map_err(super::error)?;
     process.fast_filter.rebind(&space).map_err(|_| EIO)?;
+    let personality = process.threads[index].personality;
+    let no_new_privs = process.threads[index].no_new_privs;
     let thread_signals = Rc::clone(&process.threads[index].signals);
     // Stop old user threads before releasing their robust locks. The old
     // address space stays alive until all owner-death updates finish.
@@ -305,9 +368,11 @@ fn replace(
         process.robust_list_cleanup(index);
     }
     // Exec keeps the process CPU-time accounting, so include the retired threads.
+    let current_cpu_ns = process.threads[index].cpu_ns.get();
     for thread in &process.threads {
-        process.cpu_ns = process.cpu_ns.saturating_add(thread.cpu_ns.get());
-        process.namespace.remove_thread(thread.tid);
+        let cpu_ns = thread.cpu_ns.get();
+        process.cpu_ns = process.cpu_ns.saturating_add(cpu_ns);
+        process.namespace.remove_thread(thread.tid, cpu_ns);
     }
     if let Some(record) = process
         .namespace
@@ -317,9 +382,14 @@ fn replace(
     {
         record.usage.cpu_ns = process.cpu_ns;
     }
+    let perf_clock = process.threads[index].perf_clock.take();
     process.threads.clear();
     process.has_exited_threads = false;
     process.signals.borrow_mut().exec();
+    process
+        .timers
+        .posix
+        .clear(&mut process.signals.borrow_mut().pending);
     process.signal_return = None;
     {
         let mut signals = thread_signals.borrow_mut();
@@ -329,9 +399,17 @@ fn replace(
         signals.restart_frames.clear();
     }
     let cpu_ns = Rc::new(core::cell::Cell::new(0));
-    process
-        .namespace
-        .register_thread(process.pid, process.pid, &cpu_ns, &thread_signals);
+    if let Some(clock) = &perf_clock {
+        clock.retire(current_cpu_ns, Some(Rc::clone(&cpu_ns)));
+    }
+    process.namespace.register_thread(
+        process.pid,
+        process.pid,
+        &cpu_ns,
+        &thread_signals,
+        &scheduling,
+        name,
+    );
     process.detach_shared_memory();
     if process.address_space.is_attached() {
         let _ = process.supervisor.detach_restricted();
@@ -342,10 +420,11 @@ fn replace(
     process.threads.push(Thread {
         restricted,
         tid: process.pid,
-        policy,
-        nice,
-        priority,
+        personality,
+        no_new_privs,
         cpu_ns,
+        perf_clock: core::cell::RefCell::new(perf_clock),
+        scheduling,
         clear_tid: 0,
         robust_list: 0,
         pending: None,
@@ -358,7 +437,9 @@ fn replace(
         exited: false,
         exit_status: 0,
     });
-    process.files.close_on_exec();
+    process.files.close_on_exec(|inode| {
+        process.namespace.record_locks.close(process.pid, inode);
+    });
     // Interval timers survive exec, but previous threads' CPU time is not carried over.
     process.timers.rebase_cpu(process.cpu_time_ns());
     // Exec resets process-wide membarrier registrations.

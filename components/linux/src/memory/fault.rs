@@ -12,9 +12,10 @@ use runtime::{
 use super::{
     AddressSpace, HUGE_FRAMES, files,
     frames::{FRAME_RIGHTS, Span, SpanFrames, strip_write},
-    space::{FILE_FAULT_PAGES, VmaKind},
+    space::{FILE_FAULT_PAGES, SharedPages, VmaKind},
 };
 use crate::elf::PAGE_SIZE;
+use crate::file::ReadAdvice;
 
 const HUGE_RIGHTS: Rights = FRAME_RIGHTS
     .union(Rights::DUPLICATE)
@@ -24,6 +25,12 @@ enum FaultPlan {
     Demand {
         window: Range<usize>,
         page: usize,
+        permissions: Permissions,
+    },
+    SharedDemand {
+        page: usize,
+        offset: usize,
+        pages: SharedPages,
         permissions: Permissions,
     },
     FileDemand {
@@ -72,6 +79,12 @@ impl AddressSpace {
                 page,
                 permissions,
             } => self.materialize_demand(window, page, permissions),
+            FaultPlan::SharedDemand {
+                page,
+                offset,
+                pages,
+                permissions,
+            } => self.materialize_shared(page, offset, &pages, permissions),
             FaultPlan::FileDemand {
                 window,
                 offset,
@@ -174,11 +187,19 @@ impl AddressSpace {
             return None;
         }
         if let Some(view) = &vma.file {
-            let window = fault_window(&state, vma_range, page, FILE_FAULT_PAGES);
+            let window = fault_window(&state, vma_range, page, vma.advice.read);
             return Some(FaultPlan::FileDemand {
                 offset: vma.file_offset as usize + (window.start - vma.start),
                 window,
                 file: Rc::clone(&view.file),
+                permissions,
+            });
+        }
+        if let VmaKind::Shared { offset, .. } = kind {
+            return Some(FaultPlan::SharedDemand {
+                page,
+                offset: offset + (page - vma.start),
+                pages: vma.shared_pages.clone()?,
                 permissions,
             });
         }
@@ -212,6 +233,34 @@ impl AddressSpace {
             page,
             permissions,
         })
+    }
+
+    fn materialize_shared(
+        &self,
+        page: usize,
+        offset: usize,
+        pages: &SharedPages,
+        permissions: Permissions,
+    ) -> Result<bool, runtime::Error> {
+        let mut pages = pages.borrow_mut();
+        let frames = match pages.get(&offset) {
+            Some(frames) => Rc::clone(frames),
+            None => {
+                let frames = Rc::new(self.native.task().allocate(1, FRAME_RIGHTS)?);
+                pages.insert(offset, Rc::clone(&frames));
+                frames
+            }
+        };
+        self.tasks.map(&frames, 0, 1, page, permissions)?;
+        self.state.borrow_mut().insert_span(Span {
+            start: page,
+            end: page + PAGE_SIZE,
+            frames: SpanFrames::new(frames, 0, 1),
+            mapped_permissions: permissions,
+            cow: false,
+            huge: false,
+        });
+        Ok(true)
     }
 
     fn materialize_demand(
@@ -259,6 +308,9 @@ impl AddressSpace {
             }
             Err(error) => return Err(error),
         };
+        if slice.pages == 1 {
+            return Ok(());
+        }
         for range in [window.start..mapped.start, mapped.end..window.end] {
             let mut start = range.start;
             while start < range.end {
@@ -419,7 +471,7 @@ impl AddressSpace {
     }
 
     /// Materializes lazy pages and breaks CoW across `[address .. address + length)`.
-    pub(super) fn ensure_range(
+    pub(crate) fn ensure_range(
         &self,
         address: usize,
         length: usize,
@@ -467,12 +519,16 @@ fn fault_window(
     state: &super::space::SpaceState,
     vma: Range<usize>,
     page: usize,
-    fault_pages: usize,
+    advice: ReadAdvice,
 ) -> Range<usize> {
-    let chunk = fault_pages * PAGE_SIZE;
-    let aligned = page & !(chunk - 1);
-    let mut start = aligned.max(vma.start);
-    let mut end = aligned.saturating_add(chunk).min(vma.end);
+    let chunk = FILE_FAULT_PAGES * PAGE_SIZE;
+    let window = match advice {
+        ReadAdvice::Random => return page..page + PAGE_SIZE,
+        ReadAdvice::Sequential => page,
+        ReadAdvice::Normal => page & !(chunk - 1),
+    };
+    let mut start = window.max(vma.start);
+    let mut end = window.saturating_add(chunk).min(vma.end);
     if let Some((_, prev)) = state.spans.range(..=page).next_back()
         && prev.end > start
     {

@@ -2,23 +2,6 @@
 
 extern long shm_syscall(long number, const long arguments[6]);
 
-void *memset(void *destination, int value, unsigned long length) {
-    unsigned char *bytes = destination;
-    for (unsigned long index = 0; index < length; ++index) {
-        bytes[index] = (unsigned char)value;
-    }
-    return destination;
-}
-
-void *memcpy(void *destination, const void *source, unsigned long length) {
-    unsigned char *output = destination;
-    const unsigned char *input = source;
-    for (unsigned long index = 0; index < length; ++index) {
-        output[index] = input[index];
-    }
-    return destination;
-}
-
 #define P(value) ((long)(value))
 #define SC(number, ...) shm_syscall(number, (long[6]){__VA_ARGS__})
 #define CHECK(condition) do { if (!(condition)) shm_fail(__LINE__); } while (0)
@@ -96,9 +79,37 @@ static long wait_child(long child) {
     return status;
 }
 
+static long realtime_seconds(void) {
+    long time[2] = {0, 0};
+    long result = SC(113, 0, P(time));
+    CHECK(result == 0 || result == -95);
+    return time[0];
+}
+
+static unsigned long read_sysctl(const char *path) {
+    long fd = SC(56, -100, P(path), 0, 0);
+    CHECK(fd >= 0);
+    char text[24];
+    long size = SC(63, fd, P(text), sizeof(text));
+    CHECK(size > 1 && text[size - 1] == '\n');
+    unsigned long value = 0;
+    for (long offset = 0; offset < size - 1; ++offset) {
+        CHECK(text[offset] >= '0' && text[offset] <= '9');
+        value = value * 10 + (unsigned long)(text[offset] - '0');
+    }
+    CHECK(SC(57, fd) == 0);
+    return value;
+}
+
 static void basic(void) {
+    long before = realtime_seconds();
     long id = SC(194, KEY1, 8192, IPC_CREAT | 0600);
     CHECK(id >= 0);
+    struct shmid_ds created = {0};
+    CHECK(SC(195, id, IPC_STAT, P(&created)) == 0);
+    CHECK(created.ctime >= before && created.ctime <= realtime_seconds());
+    CHECK(created.atime == 0 && created.dtime == 0 && created.lpid == 0);
+    CHECK(created.nattch == 0);
     CHECK(SC(194, KEY1, 4096, IPC_CREAT | 0600) == id);
     CHECK(SC(194, KEY1, 8192, IPC_CREAT | IPC_EXCL | 0600) == -17);
     CHECK(SC(194, KEY1, 16384, 0600) == -22);
@@ -129,12 +140,16 @@ static void basic(void) {
     CHECK(stat.nattch == 2);
     CHECK(stat.cpid == (int)SC(172));
     CHECK(stat.lpid == (int)SC(172));
+    CHECK(stat.atime >= created.ctime && stat.atime <= realtime_seconds());
+    CHECK(stat.dtime == 0 && stat.ctime == created.ctime);
 
+    before = realtime_seconds();
     stat.perm.mode = 0640;
     CHECK(SC(195, id, IPC_SET, P(&stat)) == 0);
     struct shmid_ds changed = {0};
     CHECK(SC(195, id, IPC_STAT, P(&changed)) == 0);
     CHECK(changed.perm.mode == 0640);
+    CHECK(changed.ctime >= before && changed.ctime <= realtime_seconds());
 
     CHECK(SC(195, id, SHM_LOCK, 0) == 0);
     CHECK(SC(195, id, IPC_STAT, P(&changed)) == 0);
@@ -150,7 +165,7 @@ static void basic(void) {
         struct shmid_ds slot_stat = {0};
         long found = SC(195, slot, SHM_STAT_ANY, P(&slot_stat));
         if (found == -22) {
-            break;
+            continue;
         }
         CHECK(found >= 0);
         if (found == id) {
@@ -201,29 +216,83 @@ static void basic(void) {
     CHECK(SC(197, 0x10000) == -22);
     CHECK(SC(195, id, IPC_STAT, P(&stat)) == 0);
     CHECK(stat.nattch == 1);
+    before = realtime_seconds();
     CHECK(SC(197, P(second)) == 0);
     CHECK(SC(195, id, IPC_STAT, P(&stat)) == 0);
     CHECK(stat.nattch == 0);
-
-    long huge = SC(194, 0, SHMMAX, 0600);
-    CHECK(huge >= 0);
-    CHECK(SC(196, huge, 0, 0) == -12);
-    CHECK(SC(195, huge, IPC_RMID, 0) == 0);
+    CHECK(stat.dtime >= before && stat.dtime <= realtime_seconds());
 
     struct shminfo info = {0};
     CHECK(SC(195, 0, IPC_INFO, P(&info)) >= 0);
     CHECK(info.max == SHMMAX);
     CHECK(info.min == 1);
     CHECK(info.mni >= 1 && info.all >= 1);
+    CHECK(read_sysctl("/proc/sys/kernel/shmmax") == info.max);
+    CHECK(read_sysctl("/proc/sys/kernel/shmmni") == info.mni);
+    CHECK(read_sysctl("/proc/sys/kernel/shmall") == info.all);
     struct shm_info summary = {0};
     CHECK(SC(195, 0, SHM_INFO, P(&summary)) >= 0);
     CHECK(summary.used_ids >= 1);
     CHECK(summary.total >= 2);
     CHECK(summary.resident <= summary.total);
 
+    // Reserve the remaining pages without faulting them into memory.
+    unsigned long remaining_bytes = (info.all - summary.total) * 4096;
+    long huge = SC(194, 0, remaining_bytes, 0600);
+    CHECK(huge >= 0);
+    CHECK(SC(194, 0, 1, 0600) == -28);
+    CHECK(SC(196, huge, 0, 0) == -12);
+    CHECK(SC(195, huge, IPC_RMID, 0) == 0);
+    struct shm_info released = {0};
+    CHECK(SC(195, 0, SHM_INFO, P(&released)) >= 0);
+    CHECK(released.total == summary.total && released.used_ids == summary.used_ids);
+
     CHECK(SC(195, id, IPC_RMID, 0) == 0);
     CHECK(SC(194, KEY1, 4096, 0600) == -2);
     CHECK(SC(195, id, IPC_STAT, P(&stat)) == -22);
+}
+
+static void enumerate_segments(void) {
+    struct shminfo info = {0};
+    struct shm_info before = {0}, summary = {0};
+    struct shmid_ds stat = {0};
+    long prior_max = SC(195, 0, SHM_INFO, P(&before));
+    CHECK(prior_max >= 0);
+    long first = SC(194, 0, 1, 0600);
+    long last = SC(194, 0, 4097, 0600);
+    CHECK(first >= 0 && last >= 0 && first != last);
+    long high = SC(195, 0, SHM_INFO, P(&summary));
+    CHECK(high >= 0);
+    CHECK(SC(195, 0, IPC_INFO, P(&info)) == high);
+    CHECK(SC(195, -1, IPC_INFO, P(&info)) == -22);
+    CHECK(SC(195, -1, SHM_INFO, P(&summary)) == -22);
+    CHECK(summary.used_ids == before.used_ids + 2);
+    CHECK(summary.total == before.total + 3);
+    CHECK(SC(195, last, SHM_STAT_ANY, P(&stat)) == last);
+    CHECK(stat.segsz == 4097);
+    long first_slot = -1, last_slot = -1;
+    for (long slot = 0; slot <= high; ++slot) {
+        long id = SC(195, slot, SHM_STAT_ANY, P(&stat));
+        if (id == first) first_slot = slot;
+        if (id == last) last_slot = slot;
+    }
+    CHECK(first_slot >= 0 && last_slot >= 0 && first_slot != last_slot);
+    CHECK(SC(195, first, IPC_RMID, 0) == 0);
+    CHECK(SC(195, first_slot, SHM_STAT_ANY, P(&stat)) == -22);
+    CHECK(SC(195, last_slot, SHM_STAT, P(&stat)) == last);
+    CHECK(SC(195, 0, SHM_INFO, P(&summary)) == high);
+    CHECK(summary.used_ids == before.used_ids + 1 && summary.total == before.total + 2);
+
+    long fd = SC(56, -100, P("/proc/sysvipc/shm"), 0, 0);
+    CHECK(fd >= 0);
+    char proc[1024];
+    long length = SC(63, fd, P(proc), sizeof(proc));
+    CHECK(length > 0 && proc[0] == 'k' && proc[1] == 'e' && proc[2] == 'y');
+    CHECK(SC(57, fd) == 0);
+
+    CHECK(SC(195, last, IPC_RMID, 0) == 0);
+    CHECK(SC(195, 0, SHM_INFO, P(&summary)) == prior_max);
+    CHECK(summary.used_ids == before.used_ids && summary.total == before.total);
 }
 
 static void lifecycle(void) {
@@ -253,8 +322,17 @@ static void lifecycle(void) {
     CHECK(SC(196, id, 0, 0) == -22);
 }
 
+static void check_exec_detachment(void) {
+    long id = SC(194, KEY1, 8192, 0600);
+    CHECK(id >= 0);
+    struct shmid_ds stat = {0};
+    CHECK(SC(195, id, IPC_STAT, P(&stat)) == 0);
+    CHECK(stat.nattch == 1 && stat.lpid == SC(172));
+    CHECK(stat.dtime >= stat.atime && stat.dtime <= realtime_seconds());
+}
+
 static void shared_fork(void) {
-    long id = SC(194, 0, 8192, 0600);
+    long id = SC(194, KEY1, 8192, IPC_CREAT | IPC_EXCL | 0600);
     CHECK(id >= 0);
     char *mapping = (char *)SC(196, id, 0, 0);
     CHECK(mapping > 0);
@@ -275,6 +353,19 @@ static void shared_fork(void) {
     }
     CHECK(wait_child(child) == 42 << 8);
     CHECK(mapping[0] == 0x33 && mapping[1] == 0x44);
+    struct shmid_ds stat = {0};
+    CHECK(SC(195, id, IPC_STAT, P(&stat)) == 0);
+    CHECK(stat.nattch == 1 && stat.lpid == child);
+    CHECK(stat.dtime >= stat.atime && stat.dtime <= realtime_seconds());
+
+    child = SC(220, 17, 0, 0, 0, 0);
+    CHECK(child >= 0);
+    if (child == 0) {
+        const char *arguments[] = {"/bin/linux-shm", "exec", 0};
+        SC(221, P(arguments[0]), P(arguments), 0);
+        shm_fail(__LINE__);
+    }
+    CHECK(wait_child(child) == 42 << 8);
     CHECK(SC(197, P(mapping)) == 0);
     CHECK(SC(195, id, IPC_RMID, 0) == 0);
 }
@@ -300,7 +391,7 @@ static void permissions(void) {
             struct shmid_ds slot_stat = {0};
             long found = SC(195, slot, SHM_STAT_ANY, P(&slot_stat));
             if (found == -22) {
-                break;
+                continue;
             }
             CHECK(found >= 0);
             if (found == restricted) {
@@ -417,8 +508,11 @@ static void mapping_changes(void) {
 void shm_main(const char *mode) {
     if (*mode == 'b') {
         basic();
+    enumerate_segments();
     } else if (*mode == 'f') {
         shared_fork();
+    } else if (*mode == 'e') {
+        check_exec_detachment();
     } else if (*mode == 'l') {
         lifecycle();
     } else if (*mode == 'p') {

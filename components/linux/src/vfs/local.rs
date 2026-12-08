@@ -21,6 +21,11 @@ const DIRECTORIES: &[&[u8]] = &[
     b"/sys/devices/system",
     b"/sys/devices/system/cpu",
     b"/sys/kernel",
+    b"/proc/sys",
+    b"/proc/sys/kernel",
+    b"/proc/sys/fs",
+    b"/proc/sysvipc",
+    b"/sys/block",
 ];
 
 pub(crate) fn contains(path: &[u8]) -> bool {
@@ -32,6 +37,7 @@ pub(crate) fn contains(path: &[u8]) -> bool {
 
 pub(crate) fn link(process: &Process<'_>, path: &[u8]) -> Option<Vec<u8>> {
     match path {
+        b"/proc/mounts" => Some(b"self/mounts".to_vec()),
         b"/proc/self" | b"/proc/thread-self" => Some(format!("{}", process.pid).into_bytes()),
         _ => super::procfs::link(process, path),
     }
@@ -52,15 +58,61 @@ pub(crate) fn metadata(
         };
         return Ok(directory_metadata(path, inode));
     }
+    if let Some(minor) = crate::file::loop_device::sysfs_device(path) {
+        let inode = process.loops.sysfs_inode(minor).ok_or(ENOENT)?;
+        return Ok(directory_metadata(path, inode));
+    }
+    if let Some(minor) = crate::file::loop_device::sysfs_attributes(path) {
+        let inode = process.loops.attributes_inode(minor).ok_or(ENOENT)?;
+        return Ok(directory_metadata(path, inode));
+    }
     if let Some(id) = path.strip_prefix(b"/proc/").and_then(pid) {
-        if process.namespace.processes.borrow().contains_key(&id) {
+        return process
+            .namespace
+            .process_id(id)
+            .map(|_| directory_metadata(path, super::procfs::process_inode(id, 0)))
+            .ok_or(ENOENT);
+    }
+    if let Some(directory) = super::procfs::task_directory(process, path) {
+        return Ok(directory_metadata(path, directory.inode()));
+    }
+    if let Some((owner, fd)) = super::procfs::fdinfo_path(path) {
+        if let Some(fd) = fd {
+            super::procfs::fdinfo(process, owner, fd)?;
             return Ok(fs::Metadata {
+                inode: identity(path),
+                mode: 0o100400,
+                links: 1,
+                uid: process.credentials.euid,
                 device: device_id(path),
                 mount: super::mount::identity(path),
-                ..directory(super::procfs::process_inode(id, 0))
+                ..fs::Metadata::default()
             });
         }
-        return Err(ENOENT);
+        super::procfs::fd_table(process, owner)?;
+        return Ok(directory_metadata(path, identity(path)));
+    }
+    if let Some((owner, fd)) = super::procfs::fd_path(path) {
+        let table = super::procfs::fd_table(process, owner)?;
+        if let Some(fd) = fd {
+            let entries = table.borrow();
+            let entry = entries.get(&fd).ok_or(ENOENT)?;
+            let mode = match entry.mode {
+                0 => 0o500,
+                1 => 0o300,
+                _ => 0o700,
+            };
+            return Ok(fs::Metadata {
+                inode: identity(path),
+                mode: 0o120000 | mode,
+                size: entry.name.len() as u64,
+                links: 1,
+                device: device_id(path),
+                mount: super::mount::identity(path),
+                ..fs::Metadata::default()
+            });
+        }
+        return Ok(directory_metadata(path, identity(path)));
     }
     if let Some(target) = link(process, path) {
         return Ok(fs::Metadata {
@@ -76,6 +128,14 @@ pub(crate) fn metadata(
     if let Some(file) = super::procfs::resolve(process, path) {
         return Ok(fs::Metadata {
             inode: file.inode(process.pid),
+            size: if matches!(
+                file,
+                super::procfs::File::LoopStat { .. } | super::procfs::File::LoopAttribute { .. }
+            ) {
+                4096
+            } else {
+                0
+            },
             mode: 0o100444,
             links: 1,
             device: device_id(path),
@@ -125,6 +185,11 @@ pub(crate) fn metadata(
             ..fs::Metadata::default()
         });
     }
+    if let Some(mut info) = process.loops.metadata(path) {
+        info.device = device_id(path);
+        info.mount = super::mount::identity(path);
+        return Ok(info);
+    }
     if let Some(node) = path.strip_prefix(b"/dev/").and_then(|name| {
         services
             .blocks
@@ -136,7 +201,7 @@ pub(crate) fn metadata(
         let minor = node.disk as u64 * 16 + u64::from(node.partition);
         return Ok(fs::Metadata {
             inode: 0x1000 + minor,
-            rdev: 254 << 8 | minor,
+            rdev: crate::file::block::disk_rdev(minor),
             mode: 0o060660,
             links: 1,
             device: device_id(path),
@@ -161,15 +226,6 @@ pub(crate) fn directory_metadata(path: &[u8], inode: u64) -> fs::Metadata {
         } else {
             0o040555
         },
-        links: 2,
-        ..fs::Metadata::default()
-    }
-}
-
-fn directory(inode: u64) -> fs::Metadata {
-    fs::Metadata {
-        inode,
-        mode: 0o040555,
         links: 2,
         ..fs::Metadata::default()
     }

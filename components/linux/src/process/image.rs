@@ -5,12 +5,15 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
 use fs::ReadAt;
-use runtime::{Call, Handle};
+use runtime::{
+    Handle, Task,
+    ipc::{READABLE, WaitItem},
+};
 
 use crate::{
     Error, Services,
     elf::{Image, Machine, PAGE_SIZE},
-    memory::cache::{ExecutableCache, ImageKey},
+    memory::cache::{ExecutableCache, ImageKey, ReadFlight, ReadFollower, ReadReservation},
     protocol::Arguments,
 };
 
@@ -27,10 +30,16 @@ enum Stage<'a> {
     Open(fs::client::PendingNode<'a>),
     Check {
         file: Option<fs::File<'a>>,
-        pending: fs::client::PendingMetadata,
+        pending: fs::client::PendingExecutableMetadata,
+    },
+    AwaitRead {
+        file: Option<fs::File<'a>>,
+        key: ImageKey,
+        read: ReadFollower,
     },
     Read(Reading<'a>),
     Entropy {
+        executable: Rc<fs::client::FileConnection>,
         bytes: Rc<[u8]>,
         key: Option<ImageKey>,
         request: devmgr::rng::PendingRead,
@@ -40,6 +49,7 @@ enum Stage<'a> {
 }
 
 pub(crate) struct Loaded {
+    pub executable: Rc<fs::client::FileConnection>,
     pub bytes: Rc<[u8]>,
     pub key: Option<ImageKey>,
     pub random: Option<[u8; 16]>,
@@ -64,6 +74,8 @@ struct Reading<'a> {
     key: Option<ImageKey>,
     pending: fs::client::PendingRead,
     bytes: Vec<u8>,
+    // Dropping the read wakes followers after publication, failure, or cancellation.
+    _flight: Option<Rc<ReadFlight>>,
 }
 
 impl<'a> Chain<'a> {
@@ -79,6 +91,7 @@ impl<'a> Chain<'a> {
 
     pub fn poll(
         &mut self,
+        task: &Handle<Task>,
         files: &fs::Client<'a>,
         machine: Machine,
         services: &Services<'_>,
@@ -89,7 +102,7 @@ impl<'a> Chain<'a> {
             process.credentials.effective()
         });
         if self.main.is_none() {
-            let Some(loaded) = self.executable.poll(services, cache, &credentials)? else {
+            let Some(loaded) = self.executable.poll(task, services, cache, &credentials)? else {
                 return Ok(None);
             };
             if loaded.bytes.starts_with(b"#!") {
@@ -131,6 +144,9 @@ impl<'a> Chain<'a> {
             let resolved = resolved.map_err(|error| match error {
                 crate::syscall::abi::ENOENT => Error::Filesystem(fs::Error::NotFound),
                 crate::syscall::abi::EACCES => Error::PermissionDenied,
+                crate::syscall::abi::EAGAIN => Error::Filesystem(fs::Error::Runtime(
+                    runtime::Error::Kernel(runtime::KernelError::WouldBlock),
+                )),
                 _ => Error::InvalidExecutable,
             })?;
             if resolved.local {
@@ -146,7 +162,7 @@ impl<'a> Chain<'a> {
             self.interpreter_path = None;
         }
         let interpreter = match &mut self.interpreter {
-            Some(executable) => match executable.poll(services, cache, &credentials)? {
+            Some(executable) => match executable.poll(task, services, cache, &credentials)? {
                 Some(loaded) => Some(loaded),
                 None => return Ok(None),
             },
@@ -158,16 +174,11 @@ impl<'a> Chain<'a> {
         }))
     }
 
-    pub fn call(&self) -> Option<&Handle<Call>> {
-        self.interpreter_path
-            .as_ref()
-            .and_then(crate::vfs::Walk::call)
-            .or_else(|| {
-                self.interpreter
-                    .as_ref()
-                    .and_then(Executable::call)
-                    .or_else(|| self.executable.call())
-            })
+    pub fn wait(&self) -> Option<WaitItem<'_>> {
+        if let Some(walk) = &self.interpreter_path {
+            return walk.wait();
+        }
+        self.interpreter.as_ref().unwrap_or(&self.executable).wait()
     }
 }
 
@@ -210,18 +221,21 @@ impl<'a> Executable<'a> {
         })
     }
 
-    pub fn call(&self) -> Option<&Handle<Call>> {
-        match &self.stage {
-            Stage::Open(request) => Some(request.call()),
-            Stage::Check { pending, .. } => pending.call(),
+    pub fn wait(&self) -> Option<WaitItem<'_>> {
+        let call = match &self.stage {
+            Stage::Open(request) => return request.wait_item(),
+            Stage::Check { pending, .. } => Some(pending.call()),
+            Stage::AwaitRead { read, .. } => return Some(read.wait()),
             Stage::Read(read) => read.pending.call(),
             Stage::Entropy { request, .. } => Some(request.call()),
             Stage::Ready(_) => None,
-        }
+        };
+        call.map(|call| WaitItem::new(call, READABLE))
     }
 
     pub fn poll(
         &mut self,
+        task: &Handle<Task>,
         services: &Services<'_>,
         cache: &RefCell<ExecutableCache>,
         credentials: &super::AccessIdentity,
@@ -233,7 +247,7 @@ impl<'a> Executable<'a> {
                         let fs::client::OpenedNode::File(file) = node else {
                             return Err(Error::PermissionDenied);
                         };
-                        let pending = file.start_metadata()?;
+                        let pending = file.start_exec_metadata()?;
                         self.stage = Stage::Check {
                             file: Some(file),
                             pending,
@@ -242,30 +256,34 @@ impl<'a> Executable<'a> {
                 }
                 Stage::Check { file, pending } => {
                     if let Some(metadata) = completed(pending.try_complete())? {
-                        crate::syscall::file::access::permit(
-                            &metadata,
+                        crate::syscall::file::access::permit_mode(
+                            metadata.mode,
+                            metadata.uid,
+                            metadata.gid,
                             crate::syscall::file::access::X_OK,
                             credentials,
                         )
                         .map_err(|_| Error::PermissionDenied)?;
                         let file = file.take().unwrap();
-                        let revision = file.content_revision();
-                        let key = (revision != 0 && file.len() as u64 == metadata.size).then_some(
-                            ImageKey {
-                                device: metadata.device,
-                                inode: metadata.inode,
-                                size: metadata.size,
-                                revision,
-                            },
-                        );
-                        if let Some(key) = key
-                            && let Some(bytes) = cache.borrow_mut().get_bytes(key)
-                        {
-                            drop(file);
-                            self.stage = finish_bytes(bytes, Some(key), self.random, services)?;
-                        } else {
-                            self.stage = Stage::Read(Reading::new(file, key)?);
-                        }
+                        let key = (metadata.revision != 0).then_some(ImageKey {
+                            device: metadata.device,
+                            inode: metadata.inode,
+                            size: metadata.size,
+                            revision: metadata.revision,
+                        });
+                        self.stage = start_read(task, file, key, cache, self.random, services)?;
+                    }
+                }
+                Stage::AwaitRead { file, key, read } => {
+                    if read.ready() {
+                        self.stage = start_read(
+                            task,
+                            file.take().unwrap(),
+                            Some(*key),
+                            cache,
+                            self.random,
+                            services,
+                        )?;
                     }
                 }
                 Stage::Read(read) => {
@@ -275,10 +293,12 @@ impl<'a> Executable<'a> {
                         if let Some(key) = key {
                             cache.borrow_mut().insert_bytes(key, Rc::clone(&bytes));
                         }
-                        self.stage = finish_bytes(bytes, key, self.random, services)?;
+                        self.stage =
+                            finish_bytes(read.file.identity(), bytes, key, self.random, services)?;
                     }
                 }
                 Stage::Entropy {
+                    executable,
                     bytes,
                     key,
                     request,
@@ -288,6 +308,7 @@ impl<'a> Executable<'a> {
                         random.extend_from_slice(&data);
                         if random.len() == 16 {
                             self.stage = Stage::Ready(Some(Loaded {
+                                executable: Rc::clone(executable),
                                 bytes: Rc::clone(bytes),
                                 key: *key,
                                 random: Some(random.as_slice().try_into().unwrap()),
@@ -310,9 +331,7 @@ impl<'a> Executable<'a> {
             if let Stage::Ready(loaded) = &mut self.stage {
                 return Ok(loaded.take());
             }
-            if matches!(&self.stage, Stage::Read(read) if read.pending.call().is_none())
-                || matches!(&self.stage, Stage::Check { pending, .. } if pending.call().is_none())
-            {
+            if matches!(&self.stage, Stage::Read(read) if read.pending.call().is_none()) {
                 continue;
             }
             return Ok(None);
@@ -320,7 +339,37 @@ impl<'a> Executable<'a> {
     }
 }
 
+fn start_read<'a>(
+    task: &Handle<Task>,
+    file: fs::File<'a>,
+    key: Option<ImageKey>,
+    cache: &RefCell<ExecutableCache>,
+    random: bool,
+    services: &Services<'_>,
+) -> Result<Stage<'a>, Error> {
+    let mut flight = None;
+    if let Some(key) = key {
+        let mut cache = cache.borrow_mut();
+        if let Some(bytes) = cache.get_bytes(key) {
+            return finish_bytes(file.identity(), bytes, Some(key), random, services);
+        }
+        match cache.reserve_read(task, key) {
+            Some(ReadReservation::Leader(leader)) => flight = Some(leader),
+            Some(ReadReservation::Follower(read)) => {
+                return Ok(Stage::AwaitRead {
+                    file: Some(file),
+                    key,
+                    read,
+                });
+            }
+            None => {}
+        }
+    }
+    Ok(Stage::Read(Reading::new(file, key, flight)?))
+}
+
 fn finish_bytes<'a>(
+    executable: Rc<fs::client::FileConnection>,
     bytes: Rc<[u8]>,
     key: Option<ImageKey>,
     random: bool,
@@ -328,6 +377,7 @@ fn finish_bytes<'a>(
 ) -> Result<Stage<'a>, Error> {
     if random && let Some(source) = &services.entropy {
         return Ok(Stage::Entropy {
+            executable,
             bytes,
             key,
             request: source.start_read(16)?,
@@ -350,6 +400,7 @@ fn finish_bytes<'a>(
         None
     };
     Ok(Stage::Ready(Some(Loaded {
+        executable,
         bytes,
         key,
         random: seed,
@@ -416,7 +467,11 @@ pub(crate) fn script_arguments(arguments: &mut Arguments, interpreter: &[u8], ar
 }
 
 impl<'a> Reading<'a> {
-    fn new(file: fs::File<'a>, key: Option<ImageKey>) -> Result<Self, Error> {
+    fn new(
+        file: fs::File<'a>,
+        key: Option<ImageKey>,
+        flight: Option<Rc<ReadFlight>>,
+    ) -> Result<Self, Error> {
         if file.is_empty() {
             return Err(Error::InvalidExecutable);
         }
@@ -430,6 +485,7 @@ impl<'a> Reading<'a> {
             key,
             pending,
             bytes,
+            _flight: flight,
         })
     }
 

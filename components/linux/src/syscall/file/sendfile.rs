@@ -4,7 +4,7 @@
 
 use super::super::{
     Outcome,
-    abi::{EAGAIN, EBADF, EINVAL, EIO, EOVERFLOW, EPIPE, Errno, SyscallResult},
+    abi::{EAGAIN, EBADF, EINVAL, EIO, ENOMEM, EOVERFLOW, EPIPE, Errno, SyscallResult},
 };
 use super::{Pending, completion, filesystem_error, outcome};
 use crate::{
@@ -16,6 +16,8 @@ use alloc::{rc::Rc, vec::Vec};
 use runtime::{Call, Handle};
 
 const CHUNK: usize = 4096;
+// REFERENCE: https://github.com/torvalds/linux/blob/v6.12/fs/splice.c
+const SOCKET_SPLICE_PAGES: usize = 16;
 
 /// A file-to-file, file-to-pipe, or file-to-socket transfer.
 pub(in crate::syscall) struct Sendfile<'a> {
@@ -72,7 +74,8 @@ fn build<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Result<Pending<'a>
     let destination = match output.as_ref() {
         OpenFileDescription::Regular { .. }
         | OpenFileDescription::Pipe { .. }
-        | OpenFileDescription::Socket { .. } => Rc::clone(&output),
+        | OpenFileDescription::Socket { .. }
+        | OpenFileDescription::SocketPair { .. } => Rc::clone(&output),
         _ => return Err(EINVAL),
     };
     let offset_address = arguments[2];
@@ -151,8 +154,24 @@ impl<'a> Sendfile<'a> {
         match &self.write {
             Some(Write::File(request)) => request.call(),
             Some(Write::Append(request)) => Some(request.call()),
-            Some(Write::Socket(stream)) => stream.call(),
-            None => None,
+            Some(Write::Socket(_)) | None => None,
+        }
+    }
+
+    pub fn interrupt(&self, process: &Process<'_>) -> Option<(bool, SyscallResult)> {
+        let Some(Write::Socket(stream)) = &self.write else {
+            return None;
+        };
+        let (restart, result) = stream.local_interrupt()?;
+        let written = result.unwrap_or(0);
+        let transferred = self.transferred + written;
+        if transferred != 0 {
+            Some((
+                false,
+                self.finish_at(process, self.offset + written, transferred),
+            ))
+        } else {
+            Some((restart, result))
         }
     }
 
@@ -193,7 +212,16 @@ impl<'a> Sendfile<'a> {
                 return Some(self.finish(process));
             }
             if self.read.is_none() {
-                let length = self.remaining.min(CHUNK);
+                let length = match self.destination.as_ref() {
+                    OpenFileDescription::SocketPair { state, .. }
+                        if state.kind() != crate::file::socketpair::Kind::Stream =>
+                    {
+                        SOCKET_SPLICE_PAGES * crate::elf::PAGE_SIZE
+                            - self.offset % crate::elf::PAGE_SIZE
+                    }
+                    _ => CHUNK,
+                }
+                .min(self.remaining);
                 let OpenFileDescription::Regular { file, .. } = self.source.as_ref() else {
                     return Some(Err(EINVAL));
                 };
@@ -271,8 +299,8 @@ impl<'a> Sendfile<'a> {
                 Ok(Step::Progress(count))
             }
             OpenFileDescription::Pipe { end, .. } => {
-                if end.read || end.peer_closed() {
-                    return Err(if end.read { EBADF } else { EPIPE });
+                if !end.write || end.peer_closed() {
+                    return Err(if !end.write { EBADF } else { EPIPE });
                 }
                 let free = end.free();
                 if free == 0 {
@@ -285,7 +313,7 @@ impl<'a> Sendfile<'a> {
                     };
                 }
                 let count = free.min(pending.len());
-                end.write(&pending[..count]);
+                end.write(&pending[..count]).map_err(|_| ENOMEM)?;
                 Ok(Step::Progress(count))
             }
             OpenFileDescription::Socket { state, .. } => {
@@ -294,6 +322,7 @@ impl<'a> Sendfile<'a> {
                 }
                 self.write_socket(process)
             }
+            OpenFileDescription::SocketPair { .. } => self.write_socket(process),
             _ => Err(EINVAL),
         }
     }
@@ -354,16 +383,20 @@ impl<'a> Sendfile<'a> {
         }
     }
 
-    fn finish(&mut self, process: &Process<'a>) -> SyscallResult {
+    fn finish(&self, process: &Process<'a>) -> SyscallResult {
+        self.finish_at(process, self.offset, self.transferred)
+    }
+
+    fn finish_at(&self, process: &Process<'_>, offset: usize, transferred: usize) -> SyscallResult {
         if self.offset_address != 0 {
-            let bytes = (self.offset as i64).to_le_bytes();
+            let bytes = (offset as i64).to_le_bytes();
             process
                 .address_space
                 .write(self.offset_address, &bytes)
                 .map_err(|_| super::super::abi::EFAULT)?;
         } else if let Some(position) = &self.position {
-            position.set(self.offset);
+            position.set(offset);
         }
-        Ok(self.transferred)
+        Ok(transferred)
     }
 }

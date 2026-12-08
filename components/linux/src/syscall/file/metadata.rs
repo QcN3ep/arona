@@ -67,7 +67,11 @@ fn descriptor_stat<'a>(process: &Process<'a>, raw: usize, buffer: StatBuffer) ->
                 },
             ));
         }
-        OpenFileDescription::Regular { file, .. } => match file.start_metadata() {
+        OpenFileDescription::Regular { file, .. }
+        | OpenFileDescription::Pipe {
+            node: Some(crate::file::pipe::NamedNode { file, .. }),
+            ..
+        } => match file.start_metadata() {
             Ok(mut request) if request.call().is_none() => {
                 return Outcome::Complete(
                     request
@@ -105,7 +109,24 @@ fn descriptor_stat<'a>(process: &Process<'a>, raw: usize, buffer: StatBuffer) ->
                 },
             ));
         }
+        OpenFileDescription::Pidfd { target, .. } => {
+            return Outcome::Complete(buffer.write(
+                process,
+                fs::Metadata {
+                    device: 0x0103,
+                    inode: target.pid as u64,
+                    mode: 0o700,
+                    links: 1,
+                    ..fs::Metadata::default()
+                },
+            ));
+        }
+        OpenFileDescription::Inotify { .. } => {
+            return Outcome::Complete(buffer.write(process, crate::file::inotify::metadata()));
+        }
         OpenFileDescription::Eventfd { .. }
+        | OpenFileDescription::BpfMap { .. }
+        | OpenFileDescription::PerfClock { .. }
         | OpenFileDescription::Epoll { .. }
         | OpenFileDescription::Timerfd { .. }
         | OpenFileDescription::Signalfd { .. } => {
@@ -144,17 +165,36 @@ fn descriptor_stat<'a>(process: &Process<'a>, raw: usize, buffer: StatBuffer) ->
                 },
             ));
         }
+        OpenFileDescription::MountObject(_) => {
+            return Outcome::Complete(buffer.write(
+                process,
+                fs::Metadata {
+                    mode: 0o100000,
+                    links: 1,
+                    ..fs::Metadata::default()
+                },
+            ));
+        }
         OpenFileDescription::Virtual { kind, .. } => {
+            use crate::file::Virtual;
+            let (inode, rdev, mode) = match kind {
+                Virtual::Null => (3, 0, 0o020666),
+                Virtual::Zero => (5, 0, 0o020666),
+                Virtual::Full => (7, (1 << 8) | 7, 0o020666),
+                Virtual::Random => (8, 0, 0o020666),
+                Virtual::LoopControl => (
+                    crate::file::loop_device::CONTROL_INODE,
+                    crate::file::loop_device::CONTROL_RDEV,
+                    0o020600,
+                ),
+            };
             return Outcome::Complete(buffer.write(
                 process,
                 fs::Metadata {
                     device: 0x0103,
-                    inode: match kind {
-                        crate::file::Virtual::Null => 3,
-                        crate::file::Virtual::Zero => 5,
-                        crate::file::Virtual::Random => 8,
-                    },
-                    mode: 0o020666,
+                    inode,
+                    rdev,
+                    mode,
                     links: 1,
                     ..fs::Metadata::default()
                 },
@@ -409,21 +449,14 @@ fn write_stat(
     Ok(0)
 }
 
-fn device_parts(device: u64) -> (u32, u32) {
-    (
-        ((device >> 8) & 0xfff | (device >> 32) & 0xffff_f000) as u32,
-        (device & 0xff | (device >> 12) & 0xffff_ff00) as u32,
-    )
-}
-
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/linux/stat.h?h=v6.12
 fn write_statx(process: &Process<'_>, address: usize, info: fs::Metadata) -> SyscallResult {
     let known = info.birth != fs::Timestamp::default();
     let mounted = info.mount != 0;
     let mask = 0x7ff | u32::from(known) << 11 | u32::from(mounted) << 12;
     let mut bytes = [0; 256];
-    let (major, minor) = device_parts(info.device);
-    let (rdev_major, rdev_minor) = device_parts(info.rdev);
+    let (major, minor) = crate::vfs::mount::device_parts(info.device);
+    let (rdev_major, rdev_minor) = crate::vfs::mount::device_parts(info.rdev);
     for (offset, value) in [(32, info.inode), (40, info.size), (48, info.blocks)] {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }

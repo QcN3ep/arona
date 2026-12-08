@@ -441,6 +441,7 @@ fn mount_service(device: &runtime::Handle<runtime::Channel>, id: u32) {
         Err(Error::NotFound)
     ));
     mount_control_block(&control, &client, device, id);
+    mount_file_image(&control, device, id);
     drop(client);
     drop(control);
     worker.join().unwrap();
@@ -504,6 +505,155 @@ fn mount_control_block(
     );
     client.unlink("/tmp/ext4", until).unwrap();
     control.unmount(b"/tmp", until).unwrap();
+}
+
+fn mount_file_image(
+    control: &fs::Control<'_>,
+    device: &runtime::Handle<runtime::Channel>,
+    id: u32,
+) {
+    let (files, mounts) = control.connect_with_mounts(deadline()).unwrap();
+    control
+        .mount_tmpfs(b"/images", SLICE as usize + 4 * 1024 * 1024, deadline())
+        .unwrap();
+    files.mkdir_bytes(b"/images/volume", deadline()).unwrap();
+    files.mkdir_bytes(b"/images/other", deadline()).unwrap();
+    let image = files.create("/images/backing", deadline()).unwrap();
+    let range = 512..512 + SLICE;
+    image.truncate(range.end as usize, deadline()).unwrap();
+    let disk = Disk::new(
+        process::task(),
+        Session::open(process::task(), device, id).unwrap(),
+    )
+    .unwrap();
+    let mut buffer = alloc::vec![0; 64 * 1024];
+    for offset in (0..SLICE).step_by(buffer.len()) {
+        disk.read(offset, &mut buffer).unwrap();
+        if buffer.iter().any(|&byte| byte != 0) {
+            let stored = image
+                .write_at((range.start + offset) as usize, &buffer, deadline())
+                .unwrap();
+            assert_eq!(stored, buffer.len());
+        }
+    }
+    drop(disk);
+    files.unlink("/images/backing", deadline()).unwrap();
+    let mount = |target: &[u8], read_only| {
+        let (mut request, lifetime) = mounts.start_mount_image(
+            &files,
+            &image,
+            target,
+            range.clone(),
+            fs::BlockFsType::Ext4,
+            read_only,
+        )?;
+        request.wait(WaitMode::Until(deadline()))?;
+        Ok::<_, Error>(lifetime)
+    };
+    let lifetime = mount(b"/images/volume", false).unwrap();
+    assert_eq!(mount(b"/images/other", false).err(), Some(Error::Busy));
+    let file = files.create("/images/volume/inner", deadline()).unwrap();
+    assert_eq!(
+        file.write_at(0, b"stored inside the image", deadline())
+            .unwrap(),
+        23
+    );
+    drop(file);
+    mounts.unmount(b"/images/volume", deadline()).unwrap();
+    runtime::ipc::wait_many(
+        &[runtime::ipc::WaitItem::new(
+            &lifetime,
+            runtime::ipc::PEER_CLOSED,
+        )],
+        WaitMode::Poll,
+    )
+    .unwrap();
+    let _lifetime = mount(b"/images/other", true).unwrap();
+    assert_eq!(
+        files.create("/images/other/denied", deadline()).err(),
+        Some(Error::ReadOnly)
+    );
+    let file = files.open("/images/other/inner", deadline()).unwrap();
+    let mut contents = [0; 23];
+    assert_eq!(
+        file.read_at(0, &mut contents, deadline()).unwrap(),
+        contents.len()
+    );
+    assert_eq!(&contents, b"stored inside the image");
+    drop(file);
+    drop(image);
+    mounts.unmount(b"/images/other", deadline()).unwrap();
+    large_mount_record(&files, &mounts);
+    control.unmount(b"/images", deadline()).unwrap();
+}
+
+fn large_mount_record(files: &fs::Client<'_>, mounts: &fs::MountControl<'_>) {
+    let mut path = b"/images/other".to_vec();
+    while path.len() < 4095 {
+        let end = (path.len() + 256).min(4095);
+        path.push(b'/');
+        path.resize(end, b'd');
+        files.mkdir_bytes(&path, deadline()).unwrap();
+    }
+    let source = alloc::vec![b's'; 4096];
+    assert_eq!(
+        mounts
+            .start_mount_tmpfs_at(
+                fs::MountTarget {
+                    path: &path,
+                    source: &source,
+                    no_symlink_follow: false
+                },
+                0,
+                false
+            )
+            .err(),
+        Some(Error::InvalidRequest)
+    );
+    let source = &source[..4095];
+    path.extend_from_slice(b"dd");
+    assert_eq!(
+        mounts
+            .start_mount_tmpfs_at(
+                fs::MountTarget {
+                    path: &path,
+                    source,
+                    no_symlink_follow: false
+                },
+                0,
+                false
+            )
+            .err(),
+        Some(Error::InvalidRequest)
+    );
+    path.truncate(4095);
+    mounts
+        .start_mount_tmpfs_at(
+            fs::MountTarget {
+                path: &path,
+                source,
+                no_symlink_follow: false,
+            },
+            0,
+            false,
+        )
+        .unwrap()
+        .wait(WaitMode::Until(deadline()))
+        .unwrap();
+    let record = (0..)
+        .map(|index| {
+            files
+                .start_volume(index)
+                .unwrap()
+                .wait(WaitMode::Until(deadline()))
+                .unwrap()
+        })
+        .take_while(Option::is_some)
+        .flatten()
+        .find(|volume| volume.path == path)
+        .unwrap();
+    assert_eq!(record.source, source);
+    mounts.unmount(&path, deadline()).unwrap();
 }
 
 fn memory_volumes(control: &fs::Control<'_>, client: &fs::Client<'_>) {
@@ -1410,13 +1560,25 @@ fn cache_writeback(client: &fs::Client<'_>) {
         client.statfs(b"/var", deadline()).unwrap().free_blocks,
         before.free_blocks
     );
+    let archive = client.open_directory(b"/", deadline()).unwrap();
+    let directory = client.open_directory(b"/var", deadline()).unwrap();
     for length in [1024_usize, 4096, 10240] {
         let file = client.create("/var/cache-short", deadline()).unwrap();
         file.write_at(0, &alloc::vec![0x63; length], deadline())
             .unwrap();
         assert_eq!(file.size(deadline()).unwrap(), length);
         assert_eq!(file.metadata(deadline()).unwrap().blocks, 0);
-        file.fsync(deadline()).unwrap();
+        archive
+            .start_syncfs()
+            .unwrap()
+            .wait(WaitMode::Until(deadline()))
+            .unwrap();
+        assert_eq!(file.metadata(deadline()).unwrap().blocks, 0);
+        directory
+            .start_syncfs()
+            .unwrap()
+            .wait(WaitMode::Until(deadline()))
+            .unwrap();
         assert_eq!(
             file.metadata(deadline()).unwrap().blocks,
             (length.div_ceil(4096) * 8) as u64

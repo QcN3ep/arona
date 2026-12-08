@@ -78,21 +78,22 @@ fn open(process: &mut Process<'_>, arguments: [usize; 6]) -> SyscallResult {
     if oflag & O_CREAT == 0 {
         return Err(ENOENT);
     }
-    let (maxmsg, msgsize) = create_attributes(process, arguments[3])?;
+    let dimensions = create_attributes(process, arguments[3])?;
     let mode = (arguments[2] as u32 & 0o777) & !u32::from(process.umask);
-    let queue = Rc::new(Queue::new(
+    let queue = process.namespace.mqueues.create(
         name,
-        process.namespace.mqueues.next_inode(),
-        maxmsg,
-        msgsize,
-        process.credentials.euid,
-        process.credentials.egid,
+        dimensions,
+        (process.credentials.euid, process.credentials.egid),
         mode,
-    ));
-    if !process.namespace.mqueues.insert(key, Rc::clone(&queue)) {
+        process.credentials.uid,
+        process.limits.message_queue_bytes(),
+    )?;
+    let fd = install(process, Rc::clone(&queue), access, oflag, close_on_exec)?;
+    if !process.namespace.mqueues.insert(key, queue) {
+        process.files.close(fd);
         return Err(EEXIST);
     }
-    install(process, queue, access, oflag, close_on_exec)
+    Ok(fd)
 }
 
 fn install(
@@ -688,6 +689,13 @@ pub(crate) fn path_metadata(
             })
         }
     })
+}
+
+pub(in crate::syscall) fn path_queue(process: &Process<'_>, path: &[u8]) -> Option<Rc<Queue>> {
+    let Some(Ok(Some(name))) = split_path(path) else {
+        return None;
+    };
+    process.namespace.mqueues.get(name)
 }
 
 pub(crate) fn attribute_len(queue: &Queue) -> usize {

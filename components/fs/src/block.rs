@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
-//! Bounded disk access over block device sessions.
+//! Bounded block access to device sessions and file images.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::cell::RefCell;
 use devmgr::block::{Session, Status};
 use runtime::{
@@ -16,12 +16,25 @@ use crate::Error;
 pub const MAX_BLOCK_SIZE: usize = 4096;
 
 pub struct Disk {
-    state: RefCell<State>,
+    storage: Storage,
     capacity: u64,
     block_size: u64,
     read_only: bool,
     flush: bool,
     volumes: RefCell<Vec<(u64, u64)>>,
+}
+
+enum Storage {
+    Device(RefCell<State>),
+    Image { file: Box<dyn Image>, offset: u64 },
+}
+
+/// A retained open file used as block storage inside the file service.
+pub(crate) trait Image {
+    fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), Error>;
+    fn write(&self, offset: usize, input: &[u8]) -> Result<(), Error>;
+    fn writeback_range(&self, offset: usize, end: usize) -> Result<(), Error>;
+    fn flush(&self) -> Result<(), Error>;
 }
 
 struct State {
@@ -48,7 +61,7 @@ impl Disk {
         let mapping = MappedPages::map(&buffer, 0, pages, Permissions::ReadWrite)?;
         session.register_buffer(&buffer, transfer)?;
         Ok(Self {
-            state: RefCell::new(State {
+            storage: Storage::Device(RefCell::new(State {
                 session,
                 buffer,
                 mapping,
@@ -56,13 +69,29 @@ impl Disk {
                 batch,
                 next: 1,
                 failed: false,
-            }),
+            })),
             capacity: info.capacity,
             block_size: u64::from(info.block_size),
             read_only: info.read_only,
             flush: info.flush,
             volumes: RefCell::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn from_image(
+        file: Box<dyn Image>,
+        offset: u64,
+        capacity: u64,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            storage: Storage::Image { file, offset },
+            capacity,
+            block_size: 512,
+            read_only,
+            flush: true,
+            volumes: RefCell::new(Vec::new()),
+        }
     }
 
     pub fn block_size(&self) -> u64 {
@@ -74,6 +103,9 @@ impl Disk {
     }
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+    pub(crate) fn restrict_writes(&mut self) {
+        self.read_only = true;
     }
     pub fn supports_flush(&self) -> bool {
         self.flush
@@ -101,7 +133,10 @@ impl Disk {
         if !self.flush {
             return Err(Error::Unsupported);
         }
-        let mut state = self.state.borrow_mut();
+        let mut state = match &self.storage {
+            Storage::Device(state) => state.borrow_mut(),
+            Storage::Image { file, .. } => return file.flush(),
+        };
         if state.failed {
             return Err(Error::Unavailable);
         }
@@ -121,7 +156,15 @@ impl Disk {
             return Err(Error::ReadOnly);
         }
         self.validate(offset, input.len())?;
-        let mut state = self.state.borrow_mut();
+        let mut state = match &self.storage {
+            Storage::Device(state) => state.borrow_mut(),
+            Storage::Image { file, offset: base } => {
+                return file.write(
+                    usize::try_from(base + offset).map_err(|_| Error::InvalidRequest)?,
+                    input,
+                );
+            }
+        };
         if state.failed {
             return Err(Error::Unavailable);
         }
@@ -145,7 +188,15 @@ impl Disk {
 
     pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<(), Error> {
         self.validate(offset, output.len())?;
-        let mut state = self.state.borrow_mut();
+        let mut state = match &self.storage {
+            Storage::Device(state) => state.borrow_mut(),
+            Storage::Image { file, offset: base } => {
+                return file.read(
+                    usize::try_from(base + offset).map_err(|_| Error::InvalidRequest)?,
+                    output,
+                );
+            }
+        };
         if state.failed {
             return Err(Error::Unavailable);
         }
@@ -167,6 +218,32 @@ impl Disk {
         Ok(())
     }
 
+    /// Propagates submitted block writes through the cache backing a file-based device.
+    pub(crate) fn writeback_image(
+        &self,
+        ranges: impl Iterator<Item = (u64, usize)>,
+    ) -> Result<(), Error> {
+        let Storage::Image { file, offset } = &self.storage else {
+            return Ok(());
+        };
+        let mut ranges = ranges.map(|(start, count)| {
+            let start = (*offset + start) as usize;
+            start..start + count
+        });
+        let Some(mut pending) = ranges.next() else {
+            return Ok(());
+        };
+        for range in ranges {
+            if pending.end == range.start {
+                pending.end = range.end;
+            } else {
+                file.writeback_range(pending.start, pending.end)?;
+                pending = range;
+            }
+        }
+        file.writeback_range(pending.start, pending.end)
+    }
+
     /// Writes non-overlapping ranges, combining adjacent ranges and acknowledging each batch together.
     pub(crate) fn write_many(&self, writes: &[(u64, &[u8])]) -> Result<(), Error> {
         if self.read_only {
@@ -183,7 +260,15 @@ impl Disk {
         if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
             return Err(Error::InvalidRequest);
         }
-        let mut state = self.state.borrow_mut();
+        let mut state = match &self.storage {
+            Storage::Device(state) => state.borrow_mut(),
+            Storage::Image { .. } => {
+                for &(offset, bytes) in writes {
+                    self.write(offset, bytes)?;
+                }
+                return Ok(());
+            }
+        };
         if state.failed {
             return Err(Error::Unavailable);
         }

@@ -142,7 +142,15 @@ scan_found:
     li a1, 0
     li a2, 8
     invoke 116
-    expect -14
+    expect -22
+    li a0, 4
+    li a2, 0
+    invoke 116
+    expect -22
+    li a0, 4
+    mv a1, sp
+    invoke 116
+    expect 0
     li a0, 11
     invoke 116
     expect -22

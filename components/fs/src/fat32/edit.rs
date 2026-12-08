@@ -127,6 +127,7 @@ impl Volume {
         path: &[u8],
         directory: bool,
         permissions: u16,
+        timestamp: Option<crate::Timestamp>,
     ) -> Result<Rc<RefCell<Node>>, Error> {
         self.check_writable()?;
         if permissions & !0o7777 != 0 {
@@ -142,10 +143,7 @@ impl Volume {
         let entry = self.transaction(|volume| {
             let mut raw = [0; 32];
             raw[11] = if directory { 0x10 } else { 0x20 } | u8::from(permissions & 0o222 == 0);
-            // New files have the earliest representable FAT date until attributes are set.
-            for offset in [16, 18, 24] {
-                raw[offset..offset + 2].copy_from_slice(&0x21u16.to_le_bytes());
-            }
+            super::metadata::initialize_times(&mut raw, timestamp)?;
             if directory {
                 let cluster = volume.allocate(1)?[0];
                 raw[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());

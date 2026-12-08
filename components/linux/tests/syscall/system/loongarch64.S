@@ -146,6 +146,7 @@ system_basics:
     li.d $a2, 8
     invoke 278
     expect -22
+    bl uts_selftest
     bl timer_selftest
     # sysinfo reports real memory, process, and uptime data.
     move $a0, $sp

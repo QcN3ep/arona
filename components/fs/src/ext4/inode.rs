@@ -12,6 +12,7 @@ pub(super) struct Inode {
     pub mode: u16,
     pub links: u16,
     pub sectors: u64,
+    pub attribute_block: u32,
     pub orphan_next: u32,
     pub root: [u8; 60],
     pub uid: u32,
@@ -31,18 +32,42 @@ pub(super) struct Entry {
 }
 
 impl Inode {
-    pub fn parse(number: u32, bytes: &[u8]) -> Result<Self, Error> {
+    pub fn parse(
+        number: u32,
+        bytes: &[u8],
+        indirect: bool,
+        block_size: usize,
+    ) -> Result<Self, Error> {
         let size = u64::from(word(bytes, 4)) | u64::from(word(bytes, 108)) << 32;
         let mode = half(bytes, 0);
-        if !matches!(mode & 0xf000, 0x8000 | 0x4000 | 0xa000) {
+        if !matches!(
+            mode & 0xf000,
+            0x1000 | 0x2000 | 0x4000 | 0x6000 | 0x8000 | 0xa000 | 0xc000
+        ) {
             return Err(Error::Unsupported);
         }
-        let fast_link = mode & 0xf000 == 0xa000 && word(bytes, 28) == 0 && size < 60;
-        if word(bytes, 32) & !0x41000 != if fast_link { 0 } else { 0x80000 }
-            || word(bytes, 32) & 0x1000 != 0 && mode & 0xf000 != 0x4000
-            || word(bytes, 32) & 0x40000 != 0 && fast_link
+        let attribute_block = word(bytes, 104);
+        let attribute_sectors = u64::from(attribute_block != 0) * (block_size as u64 / 512);
+        let flags = word(bytes, 32);
+        let mut sectors = u64::from(word(bytes, 28)) | u64::from(half(bytes, 116)) << 32;
+        if flags & 0x40000 != 0 {
+            sectors *= block_size as u64 / 512;
+        }
+        let data_sectors = sectors
+            .checked_sub(attribute_sectors)
+            .ok_or(Error::InvalidData)?;
+        let fast_link = mode & 0xf000 == 0xa000 && data_sectors == 0 && size < 60;
+        let special = matches!(mode & 0xf000, 0x1000 | 0x2000 | 0x6000 | 0xc000);
+        if flags & !0x41000
+            != if indirect || fast_link || special {
+                0
+            } else {
+                0x80000
+            }
+            || flags & 0x1000 != 0 && mode & 0xf000 != 0x4000
+            || flags & 0x40000 != 0 && (fast_link || special)
+            || special && (size != 0 || data_sectors != 0)
             || word(bytes, 20) != 0 && half(bytes, 26) != 0
-            || word(bytes, 104) != 0
             || half(bytes, 118) != 0
             || size > i64::MAX as u64
             || bytes.len() == 256 && half(bytes, 128) > 128
@@ -55,7 +80,8 @@ impl Inode {
             size,
             mode,
             links: half(bytes, 26),
-            sectors: u64::from(word(bytes, 28)) | u64::from(half(bytes, 116)) << 32,
+            sectors,
+            attribute_block,
             orphan_next: word(bytes, 20),
             root: bytes[40..100].try_into().unwrap(),
             uid: u32::from(half(bytes, 2)) | (u32::from(half(bytes, 120)) << 16),
@@ -87,8 +113,26 @@ impl Inode {
         self.mode & 0xf000 == 0x4000
     }
 
+    pub fn inline_symlink(&self, block_size: usize) -> bool {
+        self.symlink()
+            && self.sectors == self.attribute_sectors(block_size)
+            && self.size < self.root.len() as u64
+    }
+
+    pub fn attribute_sectors(&self, block_size: usize) -> u64 {
+        u64::from(self.attribute_block != 0) * (block_size as u64 / 512)
+    }
+
     pub fn symlink(&self) -> bool {
         self.mode & 0xf000 == 0xa000
+    }
+
+    pub fn special(&self) -> bool {
+        matches!(self.mode & 0xf000, 0x1000 | 0x2000 | 0x6000 | 0xc000)
+    }
+
+    pub fn device_node(&self) -> bool {
+        matches!(self.mode & 0xf000, 0x2000 | 0x6000)
     }
 
     pub fn file_type(&self) -> u8 {
@@ -96,6 +140,14 @@ impl Inode {
             2
         } else if self.symlink() {
             7
+        } else if self.mode & 0xf000 == 0x2000 {
+            3
+        } else if self.mode & 0xf000 == 0x6000 {
+            4
+        } else if self.mode & 0xf000 == 0x1000 {
+            5
+        } else if self.mode & 0xf000 == 0xc000 {
+            6
         } else {
             1
         }
@@ -105,7 +157,13 @@ impl Inode {
         crate::Metadata {
             device,
             mount,
-            rdev: 0,
+            rdev: if self.device_node() {
+                // Ext4 stores old 8:8 and Linux's expanded device encodings in separate words.
+                let old = word(&self.root, 0);
+                u64::from(if old != 0 { old } else { word(&self.root, 4) })
+            } else {
+                0
+            },
             inode: u64::from(self.number),
             size: self.size,
             blocks: self.sectors,
@@ -149,7 +207,7 @@ impl Volume {
         let count = output
             .len()
             .min((inode.size as usize).saturating_sub(offset));
-        if inode.symlink() && inode.flags == 0 {
+        if inode.inline_symlink(self.block_size) {
             let start = offset.min(inode.size as usize);
             output[..count].copy_from_slice(&inode.root[start..start + count]);
             return Ok(count);

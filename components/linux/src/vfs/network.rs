@@ -7,7 +7,9 @@ use net::{AddressFamily, DeviceInfo, IpAddr, SocketInfo, SocketKind, SocketState
 
 use crate::{
     Services,
-    syscall::abi::{EIO, ENODEV, EOVERFLOW, Errno},
+    file::OpenFileDescription,
+    process::Process,
+    syscall::abi::{EBADF, EFAULT, EIO, ENODEV, ENOTTY, EOVERFLOW, Errno},
     syscall::socket,
 };
 
@@ -45,14 +47,19 @@ impl File {
     }
 }
 
-/// Build one snapshot, blocking the open until the network service replies.
-pub(crate) fn content(file: File, services: &Services<'_>) -> Result<Vec<u8>, Errno> {
+/// Returns the current sockets and interfaces from the network service.
+pub(crate) fn table(services: &Services<'_>) -> Result<net::Table, Errno> {
     let net = services.net.as_ref().ok_or(ENODEV)?;
     let deadline = runtime::thread::now_ns()
         .map_err(|_| EIO)?
         .checked_add(10_000_000_000)
         .ok_or(EOVERFLOW)?;
-    let table = net.table(deadline).map_err(socket::error)?;
+    net.table(deadline).map_err(socket::error)
+}
+
+/// Build one snapshot, blocking the open until the network service replies.
+pub(crate) fn content(file: File, services: &Services<'_>) -> Result<Vec<u8>, Errno> {
+    let table = table(services)?;
     Ok(match file {
         File::Dev => devices(&table.devices),
         File::Route => routes(&table.devices),
@@ -62,6 +69,68 @@ pub(crate) fn content(file: File, services: &Services<'_>) -> Result<Vec<u8>, Er
         File::Udp6 => sockets(&table.sockets, SocketKind::Udp, AddressFamily::Ipv6),
         File::Unix => UNIX_HEADER.as_bytes().to_vec(),
     })
+}
+
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/net/core/dev_ioctl.c?h=v6.12
+pub(crate) const SIOCGIFNAME: usize = 0x8910;
+pub(crate) const SIOCGIFINDEX: usize = 0x8933;
+
+pub(crate) fn interface_ioctl(
+    process: &Process<'_>,
+    services: &Services<'_>,
+    raw: usize,
+    command: usize,
+    address: usize,
+) -> Result<usize, Errno> {
+    let descriptor = process
+        .files
+        .get(super::super::syscall::file::fd(raw)?)
+        .ok_or(EBADF)?;
+    if descriptor.description.path_only() {
+        return Err(EBADF);
+    }
+    if !matches!(
+        descriptor.description.as_ref(),
+        OpenFileDescription::Socket { .. } | OpenFileDescription::SocketPair { .. }
+    ) {
+        return Err(ENOTTY);
+    }
+
+    const IFNAMSIZ: usize = 16;
+    // Both supported Linux ABIs use a 24-byte union after the interface name.
+    let mut request = [0; IFNAMSIZ + 24];
+    process
+        .address_space
+        .read(address, &mut request)
+        .map_err(|_| EFAULT)?;
+    let table = table(services)?;
+    if command == SIOCGIFINDEX {
+        request[IFNAMSIZ - 1] = 0;
+        let name = request[..IFNAMSIZ - 1]
+            .split(|byte| matches!(*byte, 0 | b':'))
+            .next()
+            .unwrap();
+        let device = table
+            .devices
+            .iter()
+            .find(|device| device.name == name)
+            .ok_or(ENODEV)?;
+        request[IFNAMSIZ..IFNAMSIZ + 4].copy_from_slice(&i32::from(device.index).to_le_bytes());
+    } else {
+        let index = i32::from_le_bytes(request[IFNAMSIZ..IFNAMSIZ + 4].try_into().unwrap());
+        let device = table
+            .devices
+            .iter()
+            .find(|device| i32::from(device.index) == index)
+            .ok_or(ENODEV)?;
+        request[..IFNAMSIZ].fill(0);
+        request[..device.name.len()].copy_from_slice(&device.name);
+    }
+    process
+        .address_space
+        .write(address, &request)
+        .map_err(|_| EFAULT)?;
+    Ok(0)
 }
 
 fn name(device: &DeviceInfo) -> &str {

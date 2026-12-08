@@ -6,6 +6,7 @@ pub(crate) mod cache;
 mod fault;
 pub(crate) mod files;
 mod frames;
+mod lock;
 mod ops;
 mod space;
 
@@ -25,8 +26,9 @@ use runtime::{
     thread::UserEntry,
 };
 
-pub(crate) use ops::AnonymousOptions;
-pub(crate) use space::VmaKind;
+pub(crate) use lock::{LockError, LockMode, MappingLock};
+pub(crate) use ops::{AnonymousOptions, RemapExtension};
+pub(crate) use space::{MappingAdvice, VmaKind};
 
 use crate::{
     Error,
@@ -292,6 +294,7 @@ pub(crate) struct AddressSpace {
     pub(super) registry: Rc<files::Registry>,
     pub(super) stack_origin: Rc<Origin>,
     pub(super) heap_origin: Rc<Origin>,
+    executable: Option<Rc<fs::client::FileConnection>>,
 }
 
 impl Drop for AddressSpace {
@@ -352,13 +355,26 @@ pub(crate) enum Origin {
     Vvar,
 }
 
+fn native_readable(permissions: Permissions) -> bool {
+    !matches!(
+        permissions,
+        Permissions::NoAccess | Permissions::ExecuteOnly
+    )
+}
+
 /// A contiguous mapped range with uniform permissions and origin.
 pub(crate) struct Region {
     pub start: usize,
     pub end: usize,
     pub permissions: Permissions,
+    pub readable: bool,
+    pub shared: bool,
+    pub huge: bool,
     pub origin: Option<Rc<Origin>>,
     pub file_offset: u64,
+    has_file_offset: bool,
+    pub resident: usize,
+    pub locked: bool,
 }
 
 /// One fully materialized 2 MiB block of a huge mapping.
@@ -382,6 +398,10 @@ pub(crate) struct LoadContext<'a> {
 type PendingSegmentCache = Vec<(ImageKey, SegmentKey, SpanFrames)>;
 
 impl AddressSpace {
+    pub fn retain_executable(&mut self, file: Rc<fs::client::FileConnection>) {
+        self.executable = Some(file);
+    }
+
     pub fn load(
         parent: &Handle<Task>,
         images: &ImageSet<'_>,
@@ -415,6 +435,7 @@ impl AddressSpace {
             registry: ctx.registry,
             stack_origin: Rc::new(Origin::Stack),
             heap_origin: Rc::new(Origin::Heap),
+            executable: None,
         };
         let mut cached_segments = Vec::new();
         for (segment, path, image_key) in segments {
@@ -511,12 +532,16 @@ impl AddressSpace {
                 start: eager_end,
                 end: range.end,
                 permissions: segment.permissions,
+                readable: native_readable(segment.permissions),
                 kind: VmaKind::Anonymous,
                 origin: None,
                 file_offset: 0,
                 file: None,
                 huge: false,
                 fault_growth: FaultGrowth::default(),
+                advice: Default::default(),
+                lock: Default::default(),
+                shared_pages: None,
             });
         }
         Ok(())
@@ -574,12 +599,16 @@ impl AddressSpace {
             start: range.start,
             end: range.end,
             permissions: segment.permissions,
+            readable: native_readable(segment.permissions),
             kind: VmaKind::File,
             origin,
             file_offset,
             file: None,
             huge: false,
             fault_growth: FaultGrowth::default(),
+            advice: Default::default(),
+            lock: Default::default(),
+            shared_pages: None,
         });
         state.insert_span(Span {
             start: range.start,
@@ -744,12 +773,16 @@ impl AddressSpace {
             start: full.start,
             end: full.end,
             permissions: Permissions::ReadWrite,
+            readable: true,
             kind: VmaKind::Anonymous,
             origin: Some(Rc::clone(&self.stack_origin)),
             file_offset: 0,
             file: None,
             huge: false,
             fault_growth: FaultGrowth::default(),
+            advice: Default::default(),
+            lock: Default::default(),
+            shared_pages: None,
         });
         state.insert_span(Span {
             start: materialized_start,
@@ -1041,26 +1074,46 @@ impl AddressSpace {
         let state = self.state.borrow();
         let mut regions: Vec<Region> = Vec::new();
         for vma in state.vmas.values() {
+            let has_file_offset = vma.has_file_offset();
+            let resident = state
+                .spans
+                .range(..vma.end)
+                .rev()
+                .take_while(|(_, span)| span.end > vma.start)
+                .map(|(_, span)| span.end.min(vma.end) - span.start.max(vma.start))
+                .sum::<usize>();
             if let Some(last) = regions.last_mut()
                 && last.end == vma.start
                 && last.permissions == vma.permissions
+                && last.readable == vma.readable
+                && last.shared == vma.shared()
+                && last.huge == vma.huge
+                && last.has_file_offset == has_file_offset
+                && last.locked == vma.lock.active()
                 && same_origin(last.origin.as_ref(), vma.origin.as_ref())
                 && vma.file_offset
-                    == if matches!(vma.origin.as_deref(), Some(Origin::File(_))) {
+                    == if has_file_offset {
                         last.file_offset + (vma.start - last.start) as u64
                     } else {
                         0
                     }
             {
                 last.end = vma.end;
+                last.resident += resident;
                 continue;
             }
             regions.push(Region {
                 start: vma.start,
                 end: vma.end,
                 permissions: vma.permissions,
+                readable: vma.readable,
+                shared: vma.shared(),
+                huge: vma.huge,
                 origin: vma.origin.clone(),
                 file_offset: vma.file_offset,
+                has_file_offset,
+                resident,
+                locked: vma.lock.active(),
             });
         }
         Ok(regions)
@@ -1092,7 +1145,12 @@ impl AddressSpace {
     }
 
     // REFERENCE: https://man7.org/linux/man-pages/man2/brk.2.html
-    pub fn brk(&self, address: usize, limit: Option<usize>) -> Result<usize, runtime::Error> {
+    pub fn brk(
+        &self,
+        address: usize,
+        limit: Option<usize>,
+        lock_limit: usize,
+    ) -> Result<usize, runtime::Error> {
         let heap = self.state.borrow().heap.clone();
         if address < heap.start {
             return Ok(heap.end);
@@ -1110,7 +1168,7 @@ impl AddressSpace {
         let changed = match end.cmp(&previous) {
             core::cmp::Ordering::Less => self.unmap(end..previous).is_ok(),
             core::cmp::Ordering::Equal => true,
-            core::cmp::Ordering::Greater => self.grow_heap(previous..end)?,
+            core::cmp::Ordering::Greater => self.grow_heap(previous..end, lock_limit)?,
         };
         if changed {
             self.state.borrow_mut().heap.end = address;
@@ -1119,7 +1177,7 @@ impl AddressSpace {
         Ok(heap.end)
     }
 
-    fn grow_heap(&self, range: Range<usize>) -> Result<bool, runtime::Error> {
+    fn grow_heap(&self, range: Range<usize>, lock_limit: usize) -> Result<bool, runtime::Error> {
         if range.end > self.bounds.end || self.state.borrow().overlaps_any(&range) {
             return Ok(false);
         }
@@ -1127,13 +1185,32 @@ impl AddressSpace {
             start: range.start,
             end: range.end,
             permissions: Permissions::ReadWrite,
+            readable: true,
             kind: VmaKind::Anonymous,
             origin: Some(Rc::clone(&self.heap_origin)),
             file_offset: 0,
             file: None,
             huge: false,
             fault_growth: FaultGrowth::default(),
+            advice: Default::default(),
+            lock: Default::default(),
+            shared_pages: None,
         });
+        let mode = self.future_lock();
+        if mode.active()
+            && self
+                .lock_new_mapping(
+                    range.clone(),
+                    MappingLock {
+                        mode,
+                        limit: lock_limit,
+                    },
+                )
+                .is_err()
+        {
+            self.unmap(range)?;
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -1169,12 +1246,16 @@ impl AddressSpace {
             start: address,
             end,
             permissions,
+            readable: native_readable(permissions),
             kind,
             origin,
             file_offset: if file_backed { file_offset } else { 0 },
             file: None,
             huge: false,
             fault_growth: FaultGrowth::default(),
+            advice: Default::default(),
+            lock: Default::default(),
+            shared_pages: None,
         });
         state.insert_span(Span {
             start: address,

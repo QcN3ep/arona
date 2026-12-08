@@ -8,7 +8,7 @@ use super::super::abi::{EFAULT, EINVAL, ENOMEM, Errno, SyscallResult};
 use crate::{elf::PAGE_SIZE, process::Process};
 
 // REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/linux/uio.h?h=v6.12
-const IOV_MAX: usize = 1024;
+pub(in crate::syscall) const IOV_MAX: usize = 1024;
 const STACK_BUFFER_SIZE: usize = 4096;
 pub(in crate::syscall) const CHUNK_SIZE: usize = 64 * 1024;
 

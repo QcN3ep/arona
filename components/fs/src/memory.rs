@@ -106,6 +106,10 @@ pub(crate) trait FileData: Sized {
         (files, files.saturating_sub(linked))
     }
 
+    fn has_writable_grants(&self) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn blocks(&self) -> u64 {
         self.size().div_ceil(512)
     }
@@ -125,6 +129,20 @@ pub(crate) trait FileData: Sized {
     ) -> Result<usize, Error>;
 
     fn reserve(&mut self, _context: &mut Context<'_>, _end: usize) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn allocate_range(
+        &mut self,
+        _context: &mut Context<'_>,
+        _offset: usize,
+        _end: usize,
+        _keep_size: bool,
+    ) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+
+    fn punch_hole(&mut self, _offset: usize, _end: usize) -> Result<(), Error> {
         Err(Error::Unsupported)
     }
 
@@ -167,6 +185,7 @@ pub(crate) struct MemoryFile<F: FileData> {
 struct Volume<F: FileData> {
     device: u64,
     mount: u64,
+    read_only: bool,
     inodes: BTreeMap<u64, InodeRef<F>>,
     next_inode: u64,
     used: usize,
@@ -188,12 +207,17 @@ struct Inode<F: FileData> {
     modified: Timestamp,
     changed: Timestamp,
     birth: Timestamp,
+    xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
+    xattr_bytes: usize,
 }
 
 enum Content<F: FileData> {
     File(F),
     Directory(BTreeMap<Vec<u8>, u64>),
     Symlink(Vec<u8>),
+    Socket,
+    Fifo,
+    Device { block: bool, rdev: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -201,6 +225,9 @@ enum Kind {
     File,
     Directory,
     Symlink,
+    Socket,
+    Fifo,
+    Device(bool, u32),
 }
 
 impl<F: FileData> Content<F> {
@@ -209,6 +236,9 @@ impl<F: FileData> Content<F> {
             Self::File(_) => Kind::File,
             Self::Directory(_) => Kind::Directory,
             Self::Symlink(_) => Kind::Symlink,
+            Self::Socket => Kind::Socket,
+            Self::Fifo => Kind::Fifo,
+            Self::Device { block, rdev } => Kind::Device(*block, *rdev),
         }
     }
 
@@ -217,6 +247,7 @@ impl<F: FileData> Content<F> {
             Self::File(file) => file.size(),
             Self::Symlink(target) => target.len() as u64,
             Self::Directory(_) => F::DIRECTORY_SIZE,
+            Self::Socket | Self::Fifo | Self::Device { .. } => 0,
         }
     }
 }
@@ -236,6 +267,8 @@ impl<F: FileData> Inode<F> {
             modified: Timestamp::default(),
             changed: Timestamp::default(),
             birth: Timestamp::default(),
+            xattrs: BTreeMap::new(),
+            xattr_bytes: 0,
         }
     }
 
@@ -247,7 +280,10 @@ impl<F: FileData> Inode<F> {
         let size = self.content.size();
         crate::Metadata {
             device,
-            rdev: 0,
+            rdev: match self.content {
+                Content::Device { rdev, .. } => u64::from(rdev),
+                _ => 0,
+            },
             mount,
             inode: self.number,
             size,
@@ -255,6 +291,7 @@ impl<F: FileData> Inode<F> {
                 Content::File(file) => file.blocks(),
                 Content::Symlink(target) => (F::symlink_charge(target.len()) as u64).div_ceil(512),
                 Content::Directory(_) => F::DIRECTORY_SIZE.div_ceil(512),
+                Content::Socket | Content::Fifo | Content::Device { .. } => 0,
             },
             links: self.links,
             mode: file_type(self.kind()) | u32::from(self.permissions),
@@ -294,6 +331,7 @@ impl<F: FileData> MemoryVolume<F> {
             volume: Rc::new(RefCell::new(Volume {
                 device,
                 mount,
+                read_only: false,
                 inodes,
                 next_inode: ROOT_INODE + 1,
                 used: 0,
@@ -302,6 +340,56 @@ impl<F: FileData> MemoryVolume<F> {
                 retired: Vec::new(),
             })),
         })
+    }
+
+    pub(crate) fn remount_read_only(
+        &self,
+        read_only: bool,
+        prepare: &mut dyn FnMut() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let volume = self.volume.borrow();
+        if read_only && !volume.read_only {
+            for inode in volume.inodes.values() {
+                let inode = inode.borrow();
+                if inode.links == 0
+                    || matches!(&inode.content, Content::File(file) if file.has_writable_grants()?)
+                {
+                    return Err(Error::Busy);
+                }
+            }
+        }
+        let changing_to_read_only = read_only && !volume.read_only;
+        drop(volume);
+        if changing_to_read_only {
+            prepare()?;
+        }
+        self.volume.borrow_mut().read_only = read_only;
+        Ok(())
+    }
+
+    pub(crate) fn reconfigure(
+        &self,
+        capacity: Option<usize>,
+        read_only: Option<bool>,
+        prepare: &mut dyn FnMut() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if let Some(capacity) = capacity {
+            let mut volume = self.volume.borrow_mut();
+            if !capacity.is_multiple_of(BLOCK_SIZE as usize) || capacity < BLOCK_SIZE as usize {
+                return Err(Error::InvalidRequest);
+            }
+            volume.reclaim_retired();
+            if capacity < volume.used {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        if let Some(read_only) = read_only {
+            self.remount_read_only(read_only, prepare)?;
+        }
+        if let Some(capacity) = capacity {
+            self.volume.borrow_mut().limit = capacity;
+        }
+        Ok(())
     }
 
     pub(crate) fn open_node(
@@ -316,15 +404,66 @@ impl<F: FileData> MemoryVolume<F> {
         let kind = inode.borrow().kind();
         match (kind, directory) {
             (Kind::Directory, true) | (Kind::File, false) => {}
-            (Kind::Symlink, false) if path_only => {}
+            (Kind::Symlink | Kind::Socket | Kind::Fifo | Kind::Device(..), false) if path_only => {}
             (Kind::Directory, false) => return Err(Error::IsDirectory),
-            (Kind::File | Kind::Symlink, true) => return Err(Error::NotDirectory),
+            (_, true) => return Err(Error::NotDirectory),
             (Kind::Symlink, false) => return Err(Error::InvalidRequest),
+            (Kind::Socket | Kind::Fifo | Kind::Device(..), false) => {
+                return Err(Error::Unavailable);
+            }
         }
-        {
-            let mut inode = inode.borrow_mut();
-            inode.sessions = inode.sessions.checked_add(1).ok_or(Error::NoSpace)?;
+        self.retain_inode(inode)
+    }
+
+    pub(crate) fn open_inode(&self, number: u64) -> Result<MemoryFile<F>, Error> {
+        let inode = self.volume.borrow().inode(number)?;
+        let valid = {
+            let inode = inode.borrow();
+            inode.links != 0 && matches!(inode.kind(), Kind::File | Kind::Directory | Kind::Symlink)
+        };
+        if !valid {
+            return Err(Error::NotFound);
         }
+        self.retain_inode(inode)
+    }
+
+    pub(crate) fn mount_id(&self) -> u64 {
+        self.volume.borrow().mount
+    }
+
+    fn retain_inode(&self, inode: InodeRef<F>) -> Result<MemoryFile<F>, Error> {
+        let mut entry = inode.borrow_mut();
+        entry.sessions = entry.sessions.checked_add(1).ok_or(Error::NoSpace)?;
+        drop(entry);
+        Ok(MemoryFile {
+            volume: Rc::clone(&self.volume),
+            inode,
+        })
+    }
+
+    pub(crate) fn create_anonymous(
+        &self,
+        permissions: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Result<MemoryFile<F>, Error> {
+        validate_permissions(permissions)?;
+        let mut volume = self.volume.borrow_mut();
+        volume.check_writable()?;
+        let number = volume.next_inode;
+        volume.next_inode = number.checked_add(1).ok_or(Error::NoSpace)?;
+        let mut inode = Inode::new(
+            number,
+            ROOT_INODE,
+            Content::File(F::new(volume.config)),
+            permissions,
+            0,
+        );
+        inode.uid = uid;
+        inode.gid = gid;
+        inode.sessions = 1;
+        let inode = Rc::new(RefCell::new(inode));
+        volume.inodes.insert(number, Rc::clone(&inode));
         Ok(MemoryFile {
             volume: Rc::clone(&self.volume),
             inode,
@@ -336,50 +475,145 @@ impl<F: FileData> MemoryVolume<F> {
         path: &[u8],
         permissions: u16,
     ) -> Result<MemoryFile<F>, Error> {
+        self.create_file_with_owner(path, permissions, None, None)
+    }
+
+    pub(crate) fn create_file_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<Timestamp>,
+    ) -> Result<MemoryFile<F>, Error> {
         validate_permissions(permissions)?;
         self.volume
             .borrow_mut()
-            .create_node(path, false, permissions)?;
+            .create_node(path, Kind::File, permissions, owner, timestamp)?;
         self.open_node(path, false, false)
     }
 }
 
+impl<F: FileData> MemoryFile<F> {
+    pub(crate) fn xattr(
+        &self,
+        owner: crate::CreateOwner<'_>,
+        operation: crate::Xattr<'_>,
+        changed: Option<Timestamp>,
+    ) -> Result<Vec<u8>, Error> {
+        use crate::{Xattr, XattrMode};
+
+        operation.validate()?;
+        let mut volume = self.volume.borrow_mut();
+        if operation.mutates() {
+            volume.check_writable()?;
+        }
+        let mut inode = self.inode.borrow_mut();
+        crate::xattr::permit(
+            operation,
+            owner,
+            inode.metadata(volume.device, volume.mount),
+        )?;
+        match operation {
+            Xattr::Get(name) => {
+                return inode.xattrs.get(name).cloned().ok_or(Error::NoAttribute);
+            }
+            Xattr::List => return crate::xattr::list(&inode.xattrs, owner),
+            Xattr::Set { name, value, mode } => {
+                let old = inode
+                    .xattrs
+                    .get(name)
+                    .map(|value| xattr_charge(name, value));
+                match mode {
+                    XattrMode::Create if old.is_some() => return Err(Error::AlreadyExists),
+                    XattrMode::Replace if old.is_none() => return Err(Error::NoAttribute),
+                    _ => {}
+                }
+                let old = old.unwrap_or(0);
+                let charge = xattr_charge(name, value);
+                let mut context = volume.context();
+                context.reserve(charge.saturating_sub(old))?;
+                context.release(old.saturating_sub(charge));
+                inode.xattr_bytes = inode.xattr_bytes - old + charge;
+                inode.xattrs.insert(name.to_vec(), value.to_vec());
+            }
+            Xattr::Remove(name) => {
+                let value = inode.xattrs.remove(name).ok_or(Error::NoAttribute)?;
+                let charge = xattr_charge(name, &value);
+                volume.context().release(charge);
+                inode.xattr_bytes -= charge;
+            }
+        }
+        if let Some(time) = changed {
+            inode.changed = time;
+        }
+        Ok(Vec::new())
+    }
+}
+
+fn xattr_charge(name: &[u8], value: &[u8]) -> usize {
+    size_of::<(Vec<u8>, Vec<u8>)>() + name.len() + value.len()
+}
+
 impl<F: FileData> Volume<F> {
+    fn check_writable(&self) -> Result<(), Error> {
+        if self.read_only {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
     fn create_node(
         &mut self,
         path: &[u8],
-        directory: bool,
+        kind: Kind,
         permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<Timestamp>,
     ) -> Result<u64, Error> {
+        self.check_writable()?;
+        let directory = kind == Kind::Directory;
         let (parent_number, name) = self.parent(path)?;
         let parent = self.inode(parent_number)?;
         self.check_absent(&parent, &name)?;
-        let number = self.next_inode;
-        self.next_inode = number.checked_add(1).ok_or(Error::NoSpace)?;
-        let content = if directory {
-            Content::Directory(BTreeMap::new())
-        } else {
-            Content::File(F::new(self.config))
-        };
-        let links = if directory { 2 } else { 1 };
-        self.inodes.insert(
-            number,
-            Rc::new(RefCell::new(Inode::new(
-                number,
-                parent_number,
-                content,
-                permissions,
-                links,
-            ))),
-        );
         let mut parent = parent.borrow_mut();
+        let (permissions, uid, gid) = crate::open::creation_metadata(
+            permissions,
+            directory,
+            owner,
+            parent.permissions,
+            parent.gid,
+        );
+        let links_after_create = parent
+            .links
+            .checked_add(u32::from(directory))
+            .ok_or(Error::NoSpace)?;
         let Content::Directory(entries) = &mut parent.content else {
             return Err(Error::NotDirectory);
         };
-        entries.insert(name, number);
-        if directory {
-            parent.links = parent.links.checked_add(1).ok_or(Error::NoSpace)?;
+        let number = self.next_inode;
+        self.next_inode = number.checked_add(1).ok_or(Error::NoSpace)?;
+        let content = match kind {
+            Kind::Directory => Content::Directory(BTreeMap::new()),
+            Kind::File => Content::File(F::new(self.config)),
+            Kind::Socket => Content::Socket,
+            Kind::Fifo => Content::Fifo,
+            Kind::Device(block, rdev) => Content::Device { block, rdev },
+            Kind::Symlink => unreachable!(),
+        };
+        let links = if directory { 2 } else { 1 };
+        let mut inode = Inode::new(number, parent_number, content, permissions, links);
+        inode.uid = uid;
+        inode.gid = gid;
+        if let Some(time) = timestamp {
+            inode.accessed = time;
+            inode.modified = time;
+            inode.changed = time;
+            inode.birth = time;
         }
+        self.inodes.insert(number, Rc::new(RefCell::new(inode)));
+        entries.insert(name, number);
+        parent.links = links_after_create;
         Ok(number)
     }
 
@@ -395,6 +629,7 @@ impl<F: FileData> Volume<F> {
     }
 
     fn unlink_path(&mut self, path: &[u8]) -> Result<(), Error> {
+        self.check_writable()?;
         let (parent_number, name) = self.parent(path)?;
         let parent = self.inode(parent_number)?;
         let number = {
@@ -432,6 +667,7 @@ impl<F: FileData> Volume<F> {
     }
 
     fn rename_path(&mut self, source: &[u8], target: &[u8]) -> Result<(), Error> {
+        self.check_writable()?;
         let source_path = crate::path::normalize(source)?;
         let target_path = crate::path::normalize(target)?;
         let (old_parent_number, old_name) = self.parent(source)?;
@@ -571,12 +807,13 @@ impl<F: FileData> Volume<F> {
                 0
             }
             Content::Symlink(target) => F::symlink_charge(target.len()),
-            Content::Directory(_) => 0,
+            Content::Directory(_) | Content::Socket | Content::Fifo | Content::Device { .. } => 0,
         };
-        context.release(bytes);
+        context.release(bytes + inode.xattr_bytes);
     }
 
     fn hard_link_path(&mut self, source: &[u8], target: &[u8]) -> Result<(), Error> {
+        self.check_writable()?;
         let number = self.lookup(source)?;
         let inode = self.inode(number)?;
         if inode.borrow().kind() == Kind::Directory {
@@ -598,6 +835,7 @@ impl<F: FileData> Volume<F> {
     }
 
     fn symlink_path(&mut self, target: &[u8], path: &[u8]) -> Result<(), Error> {
+        self.check_writable()?;
         if target.is_empty() || target.len() > F::SYMLINK_LIMIT || target.contains(&0) {
             return Err(Error::InvalidRequest);
         }
@@ -666,6 +904,7 @@ impl<F: FileData> Volume<F> {
         inode: &InodeRef<F>,
         attributes: crate::Attributes,
     ) -> Result<(), Error> {
+        self.check_writable()?;
         attributes.validate()?;
         let mut inode = inode.borrow_mut();
         inode.permissions = attributes.permissions as u16;
@@ -678,6 +917,7 @@ impl<F: FileData> Volume<F> {
     }
 
     fn write(&mut self, inode: &InodeRef<F>, offset: usize, input: &[u8]) -> Result<usize, Error> {
+        self.check_writable()?;
         let mut inode = inode.borrow_mut();
         let Content::File(file) = &mut inode.content else {
             return Err(if inode.kind() == Kind::Directory {
@@ -691,6 +931,7 @@ impl<F: FileData> Volume<F> {
     }
 
     fn truncate_inode(&mut self, inode: &InodeRef<F>, size: usize) -> Result<(), Error> {
+        self.check_writable()?;
         if size as u64 > MAX_FILE_SIZE {
             return Err(Error::FileTooLarge);
         }
@@ -716,6 +957,7 @@ impl<F: FileData> Volume<F> {
         match &inode.content {
             Content::File(file) => file.read(offset as u64, output),
             Content::Directory(_) => Err(Error::IsDirectory),
+            Content::Socket | Content::Fifo | Content::Device { .. } => Err(Error::Unavailable),
             Content::Symlink(target) => {
                 let start = offset.min(target.len());
                 let count = output.len().min(target.len() - start);
@@ -775,7 +1017,7 @@ impl<F: FileData> Volume<F> {
             files,
             free_files,
             name_length: NAME_LENGTH,
-            flags: 0,
+            flags: u64::from(self.read_only),
         }
     }
 
@@ -868,8 +1110,12 @@ impl<F: FileData + 'static> crate::backend::Backend for MemoryVolume<F> {
         Ok(volume.statistics_value())
     }
 
+    fn busy(&self) -> bool {
+        Rc::strong_count(&self.volume) != 1
+    }
+
     fn unmount(&self) -> Result<(), Error> {
-        if Rc::strong_count(&self.volume) != 1 {
+        if self.busy() {
             return Err(Error::Busy);
         }
         Ok(())
@@ -903,6 +1149,53 @@ impl<F: FileData + 'static> crate::backend::Backend for MemoryVolume<F> {
         Ok(alloc::boxed::Box::new(self.create_file(path, permissions)?))
     }
 
+    fn create_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+        timestamp: Option<Timestamp>,
+    ) -> Result<alloc::boxed::Box<dyn crate::backend::File>, Error> {
+        Ok(alloc::boxed::Box::new(self.create_file_with_owner(
+            path,
+            permissions,
+            owner,
+            timestamp,
+        )?))
+    }
+
+    fn create_special(
+        &self,
+        path: &[u8],
+        mode: u16,
+        rdev: u32,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<(), Error> {
+        let kind = match mode & 0o170000 {
+            0o010000 => Kind::Fifo,
+            0o020000 => Kind::Device(false, rdev),
+            0o060000 => Kind::Device(true, rdev),
+            _ => return Err(Error::InvalidRequest),
+        };
+        self.volume
+            .borrow_mut()
+            .create_node(path, kind, mode & 0o7777, Some(owner), None)?;
+        Ok(())
+    }
+
+    fn create_socket(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: crate::CreateOwner<'_>,
+    ) -> Result<alloc::boxed::Box<dyn crate::backend::File>, Error> {
+        validate_permissions(permissions)?;
+        self.volume
+            .borrow_mut()
+            .create_node(path, Kind::Socket, permissions, Some(owner), None)?;
+        Ok(alloc::boxed::Box::new(self.open_node(path, false, true)?))
+    }
+
     fn metadata(&self, path: &[u8]) -> Result<crate::Metadata, Error> {
         let volume = self.volume.borrow();
         let number = volume.lookup(path)?;
@@ -922,10 +1215,19 @@ impl<F: FileData + 'static> crate::backend::Backend for MemoryVolume<F> {
     }
 
     fn mkdir_with_permissions(&self, path: &[u8], permissions: u16) -> Result<(), Error> {
+        self.mkdir_with_owner(path, permissions, None)
+    }
+
+    fn mkdir_with_owner(
+        &self,
+        path: &[u8],
+        permissions: u16,
+        owner: Option<crate::CreateOwner<'_>>,
+    ) -> Result<(), Error> {
         validate_permissions(permissions)?;
         self.volume
             .borrow_mut()
-            .create_node(path, true, permissions)
+            .create_node(path, Kind::Directory, permissions, owner, None)
             .map(|_| ())
     }
 
@@ -962,7 +1264,7 @@ impl<F: FileData + 'static> crate::backend::File for MemoryFile<F> {
     }
 
     fn check_writable(&self) -> Result<(), Error> {
-        Ok(())
+        self.volume.borrow().check_writable()
     }
 
     fn read_dir(&self) -> Result<Vec<crate::DirEntry>, Error> {
@@ -1025,11 +1327,31 @@ impl<F: FileData + 'static> crate::backend::File for MemoryFile<F> {
             .filter(|end| *end as u64 <= MAX_FILE_SIZE)
             .ok_or(Error::FileTooLarge)?;
         let mut volume = self.volume.borrow_mut();
+        volume.check_writable()?;
         let mut inode = self.inode.borrow_mut();
         let Content::File(file) = &mut inode.content else {
             return Err(Error::IsDirectory);
         };
         file.reserve(&mut volume.context(), end)
+    }
+
+    fn allocate_range(&self, offset: usize, end: usize, keep_size: bool) -> Result<(), Error> {
+        let mut volume = self.volume.borrow_mut();
+        volume.check_writable()?;
+        let mut inode = self.inode.borrow_mut();
+        let Content::File(file) = &mut inode.content else {
+            return Err(Error::InvalidRequest);
+        };
+        file.allocate_range(&mut volume.context(), offset, end, keep_size)
+    }
+
+    fn punch_hole(&self, offset: usize, end: usize) -> Result<(), Error> {
+        self.volume.borrow().check_writable()?;
+        let mut inode = self.inode.borrow_mut();
+        let Content::File(file) = &mut inode.content else {
+            return Err(Error::InvalidRequest);
+        };
+        file.punch_hole(offset, end)
     }
 
     fn truncate(&self, size: usize) -> Result<(), Error> {
@@ -1074,6 +1396,10 @@ fn file_type(kind: Kind) -> u32 {
         Kind::File => 0o100000,
         Kind::Directory => 0o040000,
         Kind::Symlink => 0o120000,
+        Kind::Socket => 0o140000,
+        Kind::Fifo => 0o010000,
+        Kind::Device(false, _) => 0o020000,
+        Kind::Device(true, _) => 0o060000,
     }
 }
 
@@ -1082,5 +1408,9 @@ fn entry_type(kind: Kind) -> crate::FileType {
         Kind::File => crate::FileType::Regular,
         Kind::Directory => crate::FileType::Directory,
         Kind::Symlink => crate::FileType::SymbolicLink,
+        Kind::Socket => crate::FileType::Socket,
+        Kind::Fifo => crate::FileType::Fifo,
+        Kind::Device(false, _) => crate::FileType::CharacterDevice,
+        Kind::Device(true, _) => crate::FileType::BlockDevice,
     }
 }

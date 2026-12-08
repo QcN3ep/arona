@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 use alloc::{rc::Rc, sync::Arc, vec::Vec};
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use runtime::{Handle, Rights, Task, ipc::Message};
 
 use super::request::{attributes_request, output_request};
@@ -18,6 +18,19 @@ use crate::{
 
 pub type Pending<T, S = ()> = runtime::ipc::PendingCall<T, S, Error>;
 pub type PendingOp = Pending<(), ScratchHold>;
+
+/// File identity, extent, and permission fields captured under an executable lease.
+pub struct ExecutableMetadata {
+    pub size: u64,
+    pub revision: u64,
+    pub device: u64,
+    pub inode: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub type PendingExecutableMetadata = Pending<ExecutableMetadata, Arc<AtomicUsize>>;
 pub type PendingOpen<'a> = Pending<
     File<'a>,
     (
@@ -27,6 +40,32 @@ pub type PendingOpen<'a> = Pending<
         ScratchHold,
     ),
 >;
+pub type PendingReopen<'a> = Pending<
+    File<'a>,
+    (
+        &'a Handle<Task>,
+        Rc<super::FileConnection>,
+        Rc<ScratchPool>,
+        ScratchHold,
+        bool,
+    ),
+>;
+
+fn reopen_file<'a>(
+    (task, channel, scratch, hold, serial_writes): (
+        &'a Handle<Task>,
+        Rc<super::FileConnection>,
+        Rc<ScratchPool>,
+        ScratchHold,
+        bool,
+    ),
+    response: runtime::ipc::ReceivedMessage,
+) -> Result<File<'a>, Error> {
+    let mut file = complete_open((task, channel, scratch, hold), response)?;
+    file.serial_writes = serial_writes;
+    Ok(file)
+}
+
 pub type PendingDirectory<'a> = Pending<
     Directory<'a>,
     (
@@ -84,6 +123,9 @@ impl PendingMetadata {
         }
     }
 }
+pub struct PrefetchState(Rc<super::window::DataCache>, usize);
+pub type PendingPrefetch = Pending<(), PrefetchState>;
+
 pub type PendingStatistics = Pending<crate::Statistics, (ScratchBuffer, ScratchHold)>;
 pub type PendingHugepageInfo = Pending<usize>;
 pub type PendingPageMap = Pending<crate::FrameSlice>;
@@ -153,6 +195,68 @@ impl<'a> Client<'a> {
             call,
             (self.task, channel, Rc::clone(&self.scratch), hold),
             complete_open,
+        ))
+    }
+
+    /// Opens a fresh anonymous regular file in the file service's private tmpfs.
+    pub fn start_create_anonymous(
+        &self,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        seals: u32,
+    ) -> Result<PendingOpen<'a>, Error> {
+        let channel = self.file_connection()?;
+        let mut request = Message::new(
+            protocol::CREATE_ANONYMOUS,
+            &[
+                u64::from(mode),
+                u64::from(uid),
+                u64::from(gid),
+                u64::from(seals),
+            ],
+        )?;
+        channel.address(&mut request);
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            (
+                self.task,
+                channel,
+                Rc::clone(&self.scratch),
+                ScratchHold::default(),
+            ),
+            |state, response| {
+                let mut file = complete_open(state, response)?;
+                file.serial_writes = true;
+                Ok(file)
+            },
+        ))
+    }
+
+    /// Opens an independently authorized session for a retained regular inode.
+    pub fn start_reopen_regular(
+        &self,
+        source: &super::FileConnection,
+        path_only: bool,
+        write: bool,
+        truncate: bool,
+        serial_writes: bool,
+    ) -> Result<PendingReopen<'a>, Error> {
+        let source = source.same_channel_id(self)?;
+        let channel = self.file_connection()?;
+        let mode = u64::from(path_only) | (u64::from(write) << 1) | (u64::from(truncate) << 2);
+        let mut request = Message::new(protocol::REOPEN_FILE, &[source, mode])?;
+        channel.address(&mut request);
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            (
+                self.task,
+                channel,
+                Rc::clone(&self.scratch),
+                ScratchHold::default(),
+                serial_writes,
+            ),
+            reopen_file,
         ))
     }
 
@@ -263,6 +367,38 @@ impl<'a> File<'a> {
         )
     }
 
+    /// Acquires executable access and snapshots the protected inode.
+    pub fn start_exec_metadata(&self) -> Result<PendingExecutableMetadata, Error> {
+        Ok(Pending::new(
+            self.channel
+                .start_call(&mut Message::new(protocol::EXEC_METADATA, &[])?)?,
+            Arc::clone(&self.length),
+            |length, response| {
+                let response = protocol::response_status(response)?;
+                let [size, revision, device, inode, mode, uid, gid] = *response.words() else {
+                    return Err(Error::InvalidData);
+                };
+                if !response.handles().is_empty() {
+                    return Err(Error::InvalidData);
+                }
+                let metadata = ExecutableMetadata {
+                    size,
+                    revision,
+                    device,
+                    inode,
+                    mode: u32::try_from(mode).map_err(|_| Error::InvalidData)?,
+                    uid: u32::try_from(uid).map_err(|_| Error::InvalidData)?,
+                    gid: u32::try_from(gid).map_err(|_| Error::InvalidData)?,
+                };
+                length.store(
+                    usize::try_from(size).map_err(|_| Error::FileTooLarge)?,
+                    Ordering::Relaxed,
+                );
+                Ok(metadata)
+            },
+        ))
+    }
+
     pub fn start_metadata(&self) -> Result<PendingMetadata, Error> {
         if let Some(metadata) = self.local_metadata()? {
             return Ok(PendingMetadata::Ready(Some(metadata)));
@@ -301,8 +437,53 @@ impl<'a> File<'a> {
         empty_call(&self.channel, attributes_request(attributes)?)
     }
 
+    pub fn start_touch_write(&self, time: crate::Timestamp) -> Result<Pending<()>, Error> {
+        empty_call(
+            &self.channel,
+            Message::new(
+                protocol::TOUCH_WRITE,
+                &[time.seconds as u64, u64::from(time.nanoseconds)],
+            )?,
+        )
+    }
+
     pub fn start_read_at(&self, offset: usize, length: usize) -> Result<PendingRead, Error> {
-        PendingRead::file(self, offset, length)
+        PendingRead::file(self, offset, length, false)
+    }
+
+    /// Reads the requested bytes and allows a cold window to cover following pages.
+    pub fn start_sequential_read_at(
+        &self,
+        offset: usize,
+        length: usize,
+    ) -> Result<PendingRead, Error> {
+        PendingRead::file(self, offset, length, true)
+    }
+
+    /// Warms one bounded cache window without reading bytes into a client buffer.
+    pub fn start_prefetch_at(
+        &self,
+        offset: usize,
+        length: usize,
+    ) -> Result<Option<PendingPrefetch>, Error> {
+        let limit = super::window::MAX_TRANSFER;
+        let length = if length == 0 { limit } else { length };
+        let length = length
+            .min(limit - offset % limit)
+            .min((i64::MAX as usize).saturating_sub(offset));
+        if length == 0 {
+            return Ok(None);
+        }
+        let cache = self.data();
+        let Some(missing) = cache.first_missing(offset, length, false)? else {
+            return Ok(None);
+        };
+        let mut request = cache.request(missing, length - (missing - offset), false)?;
+        Ok(Some(Pending::new(
+            self.channel.start_call(&mut request)?,
+            PrefetchState(cache, missing),
+            |PrefetchState(cache, missing), response| cache.receive(response, missing, false),
+        )))
     }
 
     pub fn start_write_at(&self, offset: usize, input: &[u8]) -> Result<PendingWrite<'a>, Error> {
@@ -310,13 +491,53 @@ impl<'a> File<'a> {
     }
 
     pub fn start_append(&self, input: &[u8]) -> Result<PendingAppend, Error> {
-        let (mut request, buffer) = self.write_message(protocol::APPEND, 0, input)?;
+        self.start_append_bounded(input, None)
+    }
+
+    /// Applies the optional file size limit at the end offset selected by the service.
+    pub fn start_append_bounded(
+        &self,
+        input: &[u8],
+        maximum: Option<usize>,
+    ) -> Result<PendingAppend, Error> {
+        let (mut request, buffer) = self.write_message(protocol::APPEND, 0, input, maximum)?;
         Ok(Pending::new(
             self.channel.start_call(&mut request)?,
             (Arc::clone(&self.length), input.len(), buffer),
             |(length, limit, buffer), response| {
                 buffer.recycle();
                 complete_append((&length, limit), response)
+            },
+        ))
+    }
+
+    /// Applies a Linux-compatible file allocation mode to the requested byte range.
+    pub fn start_allocate_range(
+        &self,
+        offset: usize,
+        end: usize,
+        mode: u32,
+    ) -> Result<Pending<()>, Error> {
+        empty_call(
+            &self.channel,
+            Message::new(
+                protocol::ALLOCATE_RANGE,
+                &[offset as u64, end as u64, u64::from(mode)],
+            )?,
+        )
+    }
+
+    pub fn start_add_seals(&self, seals: u32) -> Result<Pending<u32>, Error> {
+        let mut request = Message::new(protocol::ADD_SEALS, &[u64::from(seals)])?;
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            (),
+            |(), response| {
+                let response = response_result(response)?;
+                let [seals] = *response.words() else {
+                    return Err(Error::InvalidData);
+                };
+                u32::try_from(seals).map_err(|_| Error::InvalidData)
             },
         ))
     }
@@ -340,6 +561,35 @@ impl<'a> File<'a> {
         ))
     }
 
+    /// Seeks to the next data or hole offset. A missing offset is returned as `None`.
+    pub fn start_seek_data_or_hole(
+        &self,
+        offset: usize,
+        data: bool,
+    ) -> Result<Pending<Option<usize>>, Error> {
+        let mut request = Message::new(
+            protocol::SEEK_DATA_OR_HOLE,
+            &[offset as u64, u64::from(data)],
+        )?;
+        Ok(Pending::new(
+            self.channel.start_call(&mut request)?,
+            (),
+            |(), response| {
+                let response = response_result(response)?;
+                if !response.handles().is_empty() {
+                    return Err(Error::InvalidData);
+                }
+                match response.words() {
+                    [] => Ok(None),
+                    [position] => usize::try_from(*position)
+                        .map(Some)
+                        .map_err(|_| Error::InvalidData),
+                    _ => Err(Error::InvalidData),
+                }
+            },
+        ))
+    }
+
     pub fn start_size(&self) -> Result<PendingSize, Error> {
         Ok(Pending::new(
             self.channel
@@ -351,6 +601,19 @@ impl<'a> File<'a> {
 
     pub fn start_fsync(&self) -> Result<Pending<()>, Error> {
         empty_call(&self.channel, Message::new(protocol::FSYNC, &[])?)
+    }
+
+    /// Starts writeback of the filesystem containing this open inode.
+    pub fn start_syncfs(&self) -> Result<Pending<()>, Error> {
+        empty_call(&self.channel, Message::new(protocol::SYNCFS, &[])?)
+    }
+
+    /// Starts writeback of cached pages intersecting the half-open byte range.
+    pub fn start_writeback_range(&self, offset: usize, end: usize) -> Result<Pending<()>, Error> {
+        empty_call(
+            &self.channel,
+            Message::new(protocol::WRITEBACK_RANGE, &[offset as u64, end as u64])?,
+        )
     }
 
     pub fn start_mapping_source(&self) -> Result<PendingMapping, Error> {
@@ -421,6 +684,11 @@ impl Directory<'_> {
 
     pub fn start_fsync(&self) -> Result<Pending<()>, Error> {
         self.file.start_fsync()
+    }
+
+    /// Starts writeback of the filesystem containing this open directory.
+    pub fn start_syncfs(&self) -> Result<Pending<()>, Error> {
+        self.file.start_syncfs()
     }
 
     pub fn start_metadata(&self) -> Result<PendingMetadata, Error> {

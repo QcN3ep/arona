@@ -24,4 +24,6 @@ struct message {
     unsigned flags, tail;
 };
 
+struct message_entry { struct message header; unsigned length; };
+
 #endif

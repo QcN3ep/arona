@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-late
+// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
 //! Resolve pathname arguments before starting a filesystem operation.
 
@@ -14,7 +14,6 @@ use crate::{
     vfs::{Resolved, Walk},
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use runtime::{Call, Handle};
 
 pub(in crate::syscall) struct Prepared<'a>(VecDeque<Resolved<'a>>);
 
@@ -48,6 +47,24 @@ pub(super) fn start<'a>(
     number: usize,
     args: [usize; 6],
 ) -> Option<Outcome<'a>> {
+    if number == abi::TRUNCATE && args[1] > i64::MAX as usize {
+        return Some(Outcome::Complete(Err(EINVAL)));
+    }
+    if number == abi::NAME_TO_HANDLE_AT && args[4] as u32 & !(0x1 | 0x200 | 0x400 | 0x1000) != 0 {
+        return Some(Outcome::Complete(Err(EINVAL)));
+    }
+    if number == abi::OPEN_TREE {
+        let result = super::tree::validate(args[2]).and_then(|()| {
+            if super::tree::clones(args[2]) {
+                super::mount::check_privileged(process)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = result {
+            return Some(Outcome::Complete(Err(error)));
+        }
+    }
     if matches!(number, abi::MOUNT | abi::UMOUNT2)
         && let Err(error) = super::mount::check_privileged(process)
     {
@@ -57,6 +74,11 @@ pub(super) fn start<'a>(
         || (number == abi::FCHOWNAT && args[4] as u32 & !(0x100 | 0x1000) != 0)
     {
         return Some(Outcome::Complete(Err(EINVAL)));
+    }
+    if number == abi::UMOUNT2
+        && let Err(error) = super::mount::validate_unmount_flags(args[1])
+    {
+        return Some(Outcome::Complete(Err(error)));
     }
     let flags = if number == abi::OPENAT {
         match open::validate_flags(args[2]) {
@@ -73,6 +95,13 @@ pub(super) fn start<'a>(
             process, number, args, info,
         )));
     }
+    if number == abi::MKNODAT {
+        match args[2] & 0o170000 {
+            0 | 0o010000 | 0o020000 | 0o060000 | 0o100000 | 0o140000 => {}
+            0o040000 => return Some(Outcome::Complete(Err(abi::EPERM))),
+            _ => return Some(Outcome::Complete(Err(EINVAL))),
+        }
+    }
     let specifications = specifications(number, args, flags)?;
     let credentials = if matches!(number, abi::FACCESSAT | abi::FACCESSAT2)
         && (number == abi::FACCESSAT || args[3] as u32 & 0x200 == 0)
@@ -87,7 +116,16 @@ pub(super) fn start<'a>(
             if address == 0 && matches!(number, abi::NEWFSTATAT | abi::STATX) {
                 continue;
             }
-            let name = open::path_bytes(process, address)?;
+            let mut name = open::path_bytes(process, address)?;
+            if number == abi::OPEN_TREE && name.is_empty() {
+                if args[2] & super::tree::AT_EMPTY_PATH == 0 {
+                    return Err(abi::ENOENT);
+                }
+                if !super::super::is_at_fdcwd(directory) || process.cwd.is_some() {
+                    continue;
+                }
+                name.push(b'/');
+            }
             if name.is_empty() {
                 if !matches!(
                     number,
@@ -99,6 +137,7 @@ pub(super) fn start<'a>(
                         | abi::FCHMODAT2
                         | abi::FCHOWNAT
                         | abi::UTIMENSAT
+                        | abi::NAME_TO_HANDLE_AT
                 ) {
                     return Err(abi::ENOENT);
                 }
@@ -107,7 +146,7 @@ pub(super) fn start<'a>(
             let lookup = Lookup::from_name(process, directory, name)?;
             let mut walk = if matches!(
                 number,
-                abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
+                abi::MKNODAT | abi::MKDIRAT | abi::UNLINKAT | abi::RENAMEAT | abi::RENAMEAT2
             ) {
                 Walk::new_trimmed(lookup, follow, missing, walk_credentials(&credentials))?
             } else {
@@ -116,7 +155,10 @@ pub(super) fn start<'a>(
             if number == abi::OPENAT && credentials.uid == 0 && !open::is_tmpfile(flags) {
                 walk.operation = open::resolve_action(flags, args[3], process.umask);
             }
-            if number == abi::UNLINKAT && credentials.uid == 0 {
+            if number == abi::UNLINKAT
+                && credentials.uid == 0
+                && !process.namespace.inotify.active()
+            {
                 walk.operation = Some(fs::client::ResolveAction::Unlink {
                     directory: args[2] as u32 & 0x200 != 0,
                     trailing: walk.raw_name().ends_with(b"/"),
@@ -128,6 +170,13 @@ pub(super) fn start<'a>(
                 }
                 super::path::check_remove(walk.raw_name(), args[2])?;
             }
+            walk.unmount = number == abi::UMOUNT2;
+            walk.retain_proc_fd = matches!(number, abi::OPENAT | abi::OPEN_TREE);
+            // The ordinary lookup path checks search permissions even after a missing lookup.
+            if number == abi::OPEN_TREE && credentials.uid == 0 && !super::tree::clones(args[2]) {
+                walk.operation = Some(super::tree::resolve_action());
+            }
+            walk.caller_tid = Some(process.threads[index].tid);
             walks.push_back(walk);
         }
         let cache_key = stat_cache_key(process, number, args);
@@ -240,11 +289,20 @@ fn specifications(
             };
             alloc::vec![(args[0], args[1], follow, missing)]
         }
-        abi::CHDIR => alloc::vec![(at, args[0], true, false)],
+        abi::SETXATTR | abi::GETXATTR | abi::LISTXATTR | abi::REMOVEXATTR => {
+            alloc::vec![(at, args[0], true, false)]
+        }
+        abi::LSETXATTR | abi::LGETXATTR | abi::LLISTXATTR | abi::LREMOVEXATTR => {
+            alloc::vec![(at, args[0], false, false)]
+        }
+        abi::INOTIFY_ADD_WATCH => {
+            alloc::vec![(at, args[1], super::inotify::follows(args[2]), false)]
+        }
+        abi::CHDIR | abi::TRUNCATE => alloc::vec![(at, args[0], true, false)],
         abi::FCHMODAT => alloc::vec![(args[0], args[1], true, false)],
         abi::FCHMODAT2 => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
         abi::FCHOWNAT => alloc::vec![(args[0], args[1], args[4] & 0x100 == 0, false)],
-        abi::MKDIRAT => alloc::vec![(args[0], args[1], false, true)],
+        abi::MKNODAT | abi::MKDIRAT => alloc::vec![(args[0], args[1], false, true)],
         abi::UNLINKAT | abi::READLINKAT => alloc::vec![(args[0], args[1], false, false)],
         abi::SYMLINKAT => alloc::vec![(args[1], args[2], false, true)],
         abi::RENAMEAT | abi::RENAMEAT2 | abi::LINKAT => alloc::vec![
@@ -271,21 +329,27 @@ fn specifications(
         abi::UTIMENSAT => alloc::vec![(args[0], args[1], args[3] & 0x100 == 0, false)],
         abi::STATFS => alloc::vec![(at, args[0], true, false)],
         abi::MOUNT => alloc::vec![(at, args[1], true, false)],
-        abi::UMOUNT2 => alloc::vec![(at, args[0], true, false)],
+        abi::NAME_TO_HANDLE_AT => alloc::vec![(args[0], args[1], args[4] & 0x400 != 0, false)],
+        abi::OPEN_TREE => alloc::vec![(args[0], args[1], super::tree::follows(args[2]), false)],
+        abi::UMOUNT2 => alloc::vec![(
+            at,
+            args[0],
+            args[1] & super::mount::UMOUNT_NOFOLLOW == 0,
+            false
+        )],
         _ => return None,
     })
 }
 
 impl<'a> Resolve<'a> {
-    pub fn call(&self) -> Option<&Handle<Call>> {
-        self.walks.front().and_then(Walk::call)
-    }
     pub fn deadline(&self) -> Option<u64> {
         self.inner.as_ref().and_then(|inner| inner.deadline())
     }
     pub fn waits<'b>(&'b self, items: &mut Vec<runtime::ipc::WaitItem<'b>>) {
         if let Some(inner) = self.inner.as_ref() {
             inner.waits(items);
+        } else if let Some(wait) = self.walks.front().and_then(Walk::wait) {
+            items.push(wait);
         }
     }
     pub fn interrupt(&self, process: &Process<'_>) -> Option<(bool, SyscallResult)> {
@@ -328,7 +392,11 @@ impl<'a> Resolve<'a> {
         while let Some(walk) = self.walks.front_mut() {
             match walk.poll(process, files, services)? {
                 Ok(resolved) => {
-                    if self.number == abi::OPENAT && resolved.local {
+                    if matches!(self.number, abi::OPENAT | abi::OPEN_TREE)
+                        && resolved.local
+                        && crate::vfs::procfs::fd_path(&resolved.path)
+                            .is_none_or(|(_, fd)| fd.is_none())
+                    {
                         self.node = resolved.info;
                     }
                     if matches!(self.number, abi::NEWFSTATAT | abi::STATX)
@@ -356,8 +424,11 @@ impl<'a> Resolve<'a> {
                 | abi::LINKAT
                 | abi::SYMLINKAT
                 | abi::UNLINKAT
+                | abi::TRUNCATE
+                | abi::MKNODAT
                 | abi::MOUNT
                 | abi::UMOUNT2
+                | abi::MOVE_MOUNT
         ) || (self.number == abi::OPENAT
             && self.arguments[2] as u32 & (3 | 0x40 | 0x200 | 0x400000) != 0)
         {

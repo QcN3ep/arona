@@ -27,6 +27,7 @@ pub(in crate::syscall) struct Statistics<'a> {
 
 enum Source {
     Native(fs::client::PendingStatistics),
+    Detached(fs::PendingDetachedStatistics),
     Local(fs::Statistics),
 }
 
@@ -55,9 +56,11 @@ pub(super) fn start<'a>(
                 Source::Local(crate::vfs::mount::statistics(mount.path))
             } else {
                 match description.as_ref() {
-                    OpenFileDescription::Regular { file, .. } => {
-                        Source::Native(file.start_statistics().map_err(filesystem_error)?)
-                    }
+                    OpenFileDescription::Regular { file, .. }
+                    | OpenFileDescription::Pipe {
+                        node: Some(crate::file::pipe::NamedNode { file, .. }),
+                        ..
+                    } => Source::Native(file.start_statistics().map_err(filesystem_error)?),
                     OpenFileDescription::Directory { session, .. } => {
                         Source::Native(session.start_statistics().map_err(filesystem_error)?)
                     }
@@ -73,6 +76,21 @@ pub(super) fn start<'a>(
                             .map(|mount| crate::vfs::mount::statistics(mount.path))
                             .unwrap_or_else(|| crate::vfs::mount::statistics(b"/proc")),
                     ),
+                    OpenFileDescription::MountObject(object) => {
+                        let state = object.state.borrow();
+                        match &*state {
+                            crate::file::mount_object::State::Mount {
+                                volume,
+                                read_only,
+                                no_symlink_follow,
+                            } => Source::Detached(
+                                volume
+                                    .start_statistics(*read_only, *no_symlink_follow)
+                                    .map_err(filesystem_error)?,
+                            ),
+                            _ => Source::Local(pseudo(ANON_INODE_FS_MAGIC)),
+                        }
+                    }
                     OpenFileDescription::Virtual { .. }
                     | OpenFileDescription::Rtc { .. }
                     | OpenFileDescription::Terminal { .. }
@@ -87,9 +105,13 @@ pub(super) fn start<'a>(
                     OpenFileDescription::Socket { .. } | OpenFileDescription::SocketPair { .. } => {
                         Source::Local(pseudo(SOCKFS_MAGIC))
                     }
-                    OpenFileDescription::Signalfd { .. }
+                    OpenFileDescription::Pidfd { .. }
+                    | OpenFileDescription::Signalfd { .. }
                     | OpenFileDescription::Timerfd { .. }
                     | OpenFileDescription::Eventfd { .. }
+                    | OpenFileDescription::Inotify { .. }
+                    | OpenFileDescription::BpfMap { .. }
+                    | OpenFileDescription::PerfClock { .. }
                     | OpenFileDescription::Epoll { .. } => {
                         Source::Local(pseudo(ANON_INODE_FS_MAGIC))
                     }
@@ -118,6 +140,39 @@ pub(super) fn start<'a>(
     })())
 }
 
+pub(super) fn native_descriptor(
+    description: &OpenFileDescription<'_>,
+) -> Result<Option<fs::client::PendingStatistics>, super::super::abi::Errno> {
+    let request = match description {
+        OpenFileDescription::Regular { file, .. }
+        | OpenFileDescription::Pipe {
+            node: Some(crate::file::pipe::NamedNode { file, .. }),
+            ..
+        } => file.start_statistics(),
+        OpenFileDescription::Directory { session, .. } => session.start_statistics(),
+        _ => return Ok(None),
+    };
+    request.map(Some).map_err(filesystem_error)
+}
+
+pub(super) fn check_writable(
+    request: &mut fs::client::PendingStatistics,
+) -> Option<Result<(), super::super::abi::Errno>> {
+    Some(
+        completion(request.try_complete())?
+            .map_err(filesystem_error)
+            .and_then(writable),
+    )
+}
+
+pub(super) fn writable(statistics: fs::Statistics) -> Result<(), super::super::abi::Errno> {
+    if statistics.flags & 1 != 0 {
+        Err(super::super::abi::EROFS)
+    } else {
+        Ok(())
+    }
+}
+
 fn pseudo(kind: u64) -> fs::Statistics {
     fs::Statistics {
         kind,
@@ -131,6 +186,7 @@ impl Statistics<'_> {
     pub fn call(&self) -> Option<&Handle<Call>> {
         match &self.request {
             Source::Native(request) => Some(request.call()),
+            Source::Detached(request) => Some(request.call()),
             Source::Local(_) => None,
         }
     }
@@ -140,6 +196,9 @@ impl Statistics<'_> {
         Some(
             match &mut self.request {
                 Source::Native(request) => {
+                    completion(request.try_complete())?.map_err(filesystem_error)
+                }
+                Source::Detached(request) => {
                     completion(request.try_complete())?.map_err(filesystem_error)
                 }
                 Source::Local(statistics) => Ok(*statistics),

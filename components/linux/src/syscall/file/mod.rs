@@ -6,27 +6,42 @@
 
 pub(crate) mod access;
 mod attributes;
+mod bpf;
 pub(super) mod buffer;
+mod copy_range;
 mod directory;
 mod epoll;
 mod eventfd;
+mod fadvise;
+mod flock;
+mod handle;
+mod inotify;
 mod io;
+mod memfd;
 mod metadata;
 mod mount;
+mod mount_context;
+mod mount_pick;
 mod mounts;
 pub(crate) mod open;
 pub(crate) mod path;
+mod perf_clock;
 mod pipe;
 mod poll;
+mod record_lock;
 mod resolve;
 mod rtc;
 mod sendfile;
 mod signalfd;
+mod splice;
 mod statistics;
 mod terminal;
 mod timerfd;
 mod times;
+mod tree;
+mod truncate;
 pub(crate) mod virtual_file;
+mod xattr;
 
 use super::{
     Outcome, abi,
@@ -46,6 +61,8 @@ pub(super) const O_CLOEXEC: u32 = 0x80000;
 
 pub(super) enum Pending<'a> {
     Completed(SyscallResult),
+    Inotify(inotify::Read<'a>),
+    Xattr(alloc::boxed::Box<xattr::Attribute<'a>>),
     Resolve(alloc::boxed::Box<resolve::Resolve<'a>>),
     TerminalChange(terminal::Change),
     Terminal(terminal::Read<'a>),
@@ -55,17 +72,26 @@ pub(super) enum Pending<'a> {
     Epoll(epoll::Wait<'a>),
     Open(open::Open<'a>),
     Mount(alloc::boxed::Box<mount::Mount<'a>>),
+    MountContext(alloc::boxed::Box<mount_context::Operation<'a>>),
     MountTable(mounts::Read),
     Path(path::PathOperation<'a>),
     Eventfd(eventfd::Pending<'a>),
     Timerfd(timerfd::Read<'a>),
     Signalfd(signalfd::Read<'a>),
     Read(io::Read<'a>),
+    Memfd(memfd::Create<'a>),
+    SealMemfd(memfd::Seal),
+    Prefetch(fs::client::PendingPrefetch),
+    Flock(alloc::boxed::Box<flock::Operation<'a>>),
+    RecordLock(alloc::boxed::Box<record_lock::Operation<'a>>),
+    PathTruncate(alloc::boxed::Box<truncate::PathTruncate<'a>>),
     Write(io::Write<'a>),
     Seek(io::Seek<'a>),
     Access(access::Access<'a>),
     Attributes(alloc::boxed::Box<attributes::SetAttributes<'a>>),
     Sendfile(alloc::boxed::Box<sendfile::Sendfile<'a>>),
+    CopyRange(alloc::boxed::Box<copy_range::CopyRange<'a>>),
+    Splice(alloc::boxed::Box<splice::Splice<'a>>),
     Utimens(alloc::boxed::Box<times::Utimens<'a>>),
     GlobalSync {
         request: fs::client::Pending<()>,
@@ -111,8 +137,14 @@ pub(super) fn dispatch<'a>(
             | abi::WRITEV
             | abi::PWRITEV
             | abi::SENDFILE
+            | abi::SPLICE
+            | abi::COPY_FILE_RANGE
+            | abi::TRUNCATE
+            | abi::FALLOCATE
+            | abi::MKNODAT
             | abi::MOUNT
             | abi::UMOUNT2
+            | abi::MOVE_MOUNT
     ) || (number == abi::OPENAT && arguments[2] as u32 & (3 | 0x40 | 0x200 | 0x400000) != 0)
     {
         process.stat_cache.borrow_mut().invalidate();
@@ -148,6 +180,22 @@ fn dispatch_resolved<'a>(
         return Some(outcome);
     }
     Some(match number {
+        abi::NAME_TO_HANDLE_AT => Outcome::Complete(handle::name(process, files, arguments, paths)),
+        abi::OPEN_BY_HANDLE_AT => Outcome::Complete(handle::open(process, files, arguments)),
+        abi::BPF => Outcome::Complete(bpf::dispatch(process, arguments)),
+        abi::PERF_EVENT_OPEN => Outcome::Complete(perf_clock::open(process, index, arguments)),
+        abi::OPEN_TREE => tree::open(process, files, services, arguments, paths),
+        abi::FSOPEN => Outcome::Complete(mount_context::fsopen(process, services, arguments)),
+        abi::FSCONFIG => mount_context::fsconfig(process, services, arguments),
+        abi::FSPICK => mount_pick::start(process, services, arguments),
+        abi::FSMOUNT => Outcome::Complete(mount_context::fsmount(process, arguments)),
+        abi::MOVE_MOUNT => mount_context::move_mount(process, arguments),
+        abi::INOTIFY_INIT1 | abi::INOTIFY_ADD_WATCH | abi::INOTIFY_RM_WATCH => {
+            Outcome::Complete(inotify::dispatch(process, number, arguments, paths))
+        }
+        abi::MEMFD_CREATE => memfd::start(process, files, arguments),
+        abi::READAHEAD => fadvise::readahead(process, arguments),
+        abi::FADVISE64 => fadvise::advise(process, arguments),
         abi::IOCTL if rtc::is_rtc(process, arguments[0]) => Outcome::Complete(rtc::ioctl(
             process,
             services,
@@ -155,7 +203,28 @@ fn dispatch_resolved<'a>(
             arguments[1],
             arguments[2],
         )),
-        abi::IOCTL => terminal::start(process, index, arguments[0], arguments[1], arguments[2]),
+        abi::IOCTL
+            if matches!(
+                arguments[1] as u32 as usize,
+                crate::vfs::network::SIOCGIFNAME | crate::vfs::network::SIOCGIFINDEX
+            ) =>
+        {
+            Outcome::Complete(crate::vfs::network::interface_ioctl(
+                process,
+                services,
+                arguments[0],
+                arguments[1] as u32 as usize,
+                arguments[2],
+            ))
+        }
+        // Linux takes an unsigned int command even when userspace sign-extends it.
+        abi::IOCTL => terminal::start(
+            process,
+            index,
+            arguments[0],
+            arguments[1] as u32 as usize,
+            arguments[2],
+        ),
         abi::PIPE2 => Outcome::Complete(pipe::create(process, arguments[0], arguments[1])),
         abi::PPOLL => poll::start(process, index, arguments, false),
         abi::PSELECT6 => poll::start(process, index, arguments, true),
@@ -171,7 +240,14 @@ fn dispatch_resolved<'a>(
         abi::EPOLL_PWAIT2 => epoll::wait(process, arguments, true),
         abi::DUP => Outcome::Complete(duplicate(process, arguments[0], 0, false)),
         abi::DUP3 => Outcome::Complete(dup3(process, arguments[0], arguments[1], arguments[2])),
+        abi::FCNTL if arguments[1] as u32 == memfd::F_ADD_SEALS => {
+            memfd::add_seals(process, arguments[0], arguments[2])
+        }
+        abi::FCNTL if matches!(arguments[1] as u32, 5..=7) => {
+            record_lock::start(process, arguments[0], arguments[1] as u32, arguments[2])
+        }
         abi::FCNTL => Outcome::Complete(fcntl(process, arguments[0], arguments[1], arguments[2])),
+        abi::FLOCK => flock::start(process, arguments[0], arguments[1]),
         abi::OPENAT => openat(process, files, services, arguments[2], arguments[3], paths),
         abi::CLOSE => Outcome::Complete(close(process, arguments[0])),
         abi::FCHMOD => attributes::fchmod(process, files, arguments[0], arguments[1]),
@@ -196,11 +272,15 @@ fn dispatch_resolved<'a>(
             arguments[2],
             arguments[3],
         )),
-        abi::TIMERFD_CREATE => {
-            Outcome::Complete(timerfd::create(process, arguments[0], arguments[1]))
-        }
+        abi::TIMERFD_CREATE => Outcome::Complete(timerfd::create(
+            process,
+            services,
+            arguments[0],
+            arguments[1],
+        )),
         abi::TIMERFD_SETTIME => Outcome::Complete(timerfd::settime(
             process,
+            services,
             arguments[0],
             arguments[1],
             arguments[2],
@@ -224,6 +304,7 @@ fn dispatch_resolved<'a>(
         ),
         abi::STATX => metadata::statx(process, files, arguments, paths),
         abi::LSEEK => seek(process, arguments[0], arguments[1], arguments[2]),
+        abi::PREADV2 | abi::PWRITEV2 => io::vectored(process, index, services, number, arguments),
         abi::READ | abi::PREAD64 | abi::READV | abi::PREADV => read(
             process,
             index,
@@ -238,18 +319,37 @@ fn dispatch_resolved<'a>(
             arguments[0],
             io_buffer(number, &arguments),
             matches!(number, abi::PWRITE64 | abi::PWRITEV).then_some(arguments[3]),
+            0,
         ),
         abi::FTRUNCATE => truncate(process, arguments[0], arguments[1]),
+        abi::FALLOCATE => io::allocate(process, arguments),
+        abi::TRUNCATE => truncate::start(process, files, arguments[1], paths),
         abi::FSYNC | abi::FDATASYNC => sync(process, arguments[0]),
+        abi::SYNCFS => io::syncfs(process, arguments[0]),
+        abi::SYNC_FILE_RANGE => io::sync_file_range(process, arguments),
+        abi::SETXATTR
+        | abi::LSETXATTR
+        | abi::FSETXATTR
+        | abi::GETXATTR
+        | abi::LGETXATTR
+        | abi::FGETXATTR
+        | abi::LISTXATTR
+        | abi::LLISTXATTR
+        | abi::FLISTXATTR
+        | abi::REMOVEXATTR
+        | abi::LREMOVEXATTR
+        | abi::FREMOVEXATTR => xattr::start(process, files, services, number, arguments, paths),
         abi::SYNC => outcome(
             files
                 .start_sync()
                 .map(|request| Pending::GlobalSync { request })
                 .map_err(filesystem_error),
         ),
-        abi::FACCESSAT | abi::FACCESSAT2 => access::start(process, number, arguments, paths),
+        abi::FACCESSAT | abi::FACCESSAT2 => access::start(process, files, number, arguments, paths),
         abi::UTIMENSAT => times::start(process, files, services, arguments, paths),
+        abi::COPY_FILE_RANGE => copy_range::start(process, index, arguments),
         abi::SENDFILE => sendfile::start(process, arguments),
+        abi::SPLICE | abi::TEE => splice::start(process, index, number, arguments),
         abi::UMASK => Outcome::Complete(Ok(core::mem::replace(
             &mut process.umask,
             arguments[0] as u16 & 0o777,
@@ -278,7 +378,9 @@ fn io_buffer(number: usize, arguments: &[usize; 6]) -> Buffer {
 }
 
 pub(super) fn close(process: &mut Process<'_>, raw: usize) -> SyscallResult {
-    let closed = process.files.close(fd(raw)?);
+    let fd = fd(raw)?;
+    release_record_locks(process, fd);
+    let closed = process.files.close(fd);
     if closed {
         process.fast_filter.invalidate();
         Ok(0)
@@ -309,18 +411,32 @@ pub(super) fn dup3(
     new: usize,
     flags: usize,
 ) -> SyscallResult {
-    let (old, new) = (fd(old)?, fd(new)?);
-    if old == new || flags as u32 & !O_CLOEXEC != 0 {
+    if old as i32 == new as i32 || flags as u32 & !O_CLOEXEC != 0 {
         return Err(EINVAL);
+    }
+    let (old, new) = (fd(old)?, fd(new)?);
+    if new >= process.limits.file_descriptors() {
+        return Err(EBADF);
     }
     let descriptor = process
         .files
         .get(old)
         .ok_or(EBADF)?
         .duplicate(flags as u32 & O_CLOEXEC != 0);
+    release_record_locks(process, new);
     process.files.replace(new, descriptor);
     process.fast_filter.invalidate();
     Ok(new)
+}
+
+fn release_record_locks(process: &Process<'_>, fd: usize) {
+    if let Some(inode) = process
+        .files
+        .get(fd)
+        .and_then(|entry| entry.description.inode_identity())
+    {
+        process.namespace.record_locks.close(process.pid, inode);
+    }
 }
 
 pub(super) fn fcntl(
@@ -336,14 +452,15 @@ pub(super) fn fcntl(
     }
     match command as u32 {
         0 | 1030 => {
-            if argument > i32::MAX as usize {
+            let minimum = argument as u32 as usize;
+            if minimum >= process.limits.file_descriptors() {
                 return Err(EINVAL);
             }
-            duplicate(process, raw, argument, command as u32 == 1030)
+            duplicate(process, raw, minimum, command as u32 == 1030)
         }
         1 => Ok(usize::from(descriptor.close_on_exec)),
         2 => {
-            descriptor.close_on_exec = argument & 1 != 0;
+            process.files.set_close_on_exec(index, argument & 1 != 0);
             Ok(0)
         }
         3 => Ok(descriptor.description.flags() as usize),
@@ -355,10 +472,15 @@ pub(super) fn fcntl(
             descriptor.description.set_flags(flags);
             Ok(0)
         }
-        1031 => pipe::set_capacity(&descriptor.description, argument as u32 as usize),
+        1031 => pipe::set_capacity(
+            &descriptor.description,
+            argument as u32,
+            process.credentials.euid == 0,
+        ),
         1032 => pipe::capacity(&descriptor.description),
-        // TODO: Integrate file locks and the remaining fcntl operations.
-        _ => Err(EOPNOTSUPP),
+        memfd::F_GET_SEALS => memfd::get_seals(&descriptor.description),
+        // TODO: Integrate the remaining fcntl operations.
+        _ => Err(EINVAL),
     }
 }
 
@@ -387,6 +509,7 @@ impl<'a> Pending<'a> {
                 | Self::TerminalChange(_)
                 | Self::Sendfile(_)
                 | Self::Epoll(_)
+                | Self::Splice(_)
         )
     }
 
@@ -396,11 +519,15 @@ impl<'a> Pending<'a> {
             Self::Terminal(read) => Some(read.interrupt(process)),
             Self::TerminalWrite(write) => write.interrupt(),
             Self::Pipe(pipe) => Some(pipe.interrupt()),
-            Self::Eventfd(_) | Self::Timerfd(_) | Self::Signalfd(_) => {
+            Self::Open(open) => open.interrupt(),
+            Self::Splice(splice) => splice.interrupt(),
+            Self::Sendfile(sendfile) => sendfile.interrupt(process),
+            Self::CopyRange(copy) => copy.interrupt(process),
+            Self::Flock(operation) if operation.waiting() => Some((true, Err(abi::EINTR))),
+            Self::RecordLock(operation) if operation.waiting() => Some((true, Err(abi::EINTR))),
+            Self::Inotify(_) | Self::Eventfd(_) | Self::Timerfd(_) | Self::Signalfd(_) => {
                 Some((true, Err(abi::EINTR)))
             }
-            Self::Poll(poll) => Some((false, poll.interrupt(process))),
-            Self::Epoll(_) => Some((false, Err(abi::EINTR))),
             _ => None,
         }
     }
@@ -421,6 +548,12 @@ impl<'a> Pending<'a> {
             items.push(runtime::ipc::WaitItem::new(call, runtime::ipc::READABLE));
         }
         match self {
+            Self::Open(operation) => items.extend(operation.wait()),
+            Self::Mount(operation) => items.extend(operation.wait()),
+            Self::MountContext(operation) => items.extend(operation.wait()),
+            Self::Path(operation) => items.extend(operation.wait()),
+            Self::Xattr(operation) => items.extend(operation.wait()),
+            Self::PathTruncate(operation) => items.extend(operation.wait()),
             Self::Resolve(resolve) => resolve.waits(items),
             Self::Poll(poll) => poll.waits(items),
             Self::Epoll(epoll) => epoll.waits(items),
@@ -433,22 +566,32 @@ impl<'a> Pending<'a> {
 
     pub fn call(&self) -> Option<&Handle<Call>> {
         match self {
-            Self::Completed(_) => None,
-            Self::Resolve(resolve) => resolve.call(),
+            Self::Completed(_) | Self::Inotify(_) => None,
+            Self::Resolve(_)
+            | Self::Open(_)
+            | Self::Mount(_)
+            | Self::MountContext(_)
+            | Self::Path(_)
+            | Self::PathTruncate(_)
+            | Self::Xattr(_) => None,
             Self::Terminal(_) | Self::Eventfd(_) | Self::Timerfd(_) | Self::Signalfd(_) => None,
             Self::TerminalWrite(write) => write.call(),
             Self::TerminalChange(change) => change.call(),
             Self::Pipe(_) | Self::Poll(_) | Self::Epoll(_) => None,
-            Self::Open(open) => Some(open.call()),
-            Self::Mount(mount) => Some(mount.call()),
             Self::MountTable(read) => Some(read.call()),
-            Self::Path(path) => path.call(),
             Self::Read(read) => read.call(),
+            Self::Memfd(create) => Some(create.call()),
+            Self::SealMemfd(seal) => Some(seal.call()),
+            Self::Prefetch(request) => Some(request.call()),
+            Self::Flock(operation) => operation.call(),
+            Self::RecordLock(operation) => operation.call(),
             Self::Write(write) => write.call(),
             Self::Seek(seek) => seek.call(),
             Self::Access(access) => access.call(),
             Self::Attributes(attributes) => attributes.call(),
             Self::Sendfile(sendfile) => sendfile.call(),
+            Self::CopyRange(copy) => copy.call(),
+            Self::Splice(splice) => splice.call(),
             Self::Utimens(utimens) => utimens.call(),
             Self::Stat(stat) => stat.call(),
             Self::Statistics(statistics) => statistics.call(),
@@ -468,10 +611,13 @@ impl<'a> Pending<'a> {
     ) -> Option<SyscallResult> {
         match self {
             Self::Completed(result) => Some(*result),
+            Self::Flock(operation) => operation.poll(process),
+            Self::RecordLock(operation) => operation.poll(process, index),
             Self::Resolve(resolve) => resolve.poll(process, index, files, services),
             Self::Terminal(read) => read.poll(process),
             Self::TerminalWrite(write) => write.poll(process),
             Self::Eventfd(read) => read.poll(process),
+            Self::Inotify(read) => read.poll(process),
             Self::Timerfd(read) => read.poll(process),
             Self::Signalfd(read) => read.poll(process, index),
             Self::TerminalChange(change) => change.poll(),
@@ -479,15 +625,23 @@ impl<'a> Pending<'a> {
             Self::Poll(poll) => poll.poll(process, index),
             Self::Epoll(epoll) => epoll.poll(process, index),
             Self::Open(open) => open.poll(process, files),
-            Self::Mount(mount) => mount.poll(process, services),
+            Self::Mount(mount) => mount.poll(process, files, services),
+            Self::MountContext(operation) => operation.poll(process, files, services),
             Self::MountTable(read) => read.poll(process, files),
             Self::Path(path) => path.poll(process),
+            Self::Xattr(operation) => operation.poll(process),
             Self::Read(read) => read.poll(process),
+            Self::Memfd(create) => create.poll(process),
+            Self::SealMemfd(seal) => seal.poll(),
+            Self::Prefetch(request) => fadvise::poll(request),
+            Self::PathTruncate(operation) => operation.poll(),
             Self::Write(write) => write.poll(process),
             Self::Seek(seek) => seek.poll(),
             Self::Access(access) => access.poll(),
-            Self::Attributes(attributes) => attributes.poll(services, files),
+            Self::Attributes(attributes) => attributes.poll(process, services, files),
             Self::Sendfile(sendfile) => sendfile.poll(process),
+            Self::CopyRange(copy) => copy.poll(process, services),
+            Self::Splice(splice) => splice.poll(process, index),
             Self::Utimens(utimens) => utimens.poll(files),
             Self::Stat(stat) => stat.poll(process),
             Self::Statistics(statistics) => statistics.poll(process),
@@ -522,9 +676,16 @@ pub(crate) fn filesystem_error(error: fs::Error) -> Errno {
     use super::abi::{EEXIST, EFBIG, EISDIR, ENOENT, ENOMEM, ENOSPC, ENOTDIR, EROFS};
     match error {
         fs::Error::NotFound => ENOENT,
+        fs::Error::NoAttribute => abi::ENODATA,
+        fs::Error::BufferTooSmall => abi::ERANGE,
+        fs::Error::TooBig => abi::E2BIG,
         fs::Error::NotDirectory => ENOTDIR,
         fs::Error::IsDirectory => EISDIR,
         fs::Error::ReadOnly => EROFS,
+        fs::Error::Sealed => abi::EPERM,
+        fs::Error::TextBusy => abi::ETXTBSY,
+        fs::Error::AccessDenied => abi::EACCES,
+        fs::Error::OperationNotPermitted => abi::EPERM,
         fs::Error::NoSpace => ENOSPC,
         fs::Error::AlreadyExists => EEXIST,
         fs::Error::FileTooLarge => EFBIG,
@@ -536,6 +697,7 @@ pub(crate) fn filesystem_error(error: fs::Error) -> Errno {
         fs::Error::CrossDevice => abi::EXDEV,
         fs::Error::Unsupported => EOPNOTSUPP,
         fs::Error::Runtime(runtime::Error::Kernel(runtime::KernelError::NoMemory)) => ENOMEM,
+        fs::Error::Runtime(runtime::Error::Kernel(runtime::KernelError::WouldBlock)) => abi::EAGAIN,
         _ => EIO,
     }
 }

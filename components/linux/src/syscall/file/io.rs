@@ -4,7 +4,10 @@
 
 use super::super::{
     Outcome,
-    abi::{EBADF, EFBIG, EINVAL, EIO, EISDIR, EOPNOTSUPP, EOVERFLOW, EROFS, ESPIPE, SyscallResult},
+    abi::{
+        EBADF, EFBIG, EINVAL, EIO, EISDIR, ENOSPC, ENXIO, EOPNOTSUPP, EOVERFLOW, EROFS, ESPIPE,
+        SyscallResult,
+    },
 };
 use super::{
     Buffer, Pending,
@@ -17,6 +20,13 @@ use crate::{
 };
 use alloc::{rc::Rc, vec::Vec};
 use runtime::{Call, Handle};
+
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/linux/fs.h?h=v6.12
+const RWF_HIPRI: u32 = 1;
+const RWF_DSYNC: u32 = 2;
+const RWF_SYNC: u32 = 4;
+const RWF_APPEND: u32 = 16;
+const RWF_NOAPPEND: u32 = 32;
 
 pub(in crate::syscall) struct Read<'a> {
     pub(in crate::syscall) fd: usize,
@@ -34,12 +44,19 @@ pub(in crate::syscall) struct Seek<'a> {
     displacement: i64,
     whence: u32,
     position: Option<FilePosition<'a>>,
-    request: Option<fs::client::PendingSize>,
+    request: Option<SeekRequest>,
+}
+
+enum SeekRequest {
+    Size(fs::client::PendingSize),
+    DataOrHole(fs::client::Pending<Option<usize>>),
 }
 
 pub(in crate::syscall) struct Write<'a> {
     pub(in crate::syscall) fd: usize,
     description: Rc<OpenFileDescription<'a>>,
+    append: bool,
+    sync: bool,
     buffers: IoVectors,
     chunk: Vec<u8>,
     transferred: usize,
@@ -57,6 +74,36 @@ enum WriteRequest<'a> {
     Flush(fs::client::Pending<()>),
 }
 
+pub(super) fn vectored<'a>(
+    process: &Process<'a>,
+    index: usize,
+    services: &crate::Services<'_>,
+    number: usize,
+    arguments: [usize; 6],
+) -> Outcome<'a> {
+    let [raw, address, count, offset, _, flags] = arguments;
+    let offset = (offset != usize::MAX).then_some(offset);
+    if offset.is_some_and(|value| value > i64::MAX as usize) {
+        return Outcome::Complete(Err(EINVAL));
+    }
+    if process.files.get(raw as i32 as usize).is_none() {
+        return Outcome::Complete(Err(EBADF));
+    }
+    let flags = flags as u32;
+    if flags & !(RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_APPEND | RWF_NOAPPEND) != 0 {
+        return Outcome::Complete(Err(EOPNOTSUPP));
+    }
+    if flags & RWF_APPEND != 0 && flags & RWF_NOAPPEND != 0 {
+        return Outcome::Complete(Err(EINVAL));
+    }
+    let buffer = Buffer::Vector { address, count };
+    if number == super::abi::PREADV2 {
+        read(process, index, raw, buffer, offset, services)
+    } else {
+        write(process, index, raw, buffer, offset, flags)
+    }
+}
+
 pub(in crate::syscall) fn read<'a>(
     process: &Process<'a>,
     index: usize,
@@ -72,6 +119,15 @@ pub(in crate::syscall) fn read<'a>(
         return Outcome::Complete(Err(EBADF));
     };
     match descriptor.description.as_ref() {
+        OpenFileDescription::BpfMap { flags, .. } => {
+            return Outcome::Complete(Err(if flags.get() & 3 == 1 {
+                EBADF
+            } else if offset.is_some() {
+                ESPIPE
+            } else {
+                EINVAL
+            }));
+        }
         OpenFileDescription::Socket { .. } | OpenFileDescription::SocketPair { .. } => {
             return super::super::socket::io(process, fd_raw, buffer, offset, false);
         }
@@ -86,6 +142,13 @@ pub(in crate::syscall) fn read<'a>(
         }
         OpenFileDescription::Directory { .. } | OpenFileDescription::VirtualDirectory { .. } => {
             return Outcome::Complete(Err(EISDIR));
+        }
+        OpenFileDescription::MountObject(_) => {
+            return Outcome::Complete(Err(if descriptor.description.path_only() {
+                EBADF
+            } else {
+                super::abi::ENODATA
+            }));
         }
         OpenFileDescription::MessageQueue { .. } => return Outcome::Complete(Err(EBADF)),
         OpenFileDescription::MqueueFile {
@@ -109,12 +172,19 @@ pub(in crate::syscall) fn read<'a>(
             return block_read(process, fd_raw, buffer, offset);
         }
         OpenFileDescription::Regular { .. } => {}
+        OpenFileDescription::Pidfd { .. } => return Outcome::Complete(Err(EINVAL)),
         _ if offset.is_some() => return Outcome::Complete(Err(ESPIPE)),
         OpenFileDescription::Terminal { .. } => {
             return super::terminal::read(process, index, fd_raw, buffer);
         }
         OpenFileDescription::Eventfd { .. } => {
             return super::eventfd::read(process, fd_raw, buffer);
+        }
+        OpenFileDescription::PerfClock { event, .. } => {
+            return Outcome::Complete(super::perf_clock::read(process, event, buffer, offset));
+        }
+        OpenFileDescription::Inotify { .. } => {
+            return super::inotify::read(process, &descriptor.description, buffer);
         }
         OpenFileDescription::Timerfd { .. } => {
             return super::timerfd::read(process, fd_raw, buffer);
@@ -272,14 +342,7 @@ fn block_write<'a>(
             Some(offset) => u64::try_from(offset).map_err(|_| EINVAL)?,
             None => position.get() as u64,
         };
-        if total > 0 {
-            let end = start
-                .checked_add(u64::try_from(total).map_err(|_| EINVAL)?)
-                .ok_or(EINVAL)?;
-            if start >= device.capacity() || end > device.capacity() {
-                return Err(EINVAL);
-            }
-        }
+        let total = device.write_length(start, total)?;
         let mut done = 0usize;
         while done < total {
             let step = (total - done).min(CHUNK_SIZE);
@@ -329,8 +392,11 @@ fn virtual_read<'a>(
         };
         let total = buffers.total_length();
         Ok(match kind {
+            crate::file::Virtual::LoopControl => return Err(EINVAL),
             crate::file::Virtual::Null => 0,
-            crate::file::Virtual::Zero => stream_virtual(process, &buffers, total, |_| Ok(()))?,
+            crate::file::Virtual::Zero | crate::file::Virtual::Full => {
+                stream_virtual(process, &buffers, total, |_| Ok(()))?
+            }
             crate::file::Virtual::Random => stream_virtual(process, &buffers, total, |bytes| {
                 fill_random(services, bytes)
             })?,
@@ -392,10 +458,19 @@ fn fill_random(
 fn virtual_write<'a>(process: &Process<'a>, raw: usize, buffer: Buffer) -> Outcome<'a> {
     let result = (|| {
         let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
-        if descriptor.description.flags() & 3 == 0 {
+        let OpenFileDescription::Virtual { kind, .. } = descriptor.description.as_ref() else {
+            unreachable!();
+        };
+        if descriptor.description.flags() & 3 == 0 || descriptor.description.path_only() {
             return Err(EBADF);
         }
-        Ok(buffer.import(process)?.total_length())
+        let vectored = matches!(buffer, Buffer::Vector { .. });
+        let length = buffer.import(process)?.total_length();
+        match kind {
+            crate::file::Virtual::LoopControl => Err(EINVAL),
+            crate::file::Virtual::Full if length != 0 || !vectored => Err(ENOSPC),
+            _ => Ok(length),
+        }
     })();
     Outcome::Complete(result)
 }
@@ -406,6 +481,7 @@ pub(in crate::syscall) fn write<'a>(
     fd_raw: usize,
     buffer: Buffer,
     offset: Option<usize>,
+    flags: u32,
 ) -> Outcome<'a> {
     if super::virtual_file::is_virtual(process, fd_raw) {
         return Outcome::Complete(super::virtual_file::write(process, fd_raw));
@@ -414,6 +490,15 @@ pub(in crate::syscall) fn write<'a>(
         return Outcome::Complete(Err(EBADF));
     };
     match descriptor.description.as_ref() {
+        OpenFileDescription::BpfMap { flags, .. } => {
+            return Outcome::Complete(Err(if flags.get() & 3 == 0 {
+                EBADF
+            } else if offset.is_some() {
+                ESPIPE
+            } else {
+                EINVAL
+            }));
+        }
         OpenFileDescription::Socket { .. } | OpenFileDescription::SocketPair { .. } => {
             return super::super::socket::io(process, fd_raw, buffer, offset, true);
         }
@@ -434,6 +519,12 @@ pub(in crate::syscall) fn write<'a>(
             } else {
                 super::eventfd::write(process, fd_raw, buffer)
             };
+        }
+        OpenFileDescription::Pidfd { .. } => return Outcome::Complete(Err(EINVAL)),
+        OpenFileDescription::Inotify { .. }
+        | OpenFileDescription::PerfClock { .. }
+        | OpenFileDescription::MountObject(_) => {
+            return Outcome::Complete(Err(EBADF));
         }
         OpenFileDescription::Timerfd { .. }
         | OpenFileDescription::Signalfd { .. }
@@ -456,6 +547,7 @@ pub(in crate::syscall) fn write<'a>(
         &descriptor.description,
         buffer,
         offset,
+        flags,
     )
 }
 
@@ -465,6 +557,7 @@ fn regular_write<'a>(
     description: &Rc<OpenFileDescription<'a>>,
     buffer: Buffer,
     offset: Option<usize>,
+    flags: u32,
 ) -> Outcome<'a> {
     let operation = (|| {
         if description.flags() & 3 == 0 {
@@ -480,6 +573,9 @@ fn regular_write<'a>(
         Ok(Some(Write {
             fd,
             description: Rc::clone(description),
+            append: flags & RWF_APPEND != 0
+                || (flags & RWF_NOAPPEND == 0 && description.flags() & O_APPEND != 0),
+            sync: flags & (RWF_DSYNC | RWF_SYNC) != 0 || description.flags() & O_DSYNC != 0,
             buffers,
             chunk: Vec::new(),
             transferred: 0,
@@ -545,6 +641,50 @@ pub(in crate::syscall) fn truncate<'a>(
     outcome(operation)
 }
 
+// REFERENCE: https://man7.org/linux/man-pages/man2/fallocate.2.html
+pub(super) fn allocate<'a>(process: &Process<'a>, arguments: [usize; 6]) -> Outcome<'a> {
+    outcome((|| {
+        let [raw, mode, offset, length, ..] = arguments;
+        let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
+        if descriptor.description.path_only() {
+            return Err(EBADF);
+        }
+        if offset > i64::MAX as usize || length == 0 || length > i64::MAX as usize {
+            return Err(EINVAL);
+        }
+        let mode = mode as u32;
+        if !matches!(mode, 0 | 1 | 3) {
+            return Err(EOPNOTSUPP);
+        }
+        if descriptor.description.flags() & 3 == 0 {
+            return Err(EBADF);
+        }
+        let file = match descriptor.description.as_ref() {
+            OpenFileDescription::Regular { file, .. } => file,
+            OpenFileDescription::Pipe { .. } => return Err(ESPIPE),
+            OpenFileDescription::Directory { .. }
+            | OpenFileDescription::VirtualDirectory { .. } => {
+                return Err(EISDIR);
+            }
+            OpenFileDescription::Block { .. } => return Err(EOPNOTSUPP),
+            _ => return Err(super::super::abi::ENODEV),
+        };
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end <= i64::MAX as usize)
+            .ok_or(EFBIG)?;
+        if mode != 3 && process.limits.file_size().is_some_and(|limit| end > limit) {
+            return Err(EFBIG);
+        }
+        Ok(Pending::Sync {
+            request: file
+                .start_allocate_range(offset, end, mode)
+                .map_err(filesystem_error)?,
+            _description: Rc::clone(&descriptor.description),
+        })
+    })())
+}
+
 pub(in crate::syscall) fn sync<'a>(process: &Process<'a>, raw: usize) -> Outcome<'a> {
     if let Some(descriptor) = process.files.get(raw as i32 as usize)
         && let OpenFileDescription::Block { device, .. } = descriptor.description.as_ref()
@@ -564,8 +704,13 @@ pub(in crate::syscall) fn sync<'a>(process: &Process<'a>, raw: usize) -> Outcome
             | OpenFileDescription::SocketPair { .. }
             | OpenFileDescription::Pipe { .. }
             | OpenFileDescription::Eventfd { .. }
+            | OpenFileDescription::Inotify { .. }
+            | OpenFileDescription::BpfMap { .. }
+            | OpenFileDescription::PerfClock { .. }
+            | OpenFileDescription::MountObject(_)
             | OpenFileDescription::Epoll { .. }
             | OpenFileDescription::Timerfd { .. }
+            | OpenFileDescription::Pidfd { .. }
             | OpenFileDescription::Signalfd { .. }
             | OpenFileDescription::Virtual { .. }
             | OpenFileDescription::VirtualFile { .. }
@@ -586,164 +731,211 @@ pub(in crate::syscall) fn sync<'a>(process: &Process<'a>, raw: usize) -> Outcome
     outcome(operation)
 }
 
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/sync.c?h=v6.12
+pub(super) fn syncfs<'a>(process: &Process<'a>, raw: usize) -> Outcome<'a> {
+    let operation = (|| {
+        let descriptor = process.files.get(fd(raw)?).ok_or(EBADF)?;
+        if descriptor.description.path_only() {
+            return Err(EBADF);
+        }
+        let request = match descriptor.description.as_ref() {
+            OpenFileDescription::Regular { file, .. }
+            | OpenFileDescription::Pipe {
+                node: Some(crate::file::pipe::NamedNode { file, .. }),
+                ..
+            } => file.start_syncfs(),
+            OpenFileDescription::Directory { session, .. } => session.start_syncfs(),
+            _ => return Ok(Pending::Completed(Ok(0))),
+        }
+        .map_err(filesystem_error)?;
+        Ok(Pending::Sync {
+            request,
+            _description: Rc::clone(&descriptor.description),
+        })
+    })();
+    outcome(operation)
+}
+
+// REFERENCE: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/sync.c?h=v6.12
+pub(super) fn sync_file_range<'a>(process: &Process<'a>, args: [usize; 6]) -> Outcome<'a> {
+    const WAIT_BEFORE: u32 = 1;
+    const WRITE: u32 = 2;
+    const WAIT_AFTER: u32 = 4;
+
+    outcome((|| {
+        let descriptor = process.files.get(fd(args[0])?).ok_or(EBADF)?;
+        if descriptor.description.path_only() {
+            return Err(EBADF);
+        }
+        let offset = args[1] as i64;
+        let length = args[2] as i64;
+        let flags = args[3] as u32;
+        if offset < 0 || length < 0 || flags & !(WAIT_BEFORE | WRITE | WAIT_AFTER) != 0 {
+            return Err(EINVAL);
+        }
+        let end = if length == 0 {
+            i64::MAX as usize + 1
+        } else {
+            offset.checked_add(length).ok_or(EINVAL)? as usize
+        };
+        let offset = offset as usize;
+        // Filesystem writeback is serialized through completion. Wait-only requests
+        // have no outstanding pages to wait for, and writes report their errors inline.
+        let request = match descriptor.description.as_ref() {
+            OpenFileDescription::Regular { file, .. } if flags & WRITE != 0 => Some(
+                file.start_writeback_range(offset, end)
+                    .map_err(filesystem_error)?,
+            ),
+            OpenFileDescription::Block { device, .. } if flags & WRITE != 0 => {
+                device.start_writeback_range(offset as u64, end as u64)?
+            }
+            OpenFileDescription::Regular { .. }
+            | OpenFileDescription::Block { .. }
+            | OpenFileDescription::Directory { .. }
+            | OpenFileDescription::VirtualDirectory { .. }
+            | OpenFileDescription::VirtualFile { .. }
+            | OpenFileDescription::MessageQueue { .. }
+            | OpenFileDescription::MqueueFile { .. } => None,
+            _ => return Err(ESPIPE),
+        };
+        Ok(match request {
+            Some(request) => Pending::Sync {
+                request,
+                _description: Rc::clone(&descriptor.description),
+            },
+            None => Pending::Completed(Ok(0)),
+        })
+    })())
+}
+
 pub(in crate::syscall) fn seek<'a>(
     process: &Process<'a>,
     fd_raw: usize,
     offset: usize,
     whence: usize,
 ) -> Outcome<'a> {
-    if process
-        .files
-        .get(fd_raw as i32 as usize)
-        .is_some_and(|descriptor| descriptor.description.path_only())
-    {
+    let Some(descriptor) = process.files.get(fd_raw as i32 as usize) else {
+        return Outcome::Complete(Err(EBADF));
+    };
+    let description = &descriptor.description;
+    if description.path_only() {
         return Outcome::Complete(Err(EBADF));
     }
-    if process
-        .files
-        .get(fd_raw as i32 as usize)
-        .is_some_and(|descriptor| {
-            matches!(
-                descriptor.description.as_ref(),
-                OpenFileDescription::Eventfd { .. } | OpenFileDescription::Epoll { .. }
-            )
-        })
-    {
-        return Outcome::Complete(Ok(0));
+    let whence = whence as u32;
+    if whence > 4 {
+        return Outcome::Complete(Err(EINVAL));
     }
     if super::virtual_file::is_virtual(process, fd_raw) {
         return Outcome::Complete(super::virtual_file::seek(process, fd_raw, offset, whence));
     }
-    if process
-        .files
-        .get(fd_raw as i32 as usize)
-        .is_some_and(|descriptor| {
-            matches!(
-                descriptor.description.as_ref(),
-                OpenFileDescription::Virtual { .. }
-            )
-        })
-    {
-        return Outcome::Complete(if whence as u32 > 2 {
-            Err(EINVAL)
-        } else {
-            Ok(0)
-        });
-    }
-    let Some(descriptor) = fd(fd_raw).ok().and_then(|fd| process.files.get(fd)) else {
-        return Outcome::Complete(Err(EBADF));
-    };
-    match descriptor.description.as_ref() {
+    match description.as_ref() {
+        OpenFileDescription::Eventfd { .. }
+        | OpenFileDescription::Epoll { .. }
+        | OpenFileDescription::Signalfd { .. }
+        | OpenFileDescription::Timerfd { .. } => Outcome::Complete(Ok(0)),
+        OpenFileDescription::Virtual { .. } => {
+            Outcome::Complete(if whence <= 2 { Ok(0) } else { Err(EINVAL) })
+        }
+        OpenFileDescription::Socket { .. }
+        | OpenFileDescription::SocketPair { .. }
+        | OpenFileDescription::Terminal { .. }
+        | OpenFileDescription::Pipe { .. }
+        | OpenFileDescription::Pidfd { .. }
+        | OpenFileDescription::Inotify { .. }
+        | OpenFileDescription::BpfMap { .. }
+        | OpenFileDescription::PerfClock { .. }
+        | OpenFileDescription::MountObject(_)
+        | OpenFileDescription::Rtc { .. }
+        | OpenFileDescription::MessageQueue { .. } => Outcome::Complete(Err(ESPIPE)),
+        OpenFileDescription::VirtualFile {
+            data,
+            metadata,
+            loop_stats,
+            offset: current,
+            ..
+        } => Outcome::Complete(seek_cached(
+            current,
+            offset as i64,
+            whence,
+            Some(if loop_stats.is_some() {
+                metadata.size as usize
+            } else {
+                data.borrow().len()
+            }),
+        )),
         OpenFileDescription::MqueueFile {
             queue,
             offset: current,
             ..
         } => {
             let length = super::super::mqueue::attribute_len(queue);
-            let base = match whence as u32 {
-                0 => 0,
-                1 => current.get(),
-                2 => length,
-                _ => return Outcome::Complete(Err(EINVAL)),
-            };
-            let position = base as i128 + i128::from(offset as i64);
-            if position < 0 {
-                return Outcome::Complete(Err(EINVAL));
-            }
-            if position > i128::from(i64::MAX) {
-                return Outcome::Complete(Err(EOVERFLOW));
-            }
-            current.set(position as usize);
-            return Outcome::Complete(Ok(position as usize));
+            Outcome::Complete(seek_cached(current, offset as i64, whence, Some(length)))
         }
         OpenFileDescription::VirtualDirectory {
             offset: current,
             entries,
             ..
         } => {
-            if whence as u32 >= 2 {
-                return Outcome::Complete(Err(EINVAL));
-            }
-            let position = if whence as u32 == 0 {
-                0
-            } else {
-                current.get() as i128
-            } + i128::from(offset as i64);
-            if position < 0 {
-                return Outcome::Complete(Err(EINVAL));
-            }
-            if position > i128::from(i64::MAX) {
-                return Outcome::Complete(Err(EOVERFLOW));
-            }
-            if position == 0 {
+            let result = seek_cached(current, offset as i64, whence, None);
+            if result == Ok(0) {
                 *entries.borrow_mut() = None;
             }
-            current.set(position as usize);
-            return Outcome::Complete(Ok(position as usize));
+            Outcome::Complete(result)
         }
-        OpenFileDescription::MessageQueue { .. } => return Outcome::Complete(Err(ESPIPE)),
-        _ => {}
-    }
-    if let Some(descriptor) = process.files.get(fd_raw as i32 as usize)
-        && let OpenFileDescription::Block {
+        OpenFileDescription::Block {
             device,
-            offset: position,
+            offset: current,
             ..
-        } = descriptor.description.as_ref()
-    {
-        let next = device
-            .seek(position.get() as u64, offset as i64, whence)
-            .and_then(|value| usize::try_from(value).map_err(|_| EINVAL))
-            .inspect(|&value| position.set(value));
-        return Outcome::Complete(next);
-    }
-    let operation = (|| {
-        let descriptor = process.files.get(fd(fd_raw)?).ok_or(EBADF)?;
-        if descriptor.description.path_only() {
-            return Err(EBADF);
+        } => {
+            let next = device
+                .seek(current.get() as u64, offset as i64, whence as usize)
+                .and_then(|value| usize::try_from(value).map_err(|_| EINVAL))
+                .inspect(|&value| current.set(value));
+            Outcome::Complete(next)
         }
-        match descriptor.description.as_ref() {
-            OpenFileDescription::Socket { .. }
-            | OpenFileDescription::SocketPair { .. }
-            | OpenFileDescription::Terminal { .. }
-            | OpenFileDescription::Pipe { .. }
-            | OpenFileDescription::Rtc { .. } => {
-                return Err(ESPIPE);
+        OpenFileDescription::Directory { .. } if whence >= 2 => Outcome::Complete(Err(EINVAL)),
+        OpenFileDescription::Regular { .. } | OpenFileDescription::Directory { .. } => {
+            let mut seek = Seek {
+                description: Rc::clone(description),
+                displacement: offset as i64,
+                whence,
+                position: None,
+                request: None,
+            };
+            match seek.poll() {
+                Some(result) => Outcome::Complete(result),
+                None => outcome(Ok(Pending::Seek(seek))),
             }
-            OpenFileDescription::Eventfd { .. }
-            | OpenFileDescription::Epoll { .. }
-            | OpenFileDescription::Timerfd { .. }
-            | OpenFileDescription::Signalfd { .. }
-            | OpenFileDescription::Virtual { .. }
-            | OpenFileDescription::VirtualFile { .. }
-            | OpenFileDescription::MqueueFile { .. }
-            | OpenFileDescription::VirtualDirectory { .. }
-            | OpenFileDescription::MessageQueue { .. } => {
-                unreachable!()
-            }
-            OpenFileDescription::Directory { .. } if whence as u32 == 2 => return Err(EINVAL),
-            OpenFileDescription::Directory { .. } => {}
-            OpenFileDescription::Regular { .. } => {}
-            OpenFileDescription::Block { .. } => unreachable!(),
         }
-        if whence as u32 > 2 {
-            return Err(EINVAL);
-        }
-        Ok(Seek {
-            description: Rc::clone(&descriptor.description),
-            displacement: offset as i64,
-            whence: whence as u32,
-            position: None,
-            request: None,
-        })
-    })();
-    match operation {
-        Ok(mut seek) => match seek.poll() {
-            Some(result) => Outcome::Complete(result),
-            None => outcome(Ok(Pending::Seek(seek))),
-        },
-        Err(error) => Outcome::Complete(Err(error)),
     }
+}
+
+fn seek_cached(
+    current: &core::cell::Cell<usize>,
+    displacement: i64,
+    whence: u32,
+    length: Option<usize>,
+) -> SyscallResult {
+    let base = match whence {
+        0 => 0,
+        1 => current.get(),
+        2 => length.ok_or(EINVAL)?,
+        _ => return Err(EINVAL),
+    };
+    let position = seek_offset(base, displacement)?;
+    current.set(position);
+    Ok(position)
+}
+
+fn seek_offset(base: usize, displacement: i64) -> SyscallResult {
+    let offset = base as i128 + i128::from(displacement);
+    if offset < 0 {
+        return Err(EINVAL);
+    }
+    if offset > i128::from(i64::MAX) {
+        return Err(EOVERFLOW);
+    }
+    Ok(offset as usize)
 }
 
 impl Read<'_> {
@@ -754,12 +946,21 @@ impl Read<'_> {
     }
 
     pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
+        let result = self.transfer(process)?;
+        Some(super::inotify::io(
+            &self.description,
+            crate::file::inotify::ACCESS,
+            result,
+        ))
+    }
+
+    fn transfer(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
         let total = self.buffers.total_length();
         if total == 0 {
             return Some(Ok(0));
         }
         let description = Rc::clone(&self.description);
-        let OpenFileDescription::Regular { file, .. } = description.as_ref() else {
+        let OpenFileDescription::Regular { file, advice, .. } = description.as_ref() else {
             unreachable!()
         };
         while self.transferred < total {
@@ -789,7 +990,12 @@ impl Read<'_> {
                     Err(_) if self.transferred > 0 => break,
                     Err(error) => return Some(Err(error)),
                 }
-                match file.start_read_at(offset, length) {
+                let request = if advice.get() == crate::file::ReadAdvice::Sequential {
+                    file.start_sequential_read_at(offset, length)
+                } else {
+                    file.start_read_at(offset, length)
+                };
+                match request {
                     Ok(request) => {
                         self.requested = length;
                         self.request = Some(request);
@@ -885,6 +1091,15 @@ impl<'a> Write<'a> {
     }
 
     pub fn poll(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
+        let result = self.transfer(process)?;
+        Some(super::inotify::io(
+            &self.description,
+            crate::file::inotify::MODIFY,
+            result,
+        ))
+    }
+
+    fn transfer(&mut self, process: &Process<'_>) -> Option<SyscallResult> {
         let description = Rc::clone(&self.description);
         let OpenFileDescription::Regular { file, .. } = description.as_ref() else {
             unreachable!()
@@ -970,7 +1185,7 @@ impl<'a> Write<'a> {
         process: &Process<'_>,
         file: &fs::File<'a>,
     ) -> Result<Option<usize>, super::super::abi::Errno> {
-        if self.description.flags() & O_APPEND != 0 {
+        if self.append {
             return Ok(None);
         }
         if self.offset.is_none() && self.position.is_none() {
@@ -1032,11 +1247,12 @@ impl<'a> Write<'a> {
                 Err(error) => return Err(error),
             }
         }
-        let request = if self.description.flags() & O_APPEND != 0 {
+        let request = if self.append {
             // REFERENCE: https://man7.org/linux/man-pages/man2/pwrite.2.html
             self.requested = self.chunk.len();
             self.capped = false;
-            file.start_append(&self.chunk).map(WriteRequest::Append)
+            file.start_append_bounded(&self.chunk, self.limit)
+                .map(WriteRequest::Append)
         } else {
             let offset = self.current_offset();
             let mut length = self
@@ -1076,7 +1292,7 @@ impl<'a> Write<'a> {
     }
 
     fn finish(&mut self, process: &Process<'_>, file: &fs::File<'_>) -> Option<SyscallResult> {
-        if self.description.flags() & O_DSYNC != 0 && self.transferred > 0 {
+        if self.sync && self.transferred > 0 {
             return match file.start_fsync() {
                 Ok(request) => {
                     self.request = Some(WriteRequest::Flush(request));
@@ -1113,12 +1329,18 @@ impl<'a> Write<'a> {
 }
 impl Seek<'_> {
     pub fn call(&self) -> Option<&Handle<Call>> {
-        self.request.as_ref().map(fs::client::PendingSize::call)
+        match self.request.as_ref()? {
+            SeekRequest::Size(request) => Some(request.call()),
+            SeekRequest::DataOrHole(request) => Some(request.call()),
+        }
     }
 
     pub fn poll(&mut self) -> Option<SyscallResult> {
         if self.position.is_none() {
             self.position = Some(self.description.position()?);
+        }
+        if self.whence >= 3 {
+            return self.data_or_hole();
         }
         let position = self.position.as_ref().unwrap();
         let base = match self.whence {
@@ -1137,11 +1359,14 @@ impl Seek<'_> {
                 }
                 if self.request.is_none() {
                     match file.start_size() {
-                        Ok(request) => self.request = Some(request),
+                        Ok(request) => self.request = Some(SeekRequest::Size(request)),
                         Err(error) => return Some(Err(filesystem_error(error))),
                     }
                 }
-                match completion(self.request.as_mut().unwrap().try_complete())? {
+                let Some(SeekRequest::Size(request)) = self.request.as_mut() else {
+                    unreachable!()
+                };
+                match completion(request.try_complete())? {
                     Ok(size) => size,
                     Err(error) => return Some(Err(filesystem_error(error))),
                 }
@@ -1150,15 +1375,35 @@ impl Seek<'_> {
         Some(self.finish(base))
     }
 
+    fn data_or_hole(&mut self) -> Option<SyscallResult> {
+        let OpenFileDescription::Regular { file, .. } = self.description.as_ref() else {
+            unreachable!()
+        };
+        if self.request.is_none() {
+            let Ok(offset) = usize::try_from(self.displacement) else {
+                return Some(Err(ENXIO));
+            };
+            match file.start_seek_data_or_hole(offset, self.whence == 3) {
+                Ok(request) => self.request = Some(SeekRequest::DataOrHole(request)),
+                Err(error) => return Some(Err(filesystem_error(error))),
+            }
+        }
+        let Some(SeekRequest::DataOrHole(request)) = self.request.as_mut() else {
+            unreachable!()
+        };
+        Some(match completion(request.try_complete())? {
+            Ok(Some(offset)) => {
+                self.position.as_ref().unwrap().set(offset);
+                Ok(offset)
+            }
+            Ok(None) => Err(ENXIO),
+            Err(error) => Err(filesystem_error(error)),
+        })
+    }
+
     fn finish(&self, base: usize) -> SyscallResult {
-        let offset = base as i128 + i128::from(self.displacement);
-        if offset < 0 {
-            return Err(EINVAL);
-        }
-        if offset > i128::from(i64::MAX) {
-            return Err(EOVERFLOW);
-        }
-        self.position.as_ref().unwrap().set(offset as usize);
-        Ok(offset as usize)
+        let offset = seek_offset(base, self.displacement)?;
+        self.position.as_ref().unwrap().set(offset);
+        Ok(offset)
     }
 }
