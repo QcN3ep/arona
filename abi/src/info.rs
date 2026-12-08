@@ -73,6 +73,8 @@ topics!(system {
     MEMORY = 16 => READ;
     /// Writes a RunnableIntegral snapshot without query parameters.
     RUNNABLE_INTEGRAL = 17 => READ;
+    /// Returns `[boot_cpu_hardware_id, 0]` for the processor that entered the kernel.
+    BOOT_CPU_ID = 18 => READ;
 });
 
 topics!(restricted {

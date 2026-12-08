@@ -68,6 +68,7 @@ pub(super) fn invoke(
             }
         }
         (ObjectReference::SystemInfo(_), info::system::MEMORY) => memory_stats(),
+        (ObjectReference::SystemInfo(system), info::system::BOOT_CPU_ID) => [system.boot_cpu_id, 0],
         (_, info::HANDLE) => [target.kind() as u64, rights.bits()],
         (ObjectReference::Task(task), info::task::LIFECYCLE) => match task.state() {
             TaskState::Dead(status) => [Lifecycle::Exited as u64, status as u64],

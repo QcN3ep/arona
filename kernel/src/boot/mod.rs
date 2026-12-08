@@ -121,8 +121,14 @@ pub fn boot_kernel(info: BootInfo<'_>) -> ! {
         .expect("boot information is missing initramfs");
     let devices = crate::io::DeviceSet::initialize(info.hardware)
         .unwrap_or_else(|error| panic!("failed to initialize device resources: {error:?}"));
-    program::start(init, initramfs, devices, info.kernel_image.physical)
-        .unwrap_or_else(|error| panic!("failed to start init: {error}"));
+    program::start(
+        init,
+        initramfs,
+        devices,
+        info.kernel_image.physical,
+        info.boot_cpu_id,
+    )
+    .unwrap_or_else(|error| panic!("failed to start init: {error}"));
     LOGGER
         .remove_sink()
         .unwrap_or_else(|error| panic!("failed to detach early console: {error}"));

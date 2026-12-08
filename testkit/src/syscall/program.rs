@@ -28,6 +28,7 @@ static INIT_TASK: AtomicU64 = AtomicU64::new(0);
 static TRACK_BINDINGS: AtomicBool = AtomicBool::new(false);
 static BINDING: Mutex<Option<(u32, abi::Handle)>> = Mutex::new(None);
 static PCI_RESULTS: AtomicU64 = AtomicU64::new(0);
+const BOOT_CPU_ID: u64 = 17;
 
 pub fn run_device(image: &'static [u8], devices: DeviceSet, resident: bool) -> u64 {
     DEVICES.call_once(|| devices);
@@ -768,7 +769,9 @@ fn bootstrap(receiver: &Channel, mode: u64) {
                     .unwrap();
                 transfers.push(TransferRequest { handle, rights });
                 for object in [
-                    Object::SystemInfo(kernel::task::SystemInfo),
+                    Object::SystemInfo(kernel::task::SystemInfo {
+                        boot_cpu_id: BOOT_CPU_ID,
+                    }),
                     Object::Entropy(kernel::task::Entropy),
                 ] {
                     let rights = object.kind().supported_rights();
@@ -825,7 +828,9 @@ fn bootstrap(receiver: &Channel, mode: u64) {
             .unwrap();
         let mut transfers = alloc::vec![TransferRequest { handle, rights }];
         for object in [
-            Object::SystemInfo(kernel::task::SystemInfo),
+            Object::SystemInfo(kernel::task::SystemInfo {
+                boot_cpu_id: BOOT_CPU_ID,
+            }),
             Object::Entropy(kernel::task::Entropy),
         ] {
             let rights = object.kind().supported_rights();
@@ -835,7 +840,7 @@ fn bootstrap(receiver: &Channel, mode: u64) {
         source
             .try_send(
                 channel,
-                Message::new(mode, &[image.len() as u64]).unwrap(),
+                Message::new(mode, &[image.len() as u64, BOOT_CPU_ID]).unwrap(),
                 &transfers,
             )
             .unwrap();

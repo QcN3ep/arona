@@ -18,7 +18,9 @@ pub use abi::ObjectType;
 #[derive(Clone)]
 pub struct Clock;
 #[derive(Clone)]
-pub struct SystemInfo;
+pub struct SystemInfo {
+    pub boot_cpu_id: u64,
+}
 #[derive(Clone)]
 pub struct Entropy;
 

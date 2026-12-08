@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 
+use core::num::NonZeroU64;
 use spin::{Mutex, MutexGuard};
 
 use super::{BindError, Slot, cpu::InterruptState};
@@ -59,6 +60,7 @@ const NANOS_PER_SEC_U64: u64 = 1_000_000_000;
 /// Monotonic tick counter state and nanosecond/deadline conversion.
 pub struct Clock {
     frequency_hz: u64,
+    nanos_per_tick: Option<NonZeroU64>,
     initial_ticks: u64,
     last_ticks: u64,
     whole_seconds: u64,
@@ -73,6 +75,11 @@ impl Clock {
         }
         Ok(Self {
             frequency_hz,
+            nanos_per_tick: if NANOS_PER_SEC_U64.is_multiple_of(frequency_hz) {
+                NonZeroU64::new(NANOS_PER_SEC_U64 / frequency_hz)
+            } else {
+                None
+            },
             initial_ticks: ticks,
             last_ticks: ticks,
             whole_seconds: 0,
@@ -91,6 +98,11 @@ impl Clock {
 
     pub fn now_ns(&mut self, ticks: u64) -> u64 {
         self.sample(ticks);
+        if let Some(period) = self.nanos_per_tick {
+            return u64::try_from(self.elapsed_ticks)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(period.get());
+        }
         if self.frequency_hz <= u64::MAX / NANOS_PER_SEC_U64 {
             let ns_rem = (self.rem_ticks * NANOS_PER_SEC_U64) / self.frequency_hz;
             self.whole_seconds
@@ -104,6 +116,11 @@ impl Clock {
 
     pub fn ticks_until(&mut self, deadline_ns: u64, ticks: u64) -> Result<u64, TimerError> {
         self.sample(ticks);
+        if let Some(period) = self.nanos_per_tick {
+            return Ok(deadline_ns
+                .div_ceil(period.get())
+                .saturating_sub(u64::try_from(self.elapsed_ticks).unwrap_or(u64::MAX)));
+        }
         let target = if self.frequency_hz
             <= (u64::MAX - (NANOS_PER_SEC_U64 - 1)) / (NANOS_PER_SEC_U64 - 1)
         {

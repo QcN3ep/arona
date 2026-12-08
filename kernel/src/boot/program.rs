@@ -88,10 +88,11 @@ pub(super) fn start(
     archive: BootData,
     devices: DeviceSet,
     kernel_image: PhysRange,
+    boot_cpu_id: u64,
 ) -> Result<(), &'static str> {
     let _interrupts = InterruptGuard::new();
     let task = Task::new_root().map_err(|_| "failed to create initial task")?;
-    if let Err(error) = prepare(&task, program, archive, devices, kernel_image) {
+    if let Err(error) = prepare(&task, program, archive, devices, kernel_image, boot_cpu_id) {
         task.terminate(1);
         return Err(error);
     }
@@ -132,9 +133,10 @@ fn prepare(
     archive: BootData,
     devices: DeviceSet,
     kernel_image: PhysRange,
+    boot_cpu_id: u64,
 ) -> Result<(), &'static str> {
     load_segments(task, program)?;
-    let bootstrap = bootstrap(task, archive, devices, kernel_image)?;
+    let bootstrap = bootstrap(task, archive, devices, kernel_image, boot_cpu_id)?;
     let task_handle = task
         .insert(
             Object::Task(task.clone()),
@@ -204,6 +206,7 @@ fn bootstrap(
     archive: BootData,
     devices: DeviceSet,
     kernel_image: PhysRange,
+    boot_cpu_id: u64,
 ) -> Result<abi::Handle, &'static str> {
     let length = archive.len()?;
     let frames = task
@@ -256,7 +259,7 @@ fn bootstrap(
                     .map_err(|_| crate::ipc::ChannelError::Memory(memory::MemoryError::NoMemory))?;
                 entries
                     .try_push(HandleEntry {
-                        object: Object::SystemInfo(crate::task::SystemInfo),
+                        object: Object::SystemInfo(crate::task::SystemInfo { boot_cpu_id }),
                         rights: ObjectType::SystemInfo.supported_rights(),
                     })
                     .map_err(|_| crate::ipc::ChannelError::Memory(memory::MemoryError::NoMemory))?;
