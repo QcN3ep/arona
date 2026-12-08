@@ -140,43 +140,76 @@ fn small_select(
     timeout: usize,
     deadline: &Deadline,
 ) -> Result<Option<SyscallResult>, Errno> {
-    let length = args[0].div_ceil(64) * 8;
+    let nfds = args[0];
+    let length = nfds.div_ceil(64) * 8;
     let addresses: [usize; 3] = args[1..4].try_into().unwrap();
     let mut requested = [[0u8; 128]; 3];
     select_sets(process, addresses, &mut requested, length, false)?;
     let mut ready = [[0u8; 128]; 3];
     let mut count = 0;
     let mut unresolved = false;
-    for fd in 0..args[0] {
-        let masks = [INPUT | ERROR | HANGUP, OUTPUT | ERROR, 2];
-        let mut events = 0;
-        for (set, mask) in requested.iter().zip(masks) {
-            if set[fd / 8] & (1 << (fd % 8)) != 0 {
-                events |= mask;
+    let words = length / 8;
+    for word_idx in 0..words {
+        let off = word_idx * 8;
+        let r = u64::from_le_bytes(requested[0][off..off + 8].try_into().unwrap());
+        let w = u64::from_le_bytes(requested[1][off..off + 8].try_into().unwrap());
+        let e = u64::from_le_bytes(requested[2][off..off + 8].try_into().unwrap());
+        let base = word_idx * 64;
+        let limit = (nfds - base).min(64);
+        let mask = if limit == 64 {
+            u64::MAX
+        } else {
+            (1u64 << limit) - 1
+        };
+        let mut active = (r | w | e) & mask;
+        let mut r_out = 0u64;
+        let mut w_out = 0u64;
+        let mut e_out = 0u64;
+        while active != 0 {
+            let bit = active.trailing_zeros() as usize;
+            let bit_mask = 1u64 << bit;
+            active &= active - 1;
+            let fd = base + bit;
+            let descriptor = process
+                .files
+                .get(fd)
+                .filter(|fd| !fd.description.path_only())
+                .ok_or(EBADF)?;
+            let desc = descriptor.description.as_ref();
+            if matches!(
+                desc,
+                OpenFileDescription::Socket { .. } | OpenFileDescription::Epoll { .. }
+            ) {
+                unresolved = true;
+                continue;
             }
-        }
-        if events == 0 {
-            continue;
-        }
-        let descriptor = process
-            .files
-            .get(fd)
-            .filter(|fd| !fd.description.path_only())
-            .ok_or(EBADF)?;
-        if matches!(
-            descriptor.description.as_ref(),
-            OpenFileDescription::Socket { .. } | OpenFileDescription::Epoll { .. }
-        ) {
-            unresolved = true;
-            continue;
-        }
-        let state = readiness(&descriptor.description, process, index) & events;
-        for ((requested, ready), mask) in requested.iter().zip(&mut ready).zip(masks) {
-            if requested[fd / 8] & (1 << (fd % 8)) != 0 && state & mask != 0 {
-                ready[fd / 8] |= 1 << (fd % 8);
+            let mut events = 0u16;
+            if r & bit_mask != 0 {
+                events |= INPUT | ERROR | HANGUP;
+            }
+            if w & bit_mask != 0 {
+                events |= OUTPUT | ERROR;
+            }
+            if e & bit_mask != 0 {
+                events |= 2;
+            }
+            let state = readiness(desc, process, index) & events;
+            if r & bit_mask != 0 && state & (INPUT | ERROR | HANGUP) != 0 {
+                r_out |= bit_mask;
+                count += 1;
+            }
+            if w & bit_mask != 0 && state & (OUTPUT | ERROR) != 0 {
+                w_out |= bit_mask;
+                count += 1;
+            }
+            if e & bit_mask != 0 && state & 2 != 0 {
+                e_out |= bit_mask;
                 count += 1;
             }
         }
+        ready[0][off..off + 8].copy_from_slice(&r_out.to_le_bytes());
+        ready[1][off..off + 8].copy_from_slice(&w_out.to_le_bytes());
+        ready[2][off..off + 8].copy_from_slice(&e_out.to_le_bytes());
     }
     if unresolved {
         return Ok(None);
