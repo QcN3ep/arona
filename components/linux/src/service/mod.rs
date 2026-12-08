@@ -314,7 +314,7 @@ fn finish_step<'a>(
     pid: usize,
     ctx: &LoopContext<'a, '_>,
 ) -> Result<bool, Error> {
-    guests.adopt_children(pid)?;
+    let adopted = guests.adopt_children(pid)?;
     guests.sync_pid(pid)?;
     guests.refresh_runnable(pid);
     if !ctx.shared.namespace.ptys_empty() {
@@ -323,7 +323,7 @@ fn finish_step<'a>(
     guests.expire_deadlines(ctx.shared)?;
     let exited = guests.finish_if_exited(pid, ctx.task)?;
     guests.drain_woken(ctx.shared, ctx.files, ctx.services, ctx.task, false)?;
-    Ok(exited)
+    Ok(exited || adopted)
 }
 
 fn poll_events<'a>(
@@ -804,19 +804,20 @@ impl<'a> Guests<'a> {
         Ok(())
     }
 
-    fn adopt_children(&mut self, pid: usize) -> Result<(), Error> {
+    fn adopt_children(&mut self, pid: usize) -> Result<bool, Error> {
         let children = self
             .running
             .get_mut(&pid)
             .map(|running| core::mem::take(&mut running.process.children))
             .unwrap_or_default();
+        let adopted = !children.is_empty();
         for process in children {
             self.insert(Running {
                 process,
                 reply: None,
             })?;
         }
-        Ok(())
+        Ok(adopted)
     }
 
     fn finish_if_exited(&mut self, pid: usize, supervisor: &Handle<Task>) -> Result<bool, Error> {

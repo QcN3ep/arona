@@ -506,6 +506,7 @@ impl<'a> Pending<'a> {
                 | Self::Signalfd(_)
                 | Self::Timerfd(_)
                 | Self::Terminal(_)
+                | Self::TerminalWrite(_)
                 | Self::TerminalChange(_)
                 | Self::Sendfile(_)
                 | Self::Epoll(_)
