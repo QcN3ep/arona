@@ -291,9 +291,16 @@ impl File<'_> {
         &self,
         offset: usize,
         writable: bool,
-        f: impl FnOnce(&Handle<runtime::Memory>, u64, usize, usize, bool, usize, u64) -> R,
+        f: impl FnOnce(&Handle<runtime::Memory>, u64, usize, usize, bool, usize, u64, bool) -> R,
     ) -> Option<R> {
         self.data().with_cached_window(offset, writable, f)
+    }
+
+    pub fn commit_window_length(&self, epoch: u64, end: usize) -> bool {
+        self.data
+            .borrow()
+            .as_ref()
+            .is_some_and(|data| data.commit_length(epoch, end).unwrap_or(false))
     }
 
     /// The device and inode captured when the service opened this session.

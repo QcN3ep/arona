@@ -299,7 +299,7 @@ impl DataCache {
         &self,
         offset: usize,
         writable: bool,
-        f: impl FnOnce(&runtime::Handle<Memory>, u64, usize, usize, bool, usize, u64) -> R,
+        f: impl FnOnce(&runtime::Handle<Memory>, u64, usize, usize, bool, usize, u64, bool) -> R,
     ) -> Option<R> {
         let state = self.state().ok()??;
         let window = self.find(offset, state.epoch, writable, false)?;
@@ -313,10 +313,15 @@ impl DataCache {
                 window.writable,
                 state.size,
                 state.epoch,
+                state.can_grow,
             ))
         } else {
             None
         }
+    }
+
+    pub fn commit_length(&self, epoch: u64, end: usize) -> Result<bool, Error> {
+        self.commit(epoch, end)
     }
 
     pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<Option<usize>, Error> {

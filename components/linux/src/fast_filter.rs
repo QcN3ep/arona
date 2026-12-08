@@ -9,10 +9,10 @@ use runtime::{
     memory::{MappedPages, Permissions},
     restricted::{
         FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0, FAST_FLAG_MATCH_ARG3, FAST_HEADER_CURSOR,
-        FAST_HEADER_FILE_SIZE, FAST_IO_EXPLICIT_OFFSET, FAST_IO_WRITE, FAST_MAX_RULES,
-        FAST_MAX_WINDOWS, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_CURSOR_SEEK,
-        FAST_RULE_RETURN_CONST, FAST_RULE_WINDOW_IO, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK,
-        FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET,
+        FAST_HEADER_FILE_SIZE, FAST_HEADER_GROW_LIMIT, FAST_IO_EXPLICIT_OFFSET, FAST_IO_WRITE,
+        FAST_MAX_RULES, FAST_MAX_WINDOWS, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT,
+        FAST_RULE_CURSOR_SEEK, FAST_RULE_RETURN_CONST, FAST_RULE_WINDOW_IO, FAST_RULE_WORDS,
+        FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET,
     },
 };
 
@@ -35,6 +35,7 @@ struct FastFile {
     access: u32,
     file_size: u64,
     epoch: u64,
+    can_grow: bool,
     bound_slots: [Option<(u64, bool)>; SLOTS_PER_FILE],
 }
 
@@ -46,6 +47,7 @@ struct CachedWindow<'a> {
     writable: bool,
     file_size: usize,
     epoch: u64,
+    can_grow: bool,
 }
 
 pub(crate) struct FastFilter {
@@ -135,25 +137,35 @@ impl FastFilter {
         let Some(active_idx) = self.active_file.get() else {
             return;
         };
-        let Some(fd) = self.fast_files.borrow()[active_idx]
-            .as_ref()
-            .map(|ff| ff.fd)
-        else {
-            return;
+        let (fd, prev_size, epoch) = match self.fast_files.borrow()[active_idx].as_ref() {
+            Some(ff) => (ff.fd, ff.file_size, ff.epoch),
+            None => return,
         };
-        let mut cursor_bytes = [0u8; 8];
+        let mut header_bytes = [0u8; 16];
         if self
             .mapping
-            .read(FAST_HEADER_CURSOR * 8, &mut cursor_bytes)
+            .read(FAST_HEADER_CURSOR * 8, &mut header_bytes)
             .is_err()
         {
             return;
         }
-        let cursor = u64::from_le_bytes(cursor_bytes);
+        let cursor = u64::from_le_bytes(header_bytes[0..8].try_into().unwrap());
+        let file_size = u64::from_le_bytes(header_bytes[8..16].try_into().unwrap());
         if let Some(descriptor) = process.files.get(fd)
-            && let OpenFileDescription::Regular { offset, .. } = descriptor.description.as_ref()
+            && let OpenFileDescription::Regular { file, offset, .. } =
+                descriptor.description.as_ref()
         {
             offset.set(cursor as usize);
+            if file_size > prev_size {
+                file.commit_window_length(epoch, file_size as usize);
+                if let Some(ff) = self.fast_files.borrow_mut()[active_idx].as_mut()
+                    && ff.fd == fd
+                    && ff.epoch == epoch
+                {
+                    ff.file_size = file_size;
+                }
+                self.invalidate_fstat();
+            }
         }
     }
 
@@ -179,10 +191,13 @@ impl FastFilter {
         if raw_flags & (O_PATH | O_APPEND | O_DSYNC) != 0 {
             return;
         }
+        if writable {
+            self.invalidate_fstat();
+        }
         file.with_cached_window(
             io_offset,
             writable,
-            |frames, first_page, base, byte_len, win_writable, file_size, epoch| {
+            |frames, first_page, base, byte_len, win_writable, file_size, epoch, can_grow| {
                 let window = CachedWindow {
                     frames,
                     first_page,
@@ -191,6 +206,7 @@ impl FastFilter {
                     writable: win_writable,
                     file_size,
                     epoch,
+                    can_grow,
                 };
                 self.bind_cached_window(process, fd, raw_flags & 3, &window);
             },
@@ -244,16 +260,18 @@ impl FastFilter {
                 access,
                 file_size: window.file_size as u64,
                 epoch: window.epoch,
+                can_grow: window.can_grow,
                 bound_slots: [None; SLOTS_PER_FILE],
             });
-        } else if let Some(ff) = files[file_idx].as_mut()
-            && ff.file_size != window.file_size as u64
-        {
-            ff.file_size = window.file_size as u64;
-            if self.active_file.get() == Some(file_idx) {
-                let _ = self
-                    .mapping
-                    .write(FAST_HEADER_FILE_SIZE * 8, &ff.file_size.to_le_bytes());
+        } else if let Some(ff) = files[file_idx].as_mut() {
+            ff.can_grow = window.can_grow;
+            if ff.file_size != window.file_size as u64 {
+                ff.file_size = window.file_size as u64;
+                if self.active_file.get() == Some(file_idx) {
+                    let _ = self
+                        .mapping
+                        .write(FAST_HEADER_FILE_SIZE * 8, &ff.file_size.to_le_bytes());
+                }
             }
         }
         let prev_active = self.active_file.replace(Some(file_idx));
@@ -329,8 +347,16 @@ impl FastFilter {
         let mut drop_active = false;
         let mut cursor = 0u64;
         let mut file_size = 0u64;
+        let mut grow_limit = 0u64;
         if let Some(ff) = self.fast_files.borrow()[idx].as_ref() {
             file_size = ff.file_size;
+            if ff.can_grow {
+                grow_limit = process
+                    .limits
+                    .file_size()
+                    .unwrap_or(usize::MAX)
+                    .min(i64::MAX as usize) as u64;
+            }
             if let Some(desc) = process.files.get(ff.fd)
                 && Rc::strong_count(&desc.description) == 1
                 && let OpenFileDescription::Regular { offset, .. } = desc.description.as_ref()
@@ -349,12 +375,11 @@ impl FastFilter {
             self.active_file.set(None);
             self.dirty.set(true);
         } else {
-            let _ = self
-                .mapping
-                .write(FAST_HEADER_CURSOR * 8, &cursor.to_le_bytes());
-            let _ = self
-                .mapping
-                .write(FAST_HEADER_FILE_SIZE * 8, &file_size.to_le_bytes());
+            let mut header = [0u8; 24];
+            header[0..8].copy_from_slice(&cursor.to_le_bytes());
+            header[8..16].copy_from_slice(&file_size.to_le_bytes());
+            header[16..24].copy_from_slice(&grow_limit.to_le_bytes());
+            let _ = self.mapping.write(FAST_HEADER_CURSOR * 8, &header);
         }
     }
 
@@ -451,6 +476,17 @@ fn push_fast_file_rules(
     writer.page[c_off..c_off + 8].copy_from_slice(&cursor.to_le_bytes());
     let s_off = FAST_HEADER_FILE_SIZE * 8;
     writer.page[s_off..s_off + 8].copy_from_slice(&ff.file_size.to_le_bytes());
+    let grow_limit = if ff.can_grow {
+        process
+            .limits
+            .file_size()
+            .unwrap_or(usize::MAX)
+            .min(i64::MAX as usize) as u64
+    } else {
+        0
+    };
+    let g_off = FAST_HEADER_GROW_LIMIT * 8;
+    writer.page[g_off..g_off + 8].copy_from_slice(&grow_limit.to_le_bytes());
 
     writer.push(
         FAST_RULE_CURSOR_SEEK,

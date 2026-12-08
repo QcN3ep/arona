@@ -9,10 +9,10 @@ use crate::{
 };
 use abi::restricted::{
     FAST_FLAG_EMPTY_CSTR_ARG1, FAST_FLAG_MATCH_ARG0, FAST_FLAG_MATCH_ARG3, FAST_HEADER_CURSOR,
-    FAST_HEADER_FILE_SIZE, FAST_IO_EXPLICIT_OFFSET, FAST_IO_WRITE, FAST_MAX_RULES,
-    FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_CURSOR_SEEK, FAST_RULE_RETURN_CONST,
-    FAST_RULE_WINDOW_IO, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK, FAST_RULE_ZERO_SOURCE,
-    FAST_RULES_WORD_OFFSET,
+    FAST_HEADER_FILE_SIZE, FAST_HEADER_GROW_LIMIT, FAST_IO_EXPLICIT_OFFSET, FAST_IO_WRITE,
+    FAST_MAX_RULES, FAST_PAYLOAD_OFFSET, FAST_RULE_COPY_OUT, FAST_RULE_CURSOR_SEEK,
+    FAST_RULE_RETURN_CONST, FAST_RULE_WINDOW_IO, FAST_RULE_WORDS, FAST_RULE_WRITE_SINK,
+    FAST_RULE_ZERO_SOURCE, FAST_RULES_WORD_OFFSET,
 };
 
 const FAST_RULE_BYTES: usize = FAST_RULE_WORDS * 8;
@@ -233,17 +233,23 @@ fn eval_window_io(
     if len == 0 {
         return guest.has_fast_window(tag, is_write).then_some(0);
     }
-    if len > PAGE_SIZE {
+    if len > 16 * PAGE_SIZE {
         return None;
     }
+    let mut new_file_size = None;
     let to_copy = if !is_write {
         if offset >= file_size {
             return guest.has_fast_window(tag, false).then_some(0);
         }
         len.min((file_size - offset) as usize)
     } else {
-        if offset.checked_add(len as u64)? > file_size {
-            return None;
+        let end = offset.checked_add(len as u64)?;
+        if end > file_size {
+            let grow_limit = read_page_u64(page, FAST_HEADER_GROW_LIMIT * 8)?;
+            if offset > file_size || end > grow_limit {
+                return None;
+            }
+            new_file_size = Some(end);
         }
         len
     };
@@ -263,6 +269,10 @@ fn eval_window_io(
             data.copy_user(user, is_write)
         })
         .ok()?;
+    if let Some(end) = new_file_size {
+        page.write_bytes(FAST_HEADER_FILE_SIZE * 8, &end.to_le_bytes())
+            .ok()?;
+    }
     if !explicit {
         let next_cursor = offset.checked_add(to_copy as u64)?;
         page.write_bytes(FAST_HEADER_CURSOR * 8, &next_cursor.to_le_bytes())

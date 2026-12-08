@@ -29,6 +29,7 @@ pub const FAST_RULE_COPY_OUT: u64 = 4;
 
 pub const FAST_HEADER_CURSOR: usize = 2;
 pub const FAST_HEADER_FILE_SIZE: usize = 3;
+pub const FAST_HEADER_GROW_LIMIT: usize = 4;
 pub const FAST_MAX_WINDOWS: usize = 64;
 
 pub const FAST_RULE_CURSOR_SEEK: u64 = 5;

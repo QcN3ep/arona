@@ -285,6 +285,10 @@ fn step_restricted<'a>(
                     Ok(false)
                 }
                 RestrictedExitKind::Interrupted => {
+                    running
+                        .process
+                        .fast_filter
+                        .sync_cursor_back(&running.process);
                     running.process.threads[picked.index].next_enter = Some(EnterMode::Resume);
                     if use_slice && end_ns >= sched.slice_deadline {
                         sched.rotate = true;
